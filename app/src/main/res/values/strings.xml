@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperPortal</string>
+    <string name="xposed_description">HyperOS 4 任意门模块：双侧开门悬停、跨应用语义路由、小窗直达与多模态 AI 行动卡片</string>
+    <string name="tab_overview">总览</string>
+    <string name="tab_routes">路由规则</string>
+    <string name="tab_settings">AI 与设置</string>
+    <string name="channel_overlay_name">HyperPortal 任意门服务</string>
+    <string name="channel_overlay_desc">维持双侧边栏任意门快速响应</string>
+</resources>
