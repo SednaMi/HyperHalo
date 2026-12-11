@@ -13,19 +13,21 @@ data class PortalSettings(
     val moduleEnabled: Boolean = true,
     val enableLeftEdge: Boolean = true,
     val enableRightEdge: Boolean = true,
+    val defaultDockSide: String = "RIGHT",
+    val showEdgeHandle: Boolean = false,
     val hoverToPin: Boolean = true,
     val openInFreeform: Boolean = true,
     val bypassAppLongPressBlock: Boolean = true,
     val hookMiuiContentExtension: Boolean = true,
-    val aiEnabled: Boolean = true,
+    val takeoverTaplusPopup: Boolean = true,
+    val autoCopyOnLaunch: Boolean = true,
+    val longPressDelayMs: Int = 680,
+    val aiEnabled: Boolean = false,
     val aiBaseUrl: String = "https://api.openai.com/v1",
     val aiApiKey: String = "",
     val aiModel: String = "gpt-4o-mini",
     val disabledRuleIds: Set<String> = emptySet(),
-    val blacklistedPackages: Set<String> = setOf(
-        "com.tencent.tmgp.sgame",
-        "com.miHoYo.Yuanshen"
-    )
+    val blacklistedPackages: Set<String> = PortalContentFilter.DEFAULT_BLACKLIST
 )
 
 object PortalPrefs {
@@ -34,10 +36,15 @@ object PortalPrefs {
     private const val KEY_MODULE_ENABLED = "module_enabled"
     private const val KEY_LEFT_EDGE = "enable_left_edge"
     private const val KEY_RIGHT_EDGE = "enable_right_edge"
+    private const val KEY_DEFAULT_DOCK_SIDE = "default_dock_side"
+    private const val KEY_SHOW_EDGE_HANDLE = "show_edge_handle"
     private const val KEY_HOVER_PIN = "hover_to_pin"
     private const val KEY_FREEFORM = "open_in_freeform"
     private const val KEY_BYPASS_LONG_PRESS = "bypass_long_press"
     private const val KEY_HOOK_CONTENT_EXT = "hook_content_extension"
+    private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
+    private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
+    private const val KEY_LONG_PRESS_DELAY = "long_press_delay_ms"
     private const val KEY_AI_ENABLED = "ai_enabled"
     private const val KEY_AI_BASE_URL = "ai_base_url"
     private const val KEY_AI_API_KEY = "ai_api_key"
@@ -47,19 +54,28 @@ object PortalPrefs {
     private const val KEY_CUSTOM_RULES_JSON = "custom_rules_json"
 
     private lateinit var prefs: SharedPreferences
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = true
+    }
 
     private val _settings = MutableStateFlow(PortalSettings())
     val settings: StateFlow<PortalSettings> = _settings.asStateFlow()
 
+    private val _customRules = MutableStateFlow<List<RouteRule>>(emptyList())
+    val customRules: StateFlow<List<RouteRule>> = _customRules.asStateFlow()
+
     @SuppressLint("WorldReadableFiles")
+    @Synchronized
     fun init(context: Context) {
+        if (::prefs.isInitialized) return
+        val appCtx = context.applicationContext ?: context
         prefs = try {
             // Required by LSPosed New XSharedPreferences (API 93+)
             @Suppress("DEPRECATION")
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
         } catch (_: SecurityException) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }
         reload()
     }
@@ -70,20 +86,26 @@ object PortalPrefs {
             moduleEnabled = prefs.getBoolean(KEY_MODULE_ENABLED, true),
             enableLeftEdge = prefs.getBoolean(KEY_LEFT_EDGE, true),
             enableRightEdge = prefs.getBoolean(KEY_RIGHT_EDGE, true),
+            defaultDockSide = prefs.getString(KEY_DEFAULT_DOCK_SIDE, "RIGHT").orEmpty().ifBlank { "RIGHT" },
+            showEdgeHandle = prefs.getBoolean(KEY_SHOW_EDGE_HANDLE, false),
             hoverToPin = prefs.getBoolean(KEY_HOVER_PIN, true),
             openInFreeform = prefs.getBoolean(KEY_FREEFORM, true),
             bypassAppLongPressBlock = prefs.getBoolean(KEY_BYPASS_LONG_PRESS, true),
             hookMiuiContentExtension = prefs.getBoolean(KEY_HOOK_CONTENT_EXT, true),
-            aiEnabled = prefs.getBoolean(KEY_AI_ENABLED, true),
+            takeoverTaplusPopup = prefs.getBoolean(KEY_TAKEOVER_TAPLUS, true),
+            autoCopyOnLaunch = prefs.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
+            longPressDelayMs = prefs.getInt(KEY_LONG_PRESS_DELAY, 680),
+            aiEnabled = prefs.getBoolean(KEY_AI_ENABLED, false),
             aiBaseUrl = prefs.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1").orEmpty(),
             aiApiKey = prefs.getString(KEY_AI_API_KEY, "").orEmpty(),
             aiModel = prefs.getString(KEY_AI_MODEL, "gpt-4o-mini").orEmpty(),
             disabledRuleIds = prefs.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
             blacklistedPackages = prefs.getStringSet(
                 KEY_BLACKLIST,
-                setOf("com.tencent.tmgp.sgame", "com.miHoYo.Yuanshen")
-            )?.toSet() ?: emptySet()
+                PortalContentFilter.DEFAULT_BLACKLIST
+            )?.toSet() ?: PortalContentFilter.DEFAULT_BLACKLIST
         )
+        _customRules.value = getCustomRules()
     }
 
     fun update(transform: (PortalSettings) -> PortalSettings) {
@@ -94,10 +116,15 @@ object PortalPrefs {
             .putBoolean(KEY_MODULE_ENABLED, next.moduleEnabled)
             .putBoolean(KEY_LEFT_EDGE, next.enableLeftEdge)
             .putBoolean(KEY_RIGHT_EDGE, next.enableRightEdge)
+            .putString(KEY_DEFAULT_DOCK_SIDE, next.defaultDockSide)
+            .putBoolean(KEY_SHOW_EDGE_HANDLE, next.showEdgeHandle)
             .putBoolean(KEY_HOVER_PIN, next.hoverToPin)
             .putBoolean(KEY_FREEFORM, next.openInFreeform)
             .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
             .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
+            .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
+            .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
+            .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
             .putBoolean(KEY_AI_ENABLED, next.aiEnabled)
             .putString(KEY_AI_BASE_URL, next.aiBaseUrl)
             .putString(KEY_AI_API_KEY, next.aiApiKey)
@@ -115,14 +142,63 @@ object PortalPrefs {
         }
     }
 
+    fun setPackageBlacklisted(pkg: String, blacklisted: Boolean) {
+        val trimmed = pkg.trim()
+        if (trimmed.isBlank()) return
+        update { cur ->
+            val updated = cur.blacklistedPackages.toMutableSet()
+            if (blacklisted) updated.add(trimmed) else updated.remove(trimmed)
+            cur.copy(blacklistedPackages = updated)
+        }
+    }
+
     fun getCustomRules(): List<RouteRule> {
-        if (!::prefs.isInitialized) return emptyList()
+        if (!::prefs.isInitialized) return _customRules.value
         val raw = prefs.getString(KEY_CUSTOM_RULES_JSON, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<RouteRule>>(raw) }.getOrDefault(emptyList())
     }
 
     fun saveCustomRules(rules: List<RouteRule>) {
+        _customRules.value = rules
         if (!::prefs.isInitialized) return
         prefs.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(rules)).apply()
+    }
+
+    fun addCustomRule(rule: RouteRule) {
+        val cleanId = rule.id.trim()
+        if (cleanId.isBlank() || rule.name.isBlank() || rule.schemeTemplate.isBlank()) return
+        val normalized = rule.copy(
+            id = cleanId,
+            name = rule.name.trim(),
+            packageName = rule.packageName.trim(),
+            schemeTemplate = rule.schemeTemplate.trim()
+        )
+        val merged = _customRules.value.filterNot { it.id == cleanId } + normalized
+        saveCustomRules(merged)
+    }
+
+    fun removeCustomRule(ruleId: String) {
+        saveCustomRules(_customRules.value.filterNot { it.id == ruleId })
+    }
+
+    fun exportCustomRulesJson(): String = json.encodeToString(_customRules.value)
+
+    fun importCustomRulesJson(rawJson: String): Result<Int> = runCatching {
+        val parsed = json.decodeFromString<List<RouteRule>>(rawJson.trim())
+        val valid = parsed.filter {
+            it.id.isNotBlank() && it.name.isNotBlank() && it.schemeTemplate.isNotBlank()
+        }.map {
+            it.copy(
+                id = it.id.trim(),
+                name = it.name.trim(),
+                packageName = it.packageName.trim(),
+                schemeTemplate = it.schemeTemplate.trim()
+            )
+        }
+        require(valid.isNotEmpty()) { "未解析到有效的自定义规则（需包含 id、name、schemeTemplate）" }
+        val byId = _customRules.value.associateBy { it.id }.toMutableMap()
+        valid.forEach { byId[it.id] = it }
+        saveCustomRules(byId.values.toList())
+        valid.size
     }
 }

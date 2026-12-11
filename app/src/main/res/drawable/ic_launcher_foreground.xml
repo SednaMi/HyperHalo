@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Open C-shaped iridescent portal doorway arch -->
+    <path
+        android:pathData="M43,31 H64 C71.18,31 77,36.82 77,44 V64 C77,71.18 71.18,77 64,77 H43"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.5">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="77"
+                android:endY="77"
+                android:startX="43"
+                android:startY="31"
+                android:type="linear">
+                <item
+                    android:color="#FFFF9A44"
+                    android:offset="0" />
+                <item
+                    android:color="#FFFF6B8B"
+                    android:offset="0.33" />
+                <item
+                    android:color="#FFA78BFA"
+                    android:offset="0.68" />
+                <item
+                    android:color="#FF38BDF8"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Frosted white floating card gliding into the portal -->
+    <path android:pathData="M34,43 H51 C54.87,43 58,46.13 58,50 V58 C58,61.87 54.87,65 51,65 H34 C30.13,65 27,61.87 27,58 V50 C27,46.13 30.13,43 34,43 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="58"
+                android:endY="65"
+                android:startX="27"
+                android:startY="43"
+                android:type="linear">
+                <item
+                    android:color="#FFFFFFFF"
+                    android:offset="0" />
+                <item
+                    android:color="#D9E0F2FE"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner highlight bars on the floating card -->
+    <path
+        android:fillColor="#6638BDF8"
+        android:pathData="M34,50.5 H50 C50.83,50.5 51.5,51.17 51.5,52 C51.5,52.83 50.83,53.5 50,53.5 H34 C33.17,53.5 32.5,52.83 32.5,52 C32.5,51.17 33.17,50.5 34,50.5 Z" />
+    <path
+        android:fillColor="#4D6366F1"
+        android:pathData="M34,56.5 H44 C44.83,56.5 45.5,57.17 45.5,58 C45.5,58.83 44.83,59.5 44,59.5 H34 C33.17,59.5 32.5,58.83 32.5,58 C32.5,57.17 33.17,56.5 34,56.5 Z" />
+
+    <!-- Crisp 4-point HyperOS AI sparkle inside upper-right portal -->
+    <path
+        android:fillColor="#F5FFFFFF"
+        android:pathData="M64,39 L65.3,43.2 L69.5,44.5 L65.3,45.8 L64,50 L62.7,45.8 L58.5,44.5 L62.7,43.2 Z" />
+</vector>

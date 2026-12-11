@@ -25,6 +25,13 @@ data class PortalPayload(
     val imagePath: String? = null,
     val sourcePackage: String = "",
     val preferredSide: PortalSide = PortalSide.RIGHT,
+    val touchX: Float = -1f,
+    val touchY: Float = -1f,
+    val contentLeft: Int = -1,
+    val contentTop: Int = -1,
+    val contentRight: Int = -1,
+    val contentBottom: Int = -1,
+    val requireCharge: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )
 

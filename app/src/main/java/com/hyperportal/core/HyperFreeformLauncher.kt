@@ -3,6 +3,7 @@ package com.hyperportal.core
 import android.app.ActivityOptions
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
@@ -14,24 +15,27 @@ import java.io.File
 
 /**
  * Launches target apps via DeepLink / ACTION_SEND inside HyperOS 4 Freeform (小窗).
- *
- * Strategy:
- * 1. Stamp EXTRA_HYPER_PORTAL_FREEFORM = true so our system_server LSPosed hook intercepts
- *    and injects native MiuiMultiWindowUtils.getActivityOptions(...) + bypasses BAL.
- * 2. Also attach standard AOSP WINDOWING_MODE_FREEFORM (5) ActivityOptions as a direct fallback.
  */
 object HyperFreeformLauncher {
     private const val TAG = "HyperFreeformLauncher"
     const val EXTRA_HYPER_PORTAL_FREEFORM = "com.hyperportal.EXTRA_FREEFORM"
     private const val WINDOWING_MODE_FREEFORM = 5
 
-    fun launchMatch(context: Context, match: RouteMatch, payload: PortalPayload): Boolean {
-        val freeform = PortalPrefs.settings.value.openInFreeform
+    private val SAFE_DIRECT_SCHEMES = setOf(
+        "http", "https", "androidamap", "baidumap", "ctrip", "fliggy",
+        "taobao", "fleamarket", "openapp.jdmobile", "pinduoduo", "imeituan", "eleme",
+        "snssdk1128", "bilibili", "iqiyi", "youku", "qqmusic", "dragonread",
+        "xhsdiscover", "zhihu", "sinaweibo", "orpheus", "coolmarket", "dianping", "taptap", "alipays"
+    )
 
-        // Copy Tao/JD code to clipboard when jumping to Taobao/JD so their native popup also triggers
-        if (match.rule.id in setOf("taobao", "jd") && payload.text.isNotBlank()) {
+    fun launchMatch(context: Context, match: RouteMatch, payload: PortalPayload): Boolean {
+        val settings = PortalPrefs.settings.value
+        val freeform = settings.openInFreeform
+        val textToCopy = match.queryText.ifBlank { payload.text }.trim()
+
+        if ((settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) && textToCopy.isNotBlank()) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("HyperPortal", payload.text))
+            cm?.setPrimaryClip(ClipData.newPlainText("HyperPortal", textToCopy))
         }
 
         val intent = buildIntent(context, match, payload) ?: return false
@@ -40,8 +44,40 @@ object HyperFreeformLauncher {
             intent.putExtra(EXTRA_HYPER_PORTAL_FREEFORM, true)
         }
 
+        return startWithFreeform(context, intent, match.rule.packageName, match.queryText, freeform)
+    }
+
+    fun launchDirectUri(
+        context: Context,
+        uriString: String,
+        targetPackage: String? = null
+    ): Boolean {
+        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase().orEmpty()
+        if (scheme !in SAFE_DIRECT_SCHEMES) return false
+
+        val freeform = PortalPrefs.settings.value.openInFreeform
+        val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (!targetPackage.isNullOrBlank() && scheme != "http" && scheme != "https") {
+                setPackage(targetPackage)
+            }
+            if (freeform) {
+                putExtra(EXTRA_HYPER_PORTAL_FREEFORM, true)
+            }
+        }
+        return startWithFreeform(context, intent, targetPackage.orEmpty(), uriString, freeform)
+    }
+
+    private fun startWithFreeform(
+        context: Context,
+        intent: Intent,
+        targetPackage: String,
+        fallbackQuery: String,
+        freeform: Boolean
+    ): Boolean {
         return runCatching {
-            val options = if (freeform) createFreeformOptions(context) else null
+            val options = if (freeform) createFreeformOptions(context, targetPackage) else null
             if (options != null) {
                 context.startActivity(intent, options.toBundle())
             } else {
@@ -49,34 +85,132 @@ object HyperFreeformLauncher {
             }
             true
         }.onFailure { err ->
-            Log.w(TAG, "Primary launch failed for ${match.rule.id}: ${err.message}")
-            // Fallback to generic web search if target app is not installed
-            runCatching {
-                val fallback = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.bing.com/search?q=${Uri.encode(match.queryText)}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
+            Log.w(TAG, "Primary launch failed ($targetPackage): ${err.message}")
+            // Fallback 1: launch target app main activity directly (text is already in clipboard)
+            val launchedMain = if (targetPackage.isNotBlank()) {
+                runCatching {
+                    val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPackage)
+                        ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (launchIntent != null) {
+                        if (freeform) launchIntent.putExtra(EXTRA_HYPER_PORTAL_FREEFORM, true)
+                        val options = if (freeform) createFreeformOptions(context, targetPackage) else null
+                        if (options != null) {
+                            context.startActivity(launchIntent, options.toBundle())
+                        } else {
+                            context.startActivity(launchIntent)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (!launchedMain && fallbackQuery.isNotBlank()) {
+                // Fallback 2: generic web search
+                runCatching {
+                    val fallback = Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://www.bing.com/search?q=${IntentRouter.encodeQueryParam(fallbackQuery)}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(fallback)
+                }
             }
         }.getOrDefault(false)
     }
 
     private fun buildIntent(context: Context, match: RouteMatch, payload: PortalPayload): Intent? {
-        val isImage = payload.imagePath != null && payload.type in setOf(
+        val imagePath = payload.imagePath
+        val isImage = imagePath != null && payload.type in setOf(
             PayloadType.IMAGE, PayloadType.SCREENSHOT, PayloadType.GIF, PayloadType.LIVE_PHOTO
         )
 
         if (isImage && match.rule.supportsImage) {
-            val file = File(payload.imagePath!!)
+            val file = File(imagePath)
             if (file.exists()) {
-                val uri = FileProvider.getUriForFile(context, "com.hyperportal.fileprovider", file)
-                return Intent(Intent.ACTION_SEND).apply {
-                    type = if (payload.type == PayloadType.GIF) "image/gif" else "image/*"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    if (match.rule.packageName.isNotBlank() && match.rule.packageName != context.packageName) {
-                        setPackage(match.rule.packageName)
+                val uri = runCatching {
+                    FileProvider.getUriForFile(context, "com.hyperportal.fileprovider", file)
+                }.getOrNull()
+                if (uri != null) {
+                    val targetPkg = match.rule.packageName
+                    if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+                        runCatching {
+                            context.grantUriPermission(targetPkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        if (targetPkg == "com.google.android.apps.bard") {
+                            runCatching {
+                                context.grantUriPermission(
+                                    "com.google.android.googlequicksearchbox",
+                                    uri,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            }
+                        }
                     }
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val mimeType = when {
+                        payload.type == PayloadType.GIF || file.extension.equals("gif", ignoreCase = true) -> "image/gif"
+                        file.extension.equals("png", ignoreCase = true) -> "image/png"
+                        file.extension.equals("jpg", ignoreCase = true) ||
+                            file.extension.equals("jpeg", ignoreCase = true) -> "image/jpeg"
+                        else -> "image/*"
+                    }
+                    return Intent(Intent.ACTION_SEND).apply {
+                        type = mimeType
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newUri(context.contentResolver, "HyperPortal", uri)
+                        if (match.queryText.isNotBlank()) {
+                            putExtra(Intent.EXTRA_TEXT, match.queryText)
+                        }
+                        if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+                            setPackage(targetPkg)
+                        }
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+
+        if (match.rule.id == "gemini") {
+            val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.launcher.ProcessTextGatewayActivity"
+                )
+                putExtra(Intent.EXTRA_PROCESS_TEXT, match.queryText)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+            }
+            if (context.packageManager.resolveActivity(ptIntent, 0) != null) {
+                return ptIntent
+            }
+            return Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, match.queryText)
+                clipData = ClipData.newPlainText("HyperPortal", match.queryText)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                setPackage(match.rule.packageName)
+            }
+        }
+
+        if (match.rule.schemeTemplate == "action://process_text") {
+            val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_PROCESS_TEXT, match.queryText)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+                if (match.rule.packageName.isNotBlank()) {
+                    setPackage(match.rule.packageName)
+                }
+            }
+            if (context.packageManager.resolveActivity(ptIntent, 0) != null) {
+                return ptIntent
+            }
+            return Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, match.queryText)
+                clipData = ClipData.newPlainText("HyperPortal", match.queryText)
+                if (match.rule.packageName.isNotBlank()) {
+                    setPackage(match.rule.packageName)
                 }
             }
         }
@@ -85,6 +219,7 @@ object HyperFreeformLauncher {
             return Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, match.queryText)
+                clipData = ClipData.newPlainText("HyperPortal", match.queryText)
                 if (match.rule.packageName.isNotBlank()) {
                     setPackage(match.rule.packageName)
                 }
@@ -93,31 +228,49 @@ object HyperFreeformLauncher {
 
         val targetUri = IntentRouter.buildTargetUri(match.rule, match.queryText)
         return Intent(Intent.ACTION_VIEW, Uri.parse(targetUri)).apply {
-            if (match.rule.id != "browser" && match.rule.packageName.isNotBlank()) {
+            if (match.rule.id == "netease") {
+                component = ComponentName(
+                    "com.netease.cloudmusic",
+                    "com.netease.cloudmusic.activity.RedirectActivity"
+                )
+            } else if (match.rule.id != "browser" && match.rule.packageName.isNotBlank()) {
                 setPackage(match.rule.packageName)
             }
         }
     }
 
-    private fun createFreeformOptions(context: Context): ActivityOptions? {
-        // 1. Try HyperOS / MIUI native MiuiMultiWindowUtils first
+    private fun createFreeformOptions(context: Context, targetPackage: String): ActivityOptions? {
+        val effectivePkg = targetPackage.ifBlank { context.packageName }
+
+        // 1. Try HyperOS / MIUI native MiuiMultiWindowUtils first (matched against HyperOS 4.0)
         runCatching {
             val clazz = Class.forName("android.util.MiuiMultiWindowUtils")
-            val method = clazz.methods.firstOrNull {
-                it.name == "getActivityOptions" && it.parameterTypes.size >= 2
-            }
-            if (method != null) {
-                val args = arrayOfNulls<Any>(method.parameterTypes.size)
-                args[0] = context
-                args[1] = context.packageName
-                for (i in 2 until args.size) {
-                    args[i] = when (method.parameterTypes[i]) {
-                        Boolean::class.javaPrimitiveType -> true
-                        Int::class.javaPrimitiveType -> 0
-                        else -> null
-                    }
-                }
-                (method.invoke(null, *args) as? ActivityOptions)?.let { return it }
+            val opt = runCatching {
+                clazz.getMethod(
+                    "getActivityOptions",
+                    Context::class.java,
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType
+                ).invoke(null, context, effectivePkg, true) as? ActivityOptions
+            }.getOrNull() ?: runCatching {
+                clazz.getMethod(
+                    "getActivityOptions",
+                    Context::class.java,
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType
+                ).invoke(null, context, effectivePkg, true, false) as? ActivityOptions
+            }.getOrNull() ?: runCatching {
+                clazz.getMethod(
+                    "getActivityOptions",
+                    Context::class.java,
+                    String::class.java
+                ).invoke(null, context, effectivePkg) as? ActivityOptions
+            }.getOrNull()
+
+            if (opt != null) {
+                allowBackgroundStart(opt)
+                return opt
             }
         }
 
@@ -138,7 +291,21 @@ object HyperFreeformLauncher {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 options.launchBounds = Rect(left, top, left + w, top + h)
             }
+            allowBackgroundStart(options)
             options
         }.getOrNull()
+    }
+
+    private fun allowBackgroundStart(options: ActivityOptions) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                val method = ActivityOptions::class.java.getMethod(
+                    "setPendingIntentBackgroundActivityStartMode",
+                    Int::class.javaPrimitiveType
+                )
+                // MODE_BACKGROUND_ACTIVITY_START_ALLOWED = 1
+                method.invoke(options, 1)
+            }
+        }
     }
 }

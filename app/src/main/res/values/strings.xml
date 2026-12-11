@@ -5,6 +5,4 @@
     <string name="tab_overview">总览</string>
     <string name="tab_routes">路由规则</string>
     <string name="tab_settings">AI 与设置</string>
-    <string name="channel_overlay_name">HyperPortal 任意门服务</string>
-    <string name="channel_overlay_desc">维持双侧边栏任意门快速响应</string>
 </resources>

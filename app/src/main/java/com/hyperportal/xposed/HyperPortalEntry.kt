@@ -1,5 +1,6 @@
 package com.hyperportal.xposed
 
+import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalPrefs
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodReplacement
@@ -20,8 +21,16 @@ class HyperPortalEntry : IXposedHookLoadPackage {
                     reload()
                 }
                 if (!prefs.getBoolean("module_enabled", true)) return
-                val blacklist = prefs.getStringSet("blacklisted_packages", emptySet()) ?: emptySet()
+                val blacklist = prefs.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
+                    ?: PortalContentFilter.DEFAULT_BLACKLIST
                 if (lpparam.packageName in blacklist) return
+
+                if (lpparam.packageName == "com.miui.contentextension") {
+                    if (prefs.getBoolean("hook_content_extension", true)) {
+                        MiuiContentExtensionHook.install(lpparam, prefs)
+                    }
+                    return
+                }
 
                 ContentCaptureHook.install(lpparam, prefs)
             }

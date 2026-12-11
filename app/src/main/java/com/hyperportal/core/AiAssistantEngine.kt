@@ -5,7 +5,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -97,15 +96,71 @@ object AiAssistantEngine {
                     ?.jsonObject?.get("content")
                     ?.jsonPrimitive?.contentOrNull
                     .orEmpty()
-                    .trim()
-                    .removePrefix("```json")
-                    .removePrefix("```")
-                    .removeSuffix("```")
-                    .trim()
 
-                json.decodeFromString<AiActionCard>(content)
+                parseAiActionCard(content)
             }
         }
+    }
+
+    suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
+        val cfg = PortalPrefs.settings.value
+        if (cfg.aiBaseUrl.isBlank()) return@withContext Result.failure(IllegalArgumentException("Base URL 不能为空"))
+        if (cfg.aiApiKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API Key 不能为空"))
+
+        runCatching {
+            val endpoint = cfg.aiBaseUrl.trimEnd('/') + "/chat/completions"
+            val bodyJson = buildJsonObject {
+                put("model", JsonPrimitive(cfg.aiModel.ifBlank { "gpt-4o-mini" }))
+                put("max_tokens", JsonPrimitive(16))
+                put("messages", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", JsonPrimitive("user"))
+                        put("content", JsonPrimitive("只回复OK"))
+                    })
+                })
+            }.toString()
+
+            val request = Request.Builder()
+                .url(endpoint)
+                .header("Authorization", "Bearer ${cfg.aiApiKey.trim()}")
+                .header("Content-Type", "application/json")
+                .post(bodyJson.toRequestBody(mediaTypeJson))
+                .build()
+
+            client.newCall(request).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("HTTP ${resp.code}: ${raw.take(120)}")
+                }
+                val root = json.parseToJsonElement(raw).jsonObject
+                val reply = root["choices"]
+                    ?.jsonArray?.firstOrNull()
+                    ?.jsonObject?.get("message")
+                    ?.jsonObject?.get("content")
+                    ?.jsonPrimitive?.contentOrNull
+                    ?.trim()
+                    .orEmpty()
+                "连接成功（模型返回：${reply.ifBlank { "空" }}）"
+            }
+        }
+    }
+
+    internal fun parseAiActionCard(rawContent: String): AiActionCard {
+        val stripped = rawContent
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        val firstBrace = stripped.indexOf('{')
+        val lastBrace = stripped.lastIndexOf('}')
+        val jsonPayload = if (firstBrace in 0 until lastBrace) {
+            stripped.substring(firstBrace, lastBrace + 1)
+        } else {
+            stripped
+        }
+        return json.decodeFromString<AiActionCard>(jsonPayload)
     }
 
     private fun buildUserContent(payload: PortalPayload): Any {
@@ -132,9 +187,8 @@ object AiAssistantEngine {
     }
 
     /** Offline fallback so the demo & basic multi-address heuristic work even without an API Key. */
-    private fun offlineHeuristicCard(payload: PortalPayload): AiActionCard {
+    internal fun offlineHeuristicCard(payload: PortalPayload): AiActionCard {
         val text = payload.text.trim()
-        // Heuristic for multi-address: "公司在坂田万科，我一会儿先去公司，再去深圳市民中心" -> extract 坂田万科
         val companyMatch = Regex("""公司在([\u4e00-\u9fa5A-Za-z0-9]{2,14})""").find(text)
         if (companyMatch != null && text.contains("先去公司")) {
             val dest = companyMatch.groupValues[1]
@@ -145,7 +199,15 @@ object AiAssistantEngine {
                 etaText = "优先导航：$dest",
                 recommendedRuleIds = listOf("amap", "baidumap"),
                 quickActionLabel = "高德小窗导航",
-                quickActionUri = "androidamap://poi?sourceApplication=HyperPortal&keywords=$dest"
+                quickActionUri = "androidamap://poi?sourceApplication=HyperPortal&keywords=${IntentRouter.encodeQueryParam(dest)}"
+            )
+        }
+        if (payload.type == PayloadType.SCREENSHOT || payload.type == PayloadType.IMAGE) {
+            return AiActionCard(
+                intent = "search",
+                entity = "",
+                summary = "已捕获画面；配置多模态 AI Key 后可自动识屏提取地址/商品/剧名。",
+                recommendedRuleIds = listOf("wechat", "taobao", "browser")
             )
         }
         return AiActionCard(

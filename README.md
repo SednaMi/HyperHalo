@@ -1,20 +1,33 @@
 # HyperPortal — HyperOS 4 任意门 Root 模块
 
-基于 **LSPosed + Miuix (Compose)** 构建的 HyperOS 4 跨应用任意门模块，面向具备 Root 权限的设备，综合荣耀任意门的语义理解与双侧悬停交互、以及 OV 的丝滑跟手体验。
+基于 **LSPosed + Miuix (Compose)** 构建的 HyperOS 4 跨应用任意门模块，面向具备 Root 权限的设备。接入系统传送门抓取与底层指针接管，实现长按即提、单指连续拖拽、实时硬件磨砂玻璃侧边栏与多应用自由小窗直达。
 
 ## 核心特性
 
-1. **双侧开门 + 松手悬停**：支持屏幕左/右两侧呼出任意门，拖入后可松手悬停继续选择，避免单手跨度过大或死按屏幕。
-2. **两级异步意图路由**：
-   - **Stage 1（< 30ms 本地规则）**：毫秒级匹配淘口令、京东口令、链接、地址、图片/GIF，立刻弹出侧边栏无时延。
-   - **Stage 2（异步多模态 AI 语义提纯）**：支持配置 OpenAI / Gemini / DeepSeek 兼容接口，解析多地址真实目的地、模糊购物需求，并支持整屏截图投喂与行动卡片（Action Card）。
-3. **HyperOS 4 自由小窗直达**：在 `system_server` 中拦截模块发出的小窗标记，反射调用 `MiuiMultiWindowUtils`（兜底 AOSP `WINDOWING_MODE_FREEFORM`）以自由小窗拉起目标 App。
-4. **底层内容抓取（LSPosed）**：Hook 常见 `TextView` / `ImageView` 长按拖拽，绕过部分 App（如小红书）的长按保存限制。
-5. **纯原生 Miuix UI**：严格遵循 HyperOS 设计规范（Miuix `0.9.3`），无 Material3 混用。
+1. **双阶段可中断长按触发 + 超级小爱流光光圈**：
+   - 接入 `com.miui.contentextension` 精准获取长按文字/图片内容及实际组件边界。
+   - 先保留目标 App 原生长按菜单，同时在内容外框亮起可中断的流光充能光圈；移动手指或提前松手立即取消，充能完成后无缝接管触摸。
+2. **单指连续拖拽 + 实时硬件磨砂玻璃材质**：
+   - 在 `system_server` 拦截指针事件并动态接管，长按充能完毕无需松手即可直接单指拖拽卡片到侧边栏。
+   - 侧边栏与拖起文字卡片均使用 Android 原生 `Window.setBackgroundBlurRadius()` 硬件实时磨砂模糊（并兼容 HyperLight SFG 材质联动），无常驻前台通知。
+3. **跨应用自由小窗直达（含 Gemini 两跳接力）**：
+   - 在 `system_server` 中通过 `MiuiMultiWindowUtils`（兜底 AOSP Freeform）以自由小窗拉起目标 App。
+   - 专门修复了 `com.google.android.apps.bard` → `com.google.android.googlequicksearchbox` 两跳接力中的 `callingPackage` 与 URI 授权保持，支持图文拖入 Gemini 自动填充。
+4. **本地意图路由 + 异步 AI 扩展**：
+   - 内置微信、小红书、淘宝、京东、闲鱼、拼多多、抖音、网易云音乐、酷安、大众点评、DeepSeek、豆包、Gemini、QQ、小米笔记等常用应用路由规则。
+   - 支持系统划词菜单（`ACTION_PROCESS_TEXT`）、侧边栏手势呼出及可选大模型语义卡片。
+5. **纯原生 Miuix UI**：
+   - 严格遵循 HyperOS 设计规范（Miuix Compose），内置应用黑名单、长按阈值、侧边栏位置与路由规则管理。
 
-## 启用步骤
+## 构建与启用
 
-1. 使用 Android Studio 或命令行构建安装：`./gradlew assembleDebug`
-2. 在 **LSPosed** 中启用 **HyperPortal**，勾选默认作用域（`系统框架 (android)`、`系统界面 (com.android.systemui)` 以及需要增强抓取的 App，如微信、小红书、网易云音乐等）。
-3. 重启设备（或软重启系统框架）。
-4. 打开 HyperPortal，授予「悬浮窗权限」，在「AI 与设置」中按需配置大模型 API，即可在任意页面长按拖拽或通过总览页测试区体验。
+1. 使用 Android Studio 或命令行构建安装：
+   ```bash
+   ./gradlew assembleDebug
+   ```
+2. 在 **LSPosed** 中启用 **HyperPortal**，勾选作用域：
+   - `系统框架`（`android`）
+   - `传送门`（`com.miui.contentextension`）
+   - 以及需要增强抓取的第三方应用（如需要）。
+3. 重启设备以使系统框架与传送门 Hook 生效。
+4. 打开 HyperPortal，授予「悬浮窗权限」，即可在任意支持长按识别的页面长按拖拽体验。
