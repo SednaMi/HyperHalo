@@ -1,5 +1,17 @@
-# Keep Xposed entry point
+# Keep Xposed entry point & self-activation hook
+-dontwarn de.robv.android.xposed.**
 -keep class com.hyperportal.xposed.** { *; }
+-keep class com.hyperportal.HyperPortalApp { *; }
+-keep class com.hyperportal.HyperPortalApp$Companion { *; }
+
+# Keep cross-process / reflection-targeted classes
+-keep class com.hyperportal.core.PortalBridgeProvider { *; }
+-keep class com.hyperportal.core.PayloadType { *; }
+-keep class com.hyperportal.core.PortalSide { *; }
+-keep class com.hyperportal.core.PortalPrefs { *; }
+-keep class com.hyperportal.core.PortalContentFilter { *; }
+-keep class com.hyperportal.core.HyperMaterialHelper { *; }
+-keep class com.hyperportal.overlay.PortalOverlayService { *; }
 
 # Keep kotlinx.serialization models
 -keepattributes *Annotation*, InnerClasses

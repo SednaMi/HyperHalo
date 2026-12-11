@@ -1,8 +1,21 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(key: String): String? =
+    localProps.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(key)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.hyperportal"
@@ -13,13 +26,30 @@ android {
         minSdk = 31
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionName = "0.1.0"
+    }
+
+    signingConfigs {
+        val storePath = signingProp("RELEASE_STORE_FILE")
+        val storeFileObj = storePath?.let { rootProject.file(it) }?.takeIf { it.exists() }
+        val storePwd = signingProp("RELEASE_STORE_PASSWORD")
+        val keyAliasVal = signingProp("RELEASE_KEY_ALIAS")
+        val keyPwd = signingProp("RELEASE_KEY_PASSWORD")
+        if (storeFileObj != null && storePwd != null && keyAliasVal != null && keyPwd != null) {
+            create("release") {
+                storeFile = storeFileObj
+                storePassword = storePwd
+                keyAlias = keyAliasVal
+                keyPassword = keyPwd
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
