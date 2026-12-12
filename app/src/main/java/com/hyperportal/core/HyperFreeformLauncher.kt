@@ -226,6 +226,45 @@ object HyperFreeformLauncher {
             }
         }
 
+        if (match.rule.id == "jd") {
+            val query = IntentRouter.cleanShoppingQuery(match.queryText)
+            val jdSend = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                component = ComponentName(
+                    "com.jingdong.app.mall",
+                    "com.jingdong.app.mall.search.SearchBridgeActivity"
+                )
+                putExtra(Intent.EXTRA_TEXT, query)
+                clipData = ClipData.newPlainText("HyperPortal", query)
+            }
+            if (context.packageManager.resolveActivity(jdSend, 0) != null) {
+                return jdSend
+            }
+            val fallbackUri = "openapp.jdmobile://virtual?params=${
+                IntentRouter.encodeQueryParam("{\"category\":\"jump\",\"des\":\"productList\",\"keyWord\":\"$query\",\"from\":\"search\"}")
+            }"
+            return Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUri)).apply {
+                setPackage("com.jingdong.app.mall")
+            }
+        }
+
+        if (match.rule.id == "taobao") {
+            val query = IntentRouter.cleanShoppingQuery(match.queryText)
+            val tbUri = IntentRouter.buildTargetUri(match.rule, query)
+            val tbIntent = Intent(Intent.ACTION_VIEW, Uri.parse(tbUri)).apply {
+                component = ComponentName(
+                    "com.taobao.taobao",
+                    "com.taobao.browser.BrowserActivity"
+                )
+            }
+            if (context.packageManager.resolveActivity(tbIntent, 0) != null) {
+                return tbIntent
+            }
+            return Intent(Intent.ACTION_VIEW, Uri.parse(tbUri)).apply {
+                setPackage("com.taobao.taobao")
+            }
+        }
+
         val targetUri = IntentRouter.buildTargetUri(match.rule, match.queryText)
         return Intent(Intent.ACTION_VIEW, Uri.parse(targetUri)).apply {
             if (match.rule.id == "netease") {

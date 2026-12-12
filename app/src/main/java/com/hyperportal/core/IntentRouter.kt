@@ -10,7 +10,7 @@ object IntentRouter {
     private val taobaoCodeRegex = Regex("""[￥₤₴€$][\w]{8,14}[￥₤₴€$]|tb\.cn|m\.tb\.cn""")
     private val jdCodeRegex = Regex("""3\.cn|jd\.com|京东口令""")
     private val urlRegex = Regex("""https?://\S+""")
-    private val addressHintRegex = Regex("""(省|市|区|县|街道|路|大道|广场|中心|大厦|酒店|站|机场|地铁|万科|车公庙|口附近|导航|怎么去|多久)""")
+    private val addressHintRegex = Regex("""(省|市|区|县|街道|路|大道|广场|中心|大厦|酒店|站|机场|地铁|万科|车公庙|万象城|城|湾|商场|购物|公园|医院|学校|大学|小区|花园|馆|院|店|碰面|见面|口附近|导航|怎么去|多久|位置|地址|高德|百度)""")
     private val hotelHintRegex = Regex("""(酒店|民宿|宾馆|住宿|订房|攻略|附近住)""")
     private val foodHintRegex = Regex("""(吃什么|去哪吃|外卖|麦当劳|肯德基|奶茶|火锅|烧烤|点餐|套餐|鸡丁|探鱼)""")
     private val mediaHintRegex = Regex("""(电视剧|电影|动漫|番剧|小说|听歌|音乐|更新了|好看|修仙|庆余年|渡口|视频|歌|单曲|专辑|歌手|网易云|游戏|攻略|b站|up主|插画)""")
@@ -78,7 +78,7 @@ object IntentRouter {
             name = "淘宝",
             packageName = "com.taobao.taobao",
             category = IntentCategory.SHOPPING,
-            schemeTemplate = "taobao://s.taobao.com/search?q={q}",
+            schemeTemplate = "https://s.m.taobao.com/h5?q={q}",
             supportsImage = true
         ),
         RouteRule(
@@ -94,7 +94,7 @@ object IntentRouter {
             name = "京东",
             packageName = "com.jingdong.app.mall",
             category = IntentCategory.SHOPPING,
-            schemeTemplate = "openapp.jdmobile://virtual?params=%7B%22category%22%3A%22jump%22%2C%22des%22%3A%22productList%22%2C%22keyWord%22%3A%22{q}%22%7D",
+            schemeTemplate = "action://jd_search",
             supportsImage = true
         ),
         RouteRule(
@@ -176,7 +176,7 @@ object IntentRouter {
             name = "网易云音乐",
             packageName = "com.netease.cloudmusic",
             category = IntentCategory.MEDIA,
-            schemeTemplate = "orpheus://search?keyword={q}"
+            schemeTemplate = "orpheus://nm/search/result?keyword={q}"
         ),
         RouteRule(
             id = "piliplus",
@@ -519,7 +519,6 @@ object IntentRouter {
 
         return scored
             .sortedByDescending { it.confidence }
-            .take(16)
     }
 
     /** Stage 2: Merge async AI semantic refinement into existing ranked matches (optional). */
@@ -571,6 +570,14 @@ object IntentRouter {
             return urlRegex.find(trimmed)!!.value
         }
         return rule.schemeTemplate.replace("{q}", encodeQueryParam(trimmed))
+    }
+
+    fun cleanShoppingQuery(raw: String): String {
+        val trimmed = raw.trim()
+        val stripped = trimmed.replace(taobaoCodeRegex, " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        return stripped.ifBlank { trimmed }
     }
 
     internal fun encodeQueryParam(value: String): String =

@@ -9,7 +9,6 @@ pluginManagement {
         }
         mavenCentral()
         gradlePluginPortal()
-        maven("https://api.xposed.info/")
     }
 }
 
@@ -18,9 +17,11 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://api.xposed.info/")
     }
 }
 
 rootProject.name = "HyperPortal"
 include(":app")
+if (file("demo").exists()) {
+    include(":demo")
+}

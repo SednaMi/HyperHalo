@@ -1,5 +1,9 @@
-# Keep Xposed entry point & self-activation hook
--dontwarn de.robv.android.xposed.**
+# Keep libxposed API 102 entry point & annotations
+-dontwarn io.github.libxposed.annotation.**
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
+    public <init>();
+}
 -keep class com.hyperportal.xposed.** { *; }
 -keep class com.hyperportal.HyperPortalApp { *; }
 -keep class com.hyperportal.HyperPortalApp$Companion { *; }

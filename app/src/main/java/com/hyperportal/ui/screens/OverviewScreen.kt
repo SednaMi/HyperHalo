@@ -44,7 +44,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun OverviewScreen(contentPadding: PaddingValues) {
     val context = LocalContext.current
     val settings by PortalPrefs.settings.collectAsState()
-    val activated = remember { HyperPortalApp.isModuleActivated() }
+    val xposedService by HyperPortalApp.xposedService.collectAsState()
+    val activated = xposedService != null
     val canDrawOverlays = Settings.canDrawOverlays(context)
     var rootAvailable by remember { mutableStateOf<Boolean?>(null) }
     var testInput by remember {
@@ -94,8 +95,14 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         false -> "Root：未授权"
                         null -> "Root：检测中…"
                     }
+                    val service = xposedService
+                    val fwLabel = if (service != null) {
+                        "  ·  ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})"
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "$overlayLabel  ·  $rootLabel",
+                        text = "$overlayLabel  ·  $rootLabel$fwLabel",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )

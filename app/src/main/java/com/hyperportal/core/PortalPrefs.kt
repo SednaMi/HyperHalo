@@ -1,8 +1,8 @@
 package com.hyperportal.core
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +54,10 @@ object PortalPrefs {
     private const val KEY_CUSTOM_RULES_JSON = "custom_rules_json"
 
     private lateinit var prefs: SharedPreferences
+
+    @Volatile
+    private var remotePrefs: SharedPreferences? = null
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -65,54 +69,68 @@ object PortalPrefs {
     private val _customRules = MutableStateFlow<List<RouteRule>>(emptyList())
     val customRules: StateFlow<List<RouteRule>> = _customRules.asStateFlow()
 
-    @SuppressLint("WorldReadableFiles")
     @Synchronized
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         val appCtx = context.applicationContext ?: context
-        prefs = try {
-            // Required by LSPosed New XSharedPreferences (API 93+)
-            @Suppress("DEPRECATION")
-            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
-        } catch (_: SecurityException) {
-            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        }
+        prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         reload()
     }
 
+    @Synchronized
+    fun attachXposedService(service: XposedService) {
+        if ((service.frameworkProperties and XposedService.PROP_CAP_REMOTE) == 0L) return
+        val remote = runCatching { service.getRemotePreferences(PREFS_NAME) }.getOrNull() ?: return
+        remotePrefs = remote
+        if (remote.all.isEmpty()) {
+            writeSettingsTo(remote, _settings.value)
+            remote.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value)).apply()
+        } else {
+            val loaded = readSettingsFrom(remote)
+            val loadedRules = readCustomRulesFrom(remote)
+            _settings.value = loaded
+            _customRules.value = loadedRules
+            if (::prefs.isInitialized) {
+                writeSettingsTo(prefs, loaded)
+                prefs.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules)).apply()
+            }
+        }
+    }
+
     fun reload() {
-        if (!::prefs.isInitialized) return
-        _settings.value = PortalSettings(
-            moduleEnabled = prefs.getBoolean(KEY_MODULE_ENABLED, true),
-            enableLeftEdge = prefs.getBoolean(KEY_LEFT_EDGE, true),
-            enableRightEdge = prefs.getBoolean(KEY_RIGHT_EDGE, true),
-            defaultDockSide = prefs.getString(KEY_DEFAULT_DOCK_SIDE, "RIGHT").orEmpty().ifBlank { "RIGHT" },
-            showEdgeHandle = prefs.getBoolean(KEY_SHOW_EDGE_HANDLE, false),
-            hoverToPin = prefs.getBoolean(KEY_HOVER_PIN, true),
-            openInFreeform = prefs.getBoolean(KEY_FREEFORM, true),
-            bypassAppLongPressBlock = prefs.getBoolean(KEY_BYPASS_LONG_PRESS, true),
-            hookMiuiContentExtension = prefs.getBoolean(KEY_HOOK_CONTENT_EXT, true),
-            takeoverTaplusPopup = prefs.getBoolean(KEY_TAKEOVER_TAPLUS, true),
-            autoCopyOnLaunch = prefs.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
-            longPressDelayMs = prefs.getInt(KEY_LONG_PRESS_DELAY, 680),
-            aiEnabled = prefs.getBoolean(KEY_AI_ENABLED, false),
-            aiBaseUrl = prefs.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1").orEmpty(),
-            aiApiKey = prefs.getString(KEY_AI_API_KEY, "").orEmpty(),
-            aiModel = prefs.getString(KEY_AI_MODEL, "gpt-4o-mini").orEmpty(),
-            disabledRuleIds = prefs.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
-            blacklistedPackages = prefs.getStringSet(
+        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return
+        _settings.value = readSettingsFrom(source)
+        _customRules.value = readCustomRulesFrom(source)
+    }
+
+    private fun readSettingsFrom(source: SharedPreferences): PortalSettings {
+        return PortalSettings(
+            moduleEnabled = source.getBoolean(KEY_MODULE_ENABLED, true),
+            enableLeftEdge = source.getBoolean(KEY_LEFT_EDGE, true),
+            enableRightEdge = source.getBoolean(KEY_RIGHT_EDGE, true),
+            defaultDockSide = source.getString(KEY_DEFAULT_DOCK_SIDE, "RIGHT").orEmpty().ifBlank { "RIGHT" },
+            showEdgeHandle = source.getBoolean(KEY_SHOW_EDGE_HANDLE, false),
+            hoverToPin = source.getBoolean(KEY_HOVER_PIN, true),
+            openInFreeform = source.getBoolean(KEY_FREEFORM, true),
+            bypassAppLongPressBlock = source.getBoolean(KEY_BYPASS_LONG_PRESS, true),
+            hookMiuiContentExtension = source.getBoolean(KEY_HOOK_CONTENT_EXT, true),
+            takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
+            autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
+            longPressDelayMs = source.getInt(KEY_LONG_PRESS_DELAY, 680),
+            aiEnabled = source.getBoolean(KEY_AI_ENABLED, false),
+            aiBaseUrl = source.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1").orEmpty(),
+            aiApiKey = source.getString(KEY_AI_API_KEY, "").orEmpty(),
+            aiModel = source.getString(KEY_AI_MODEL, "gpt-4o-mini").orEmpty(),
+            disabledRuleIds = source.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
+            blacklistedPackages = source.getStringSet(
                 KEY_BLACKLIST,
                 PortalContentFilter.DEFAULT_BLACKLIST
             )?.toSet() ?: PortalContentFilter.DEFAULT_BLACKLIST
         )
-        _customRules.value = getCustomRules()
     }
 
-    fun update(transform: (PortalSettings) -> PortalSettings) {
-        val next = transform(_settings.value)
-        _settings.value = next
-        if (!::prefs.isInitialized) return
-        prefs.edit()
+    private fun writeSettingsTo(target: SharedPreferences, next: PortalSettings) {
+        target.edit()
             .putBoolean(KEY_MODULE_ENABLED, next.moduleEnabled)
             .putBoolean(KEY_LEFT_EDGE, next.enableLeftEdge)
             .putBoolean(KEY_RIGHT_EDGE, next.enableRightEdge)
@@ -134,6 +152,15 @@ object PortalPrefs {
             .apply()
     }
 
+    fun update(transform: (PortalSettings) -> PortalSettings) {
+        val next = transform(_settings.value)
+        _settings.value = next
+        if (::prefs.isInitialized) {
+            writeSettingsTo(prefs, next)
+        }
+        remotePrefs?.let { writeSettingsTo(it, next) }
+    }
+
     fun toggleRule(ruleId: String, enabled: Boolean) {
         update { cur ->
             val updated = cur.disabledRuleIds.toMutableSet()
@@ -153,15 +180,22 @@ object PortalPrefs {
     }
 
     fun getCustomRules(): List<RouteRule> {
-        if (!::prefs.isInitialized) return _customRules.value
-        val raw = prefs.getString(KEY_CUSTOM_RULES_JSON, null) ?: return emptyList()
+        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return _customRules.value
+        return readCustomRulesFrom(source)
+    }
+
+    private fun readCustomRulesFrom(source: SharedPreferences): List<RouteRule> {
+        val raw = source.getString(KEY_CUSTOM_RULES_JSON, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<RouteRule>>(raw) }.getOrDefault(emptyList())
     }
 
     fun saveCustomRules(rules: List<RouteRule>) {
         _customRules.value = rules
-        if (!::prefs.isInitialized) return
-        prefs.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(rules)).apply()
+        val encoded = json.encodeToString(rules)
+        if (::prefs.isInitialized) {
+            prefs.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply()
+        }
+        remotePrefs?.edit()?.putString(KEY_CUSTOM_RULES_JSON, encoded)?.apply()
     }
 
     fun addCustomRule(rule: RouteRule) {

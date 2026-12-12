@@ -106,17 +106,32 @@ class IntentRouterTest {
         assertTrue("rikkahub" in ids)
 
         val netease = IntentRouter.builtInRules.first { it.id == "netease" }
-        assertEquals("orpheus://search?keyword=%E6%99%B4%E5%A4%A9", IntentRouter.buildTargetUri(netease, "晴天"))
+        assertEquals("orpheus://nm/search/result?keyword=%E6%99%B4%E5%A4%A9", IntentRouter.buildTargetUri(netease, "晴天"))
+
+        val taobao = IntentRouter.builtInRules.first { it.id == "taobao" }
+        assertEquals("https://s.m.taobao.com/h5?q=%E8%80%B3%E6%9C%BA", IntentRouter.buildTargetUri(taobao, "耳机"))
     }
 
     @Test
-    fun matchLocal_returnsUpTo16InstalledApps() {
+    fun matchLocal_prioritizesAmapOnMallMeetup() {
+        val matches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "晚上 7 点在深圳湾万象城 L2 碰面")
+        )
+        assertTrue(matches.take(3).any { it.rule.id == "amap" })
+    }
+
+    @Test
+    fun matchLocal_returnsAllInstalledMatchingAppsWithout16Cap() {
         val installedAll = IntentRouter.builtInRules.map { it.packageName }.toSet()
         val matches = IntentRouter.matchLocal(
             PortalPayload(type = PayloadType.TEXT, text = "晴天"),
             installedPackages = installedAll,
             onlyInstalled = true
         )
-        assertEquals(16, matches.size)
+        assertTrue(matches.size > 16)
+        assertTrue(matches.any { it.rule.id == "amap" })
+        assertTrue(matches.any { it.rule.id == "taobao" })
+        assertTrue(matches.any { it.rule.id == "jd" })
+        assertTrue(matches.any { it.rule.id == "netease" })
     }
 }

@@ -2,51 +2,36 @@ package com.hyperportal.xposed
 
 import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalPrefs
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodReplacement
-import de.robv.android.xposed.XSharedPreferences
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
 
-class HyperPortalEntry : IXposedHookLoadPackage {
+/**
+ * Modern libxposed API 102 module entry point.
+ * Registered via META-INF/xposed/java_init.list.
+ */
+class HyperPortalEntry : XposedModule() {
 
-    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        when (lpparam.packageName) {
-            "com.hyperportal" -> hookSelfActivation(lpparam)
-            "android" -> SystemServerHook.install(lpparam)
-            else -> {
-                val prefs = XSharedPreferences("com.hyperportal", PortalPrefs.PREFS_NAME).apply {
-                    makeWorldReadable()
-                    reload()
-                }
-                if (!prefs.getBoolean("module_enabled", true)) return
-                val blacklist = prefs.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
-                    ?: PortalContentFilter.DEFAULT_BLACKLIST
-                if (lpparam.packageName in blacklist) return
-
-                if (lpparam.packageName == "com.miui.contentextension") {
-                    if (prefs.getBoolean("hook_content_extension", true)) {
-                        MiuiContentExtensionHook.install(lpparam, prefs)
-                    }
-                    return
-                }
-
-                ContentCaptureHook.install(lpparam, prefs)
-            }
-        }
+    override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        SystemServerHook.install(this, param.classLoader)
     }
 
-    private fun hookSelfActivation(lpparam: XC_LoadPackage.LoadPackageParam) {
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                "com.hyperportal.HyperPortalApp\$Companion",
-                lpparam.classLoader,
-                "isModuleActivated",
-                XC_MethodReplacement.returnConstant(true)
-            )
-        }.onFailure {
-            XposedBridge.log("HyperPortal: failed to hook self activation: ${it.message}")
+    override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (param.packageName == "com.hyperportal") return
+
+        val prefs = runCatching { getRemotePreferences(PortalPrefs.PREFS_NAME) }.getOrNull()
+        if (prefs != null && !prefs.getBoolean("module_enabled", true)) return
+
+        val blacklist = prefs?.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
+            ?: PortalContentFilter.DEFAULT_BLACKLIST
+        if (param.packageName in blacklist) return
+
+        if (param.packageName == "com.miui.contentextension") {
+            if (prefs?.getBoolean("hook_content_extension", true) != false) {
+                MiuiContentExtensionHook.install(this, param.packageName, param.classLoader, prefs)
+            }
+            return
         }
+
+        ContentCaptureHook.install(this, param.packageName, prefs)
     }
 }

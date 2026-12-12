@@ -5,11 +5,28 @@ import android.app.NotificationManager
 import android.provider.Settings
 import com.hyperportal.core.PortalPrefs
 import com.hyperportal.overlay.PortalOverlayService
+import io.github.libxposed.service.XposedService
+import io.github.libxposed.service.XposedServiceHelper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class HyperPortalApp : Application() {
     override fun onCreate() {
         super.onCreate()
         PortalPrefs.init(this)
+        XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
+            override fun onServiceBind(service: XposedService) {
+                _xposedService.value = service
+                PortalPrefs.attachXposedService(service)
+            }
+
+            override fun onServiceDied(service: XposedService) {
+                if (_xposedService.value === service) {
+                    _xposedService.value = null
+                }
+            }
+        })
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.cancel(4096)
@@ -21,7 +38,9 @@ class HyperPortalApp : Application() {
     }
 
     companion object {
-        /** Hooked by LSPosed inside this module's own process to return true when active. */
-        fun isModuleActivated(): Boolean = false
+        private val _xposedService = MutableStateFlow<XposedService?>(null)
+        val xposedService: StateFlow<XposedService?> = _xposedService.asStateFlow()
+
+        fun isModuleActivated(): Boolean = _xposedService.value != null
     }
 }

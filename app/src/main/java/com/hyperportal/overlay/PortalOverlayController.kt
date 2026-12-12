@@ -12,9 +12,13 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Shader
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -22,9 +26,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -89,6 +95,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var dockDialog: Dialog? = null
     private var dragDialog: Dialog? = null
     private var dragIsWindowGlass = false
+    private var activeAutoScrollStop: (() -> Unit)? = null
 
     private var leftHandle: View? = null
     private var rightHandle: View? = null
@@ -106,6 +113,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private var cachedInstalledPkgs: Set<String> = emptySet()
     private var lastPkgScanMs: Long = 0L
+    private val roundedIconCache = LinkedHashMap<String, Bitmap>()
 
     private var activePointerCallback: ((Int, Float, Float) -> Unit)? = null
     private val pointerMessenger = Messenger(
@@ -453,7 +461,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val installedPkgs = getInstalledPackagesCached()
         val matches = IntentRouter.matchLocal(payload, installedPkgs, onlyInstalled = true)
             .ifEmpty { IntentRouter.matchLocal(payload, installedPkgs, onlyInstalled = false) }
-            .take(16)
 
         val dm = appContext.resources.displayMetrics
         val screenW = dm.widthPixels
@@ -478,13 +485,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
         // Window 2: Side Icon Dock Dialog (Hardware Blur)
         val dDialog = createOverlayDialog(touchable = true, noLimits = true)
         val dockTargets = mutableListOf<DockTarget>()
-        val dockWidth = dp(68)
+        val dockWidth = dp(66)
         val dockCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            clipChildren = true
+            clipToPadding = true
+            setPadding(dp(3), dp(6), dp(3), dp(6))
         }
 
         // Window 3: Lifted Draggable Payload Dialog (Hardware Blur for text, padded rounded frame for image)
@@ -604,7 +611,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val slotFrame = FrameLayout(appContext).apply {
                 val size = dp(48)
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    bottomMargin = if (idx == matches.lastIndex) 0 else dp(6)
+                    bottomMargin = if (idx == matches.lastIndex) 0 else dp(8)
                 }
                 clipChildren = false
                 clipToPadding = false
@@ -612,18 +619,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     setColor(Color.TRANSPARENT)
                     cornerRadius = dp(15).toFloat()
                 }
-                setPadding(dp(3), dp(3), dp(3), dp(3))
+                setPadding(dp(2), dp(2), dp(2), dp(2))
             }
 
             val iconView = ImageView(appContext).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setImageDrawable(loadAppIcon(match.rule.packageName))
-                clipToOutline = true
-                outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
-                    }
-                }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(loadRoundedAppIconBitmap(match.rule.packageName))
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -637,10 +638,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dockTargets += target
         }
 
-        val dockScroll = MaxHeightScrollView(appContext, (screenH * 0.66f).toInt()).apply {
+        val dockScroll = MaxHeightScrollView(appContext, (screenH * 0.54f).toInt()).apply {
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(38))
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipChildren = true
+            clipToPadding = true
             layoutParams = LinearLayout.LayoutParams(
                 dp(60),
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -654,7 +658,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             ViewGroup.LayoutParams(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         dDialog.window?.let { win ->
-            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(30).toFloat(), isDark)
+            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(23).toFloat(), isDark)
             win.setLayout(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 width = dockWidth
@@ -741,12 +745,15 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dragContent = dragCard,
             isWindowGlass = lifted.isWindowGlass,
             dockCard = dockCard,
+            dockScroll = dockScroll,
+            iconListLayout = iconListLayout,
             backdrop = backdrop,
             side = side,
             isDark = isDark,
             dockTargets = dockTargets,
             onDropTarget = insertAndExecute
         )
+        activeAutoScrollStop = { dragController.stopAutoScroll() }
         dragRoot.setOnTouchListener(dragController)
 
         // Start global continuous single-finger drag bridge when triggered from a live touch
@@ -824,6 +831,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private fun updateDialogWindowPosition(dialog: Dialog, x: Int, y: Int) {
         val win = dialog.window ?: return
         val lp = win.attributes
+        if (lp.x == x && lp.y == y) return
         lp.x = x
         lp.y = y
         runCatching {
@@ -906,6 +914,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private val dragContent: View,
         private val isWindowGlass: Boolean,
         private val dockCard: View,
+        private val dockScroll: ScrollView,
+        private val iconListLayout: View,
         private val backdrop: View,
         private val side: PortalSide,
         private val isDark: Boolean,
@@ -920,14 +930,120 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private var movedDuringTouch = false
         private var activeTarget: DockTarget? = null
         private var isHoveringDock = false
-        private val loc = IntArray(2)
         private val dockLoc = IntArray(2)
+        private val scrollLoc = IntArray(2)
         private val highlightColor = Color.parseColor(if (isDark) "#4D3B82F6" else "#332563EB")
         private val touchSlop = dp(10).toFloat()
+        private val density = appContext.resources.displayMetrics.density
 
-        fun updateHover(rawX: Float, rawY: Float) {
-            val hit = findHitTarget(rawX, rawY)
-            val nowHovering = hit != null
+        private val choreographer = Choreographer.getInstance()
+        private var lastHoverRawX = 0f
+        private var lastHoverRawY = 0f
+        private var lastAutoScrollFrameNanos = 0L
+        private var scrollRemainderPx = 0f
+        private var lastHapticMs = 0L
+        private var autoScrollRunning = false
+        private val autoScrollFrameCallback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!autoScrollRunning || dismissing || !isInDockColumn(lastHoverRawX)) {
+                    autoScrollRunning = false
+                    lastAutoScrollFrameNanos = 0L
+                    scrollRemainderPx = 0f
+                    return
+                }
+                val dtSec = if (lastAutoScrollFrameNanos == 0L) {
+                    1f / 120f
+                } else {
+                    ((frameTimeNanos - lastAutoScrollFrameNanos).coerceIn(1_000_000L, 40_000_000L)) / 1_000_000_000f
+                }
+                lastAutoScrollFrameNanos = frameTimeNanos
+
+                val velocityPxPerSec = computeAutoScrollVelocityPxPerSec(lastHoverRawY)
+                if (velocityPxPerSec != 0f) {
+                    if (scrollRemainderPx * velocityPxPerSec < 0f) {
+                        scrollRemainderPx = 0f
+                    }
+                    scrollRemainderPx += velocityPxPerSec * dtSec
+                    val wholePx = scrollRemainderPx.toInt()
+                    if (wholePx != 0) {
+                        scrollRemainderPx -= wholePx
+                        dockScroll.scrollBy(0, wholePx)
+                        updateHover(lastHoverRawX, lastHoverRawY, fromAutoScroll = true)
+                    }
+                    choreographer.postFrameCallback(this)
+                } else {
+                    autoScrollRunning = false
+                    lastAutoScrollFrameNanos = 0L
+                    scrollRemainderPx = 0f
+                    updateHover(lastHoverRawX, lastHoverRawY, fromAutoScroll = true)
+                }
+            }
+        }
+
+        fun stopAutoScroll() {
+            if (autoScrollRunning) {
+                autoScrollRunning = false
+                choreographer.removeFrameCallback(autoScrollFrameCallback)
+            }
+            lastAutoScrollFrameNanos = 0L
+            scrollRemainderPx = 0f
+        }
+
+        private fun isInDockColumn(rawX: Float): Boolean {
+            if (dockTargets.isEmpty()) return false
+            dockCard.getLocationOnScreen(dockLoc)
+            val activeColumn = isHoveringDock || autoScrollRunning
+            val inwardPad = if (activeColumn) dp(56) else dp(38)
+            val outwardPad = dp(24)
+            val dockLeft = if (side == PortalSide.RIGHT) dockLoc[0] - inwardPad else dockLoc[0] - outwardPad
+            val dockRight = if (side == PortalSide.LEFT) {
+                dockLoc[0] + dockCard.width + inwardPad
+            } else {
+                dockLoc[0] + dockCard.width + outwardPad
+            }
+            return rawX in dockLeft.toFloat()..dockRight.toFloat()
+        }
+
+        private fun computeAutoScrollVelocityPxPerSec(rawY: Float): Float {
+            dockScroll.getLocationOnScreen(scrollLoc)
+            val topY = scrollLoc[1].toFloat()
+            val bottomY = (scrollLoc[1] + dockScroll.height).toFloat()
+            val edgeZonePx = dp(48).toFloat()
+
+            if (rawY > bottomY - edgeZonePx && dockScroll.canScrollVertically(1)) {
+                val depthDp = (rawY - (bottomY - edgeZonePx)) / density
+                return computeProgressiveScrollStepDp(depthDp) * 60f * density
+            }
+            if (rawY < topY + edgeZonePx && dockScroll.canScrollVertically(-1)) {
+                val depthDp = ((topY + edgeZonePx) - rawY) / density
+                return -computeProgressiveScrollStepDp(depthDp) * 60f * density
+            }
+            return 0f
+        }
+
+        private fun ensureAutoScrollState() {
+            if (dismissing || !isInDockColumn(lastHoverRawX)) {
+                stopAutoScroll()
+                return
+            }
+            val canScroll = computeAutoScrollVelocityPxPerSec(lastHoverRawY) != 0f
+            if (canScroll && !autoScrollRunning) {
+                autoScrollRunning = true
+                lastAutoScrollFrameNanos = 0L
+                scrollRemainderPx = 0f
+                choreographer.postFrameCallback(autoScrollFrameCallback)
+            } else if (!canScroll) {
+                stopAutoScroll()
+            }
+        }
+
+        fun updateHover(rawX: Float, rawY: Float, fromAutoScroll: Boolean = false) {
+            lastHoverRawX = rawX
+            lastHoverRawY = rawY
+            val inColumn = isInDockColumn(rawX)
+            val hit = if (inColumn) findHitTargetInColumn(rawY) else null
+            val willAutoScroll = inColumn && computeAutoScrollVelocityPxPerSec(rawY) != 0f
+            val nowHovering = hit != null || willAutoScroll
 
             if (nowHovering != isHoveringDock) {
                 isHoveringDock = nowHovering
@@ -959,14 +1075,23 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
                 activeTarget = hit
                 if (hit != null) {
-                    hit.view.animate().scaleX(1.14f).scaleY(1.14f).setDuration(110).start()
+                    hit.view.animate().scaleX(1.12f).scaleY(1.12f).setDuration(110).start()
                     (hit.highlightView.background as? GradientDrawable)?.setColor(highlightColor)
-                    dragContent.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (nowMs - lastHapticMs >= 55L) {
+                        lastHapticMs = nowMs
+                        dragContent.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
                 }
+            }
+
+            if (!fromAutoScroll) {
+                ensureAutoScrollState()
             }
         }
 
         fun finishDrag(isUp: Boolean) {
+            stopAutoScroll()
             val target = activeTarget
             clearActive()
             if (target != null && isUp) {
@@ -977,6 +1102,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
 
         private fun clearActive() {
+            stopAutoScroll()
             activeTarget?.let { prev ->
                 prev.view.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
                 (prev.highlightView.background as? GradientDrawable)?.setColor(Color.TRANSPARENT)
@@ -985,26 +1111,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
             isHoveringDock = false
         }
 
-        private fun findHitTarget(rawX: Float, rawY: Float): DockTarget? {
-            if (dockTargets.isEmpty()) return null
-            dockCard.getLocationOnScreen(dockLoc)
-            val inwardPad = if (isHoveringDock) dp(48) else dp(34)
-            val outwardPad = dp(16)
-            val dockLeft = if (side == PortalSide.RIGHT) dockLoc[0] - inwardPad else dockLoc[0] - outwardPad
-            val dockRight = if (side == PortalSide.LEFT) {
-                dockLoc[0] + dockCard.width + inwardPad
-            } else {
-                dockLoc[0] + dockCard.width + outwardPad
-            }
-            if (rawX < dockLeft || rawX > dockRight) return null
+        private fun findHitTargetInColumn(rawY: Float): DockTarget? {
             if (rawY < dockLoc[1] - dp(10) || rawY > dockLoc[1] + dockCard.height + dp(10)) return null
+
+            dockScroll.getLocationOnScreen(scrollLoc)
+            val scrollTop = scrollLoc[1].toFloat()
+            val baseOffsetY = scrollTop + iconListLayout.top - dockScroll.scrollY
+            val visTop = scrollTop - dp(6)
+            val visBottom = scrollTop + dockScroll.height + dp(6)
 
             var bestTarget: DockTarget? = null
             var bestScore = Float.MAX_VALUE
             var bestRawDist = Float.MAX_VALUE
             for (target in dockTargets) {
-                target.view.getLocationOnScreen(loc)
-                val visualCenterY = loc[1] + (target.view.height * target.view.scaleY) / 2f
+                val visualCenterY = baseOffsetY + target.view.top + target.view.height / 2f
+                if (visualCenterY < visTop || visualCenterY > visBottom) continue
                 val rawDist = kotlin.math.abs(rawY - visualCenterY)
                 val score = if (target === activeTarget) rawDist - dp(4) else rawDist
                 if (score < bestScore) {
@@ -1071,6 +1192,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
     ) {
         if (dismissing) return
         dismissing = true
+        activeAutoScrollStop?.invoke()
+        activeAutoScrollStop = null
         setPointerSessionActive(false)
         activePointerCallback = null
 
@@ -1212,6 +1335,33 @@ class PortalOverlayController private constructor(private val appContext: Contex
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun loadRoundedAppIconBitmap(pkgName: String): Bitmap {
+        roundedIconCache[pkgName]?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+        val sizePx = dp(48).coerceAtLeast(1)
+        val drawable = loadAppIcon(pkgName)
+        val raw = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val rawCanvas = Canvas(raw)
+        drawable.setBounds(0, 0, sizePx, sizePx)
+        drawable.draw(rawCanvas)
+
+        val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val outCanvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        }
+        val cornerPx = sizePx * (13f / 44f)
+        outCanvas.drawRoundRect(0f, 0f, sizePx.toFloat(), sizePx.toFloat(), cornerPx, cornerPx, paint)
+        raw.recycle()
+
+        if (roundedIconCache.size >= 64) {
+            roundedIconCache.clear()
+        }
+        roundedIconCache[pkgName] = out
+        return out
+    }
+
     private fun loadAppIcon(pkgName: String): Drawable {
         if (pkgName.isNotBlank()) {
             val appIcon = runCatching { appContext.packageManager.getApplicationIcon(pkgName) }.getOrNull()
@@ -1253,6 +1403,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     fun dismissOverlayImmediate() {
         cancelChargingSequence(fadeOut = false)
+        activeAutoScrollStop?.invoke()
+        activeAutoScrollStop = null
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
         activeAnimators.toList().forEach { it.cancel() }
@@ -1285,6 +1437,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return instance ?: synchronized(this) {
                 instance ?: PortalOverlayController(appCtx).also { instance = it }
             }
+        }
+
+        internal fun computeProgressiveScrollStepDp(depthDp: Float, edgeZoneDp: Float = 48f): Float {
+            if (depthDp <= 0f) return 0f
+            val edgeProgress = (depthDp / edgeZoneDp).coerceIn(0f, 1f)
+            val outsideProgress = ((depthDp - edgeZoneDp) / 140f).coerceIn(0f, 1.4f)
+            return (1.5f + 4.0f * edgeProgress * edgeProgress + 24.0f * outsideProgress * outsideProgress)
+                .coerceAtMost(38f)
         }
     }
 }

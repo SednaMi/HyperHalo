@@ -1,6 +1,7 @@
 package com.hyperportal.xposed
 
 import android.app.Service
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Point
 import android.graphics.PointF
@@ -9,11 +10,7 @@ import android.os.SystemClock
 import com.hyperportal.core.PayloadType
 import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalSide
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XSharedPreferences
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
 
 /**
  * Hooks HyperOS Content Extension (com.miui.contentextension.services.TextContentExtensionService):
@@ -31,134 +28,137 @@ object MiuiContentExtensionHook {
     @Volatile
     private var lastTriggerTimeMs: Long = 0L
 
-    fun install(lpparam: XC_LoadPackage.LoadPackageParam, prefs: XSharedPreferences) {
+    fun install(
+        xposed: XposedInterface,
+        pkgName: String,
+        classLoader: ClassLoader,
+        prefs: SharedPreferences?
+    ) {
         runCatching {
-            val svcClass = XposedHelpers.findClass(SERVICE_CLASS, lpparam.classLoader)
+            val svcClass = XposedReflect.findClass(SERVICE_CLASS, classLoader)
 
-            XposedHelpers.findAndHookMethod(
-                svcClass,
-                "startPickTextTask",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val svc = param.thisObject as? Service ?: return
-                        val sourcePkg = readSourcePackage(svcClass, lpparam.packageName)
-                        if (isSourceBlacklisted(sourcePkg, prefs)) return
+            XposedReflect.hookMethod(xposed, svcClass, "startPickTextTask") { chain ->
+                val svc = chain.thisObject as? Service ?: return@hookMethod chain.proceed()
+                val sourcePkg = readSourcePackage(svcClass, pkgName)
+                if (isSourceBlacklisted(sourcePkg, prefs)) return@hookMethod chain.proceed()
 
-                        val text = runCatching {
-                            XposedHelpers.getStaticObjectField(svcClass, "sContent") as? String
-                        }.getOrNull()?.trim().orEmpty()
-                        if (text.isBlank()) return
+                val text = runCatching {
+                    XposedReflect.getStaticObjectField(svcClass, "sContent") as? String
+                }.getOrNull()?.trim().orEmpty()
+                if (text.isBlank()) return@hookMethod chain.proceed()
 
-                        val (touchX, touchY) = readTouchCoordinates(svcClass)
-                        val screenW = svc.resources.displayMetrics.widthPixels
+                val (touchX, touchY) = readTouchCoordinates(svcClass)
+                val screenW = svc.resources.displayMetrics.widthPixels
 
-                        if (PortalContentFilter.isNoisePlayerText(text) ||
-                            PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)
-                        ) {
-                            if (shouldTakeoverPopup(prefs)) {
-                                suppressLegacyTaplus(svc, svcClass)
-                                param.result = null
-                            }
-                            return
-                        }
-
-                        if (isDuplicateTrigger()) {
-                            if (shouldTakeoverPopup(prefs)) {
-                                suppressLegacyTaplus(svc, svcClass)
-                                param.result = null
-                            }
-                            return
-                        }
-
-                        val side = resolvePreferredSide(svc, touchX, prefs)
-                        val contentRect = readContentRect(svcClass)
-
-                        ContentCaptureHook.sendToPortal(
-                            context = svc,
-                            type = PayloadType.TEXT,
-                            text = text,
-                            imagePath = null,
-                            sourcePkg = sourcePkg,
-                            side = side,
-                            touchX = touchX,
-                            touchY = touchY,
-                            contentRect = contentRect,
-                            requireCharge = true
-                        )
-                        XposedBridge.log("$TAG: routed Taplus text (${text.take(24)}) from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side")
-
-                        if (shouldTakeoverPopup(prefs)) {
-                            suppressLegacyTaplus(svc, svcClass)
-                            param.result = null
-                        }
+                if (PortalContentFilter.isNoisePlayerText(text) ||
+                    PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)
+                ) {
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookMethod null
                     }
+                    return@hookMethod chain.proceed()
                 }
-            )
 
-            XposedHelpers.findAndHookMethod(
-                svcClass,
-                "startPickImageTask",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val svc = param.thisObject as? Service ?: return
-                        val sourcePkg = readSourcePackage(svcClass, lpparam.packageName)
-                        if (isSourceBlacklisted(sourcePkg, prefs)) return
-
-                        val (touchX, touchY) = readTouchCoordinates(svcClass)
-                        val screenW = svc.resources.displayMetrics.widthPixels
-                        if (PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)) {
-                            if (shouldTakeoverPopup(prefs)) {
-                                suppressLegacyTaplus(svc, svcClass)
-                                param.result = null
-                            }
-                            return
-                        }
-
-                        val bmp = readCapturedBitmap(svcClass) ?: return
-
-                        if (isDuplicateTrigger()) {
-                            if (shouldTakeoverPopup(prefs)) {
-                                suppressLegacyTaplus(svc, svcClass)
-                                param.result = null
-                            }
-                            return
-                        }
-
-                        val imagePath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp) ?: return
-                        val side = resolvePreferredSide(svc, touchX, prefs)
-                        val contentRect = readContentRect(svcClass)
-
-                        ContentCaptureHook.sendToPortal(
-                            context = svc,
-                            type = PayloadType.IMAGE,
-                            text = "",
-                            imagePath = imagePath,
-                            sourcePkg = sourcePkg,
-                            side = side,
-                            touchX = touchX,
-                            touchY = touchY,
-                            contentRect = contentRect,
-                            requireCharge = true
-                        )
-                        XposedBridge.log("$TAG: routed Taplus image from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side")
-
-                        if (shouldTakeoverPopup(prefs)) {
-                            suppressLegacyTaplus(svc, svcClass)
-                            param.result = null
-                        }
+                if (isDuplicateTrigger()) {
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookMethod null
                     }
+                    return@hookMethod chain.proceed()
                 }
-            )
 
-            XposedBridge.log("$TAG: hooked TextContentExtensionService startPickTextTask/startPickImageTask")
+                val side = resolvePreferredSide(svc, touchX, prefs)
+                val contentRect = readContentRect(svcClass)
+
+                ContentCaptureHook.sendToPortal(
+                    context = svc,
+                    type = PayloadType.TEXT,
+                    text = text,
+                    imagePath = null,
+                    sourcePkg = sourcePkg,
+                    side = side,
+                    touchX = touchX,
+                    touchY = touchY,
+                    contentRect = contentRect,
+                    requireCharge = true
+                )
+                XposedReflect.logInfo(
+                    xposed,
+                    TAG,
+                    "routed Taplus text (${text.take(24)}) from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side"
+                )
+
+                if (shouldTakeoverPopup(prefs)) {
+                    suppressLegacyTaplus(svc, svcClass)
+                    return@hookMethod null
+                }
+                chain.proceed()
+            }
+
+            XposedReflect.hookMethod(xposed, svcClass, "startPickImageTask") { chain ->
+                val svc = chain.thisObject as? Service ?: return@hookMethod chain.proceed()
+                val sourcePkg = readSourcePackage(svcClass, pkgName)
+                if (isSourceBlacklisted(sourcePkg, prefs)) return@hookMethod chain.proceed()
+
+                val (touchX, touchY) = readTouchCoordinates(svcClass)
+                val screenW = svc.resources.displayMetrics.widthPixels
+                if (PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)) {
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookMethod null
+                    }
+                    return@hookMethod chain.proceed()
+                }
+
+                val bmp = readCapturedBitmap(svcClass) ?: return@hookMethod chain.proceed()
+
+                if (isDuplicateTrigger()) {
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookMethod null
+                    }
+                    return@hookMethod chain.proceed()
+                }
+
+                val imagePath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp)
+                    ?: return@hookMethod chain.proceed()
+                val side = resolvePreferredSide(svc, touchX, prefs)
+                val contentRect = readContentRect(svcClass)
+
+                ContentCaptureHook.sendToPortal(
+                    context = svc,
+                    type = PayloadType.IMAGE,
+                    text = "",
+                    imagePath = imagePath,
+                    sourcePkg = sourcePkg,
+                    side = side,
+                    touchX = touchX,
+                    touchY = touchY,
+                    contentRect = contentRect,
+                    requireCharge = true
+                )
+                XposedReflect.logInfo(
+                    xposed,
+                    TAG,
+                    "routed Taplus image from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side"
+                )
+
+                if (shouldTakeoverPopup(prefs)) {
+                    suppressLegacyTaplus(svc, svcClass)
+                    return@hookMethod null
+                }
+                chain.proceed()
+            }
+
+            XposedReflect.logInfo(xposed, TAG, "hooked TextContentExtensionService startPickTextTask/startPickImageTask")
         }.onFailure {
-            XposedBridge.log("$TAG: hook failed: ${it.message}")
+            XposedReflect.logWarn(xposed, TAG, "hook failed: ${it.message}")
         }
     }
 
-    private fun isSourceBlacklisted(sourcePkg: String, prefs: XSharedPreferences): Boolean {
-        prefs.reload()
-        val blacklist = prefs.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
+    private fun isSourceBlacklisted(sourcePkg: String, prefs: SharedPreferences?): Boolean {
+        val blacklist = prefs?.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
             ?: PortalContentFilter.DEFAULT_BLACKLIST
         return sourcePkg in blacklist
     }
@@ -175,19 +175,19 @@ object MiuiContentExtensionHook {
 
     private fun readTouchCoordinates(svcClass: Class<*>): Pair<Float, Float> {
         runCatching {
-            val pt = XposedHelpers.getStaticObjectField(svcClass, "sFirstTouchPoint") as? PointF
+            val pt = XposedReflect.getStaticObjectField(svcClass, "sFirstTouchPoint") as? PointF
             if (pt != null && (pt.x > 0f || pt.y > 0f)) {
                 return pt.x to pt.y
             }
         }
         runCatching {
-            val pt = XposedHelpers.getStaticObjectField(svcClass, "sInjectorPoint") as? Point
+            val pt = XposedReflect.getStaticObjectField(svcClass, "sInjectorPoint") as? Point
             if (pt != null && (pt.x > 0 || pt.y > 0)) {
                 return pt.x.toFloat() to pt.y.toFloat()
             }
         }
         runCatching {
-            val rect = XposedHelpers.getStaticObjectField(svcClass, "sContentRect") as? Rect
+            val rect = XposedReflect.getStaticObjectField(svcClass, "sContentRect") as? Rect
             if (rect != null && !rect.isEmpty) {
                 return rect.centerX().toFloat() to rect.centerY().toFloat()
             }
@@ -197,31 +197,30 @@ object MiuiContentExtensionHook {
 
     private fun readContentRect(svcClass: Class<*>): Rect? {
         return runCatching {
-            val rect = XposedHelpers.getStaticObjectField(svcClass, "sContentRect") as? Rect
+            val rect = XposedReflect.getStaticObjectField(svcClass, "sContentRect") as? Rect
             rect?.takeIf { !it.isEmpty }
         }.getOrNull()
     }
 
     private fun readCapturedBitmap(svcClass: Class<*>): Bitmap? {
         val primary = runCatching {
-            XposedHelpers.getStaticObjectField(svcClass, "sBitmap") as? Bitmap
+            XposedReflect.getStaticObjectField(svcClass, "sBitmap") as? Bitmap
         }.getOrNull()?.takeIf { !it.isRecycled }
         if (primary != null) return primary
 
         return runCatching {
-            XposedHelpers.getStaticObjectField(svcClass, "sBackupBitmap") as? Bitmap
+            XposedReflect.getStaticObjectField(svcClass, "sBackupBitmap") as? Bitmap
         }.getOrNull()?.takeIf { !it.isRecycled }
     }
 
     private fun readSourcePackage(svcClass: Class<*>, fallback: String): String {
         return runCatching {
-            XposedHelpers.getStaticObjectField(svcClass, "sInjectorPackage") as? String
+            XposedReflect.getStaticObjectField(svcClass, "sInjectorPackage") as? String
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback
     }
 
-    private fun resolvePreferredSide(svc: Service, touchX: Float, prefs: XSharedPreferences): PortalSide {
-        prefs.reload()
-        return when (prefs.getString("default_dock_side", "RIGHT")) {
+    private fun resolvePreferredSide(svc: Service, touchX: Float, prefs: SharedPreferences?): PortalSide {
+        return when (prefs?.getString("default_dock_side", "RIGHT")) {
             "LEFT" -> PortalSide.LEFT
             "AUTO" -> {
                 val width = svc.resources.displayMetrics.widthPixels.coerceAtLeast(1)
@@ -231,14 +230,12 @@ object MiuiContentExtensionHook {
         }
     }
 
-    private fun shouldTakeoverPopup(prefs: XSharedPreferences): Boolean {
-        prefs.reload()
-        return prefs.getBoolean("takeover_taplus_popup", true)
-    }
+    private fun shouldTakeoverPopup(prefs: SharedPreferences?): Boolean =
+        prefs?.getBoolean("takeover_taplus_popup", true) ?: true
 
     private fun suppressLegacyTaplus(svc: Service, svcClass: Class<*>) {
-        runCatching { XposedHelpers.setStaticBooleanField(svcClass, "sIsTaskFinished", true) }
-        runCatching { XposedHelpers.callMethod(svc, "destroySplashFloatView") }
-        runCatching { XposedHelpers.callMethod(svc, "destroyFloatView") }
+        runCatching { XposedReflect.setStaticBooleanField(svcClass, "sIsTaskFinished", true) }
+        runCatching { XposedReflect.callMethod(svc, "destroySplashFloatView") }
+        runCatching { XposedReflect.callMethod(svc, "destroyFloatView") }
     }
 }

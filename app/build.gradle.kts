@@ -25,8 +25,8 @@ android {
         applicationId = "com.hyperportal"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     signingConfigs {
@@ -93,8 +93,9 @@ dependencies {
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
 
-    // LSPosed / Xposed API (compileOnly)
-    compileOnly(libs.xposed.api)
+    // libxposed Modern Xposed API 102
+    compileOnly(libs.libxposed.api)
+    implementation(libs.libxposed.service)
 
     // Network & JSON
     implementation(libs.okhttp)

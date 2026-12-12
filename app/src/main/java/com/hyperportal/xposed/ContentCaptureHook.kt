@@ -3,6 +3,7 @@ package com.hyperportal.xposed
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -18,11 +19,7 @@ import com.hyperportal.core.PortalBridgeProvider
 import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalSide
 import com.hyperportal.overlay.PortalOverlayService
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XSharedPreferences
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
 import java.nio.ByteBuffer
 import java.util.WeakHashMap
 import kotlin.math.abs
@@ -54,93 +51,99 @@ object ContentCaptureHook {
     private val touchStates = WeakHashMap<View, TouchState>()
     private var injectingCancel = false
 
-    fun install(lpparam: XC_LoadPackage.LoadPackageParam, prefs: XSharedPreferences) {
-        if (!prefs.getBoolean("bypass_long_press", true)) return
+    @Volatile
+    private var xposedRef: XposedInterface? = null
+
+    fun install(xposed: XposedInterface, pkgName: String, prefs: SharedPreferences?) {
+        xposedRef = xposed
+        if (prefs?.getBoolean("bypass_long_press", true) == false) return
 
         runCatching {
-            hookLongPressDrag(lpparam, prefs)
+            hookLongPressDrag(xposed, pkgName, prefs)
         }.onFailure {
-            XposedBridge.log("$TAG: failed in ${lpparam.packageName}: ${it.message}")
+            XposedReflect.logWarn(xposed, TAG, "failed in $pkgName: ${it.message}")
         }
     }
 
-    private fun hookLongPressDrag(lpparam: XC_LoadPackage.LoadPackageParam, prefs: XSharedPreferences) {
-        XposedHelpers.findAndHookMethod(
+    private fun hookLongPressDrag(
+        xposed: XposedInterface,
+        pkgName: String,
+        prefs: SharedPreferences?
+    ) {
+        XposedReflect.hookMethod(
+            xposed,
             View::class.java,
             "dispatchTouchEvent",
-            MotionEvent::class.java,
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (injectingCancel) return
-                    val view = param.thisObject as? View ?: return
-                    if (view !is TextView && view !is ImageView) return
-                    val event = param.args[0] as? MotionEvent ?: return
+            MotionEvent::class.java
+        ) { chain ->
+            if (injectingCancel) return@hookMethod chain.proceed()
+            val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
+            if (view !is TextView && view !is ImageView) return@hookMethod chain.proceed()
+            val event = chain.getArg(0) as? MotionEvent ?: return@hookMethod chain.proceed()
 
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            touchStates[view] = TouchState(
-                                downX = event.rawX,
-                                downY = event.rawY,
-                                downTime = SystemClock.uptimeMillis()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchStates[view] = TouchState(
+                        downX = event.rawX,
+                        downY = event.rawY,
+                        downTime = SystemClock.uptimeMillis()
+                    )
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val state = touchStates[view] ?: return@hookMethod chain.proceed()
+                    if (state.cancelled) return@hookMethod chain.proceed()
+                    if (state.triggered) {
+                        return@hookMethod true
+                    }
+
+                    val density = view.resources.displayMetrics.density
+                    val dx = event.rawX - state.downX
+                    val dy = event.rawY - state.downY
+                    val heldMs = SystemClock.uptimeMillis() - state.downTime
+
+                    val holdThresholdMs = (prefs?.getInt("long_press_delay_ms", DEFAULT_HOLD_THRESHOLD_MS)
+                        ?: DEFAULT_HOLD_THRESHOLD_MS)
+                        .toLong()
+                        .coerceIn(400L, 1500L)
+
+                    // Cancel if user moved finger before reaching holdThresholdMs (normal scroll/swipe)
+                    if (heldMs < holdThresholdMs) {
+                        if (hypot(dx, dy) > MOVE_SLOP_DP * density) {
+                            state.cancelled = true
+                        }
+                        return@hookMethod chain.proceed()
+                    }
+
+                    val thresholdPx = DRAG_THRESHOLD_DP * density
+                    if (abs(dx) > thresholdPx && abs(dx) > abs(dy) * 1.3f) {
+                        state.triggered = true
+                        val screenW = view.resources.displayMetrics.widthPixels
+                        if (!PortalContentFilter.isVideoEdgeSpeedZone(pkgName, state.downX, screenW)) {
+                            val side = when (prefs?.getString("default_dock_side", "RIGHT")) {
+                                "LEFT" -> PortalSide.LEFT
+                                "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
+                                else -> PortalSide.RIGHT
+                            }
+                            dispatchCapturedView(
+                                view = view,
+                                pkgName = pkgName,
+                                side = side,
+                                touchX = event.rawX,
+                                touchY = event.rawY
                             )
-                        }
-
-                        MotionEvent.ACTION_MOVE -> {
-                            val state = touchStates[view] ?: return
-                            if (state.cancelled) return
-                            if (state.triggered) {
-                                param.result = true
-                                return
-                            }
-
-                            val density = view.resources.displayMetrics.density
-                            val dx = event.rawX - state.downX
-                            val dy = event.rawY - state.downY
-                            val heldMs = SystemClock.uptimeMillis() - state.downTime
-
-                            prefs.reload()
-                            val holdThresholdMs = prefs.getInt("long_press_delay_ms", DEFAULT_HOLD_THRESHOLD_MS)
-                                .toLong()
-                                .coerceIn(400L, 1500L)
-
-                            // Cancel if user moved finger before reaching holdThresholdMs (normal scroll/swipe)
-                            if (heldMs < holdThresholdMs) {
-                                if (hypot(dx, dy) > MOVE_SLOP_DP * density) {
-                                    state.cancelled = true
-                                }
-                                return
-                            }
-
-                            val thresholdPx = DRAG_THRESHOLD_DP * density
-                            if (abs(dx) > thresholdPx && abs(dx) > abs(dy) * 1.3f) {
-                                state.triggered = true
-                                val screenW = view.resources.displayMetrics.widthPixels
-                                if (!PortalContentFilter.isVideoEdgeSpeedZone(lpparam.packageName, state.downX, screenW)) {
-                                    val side = when (prefs.getString("default_dock_side", "RIGHT")) {
-                                        "LEFT" -> PortalSide.LEFT
-                                        "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
-                                        else -> PortalSide.RIGHT
-                                    }
-                                    dispatchCapturedView(
-                                        view = view,
-                                        pkgName = lpparam.packageName,
-                                        side = side,
-                                        touchX = event.rawX,
-                                        touchY = event.rawY
-                                    )
-                                    cancelHostGesture(view, event)
-                                    param.result = true
-                                }
-                            }
-                        }
-
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            touchStates.remove(view)
+                            cancelHostGesture(view, event)
+                            return@hookMethod true
                         }
                     }
                 }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    touchStates.remove(view)
+                }
             }
-        )
+            chain.proceed()
+        }
     }
 
     private fun cancelHostGesture(view: View, sourceEvent: MotionEvent) {
@@ -197,7 +200,7 @@ object ContentCaptureHook {
         return runCatching {
             val drawable = imageView.drawable ?: return null
             if (!drawable.javaClass.name.contains("GifDrawable")) return null
-            val buffer = XposedHelpers.callMethod(drawable, "getBuffer") as? ByteBuffer ?: return null
+            val buffer = XposedReflect.callMethod(drawable, "getBuffer") as? ByteBuffer ?: return null
             val dup = buffer.asReadOnlyBuffer()
             dup.rewind()
             val bytes = ByteArray(dup.remaining())
@@ -224,7 +227,7 @@ object ContentCaptureHook {
             }
             writeRawBitmapViaBridge(context, rawBitmap)
         }.onFailure {
-            XposedBridge.log("$TAG: writeBitmapViaBridge failed: ${it.message}")
+            XposedReflect.logWarn(xposedRef, TAG, "writeBitmapViaBridge failed: ${it.message}")
         }.getOrNull()
     }
 
@@ -262,7 +265,7 @@ object ContentCaptureHook {
             }
             imagePath
         }.onFailure {
-            XposedBridge.log("$TAG: writeRawBitmapViaBridge failed: ${it.message}")
+            XposedReflect.logWarn(xposedRef, TAG, "writeRawBitmapViaBridge failed: ${it.message}")
         }.getOrNull()
     }
 
@@ -332,7 +335,7 @@ object ContentCaptureHook {
             }
             context.startService(intent)
         }.onFailure {
-            XposedBridge.log("$TAG: failed to invoke PortalOverlayService: ${it.message}")
+            XposedReflect.logWarn(xposedRef, TAG, "failed to invoke PortalOverlayService: ${it.message}")
         }
     }
 }
