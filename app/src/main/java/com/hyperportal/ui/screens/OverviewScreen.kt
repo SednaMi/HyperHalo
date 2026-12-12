@@ -24,18 +24,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperportal.HyperPortalApp
 import com.hyperportal.core.PortalPrefs
-import com.hyperportal.core.PortalSide
 import com.hyperportal.core.RootScreenCapture
+import com.hyperportal.core.UpdateChecker
+import com.hyperportal.core.UpdateInfo
 import com.hyperportal.overlay.PortalOverlayService
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -48,14 +49,17 @@ fun OverviewScreen(contentPadding: PaddingValues) {
     val activated = xposedService != null
     val canDrawOverlays = Settings.canDrawOverlays(context)
     var rootAvailable by remember { mutableStateOf<Boolean?>(null) }
-    var testInput by remember {
-        mutableStateOf("帮我总结一下这段话的核心重点，并给出3条行动建议")
-    }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
 
     LaunchedEffect(Unit) {
         rootAvailable = RootScreenCapture.checkRootAvailable()
         if (canDrawOverlays && settings.moduleEnabled && settings.showEdgeHandle) {
             PortalOverlayService.syncEdgeHandle(context)
+        }
+        UpdateChecker.checkLatestRelease().onSuccess { info ->
+            if (info.hasUpdate) {
+                updateInfo = info
+            }
         }
     }
 
@@ -81,7 +85,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (activated) {
-                            "已接管系统传送门与自由小窗，任意页面长按文字或图片即可拖给 Gemini / 微信 / 高德。"
+                            "已接管系统传送门与自由小窗，任意页面长按文字、图片或动图即可拖给 Gemini / 微信 / 相册 / 高德。"
                         } else {
                             "请在 LSPosed 中勾选 HyperPortal（系统框架、传送门及常用 App），重启后长按即可触发。下方可先体验拖拽图标栏。"
                         },
@@ -106,6 +110,51 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
+                }
+            }
+        }
+
+        updateInfo?.let { info ->
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "发现新版本 v${info.latestVersion}",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "当前版本 v${info.currentVersion}，点击下方前往下载最新签名安装包。",
+                            fontSize = 13.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        if (info.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = info.releaseNotes,
+                                fontSize = 12.sp,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(text = "前往下载 v${info.latestVersion}")
+                        }
+                    }
                 }
             }
         }
@@ -187,21 +236,22 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "侧边栏默认停靠位置",
+                        text = "侧边栏停靠模式",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = MiuixTheme.colorScheme.onSurface
                     )
+                    val activeDockMode = if (settings.defaultDockSide == "AUTO") "SMART" else settings.defaultDockSide
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf(
+                            "SMART" to "智感握持",
                             "RIGHT" to "固定右侧",
-                            "LEFT" to "固定左侧",
-                            "AUTO" to "跟随按压"
+                            "LEFT" to "固定左侧"
                         ).forEach { (mode, label) ->
-                            val selected = settings.defaultDockSide == mode
+                            val selected = activeDockMode == mode
                             Button(
                                 onClick = {
                                     PortalPrefs.update { it.copy(defaultDockSide = mode) }
@@ -213,7 +263,11 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         }
                     }
                     Text(
-                        text = "推荐固定右侧，方便右手单手大拇指直接拖入图标；侧边栏底部也随时可点 ⇄ 临时换边。",
+                        text = when (activeDockMode) {
+                            "SMART" -> "卡片浮起后，往左拖就展开左侧栏、往右拖就展开右侧栏，拖到一半跨过中线还能平滑换边。"
+                            "LEFT" -> "始终在屏幕左侧展开图标栏，适合左手单手握持操作。"
+                            else -> "始终在屏幕右侧展开图标栏，适合右手单手大拇指直接拖入。"
+                        },
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
@@ -258,82 +312,6 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
-                }
-            }
-        }
-
-        item { SmallTitle(text = "实时体验拖拽图标栏") }
-
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { testInput = "帮我总结一下这段英文的重点：HyperOS 4 Freeform Windowing" },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(text = "问 Gemini")
-                        }
-                        Button(
-                            onClick = { testInput = "深圳湾万象城" },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(text = "查地址")
-                        }
-                        Button(
-                            onClick = { testInput = "￥Ab12Cd34Ef￥ 降噪耳机" },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(text = "淘口令")
-                        }
-                    }
-                    TextField(
-                        value = testInput,
-                        onValueChange = { testInput = it },
-                        label = "测试内容（呼出后可按住卡片拖向侧边图标）",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val dm = context.resources.displayMetrics
-                                PortalOverlayService.openDemo(
-                                    context,
-                                    testInput,
-                                    PortalSide.LEFT,
-                                    touchX = dm.widthPixels * 0.54f,
-                                    touchY = dm.heightPixels * 0.45f
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(text = "左侧呼出")
-                        }
-                        Button(
-                            onClick = {
-                                val dm = context.resources.displayMetrics
-                                PortalOverlayService.openDemo(
-                                    context,
-                                    testInput,
-                                    PortalSide.RIGHT,
-                                    touchX = dm.widthPixels * 0.46f,
-                                    touchY = dm.heightPixels * 0.45f
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(text = "右侧呼出")
-                        }
-                    }
                 }
             }
         }

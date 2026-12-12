@@ -16,6 +16,7 @@ class HyperPortalEntry : XposedModule() {
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (!param.isFirstPackage) return
         if (param.packageName == "com.hyperportal") return
 
         val prefs = runCatching { getRemotePreferences(PortalPrefs.PREFS_NAME) }.getOrNull()
@@ -32,6 +33,6 @@ class HyperPortalEntry : XposedModule() {
             return
         }
 
-        ContentCaptureHook.install(this, param.packageName, prefs)
+        ContentCaptureHook.install(this, param.packageName, param.classLoader, prefs)
     }
 }

@@ -53,7 +53,7 @@ class IntentRouterTest {
             PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.jpg")
         )
         assertTrue(imageMatches.all { it.rule.supportsImage })
-        assertEquals("gemini", imageMatches.first().rule.id)
+        assertTrue(imageMatches.take(2).any { it.rule.id == "gemini" })
         assertTrue(imageMatches.any { it.rule.id == "wechat" })
     }
 
@@ -133,5 +133,23 @@ class IntentRouterTest {
         assertTrue(matches.any { it.rule.id == "taobao" })
         assertTrue(matches.any { it.rule.id == "jd" })
         assertTrue(matches.any { it.rule.id == "netease" })
+    }
+
+    @Test
+    fun matchLocal_includesGalleryForImageAndGifAndExcludesForText() {
+        val imageMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.png")
+        )
+        assertEquals("gallery", imageMatches.first().rule.id)
+
+        val gifMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.GIF, imagePath = "/tmp/sample.gif")
+        )
+        assertEquals("gallery", gifMatches.first().rule.id)
+
+        val textMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "你好")
+        )
+        assertTrue(textMatches.none { it.rule.id == "gallery" })
     }
 }

@@ -34,7 +34,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun HyperPortalRoot() {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val titles = listOf("HyperPortal", "路由规则", "AI 与设置")
+    val titles = listOf("HyperPortal", "路由规则", "设置")
 
     Scaffold(
         topBar = {
@@ -58,7 +58,7 @@ private fun HyperPortalRoot() {
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = AppIcons.Settings,
-                    label = "AI 与设置"
+                    label = "设置"
                 )
             }
         }

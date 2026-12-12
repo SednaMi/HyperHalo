@@ -13,7 +13,7 @@ data class PortalSettings(
     val moduleEnabled: Boolean = true,
     val enableLeftEdge: Boolean = true,
     val enableRightEdge: Boolean = true,
-    val defaultDockSide: String = "RIGHT",
+    val defaultDockSide: String = "SMART",
     val showEdgeHandle: Boolean = false,
     val hoverToPin: Boolean = true,
     val openInFreeform: Boolean = true,
@@ -22,10 +22,6 @@ data class PortalSettings(
     val takeoverTaplusPopup: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
     val longPressDelayMs: Int = 680,
-    val aiEnabled: Boolean = false,
-    val aiBaseUrl: String = "https://api.openai.com/v1",
-    val aiApiKey: String = "",
-    val aiModel: String = "gpt-4o-mini",
     val disabledRuleIds: Set<String> = emptySet(),
     val blacklistedPackages: Set<String> = PortalContentFilter.DEFAULT_BLACKLIST
 )
@@ -45,10 +41,6 @@ object PortalPrefs {
     private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_LONG_PRESS_DELAY = "long_press_delay_ms"
-    private const val KEY_AI_ENABLED = "ai_enabled"
-    private const val KEY_AI_BASE_URL = "ai_base_url"
-    private const val KEY_AI_API_KEY = "ai_api_key"
-    private const val KEY_AI_MODEL = "ai_model"
     private const val KEY_DISABLED_RULES = "disabled_rule_ids"
     private const val KEY_BLACKLIST = "blacklisted_packages"
     private const val KEY_CUSTOM_RULES_JSON = "custom_rules_json"
@@ -108,7 +100,10 @@ object PortalPrefs {
             moduleEnabled = source.getBoolean(KEY_MODULE_ENABLED, true),
             enableLeftEdge = source.getBoolean(KEY_LEFT_EDGE, true),
             enableRightEdge = source.getBoolean(KEY_RIGHT_EDGE, true),
-            defaultDockSide = source.getString(KEY_DEFAULT_DOCK_SIDE, "RIGHT").orEmpty().ifBlank { "RIGHT" },
+            defaultDockSide = when (source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }) {
+                "AUTO" -> "SMART"
+                else -> source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }
+            },
             showEdgeHandle = source.getBoolean(KEY_SHOW_EDGE_HANDLE, false),
             hoverToPin = source.getBoolean(KEY_HOVER_PIN, true),
             openInFreeform = source.getBoolean(KEY_FREEFORM, true),
@@ -117,10 +112,6 @@ object PortalPrefs {
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             longPressDelayMs = source.getInt(KEY_LONG_PRESS_DELAY, 680),
-            aiEnabled = source.getBoolean(KEY_AI_ENABLED, false),
-            aiBaseUrl = source.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1").orEmpty(),
-            aiApiKey = source.getString(KEY_AI_API_KEY, "").orEmpty(),
-            aiModel = source.getString(KEY_AI_MODEL, "gpt-4o-mini").orEmpty(),
             disabledRuleIds = source.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
             blacklistedPackages = source.getStringSet(
                 KEY_BLACKLIST,
@@ -143,10 +134,6 @@ object PortalPrefs {
             .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
             .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
             .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
-            .putBoolean(KEY_AI_ENABLED, next.aiEnabled)
-            .putString(KEY_AI_BASE_URL, next.aiBaseUrl)
-            .putString(KEY_AI_API_KEY, next.aiApiKey)
-            .putString(KEY_AI_MODEL, next.aiModel)
             .putStringSet(KEY_DISABLED_RULES, next.disabledRuleIds)
             .putStringSet(KEY_BLACKLIST, next.blacklistedPackages)
             .apply()

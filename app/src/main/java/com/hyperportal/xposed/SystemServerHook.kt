@@ -326,12 +326,17 @@ object SystemServerHook {
 
     private fun hookAppsFilter(xposed: XposedInterface, classLoader: ClassLoader) {
         val candidates = listOf(
-            "com.android.server.pm.AppsFilterBase",
-            "com.android.server.pm.AppsFilterImpl"
+            "com.android.server.pm.AppsFilterSnapshotImpl",
+            "com.android.server.pm.AppsFilterImpl",
+            "com.android.server.pm.AppsFilterBase"
         )
+        var hookedAny = false
         for (className in candidates) {
-            val hooked = runCatching {
-                val clazz = XposedReflect.findClass(className, classLoader)
+            val clazz = runCatching {
+                XposedReflect.findClass(className, classLoader)
+            }.getOrNull() ?: continue
+
+            runCatching {
                 XposedReflect.hookAllMethods(xposed, clazz, "shouldFilterApplication") { chain ->
                     val res = chain.proceed()
                     if (res == true && argsTargetHyperPortalPackage(chain.args)) {
@@ -339,10 +344,24 @@ object SystemServerHook {
                     }
                     res
                 }
-                XposedReflect.logInfo(xposed, TAG, "$className visibility hook installed")
-                true
-            }.getOrDefault(false)
-            if (hooked) break
+                hookedAny = true
+                XposedReflect.logInfo(xposed, TAG, "$className.shouldFilterApplication visibility hook installed")
+            }
+
+            runCatching {
+                XposedReflect.hookAllMethods(xposed, clazz, "shouldFilterApplicationUid") { chain ->
+                    val res = chain.proceed()
+                    if (res == true && argsTargetHyperPortalPackage(chain.args)) {
+                        return@hookAllMethods false
+                    }
+                    res
+                }
+                hookedAny = true
+                XposedReflect.logInfo(xposed, TAG, "$className.shouldFilterApplicationUid visibility hook installed")
+            }
+        }
+        if (!hookedAny) {
+            XposedReflect.logWarn(xposed, TAG, "AppsFilter visibility hook not installed on any candidate class")
         }
     }
 
@@ -559,10 +578,51 @@ object SystemServerHook {
 
     private fun argsTargetHyperPortalPackage(args: List<Any?>): Boolean {
         return args.any { arg ->
-            if (arg == null) return@any false
+            if (arg == null || arg is Number || arg is Boolean) return@any false
             if (arg is String) return@any arg == HYPER_PORTAL_PKG
-            val pkg = runCatching { XposedReflect.callMethod(arg, "getPackageName") as? String }.getOrNull()
-            pkg == HYPER_PORTAL_PKG
+
+            val pkgByGetter = runCatching {
+                XposedReflect.callMethod(arg, "getPackageName") as? String
+            }.getOrNull()
+            if (pkgByGetter == HYPER_PORTAL_PKG) return@any true
+
+            val nameField = runCatching {
+                XposedReflect.getObjectField(arg, "mName") as? String
+            }.getOrNull()
+            if (nameField == HYPER_PORTAL_PKG) return@any true
+
+            val pkgFieldName = runCatching {
+                val pkgObj = XposedReflect.getObjectField(arg, "pkg") ?: return@runCatching null
+                XposedReflect.callMethod(pkgObj, "getPackageName") as? String
+            }.getOrNull()
+            if (pkgFieldName == HYPER_PORTAL_PKG) return@any true
+
+            if (arg is Map<*, *> || arg is Collection<*>) return@any false
+            val text = runCatching { arg.toString() }.getOrNull() ?: return@any false
+            matchesHyperPortalBoundary(text)
         }
     }
+
+    private fun matchesHyperPortalBoundary(text: String): Boolean {
+        if (text == HYPER_PORTAL_PKG) return true
+        if (!text.contains(" $HYPER_PORTAL_PKG ") &&
+            !text.contains(" $HYPER_PORTAL_PKG/") &&
+            !text.contains("{$HYPER_PORTAL_PKG}") &&
+            !text.contains("packageName=$HYPER_PORTAL_PKG")
+        ) {
+            return false
+        }
+        var idx = text.indexOf(HYPER_PORTAL_PKG)
+        while (idx >= 0) {
+            val beforeOk = idx == 0 || !isPackageNameChar(text[idx - 1])
+            val end = idx + HYPER_PORTAL_PKG.length
+            val afterOk = end == text.length || !isPackageNameChar(text[end])
+            if (beforeOk && afterOk) return true
+            idx = text.indexOf(HYPER_PORTAL_PKG, idx + 1)
+        }
+        return false
+    }
+
+    private fun isPackageNameChar(c: Char): Boolean =
+        c.isLetterOrDigit() || c == '.' || c == '_'
 }

@@ -29,6 +29,9 @@ object HyperFreeformLauncher {
     )
 
     fun launchMatch(context: Context, match: RouteMatch, payload: PortalPayload): Boolean {
+        if (match.rule.schemeTemplate == "action://save_gallery" || match.rule.id == "gallery") {
+            return GallerySaver.saveToGallery(context, payload.imagePath)
+        }
         val settings = PortalPrefs.settings.value
         val freeform = settings.openInFreeform
         val textToCopy = match.queryText.ifBlank { payload.text }.trim()
@@ -148,12 +151,14 @@ object HyperFreeformLauncher {
                             }
                         }
                     }
-                    val mimeType = when {
-                        payload.type == PayloadType.GIF || file.extension.equals("gif", ignoreCase = true) -> "image/gif"
-                        file.extension.equals("png", ignoreCase = true) -> "image/png"
-                        file.extension.equals("jpg", ignoreCase = true) ||
-                            file.extension.equals("jpeg", ignoreCase = true) -> "image/jpeg"
-                        else -> "image/*"
+                    val format = GallerySaver.detectImageFormat(
+                        GallerySaver.readFileHeader(file),
+                        file.extension
+                    )
+                    val mimeType = if (payload.type == PayloadType.GIF && !format.isAnimated) {
+                        "image/gif"
+                    } else {
+                        format.mimeType
                     }
                     return Intent(Intent.ACTION_SEND).apply {
                         type = mimeType

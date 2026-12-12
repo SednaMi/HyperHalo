@@ -16,10 +16,19 @@ object IntentRouter {
     private val mediaHintRegex = Regex("""(电视剧|电影|动漫|番剧|小说|听歌|音乐|更新了|好看|修仙|庆余年|渡口|视频|歌|单曲|专辑|歌手|网易云|游戏|攻略|b站|up主|插画)""")
     private val shoppingHintRegex = Regex("""(同款|买一个|推荐一款|猫砂盆|显卡|耳机|手机|电脑|性价比|优惠|淘宝|京东|闲鱼)""")
 
-    private val alwaysAvailableIds = setOf("browser")
+    private val alwaysAvailableIds = setOf("browser", "gallery")
     private val urlAwareBrowserIds = setOf("browser", "chrome", "quark", "edge")
 
     val builtInRules: List<RouteRule> = listOf(
+        RouteRule(
+            id = "gallery",
+            name = "相册",
+            packageName = "com.miui.gallery",
+            category = IntentCategory.SOCIAL,
+            schemeTemplate = "action://save_gallery",
+            supportsText = false,
+            supportsImage = true
+        ),
         // AI 桌面入口（零 API 成本直接发送 / 复制粘贴）
         RouteRule(
             id = "gemini",
@@ -383,6 +392,11 @@ object IntentRouter {
             var reason = "直达打开"
 
             when {
+                isImage && rule.id == "gallery" -> {
+                    score = 0.98f
+                    reason = "保存到相册"
+                }
+
                 rule.id == "gemini" -> {
                     score = if (isImage) 0.96f else 0.90f
                     reason = if (isImage) "发图问 Gemini" else "发送到 Gemini"

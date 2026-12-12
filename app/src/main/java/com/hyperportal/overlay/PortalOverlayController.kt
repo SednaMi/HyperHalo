@@ -15,10 +15,12 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Shader
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -47,6 +49,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.hyperportal.core.GallerySaver
 import com.hyperportal.core.HyperFreeformLauncher
 import com.hyperportal.core.HyperMaterialHelper
 import com.hyperportal.core.IntentRouter
@@ -94,6 +97,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var backdropView: View? = null
     private var dockDialog: Dialog? = null
     private var dragDialog: Dialog? = null
+    private var activeAnimatedDrawable: AnimatedImageDrawable? = null
     private var dragIsWindowGlass = false
     private var activeAutoScrollStop: (() -> Unit)? = null
 
@@ -283,17 +287,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
-    fun showPortal(payload: PortalPayload, overrideSide: PortalSide? = null) {
+    fun showPortal(
+        payload: PortalPayload,
+        overrideSide: PortalSide? = null,
+        forceSmartHold: Boolean = false
+    ) {
         if (!Settings.canDrawOverlays(appContext)) {
             Toast.makeText(appContext, "请先在 HyperPortal 中授予悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
         }
-        if (payload.requireCharge && overrideSide == null) {
+        if (payload.requireCharge && overrideSide == null && !forceSmartHold) {
             startChargingSequence(payload)
             return
         }
         cancelChargingSequence(fadeOut = false)
-        showPortalNow(payload, overrideSide)
+        showPortalNow(payload, overrideSide, forceSmartHold)
     }
 
     private fun startChargingSequence(payload: PortalPayload) {
@@ -446,14 +454,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showPortalNow(payload: PortalPayload, overrideSide: PortalSide? = null) {
+    private fun showPortalNow(
+        payload: PortalPayload,
+        overrideSide: PortalSide? = null,
+        forceSmartHold: Boolean = false
+    ) {
         dismissOverlayImmediate()
         dismissing = false
 
         val settings = PortalPrefs.settings.value
+        val smartHoldMode = forceSmartHold ||
+            (overrideSide == null && (settings.defaultDockSide == "SMART" || settings.defaultDockSide == "AUTO"))
         val side = overrideSide ?: when (settings.defaultDockSide) {
             "LEFT" -> PortalSide.LEFT
-            "AUTO" -> payload.preferredSide
             else -> PortalSide.RIGHT
         }
         val isDark = isSystemDarkMode()
@@ -526,6 +539,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         dragDialog = pDialog
 
+        var currentDockSide: PortalSide? = if (smartHoldMode) null else side
+        var dockExpanded = !smartHoldMode
+
         val executeTarget: (DockTarget) -> Unit = { target ->
             HyperFreeformLauncher.launchMatch(appContext, target.match, payload)
             dismissOverlayImmediate()
@@ -565,8 +581,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
 
                 if (lifted.isWindowGlass) {
+                    val activeSide = currentDockSide ?: side
                     val curDragX = pDialog.window?.attributes?.x ?: 0
-                    val insertShift = if (side == PortalSide.RIGHT) dp(24) else -dp(24)
+                    val insertShift = if (activeSide == PortalSide.RIGHT) dp(24) else -dp(24)
                     animateDialogWindow(
                         dialog = pDialog,
                         fromX = curDragX,
@@ -674,17 +691,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
             animateAndDismiss(dragCard, backdrop)
         }
 
-        // Show Dock & Drag Dialogs
-        dDialog.show()
-        animateDialogWindow(
-            dialog = dDialog,
-            fromX = -dp(80),
-            toX = dp(8),
-            fromAlpha = 0f,
-            toAlpha = 1f,
-            durationMs = 200L,
-            interpolator = DecelerateInterpolator(1.6f)
-        )
+        // Show Dock immediately in fixed mode; in Smart Hold mode it expands on first horizontal drag
+        if (!smartHoldMode) {
+            dDialog.show()
+            animateDialogWindow(
+                dialog = dDialog,
+                fromX = -dp(80),
+                toX = dp(8),
+                fromAlpha = 0f,
+                toAlpha = 1f,
+                durationMs = 200L,
+                interpolator = DecelerateInterpolator(1.6f)
+            )
+        }
 
         if (lifted.isWindowGlass) {
             dragCard.alpha = 1f
@@ -699,7 +718,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         // Position lifted item right under user's finger (touchX, touchY) once measured
         var continuousDragging = false
-        val defaultX = if (side == PortalSide.RIGHT) screenW * 0.44f else screenW * 0.56f
+        val defaultX = when {
+            smartHoldMode -> screenW * 0.50f
+            side == PortalSide.RIGHT -> screenW * 0.44f
+            else -> screenW * 0.56f
+        }
         val defaultY = screenH * 0.46f
         val rawAnchorX = if (payload.touchX >= 0f) payload.touchX else defaultX
         val rawAnchorY = if (payload.touchY >= 0f) payload.touchY else defaultY
@@ -707,8 +730,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dragRoot.post {
             val w = dragRoot.width.coerceAtLeast(dp(108))
             val h = dragRoot.height.coerceAtLeast(dp(64))
-            val minX = if (side == PortalSide.LEFT) dp(84) else dp(16)
-            val maxX = if (side == PortalSide.RIGHT) screenW - dp(84) - w else screenW - dp(16) - w
+            val minX = if (!smartHoldMode && side == PortalSide.LEFT) dp(84) else dp(20)
+            val maxX = if (!smartHoldMode && side == PortalSide.RIGHT) screenW - dp(84) - w else screenW - dp(20) - w
             val safeMaxX = maxX.coerceAtLeast(minX)
             val startX = (rawAnchorX - w / 2f).toInt().coerceIn(minX, safeMaxX)
             val startY = (rawAnchorY - h / 2f).toInt().coerceIn(dp(64), (screenH - dp(80) - h).coerceAtLeast(dp(64)))
@@ -740,7 +763,81 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
-        val dragController = DragController(
+        lateinit var dragController: DragController
+
+        val expandOrSwitchDock: (PortalSide) -> Unit = { newSide ->
+            if (!dismissing) {
+                if (!dockExpanded) {
+                    dockExpanded = true
+                    currentDockSide = newSide
+                    dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    dDialog.window?.let { win ->
+                        win.attributes = win.attributes.apply {
+                            gravity = (if (newSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
+                                Gravity.CENTER_VERTICAL
+                            x = -dp(80)
+                            alpha = 0f
+                        }
+                    }
+                    if (!dDialog.isShowing) {
+                        dDialog.show()
+                    }
+                    dragController.setDockSide(newSide, expanded = true)
+                    animateDialogWindow(
+                        dialog = dDialog,
+                        fromX = -dp(80),
+                        toX = dp(8),
+                        fromAlpha = 0f,
+                        toAlpha = 1f,
+                        durationMs = 180L,
+                        interpolator = DecelerateInterpolator(1.6f)
+                    )
+                } else if (currentDockSide != newSide) {
+                    currentDockSide = newSide
+                    dragController.setDockSide(newSide, expanded = false)
+                    dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    val curX = dDialog.window?.attributes?.x ?: dp(8)
+                    val curAlpha = dDialog.window?.attributes?.alpha ?: 1f
+                    animateDialogWindow(
+                        dialog = dDialog,
+                        fromX = curX,
+                        toX = -dp(72),
+                        fromAlpha = curAlpha,
+                        toAlpha = 0f,
+                        durationMs = 95L,
+                        interpolator = AccelerateInterpolator()
+                    ) {
+                        if (dismissing) return@animateDialogWindow
+                        val targetSide = currentDockSide ?: PortalSide.RIGHT
+                        dDialog.window?.let { win ->
+                            val lp = win.attributes
+                            lp.gravity = (if (targetSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
+                                Gravity.CENTER_VERTICAL
+                            lp.x = -dp(72)
+                            lp.alpha = 0f
+                            runCatching {
+                                windowManager?.updateViewLayout(win.decorView, lp)
+                            }.onFailure {
+                                win.attributes = lp
+                            }
+                        }
+                        dockScroll.scrollTo(0, 0)
+                        dragController.setDockSide(targetSide, expanded = true)
+                        animateDialogWindow(
+                            dialog = dDialog,
+                            fromX = -dp(72),
+                            toX = dp(8),
+                            fromAlpha = 0f,
+                            toAlpha = 1f,
+                            durationMs = 165L,
+                            interpolator = DecelerateInterpolator(1.6f)
+                        )
+                    }
+                }
+            }
+        }
+
+        dragController = DragController(
             dragDialog = pDialog,
             dragContent = dragCard,
             isWindowGlass = lifted.isWindowGlass,
@@ -748,9 +845,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dockScroll = dockScroll,
             iconListLayout = iconListLayout,
             backdrop = backdrop,
-            side = side,
+            initialSide = side,
+            initialDockExpanded = !smartHoldMode,
+            smartHoldMode = smartHoldMode,
+            initialAnchorX = rawAnchorX,
+            screenWidthPx = screenW,
             isDark = isDark,
             dockTargets = dockTargets,
+            onSmartSideChanged = expandOrSwitchDock,
             onDropTarget = insertAndExecute
         )
         activeAutoScrollStop = { dragController.stopAutoScroll() }
@@ -770,6 +872,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             if (continuousStartX < 0f) {
                                 continuousStartX = rawX
                                 continuousStartY = rawY
+                                dragController.resetSmartAnchor(rawX)
                             }
                             val totalDist = hypot(rawX - continuousStartX, rawY - continuousStartY)
                             if (!continuousMoved && totalDist > moveSlop) {
@@ -917,11 +1020,20 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private val dockScroll: ScrollView,
         private val iconListLayout: View,
         private val backdrop: View,
-        private val side: PortalSide,
+        initialSide: PortalSide,
+        initialDockExpanded: Boolean,
+        private val smartHoldMode: Boolean,
+        initialAnchorX: Float,
+        private val screenWidthPx: Int,
         private val isDark: Boolean,
         private val dockTargets: List<DockTarget>,
+        private val onSmartSideChanged: (PortalSide) -> Unit,
         private val onDropTarget: (DockTarget) -> Unit
     ) : View.OnTouchListener {
+
+        private var side: PortalSide = initialSide
+        private var dockExpanded: Boolean = initialDockExpanded
+        private var smartAnchorX: Float = initialAnchorX
 
         private var lastRawX = 0f
         private var lastRawY = 0f
@@ -989,6 +1101,18 @@ class PortalOverlayController private constructor(private val appContext: Contex
             scrollRemainderPx = 0f
         }
 
+        fun setDockSide(newSide: PortalSide, expanded: Boolean) {
+            side = newSide
+            dockExpanded = expanded
+            if (!expanded) {
+                clearActive()
+            }
+        }
+
+        fun resetSmartAnchor(x: Float) {
+            smartAnchorX = x
+        }
+
         private fun isInDockColumn(rawX: Float): Boolean {
             if (dockTargets.isEmpty()) return false
             dockCard.getLocationOnScreen(dockLoc)
@@ -1040,6 +1164,22 @@ class PortalOverlayController private constructor(private val appContext: Contex
         fun updateHover(rawX: Float, rawY: Float, fromAutoScroll: Boolean = false) {
             lastHoverRawX = rawX
             lastHoverRawY = rawY
+            if (smartHoldMode && !fromAutoScroll) {
+                val thresholdPx = dp(20).toFloat()
+                val nextSide = SmartHoldSideResolver.resolveNextSide(
+                    currentSide = if (dockExpanded) side else null,
+                    rawX = rawX,
+                    anchorX = smartAnchorX,
+                    screenW = screenWidthPx,
+                    dragThresholdPx = thresholdPx
+                )
+                if (nextSide != null && (!dockExpanded || nextSide != side)) {
+                    onSmartSideChanged(nextSide)
+                }
+            }
+            if (!dockExpanded) {
+                return
+            }
             val inColumn = isInDockColumn(rawX)
             val hit = if (inColumn) findHitTargetInColumn(rawY) else null
             val willAutoScroll = inColumn && computeAutoScrollVelocityPxPerSec(rawY) != 0f
@@ -1149,6 +1289,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     downRawY = event.rawY
                     lastRawX = event.rawX
                     lastRawY = event.rawY
+                    if (!dockExpanded) {
+                        resetSmartAnchor(event.rawX)
+                    }
                     movedDuringTouch = false
                     if (!isWindowGlass) {
                         dragContent.animate().scaleX(1.05f).scaleY(1.05f).setDuration(90).start()
@@ -1217,7 +1360,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             ?.start()
 
         val dDlg = dockDialog
-        if (dDlg != null) {
+        if (dDlg != null && dDlg.isShowing) {
             val curX = dDlg.window?.attributes?.x ?: dp(8)
             val curAlpha = dDlg.window?.attributes?.alpha ?: 1f
             animateDialogWindow(
@@ -1232,7 +1375,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 dismissOverlayImmediate()
             }
         } else {
-            dismissOverlayImmediate()
+            backdrop?.postDelayed({ dismissOverlayImmediate() }, 160L) ?: dismissOverlayImmediate()
         }
     }
 
@@ -1258,45 +1401,30 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
+        val animatedPreview = payload.imagePath?.let { path ->
+            val file = File(path)
+            val isAnim = payload.type == PayloadType.GIF ||
+                (file.exists() && GallerySaver.detectImageFormat(
+                    GallerySaver.readFileHeader(file),
+                    file.extension
+                ).isAnimated)
+            if (isAnim) decodeAnimatedPreview(path, dp(140)) else null
+        }
+
+        if (animatedPreview != null) {
+            val (animDrawable, rawW, rawH) = animatedPreview
+            activeAnimatedDrawable = animDrawable
+            animDrawable.start()
+            return buildImageFramePayloadView(isDark, rawW, rawH) { img ->
+                img.setImageDrawable(animDrawable)
+            }
+        }
+
         val thumbBitmap = payload.imagePath?.let { decodeThumbnail(it, dp(140)) }
         if (thumbBitmap != null) {
-            val pad = dp(14)
-            val wrapper = FrameLayout(appContext).apply {
-                clipChildren = false
-                clipToPadding = false
-                setPadding(pad, pad, pad, pad)
+            return buildImageFramePayloadView(isDark, thumbBitmap.width, thumbBitmap.height) { img ->
+                img.setImageBitmap(thumbBitmap)
             }
-            val maxSide = dp(108)
-            val ratio = thumbBitmap.width.toFloat() / thumbBitmap.height.coerceAtLeast(1).toFloat()
-            val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
-            val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
-
-            val frame = FrameLayout(appContext).apply {
-                layoutParams = FrameLayout.LayoutParams(targetW, targetH)
-                background = GradientDrawable().apply {
-                    setColor(Color.TRANSPARENT)
-                    cornerRadius = dp(18).toFloat()
-                    setStroke(dp(2), Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
-                }
-                elevation = dp(14).toFloat()
-            }
-            val img = ImageView(appContext).apply {
-                setImageBitmap(thumbBitmap)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                clipToOutline = true
-                outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, dp(17).toFloat())
-                    }
-                }
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            }
-            frame.addView(img)
-            wrapper.addView(frame)
-            return LiftedPayloadViews(rootView = wrapper, cardView = frame, isWindowGlass = false)
         }
 
         val textCard = FrameLayout(appContext).apply {
@@ -1370,6 +1498,78 @@ class PortalOverlayController private constructor(private val appContext: Contex
         return appContext.getDrawable(android.R.drawable.sym_def_app_icon)!!
     }
 
+    private fun buildImageFramePayloadView(
+        isDark: Boolean,
+        srcWidth: Int,
+        srcHeight: Int,
+        bindImage: (ImageView) -> Unit
+    ): LiftedPayloadViews {
+        val pad = dp(14)
+        val wrapper = FrameLayout(appContext).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(pad, pad, pad, pad)
+        }
+        val maxSide = dp(108)
+        val safeW = srcWidth.coerceAtLeast(1)
+        val safeH = srcHeight.coerceAtLeast(1)
+        val ratio = safeW.toFloat() / safeH.toFloat()
+        val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
+        val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
+
+        val frame = FrameLayout(appContext).apply {
+            layoutParams = FrameLayout.LayoutParams(targetW, targetH)
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
+            }
+            elevation = dp(14).toFloat()
+        }
+        val img = ImageView(appContext).apply {
+            bindImage(this)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(17).toFloat())
+                }
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        frame.addView(img)
+        wrapper.addView(frame)
+        return LiftedPayloadViews(rootView = wrapper, cardView = frame, isWindowGlass = false)
+    }
+
+    private fun decodeAnimatedPreview(
+        path: String,
+        maxDimPx: Int
+    ): Triple<AnimatedImageDrawable, Int, Int>? {
+        return runCatching {
+            val file = File(path)
+            if (!file.exists()) return null
+            var decodedW = maxDimPx
+            var decodedH = maxDimPx
+            val drawable = ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val scale = minOf(1f, maxDimPx.toFloat() / maxOf(w, h).toFloat())
+                decodedW = (w * scale).roundToInt().coerceAtLeast(1)
+                decodedH = (h * scale).roundToInt().coerceAtLeast(1)
+                decoder.setTargetSize(decodedW, decodedH)
+            }
+            if (drawable is AnimatedImageDrawable) {
+                Triple(drawable, decodedW, decodedH)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
     private fun decodeThumbnail(path: String, reqWidth: Int): Bitmap? {
         return runCatching {
             val file = File(path)
@@ -1413,6 +1613,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         setPointerSessionActive(false)
         dismissing = false
         dragIsWindowGlass = false
+        activeAnimatedDrawable?.stop()
+        activeAnimatedDrawable = null
         dragDialog?.let { runCatching { it.dismiss() } }
         dockDialog?.let { runCatching { it.dismiss() } }
         backdropView?.let { runCatching { windowManager?.removeView(it) } }

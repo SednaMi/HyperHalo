@@ -1,5 +1,6 @@
 package com.hyperportal.xposed
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
 import com.hyperportal.core.PayloadType
@@ -20,8 +22,11 @@ import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalSide
 import com.hyperportal.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
-import java.nio.ByteBuffer
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -50,19 +55,202 @@ object ContentCaptureHook {
 
     private val touchStates = WeakHashMap<View, TouchState>()
     private var injectingCancel = false
+    private val mediaRelayExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "HyperPortal-MediaRelay").apply { isDaemon = true }
+    }
+
+    private val GIF_TARGET_PACKAGES = setOf(
+        "com.ss.android.ugc.aweme",
+        "com.tencent.mobileqq"
+    )
+
+    private val installedInProcess = AtomicBoolean(false)
+    private val mediaTokenSeq = AtomicLong(0L)
+    @Volatile
+    private var lastPreExtractDownTimeMs: Long = -1L
 
     @Volatile
     private var xposedRef: XposedInterface? = null
 
-    fun install(xposed: XposedInterface, pkgName: String, prefs: SharedPreferences?) {
+    fun install(
+        xposed: XposedInterface,
+        pkgName: String,
+        classLoader: ClassLoader? = null,
+        prefs: SharedPreferences?
+    ) {
         xposedRef = xposed
         if (prefs?.getBoolean("bypass_long_press", true) == false) return
+        if (!installedInProcess.compareAndSet(false, true)) {
+            XposedReflect.logInfo(xposed, TAG, "skip duplicate install for $pkgName")
+            return
+        }
 
         runCatching {
+            runCatching {
+                AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, classLoader)
+            }.onFailure {
+                XposedReflect.logWarn(xposed, TAG, "runtime hooks skipped in $pkgName: ${it.message}")
+            }
+            hookWindowTouchPreExtract(xposed, pkgName)
             hookLongPressDrag(xposed, pkgName, prefs)
+            XposedReflect.logInfo(xposed, TAG, "installed in $pkgName")
         }.onFailure {
+            installedInProcess.set(false)
             XposedReflect.logWarn(xposed, TAG, "failed in $pkgName: ${it.message}")
         }
+    }
+
+    private fun hookWindowTouchPreExtract(xposed: XposedInterface, pkgName: String) {
+        val decorHooked = runCatching {
+            val decorClass = XposedReflect.findClass(
+                "com.android.internal.policy.DecorView",
+                Activity::class.java.classLoader
+            )
+            XposedReflect.hookMethod(
+                xposed,
+                decorClass,
+                "dispatchTouchEvent",
+                MotionEvent::class.java
+            ) { chain ->
+                val event = chain.getArg(0) as? MotionEvent
+                val decor = chain.thisObject as? View
+                if (event != null && event.actionMasked == MotionEvent.ACTION_DOWN && decor != null) {
+                    handleDownPreExtract(xposed, pkgName, decor, event)
+                }
+                chain.proceed()
+            }
+            true
+        }.getOrDefault(false)
+
+        if (decorHooked) return
+
+        XposedReflect.hookMethod(
+            xposed,
+            Activity::class.java,
+            "dispatchTouchEvent",
+            MotionEvent::class.java
+        ) { chain ->
+            val event = chain.getArg(0) as? MotionEvent
+            if (event != null && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                val activity = chain.thisObject as? Activity
+                val decor = activity?.window?.decorView
+                if (decor != null) {
+                    handleDownPreExtract(xposed, pkgName, decor, event)
+                }
+            }
+            chain.proceed()
+        }
+    }
+
+    private fun handleDownPreExtract(
+        xposed: XposedInterface,
+        pkgName: String,
+        decor: View,
+        event: MotionEvent
+    ) {
+        val candidates = findHitImageCandidates(decor, event.rawX, event.rawY)
+        if (candidates.isEmpty()) return
+        if (!candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }) {
+            return
+        }
+        lastPreExtractDownTimeMs = event.downTime
+
+        val appCtx = decor.context?.applicationContext ?: decor.context ?: return
+        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        dispatchAsyncPreExtract(
+            xposed = xposed,
+            appCtx = appCtx,
+            hostPkg = hostPkg,
+            candidates = candidates,
+            downX = event.rawX,
+            downY = event.rawY
+        )
+    }
+
+    private fun dispatchAsyncPreExtract(
+        xposed: XposedInterface,
+        appCtx: Context,
+        hostPkg: String,
+        candidates: List<View>,
+        downX: Float,
+        downY: Float
+    ) {
+        val seq = mediaTokenSeq.incrementAndGet()
+        val token = "$hostPkg:$seq"
+        val candidateRefs = candidates.map { WeakReference(it) }
+
+        mediaRelayExecutor.execute {
+            if (mediaTokenSeq.get() != seq) return@execute
+            beginRecentMediaOnBridge(appCtx, hostPkg, downX, downY, token)
+
+            var relayed = false
+            var firstDiag = ""
+            try {
+                for (ref in candidateRefs) {
+                    if (mediaTokenSeq.get() != seq) break
+                    val view = ref.get() ?: continue
+                    val res = runCatching {
+                        AnimatedMediaExtractor.extractFromViewWithDiagnostics(view)
+                    }.getOrElse { err ->
+                        if (firstDiag.isEmpty()) firstDiag = "err:${err.javaClass.simpleName}:${err.message}"
+                        continue
+                    }
+                    if (firstDiag.isEmpty()) firstDiag = res.diagnostic
+                    val media = res.media
+                    if (media != null) {
+                        if (mediaTokenSeq.get() != seq) break
+                        relayed = relayAnimatedMediaToBridge(appCtx, media, hostPkg, downX, downY, token)
+                        if (relayed) {
+                            XposedReflect.logInfo(
+                                xposed,
+                                TAG,
+                                "relayed ${media.ext} (${media.bytes.size}B) via ${res.diagnostic} in $hostPkg"
+                            )
+                        }
+                        break
+                    }
+                }
+            } finally {
+                if (!relayed) {
+                    abortRecentMediaOnBridge(appCtx, hostPkg, token)
+                    if (mediaTokenSeq.get() == seq && hostPkg in GIF_TARGET_PACKAGES && firstDiag.isNotEmpty()) {
+                        XposedReflect.logInfo(xposed, TAG, "no animated hit in $hostPkg: $firstDiag")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findHitImageCandidates(root: View, rawX: Float, rawY: Float): List<View> {
+        val imageHits = ArrayList<View>(6)
+        val leafHits = ArrayList<View>(3)
+        val loc = IntArray(2)
+        val minLeafPx = (48f * root.resources.displayMetrics.density).roundToInt()
+
+        fun visit(view: View) {
+            if (imageHits.size >= 6 || view.visibility != View.VISIBLE) return
+            view.getLocationOnScreen(loc)
+            val left = loc[0].toFloat()
+            val top = loc[1].toFloat()
+            val right = left + view.width
+            val bottom = top + view.height
+            if (rawX < left || rawX > right || rawY < top || rawY > bottom) return
+
+            if (view is ViewGroup) {
+                for (i in view.childCount - 1 downTo 0) {
+                    visit(view.getChildAt(i))
+                    if (imageHits.size >= 6) return
+                }
+            }
+            if (view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
+                imageHits += view
+            } else if (leafHits.size < 3 && view !is ViewGroup && view.width >= minLeafPx && view.height >= minLeafPx) {
+                leafHits += view
+            }
+        }
+
+        visit(root)
+        return imageHits + leafHits
     }
 
     private fun hookLongPressDrag(
@@ -88,6 +276,24 @@ object ContentCaptureHook {
                         downY = event.rawY,
                         downTime = SystemClock.uptimeMillis()
                     )
+                    if (event.downTime != lastPreExtractDownTimeMs &&
+                        view is ImageView &&
+                        AnimatedMediaExtractor.isLikelyAnimatedView(view)
+                    ) {
+                        val appCtx = view.context?.applicationContext ?: view.context
+                        if (appCtx != null) {
+                            val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+                            lastPreExtractDownTimeMs = event.downTime
+                            dispatchAsyncPreExtract(
+                                xposed = xposed,
+                                appCtx = appCtx,
+                                hostPkg = hostPkg,
+                                candidates = listOf(view),
+                                downX = event.rawX,
+                                downY = event.rawY
+                            )
+                        }
+                    }
                 }
 
                 MotionEvent.ACTION_MOVE -> {
@@ -119,7 +325,9 @@ object ContentCaptureHook {
                     if (abs(dx) > thresholdPx && abs(dx) > abs(dy) * 1.3f) {
                         state.triggered = true
                         val screenW = view.resources.displayMetrics.widthPixels
-                        if (!PortalContentFilter.isVideoEdgeSpeedZone(pkgName, state.downX, screenW)) {
+                        val appCtx = view.context?.applicationContext ?: view.context
+                        val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+                        if (!PortalContentFilter.isVideoEdgeSpeedZone(hostPkg, state.downX, screenW)) {
                             val side = when (prefs?.getString("default_dock_side", "RIGHT")) {
                                 "LEFT" -> PortalSide.LEFT
                                 "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
@@ -127,7 +335,7 @@ object ContentCaptureHook {
                             }
                             dispatchCapturedView(
                                 view = view,
-                                pkgName = pkgName,
+                                pkgName = hostPkg,
                                 side = side,
                                 touchX = event.rawX,
                                 touchY = event.rawY
@@ -183,7 +391,7 @@ object ContentCaptureHook {
             }
 
             is ImageView -> {
-                val gifPath = tryWriteGlideGifViaBridge(ctx, view)
+                val gifPath = tryWriteAnimatedMediaViaBridge(ctx, view)
                 if (gifPath != null) {
                     sendToPortal(ctx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
                     return
@@ -196,19 +404,97 @@ object ContentCaptureHook {
         }
     }
 
-    private fun tryWriteGlideGifViaBridge(context: Context, imageView: ImageView): String? {
+    private fun tryWriteAnimatedMediaViaBridge(context: Context, imageView: ImageView): String? {
         return runCatching {
-            val drawable = imageView.drawable ?: return null
-            if (!drawable.javaClass.name.contains("GifDrawable")) return null
-            val buffer = XposedReflect.callMethod(drawable, "getBuffer") as? ByteBuffer ?: return null
-            val dup = buffer.asReadOnlyBuffer()
-            dup.rewind()
-            val bytes = ByteArray(dup.remaining())
-            dup.get(bytes)
-            if (bytes.isEmpty()) return null
-
-            writeBytesToBridge(context, "gif", bytes)
+            val media = AnimatedMediaExtractor.extractFromView(imageView) ?: return null
+            writeBytesToBridge(context, media.ext, media.bytes)
         }.getOrNull()
+    }
+
+    private fun beginRecentMediaOnBridge(
+        context: Context,
+        pkgName: String,
+        touchX: Float,
+        touchY: Float,
+        token: String
+    ) {
+        runCatching {
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+                putString(PortalBridgeProvider.KEY_TOKEN, token)
+            }
+            context.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_BEGIN_RECENT_MEDIA,
+                token,
+                extras
+            )
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposedRef, TAG, "begin_recent_media error in $pkgName: ${err.message}")
+        }
+    }
+
+    private fun abortRecentMediaOnBridge(
+        context: Context,
+        pkgName: String,
+        token: String
+    ) {
+        runCatching {
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
+                putString(PortalBridgeProvider.KEY_TOKEN, token)
+            }
+            context.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_ABORT_RECENT_MEDIA,
+                token,
+                extras
+            )
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposedRef, TAG, "abort_recent_media error in $pkgName: ${err.message}")
+        }
+    }
+
+    private fun relayAnimatedMediaToBridge(
+        context: Context,
+        media: AnimatedMediaExtractor.ExtractedMedia,
+        pkgName: String,
+        touchX: Float,
+        touchY: Float,
+        token: String = ""
+    ): Boolean {
+        return runCatching {
+            val path = writeBytesToBridge(context, media.ext, media.bytes)
+            if (path == null) {
+                XposedReflect.logWarn(xposedRef, TAG, "relay writeBytesToBridge null in $pkgName")
+                return@runCatching false
+            }
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
+                putString(PortalOverlayService.EXTRA_IMAGE_PATH, path)
+                putString(PortalOverlayService.EXTRA_TYPE, PayloadType.GIF.name)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+                if (token.isNotBlank()) {
+                    putString(PortalBridgeProvider.KEY_TOKEN, token)
+                }
+            }
+            val res = context.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA,
+                token.ifBlank { null },
+                extras
+            )
+            val ok = res?.getBoolean("ok", false) == true
+            if (!ok) {
+                XposedReflect.logWarn(xposedRef, TAG, "relay cache_recent_media failed in $pkgName")
+            }
+            ok
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposedRef, TAG, "relayAnimatedMediaToBridge error in $pkgName: ${err.message}")
+        }.getOrDefault(false)
     }
 
     private fun writeBitmapViaBridge(context: Context, imageView: ImageView): String? {
@@ -246,10 +532,15 @@ object ContentCaptureHook {
                 rawBitmap
             }
 
+            val hasAlpha = bitmapHasTransparency(finalBitmap)
+            val ext = if (hasAlpha) "png" else "jpg"
+            val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+            val quality = if (hasAlpha) 100 else 92
+
             val alloc = context.contentResolver.call(
                 PortalBridgeProvider.CONTENT_URI,
                 PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
-                "jpg",
+                ext,
                 null
             ) ?: return null
 
@@ -257,7 +548,7 @@ object ContentCaptureHook {
             val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return null
 
             context.contentResolver.openOutputStream(writeUri, "wt")?.use { out ->
-                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                finalBitmap.compress(compressFormat, quality, out)
             } ?: return null
 
             if (finalBitmap !== rawBitmap) {
@@ -267,6 +558,38 @@ object ContentCaptureHook {
         }.onFailure {
             XposedReflect.logWarn(xposedRef, TAG, "writeRawBitmapViaBridge failed: ${it.message}")
         }.getOrNull()
+    }
+
+    internal fun bitmapHasTransparency(bitmap: Bitmap): Boolean {
+        if (!bitmap.hasAlpha()) return false
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+        val corners = arrayOf(
+            0 to 0,
+            (w - 1) to 0,
+            0 to (h - 1),
+            (w - 1) to (h - 1)
+        )
+        for ((x, y) in corners) {
+            if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) < 250) {
+                return true
+            }
+        }
+        val stepX = max(1, w / 24)
+        val stepY = max(1, h / 24)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) < 250) {
+                    return true
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return false
     }
 
     private fun writeBytesToBridge(context: Context, ext: String, bytes: ByteArray): String? {

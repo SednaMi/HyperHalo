@@ -78,9 +78,14 @@ class PortalOverlayService : Service() {
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
-        fun openFromBridge(context: Context, payload: PortalPayload) {
+        fun openFromBridge(
+            context: Context,
+            payload: PortalPayload,
+            overrideSide: PortalSide? = null,
+            forceSmartHold: Boolean = false
+        ) {
             val controller = PortalOverlayController.getInstance(context)
-            mainHandler.post { controller.showPortal(payload) }
+            mainHandler.post { controller.showPortal(payload, overrideSide, forceSmartHold) }
         }
 
         fun syncEdgeHandle(context: Context) {
@@ -99,7 +104,9 @@ class PortalOverlayService : Service() {
             sampleText: String,
             side: PortalSide = PortalSide.RIGHT,
             touchX: Float = -1f,
-            touchY: Float = -1f
+            touchY: Float = -1f,
+            overrideSide: PortalSide? = null,
+            forceSmartHold: Boolean = false
         ) {
             openFromBridge(
                 context,
@@ -110,7 +117,9 @@ class PortalOverlayService : Service() {
                     preferredSide = side,
                     touchX = touchX,
                     touchY = touchY
-                )
+                ),
+                overrideSide = overrideSide,
+                forceSmartHold = forceSmartHold
             )
         }
     }

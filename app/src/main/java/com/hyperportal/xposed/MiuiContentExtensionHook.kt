@@ -6,10 +6,13 @@ import android.graphics.Bitmap
 import android.graphics.Point
 import android.graphics.PointF
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.SystemClock
 import com.hyperportal.core.PayloadType
+import com.hyperportal.core.PortalBridgeProvider
 import com.hyperportal.core.PortalContentFilter
 import com.hyperportal.core.PortalSide
+import com.hyperportal.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
 
 /**
@@ -121,14 +124,22 @@ object MiuiContentExtensionHook {
                     return@hookMethod chain.proceed()
                 }
 
-                val imagePath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp)
-                    ?: return@hookMethod chain.proceed()
+                val consumeStartMs = SystemClock.uptimeMillis()
+                val recentMedia = consumeRecentAnimatedMedia(xposed, svc, sourcePkg, touchX, touchY)
+                val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
+                val (payloadType, imagePath) = if (recentMedia != null) {
+                    recentMedia
+                } else {
+                    val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp)
+                        ?: return@hookMethod chain.proceed()
+                    PayloadType.IMAGE to bmpPath
+                }
                 val side = resolvePreferredSide(svc, touchX, prefs)
                 val contentRect = readContentRect(svcClass)
 
                 ContentCaptureHook.sendToPortal(
                     context = svc,
-                    type = PayloadType.IMAGE,
+                    type = payloadType,
                     text = "",
                     imagePath = imagePath,
                     sourcePkg = sourcePkg,
@@ -141,7 +152,7 @@ object MiuiContentExtensionHook {
                 XposedReflect.logInfo(
                     xposed,
                     TAG,
-                    "routed Taplus image from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side"
+                    "routed Taplus ${payloadType.name} (recentHit=${recentMedia != null}, wait=${consumeWaitMs}ms) from $sourcePkg @($touchX,$touchY) rect=$contentRect -> $side"
                 )
 
                 if (shouldTakeoverPopup(prefs)) {
@@ -155,6 +166,37 @@ object MiuiContentExtensionHook {
         }.onFailure {
             XposedReflect.logWarn(xposed, TAG, "hook failed: ${it.message}")
         }
+    }
+
+    private fun consumeRecentAnimatedMedia(
+        xposed: XposedInterface,
+        svc: Service,
+        sourcePkg: String,
+        touchX: Float,
+        touchY: Float
+    ): Pair<PayloadType, String>? {
+        return runCatching {
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, sourcePkg)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+            }
+            val res = svc.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_CONSUME_RECENT_MEDIA,
+                null,
+                extras
+            ) ?: return@runCatching null
+            if (!res.getBoolean("hit", false)) return@runCatching null
+            val path = res.getString(PortalOverlayService.EXTRA_IMAGE_PATH)?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            val type = runCatching {
+                PayloadType.valueOf(res.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.GIF.name)
+            }.getOrDefault(PayloadType.GIF)
+            type to path
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "consume_recent_media failed for $sourcePkg: ${err.message}")
+        }.getOrNull()
     }
 
     private fun isSourceBlacklisted(sourcePkg: String, prefs: SharedPreferences?): Boolean {
