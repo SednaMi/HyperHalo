@@ -18,15 +18,15 @@ fun signingProp(key: String): String? =
         ?: System.getenv(key)?.takeIf { it.isNotBlank() }
 
 android {
-    namespace = "com.hyperportal"
+    namespace = "com.hyperhalo"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.hyperportal"
+        applicationId = "com.hyperhalo"
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     signingConfigs {

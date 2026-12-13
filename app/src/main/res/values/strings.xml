@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">HyperPortal</string>
-    <string name="xposed_description">HyperOS 4 任意门模块：双侧开门悬停、跨应用语义路由、小窗直达与多模态 AI 行动卡片</string>
-    <string name="tab_overview">总览</string>
-    <string name="tab_routes">路由规则</string>
-    <string name="tab_settings">AI 与设置</string>
+    <string name="app_name">HyperHalo</string>
+    <string name="xposed_description">HyperOS 4 任意门模块：长按拖拽跨应用直达、文字大爆炸、小窗开启与动图原图抓取</string>
 </resources>

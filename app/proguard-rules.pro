@@ -4,18 +4,21 @@
 -keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
     public <init>();
 }
--keep class com.hyperportal.xposed.** { *; }
--keep class com.hyperportal.HyperPortalApp { *; }
--keep class com.hyperportal.HyperPortalApp$Companion { *; }
+-keep class com.hyperhalo.xposed.** { *; }
+-keep class com.hyperhalo.HyperHaloApp { *; }
+-keep class com.hyperhalo.HyperHaloApp$Companion { *; }
 
 # Keep cross-process / reflection-targeted classes
--keep class com.hyperportal.core.PortalBridgeProvider { *; }
--keep class com.hyperportal.core.PayloadType { *; }
--keep class com.hyperportal.core.PortalSide { *; }
--keep class com.hyperportal.core.PortalPrefs { *; }
--keep class com.hyperportal.core.PortalContentFilter { *; }
--keep class com.hyperportal.core.HyperMaterialHelper { *; }
--keep class com.hyperportal.overlay.PortalOverlayService { *; }
+-keep class com.hyperhalo.core.PortalBridgeProvider { *; }
+-keep class com.hyperhalo.core.PayloadType { *; }
+-keep class com.hyperhalo.core.PortalSide { *; }
+-keep class com.hyperhalo.core.PortalPrefs { *; }
+-keep class com.hyperhalo.core.PortalContentFilter { *; }
+-keep class com.hyperhalo.core.HyperMaterialHelper { *; }
+-keep class com.hyperhalo.core.HyperLightSoftGlassClient { *; }
+-keep class com.hyperhalo.core.HyperLightSoftGlassClient$* { *; }
+-keep class com.hyperhalo.core.BootWarmupReceiver { *; }
+-keep class com.hyperhalo.overlay.PortalOverlayService { *; }
 
 # Keep kotlinx.serialization models
 -keepattributes *Annotation*, InnerClasses
@@ -26,10 +29,10 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.hyperportal.core.**$$serializer { *; }
--keepclassmembers class com.hyperportal.core.** {
+-keep,includedescriptorclasses class com.hyperhalo.core.**$$serializer { *; }
+-keepclassmembers class com.hyperhalo.core.** {
     *** Companion;
 }
--keepclasseswithmembers class com.hyperportal.core.** {
+-keepclasseswithmembers class com.hyperhalo.core.** {
     kotlinx.serialization.KSerializer serializer(...);
 }

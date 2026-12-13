@@ -1,0 +1,250 @@
+package com.hyperhalo.core
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Movie
+import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import com.hyperhalo.xposed.Gif89Encoder
+import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Prepares animated media for sharing into target apps (notably WeChat and QQ),
+ * ensuring genuine `.gif` filenames/MIME types and transcoding animated WebP to GIF89a when needed.
+ */
+object AnimatedMediaConverter {
+
+    private const val TAG = "AnimatedMediaConverter"
+    private const val MAX_TRANSCODE_SIDE = 360
+    private const val MAX_TRANSCODE_FRAMES = 36
+    private const val DEFAULT_FRAME_DELAY_MS = 80
+    private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq")
+
+    data class PreparedMedia(
+        val file: File,
+        val mimeType: String
+    )
+
+    fun prepareForShare(
+        context: Context,
+        sourceFile: File,
+        format: GallerySaver.ImageFormat,
+        targetPkg: String,
+        payloadType: PayloadType
+    ): PreparedMedia {
+        if (format.ext == "gif") {
+            val targetFile = if (!sourceFile.name.endsWith(".gif", ignoreCase = true)) {
+                copyAsGifFile(context, sourceFile) ?: sourceFile
+            } else {
+                sourceFile
+            }
+            return PreparedMedia(file = targetFile, mimeType = "image/gif")
+        }
+
+        val needsGifTranscode = format.isAnimated &&
+            format.ext == "webp" &&
+            (targetPkg in GIF_STRICT_PACKAGES || payloadType == PayloadType.GIF)
+
+        if (needsGifTranscode) {
+            val transcoded = runCatching {
+                val gifBytes = transcodeAnimatedWebpToGif(sourceFile)
+                if (gifBytes != null && gifBytes.size >= 32) {
+                    writeGifBytes(context, gifBytes)
+                } else {
+                    null
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Animated WebP -> GIF transcode failed: ${err.message}")
+            }.getOrNull()
+
+            if (transcoded != null) {
+                return PreparedMedia(file = transcoded, mimeType = "image/gif")
+            }
+            return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
+        }
+
+        val mimeType = if (payloadType == PayloadType.GIF && !format.isAnimated) {
+            "image/gif"
+        } else {
+            format.mimeType
+        }
+        return PreparedMedia(file = sourceFile, mimeType = mimeType)
+    }
+
+    private fun copyAsGifFile(context: Context, sourceFile: File): File? {
+        return runCatching {
+            val dir = PortalBridgeProvider.captureDir(context)
+            PortalBridgeProvider.pruneOldCaptures(dir)
+            val dst = File(dir, "cap_${System.currentTimeMillis()}.gif")
+            sourceFile.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            dst.takeIf { it.exists() && it.length() > 0L }
+        }.onFailure { err ->
+            Log.w(TAG, "copyAsGifFile failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun writeGifBytes(context: Context, gifBytes: ByteArray): File? {
+        return runCatching {
+            val dir = PortalBridgeProvider.captureDir(context)
+            PortalBridgeProvider.pruneOldCaptures(dir)
+            val dst = File(dir, "cap_${System.currentTimeMillis()}.gif")
+            dst.writeBytes(gifBytes)
+            dst.takeIf { it.exists() && it.length() >= 32L }
+        }.onFailure { err ->
+            Log.w(TAG, "writeGifBytes failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun transcodeAnimatedWebpToGif(sourceFile: File): ByteArray? {
+        if (!sourceFile.exists() || sourceFile.length() < 16L) return null
+        // 1. Try Movie frame sampling first (deterministic timestamps, zero wall-clock wait)
+        decodeViaMovie(sourceFile)?.let { return it }
+        // 2. Fallback to API 28+ ImageDecoder AnimatedImageDrawable frame sampling
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            decodeViaAnimatedImageDrawable(sourceFile)?.let { return it }
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun decodeViaMovie(sourceFile: File): ByteArray? {
+        val movie = runCatching { Movie.decodeFile(sourceFile.absolutePath) }.getOrNull() ?: return null
+        val durationMs = movie.duration()
+        val srcW = movie.width()
+        val srcH = movie.height()
+        if (durationMs <= 0 || srcW <= 0 || srcH <= 0) return null
+
+        val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_TRANSCODE_SIDE)
+        val sampleCount = min(MAX_TRANSCODE_FRAMES, max(2, (durationMs / DEFAULT_FRAME_DELAY_MS)))
+        val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(20f)
+        val scaleX = outW.toFloat() / srcW.toFloat()
+        val scaleY = outH.toFloat() / srcH.toFloat()
+
+        val bitmaps = ArrayList<Pair<Bitmap, Int>>(sampleCount)
+        try {
+            for (i in 0 until sampleCount) {
+                val timeMs = (i * stepMs).roundToInt().coerceIn(0, max(0, durationMs - 1))
+                movie.setTime(timeMs)
+                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.TRANSPARENT)
+                val canvas = Canvas(bmp)
+                canvas.save()
+                canvas.scale(scaleX, scaleY)
+                movie.draw(canvas, 0f, 0f)
+                canvas.restore()
+                bitmaps += bmp to stepMs.roundToInt().coerceIn(20, 2000)
+            }
+            if (bitmaps.size < 2) return null
+            val encoded = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_TRANSCODE_SIDE)
+            return encoded.takeIf { it.size >= 32 }
+        } finally {
+            for ((bmp, _) in bitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    private fun decodeViaAnimatedImageDrawable(sourceFile: File): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val drawable = runCatching {
+            val source = ImageDecoder.createSource(sourceFile)
+            ImageDecoder.decodeDrawable(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }.getOrNull() as? AnimatedImageDrawable ?: return null
+
+        val srcW = drawable.intrinsicWidth
+        val srcH = drawable.intrinsicHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_TRANSCODE_SIDE)
+        drawable.setBounds(0, 0, outW, outH)
+        drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+
+        val maxSampleFrames = min(MAX_TRANSCODE_FRAMES, 20)
+        val stepDelayMs = 60L
+        val deadlineMs = SystemClock.uptimeMillis() + 1200L
+        val bitmaps = ArrayList<Pair<Bitmap, Int>>(maxSampleFrames)
+        var firstHash = 0
+        var lastHash = 0
+
+        try {
+            drawable.start()
+            for (i in 0 until maxSampleFrames) {
+                if (i > 0) {
+                    if (SystemClock.uptimeMillis() >= deadlineMs) break
+                    SystemClock.sleep(stepDelayMs)
+                }
+                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.TRANSPARENT)
+                val canvas = Canvas(bmp)
+                drawable.draw(canvas)
+
+                val hash = quickSampleHash(bmp)
+                if (i == 0) {
+                    firstHash = hash
+                    lastHash = hash
+                    bitmaps += bmp to stepDelayMs.toInt()
+                } else if (hash == lastHash) {
+                    bmp.recycle()
+                    // Merge elapsed time into previous frame's delay
+                    val prev = bitmaps.last()
+                    bitmaps[bitmaps.lastIndex] = prev.first to (prev.second + stepDelayMs.toInt()).coerceAtMost(2000)
+                } else if (bitmaps.size >= 3 && hash == firstHash) {
+                    bmp.recycle()
+                    break
+                } else {
+                    lastHash = hash
+                    bitmaps += bmp to stepDelayMs.toInt()
+                }
+            }
+            if (bitmaps.size < 2) return null
+            val encoded = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_TRANSCODE_SIDE)
+            return encoded.takeIf { it.size >= 32 }
+        } finally {
+            runCatching { drawable.stop() }
+            for ((bmp, _) in bitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    private fun computeScaledDimensions(srcW: Int, srcH: Int, maxSide: Int): Pair<Int, Int> {
+        val longest = max(srcW, srcH)
+        if (longest <= maxSide) return srcW.coerceAtLeast(1) to srcH.coerceAtLeast(1)
+        val scale = maxSide.toFloat() / longest.toFloat()
+        val w = (srcW * scale).roundToInt().coerceIn(1, maxSide)
+        val h = (srcH * scale).roundToInt().coerceIn(1, maxSide)
+        return w to h
+    }
+
+    private fun quickSampleHash(bitmap: Bitmap): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        val stepX = max(1, w / 8)
+        val stepY = max(1, h / 8)
+        var hash = 17
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                hash = 31 * hash + bitmap.getPixel(x, y)
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+}

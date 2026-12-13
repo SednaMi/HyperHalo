@@ -1,0 +1,142 @@
+package com.hyperhalo.xposed
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AnimatedMediaExtractorTest {
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.replace(" ", "")
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    @Test
+    fun `detectAnimatedExt recognizes GIF89a GIF87a and animated WebP`() {
+        val gif89a = "GIF89a0123456789abcdef".toByteArray(Charsets.US_ASCII)
+        assertEquals("gif", AnimatedMediaExtractor.detectAnimatedExt(gif89a))
+        assertEquals("gif", AnimatedMediaExtractor.detectContainerFormat(gif89a))
+
+        val gif87a = "GIF87a0123456789abcdef".toByteArray(Charsets.US_ASCII)
+        assertEquals("gif", AnimatedMediaExtractor.detectAnimatedExt(gif87a))
+        assertEquals("gif", AnimatedMediaExtractor.detectContainerFormat(gif87a))
+
+        val animWebp = "RIFF1234WEBPVP8X0000000000ANIM0000".toByteArray(Charsets.US_ASCII)
+        assertEquals("webp", AnimatedMediaExtractor.detectAnimatedExt(animWebp))
+        assertEquals("webp", AnimatedMediaExtractor.detectContainerFormat(animWebp))
+    }
+
+    @Test
+    fun `detectAnimatedExt rejects static PNG JPEG and static WebP`() {
+        val png = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
+        )
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(png))
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(png))
+
+        val jpg = ByteArray(20).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte()
+        }
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(jpg))
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(jpg))
+
+        val staticWebp = "RIFF1234WEBPVP8 0000000000".toByteArray(Charsets.US_ASCII)
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(staticWebp))
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(staticWebp))
+    }
+
+    @Test
+    fun `detectAnimatedExt recognizes VP8X animation bit even when ICCP precedes ANIM`() {
+        val vp8xAnimated = ByteArray(40).apply {
+            "RIFF\u0000\u0000\u0000\u0000WEBPVP8X".toByteArray(Charsets.US_ASCII).copyInto(this)
+            this[20] = 0x02
+            "ICCP".toByteArray(Charsets.US_ASCII).copyInto(this, destinationOffset = 30)
+        }
+        assertEquals("webp", AnimatedMediaExtractor.detectAnimatedExt(vp8xAnimated))
+        assertEquals("webp", AnimatedMediaExtractor.detectContainerFormat(vp8xAnimated))
+    }
+
+    @Test
+    fun `detectContainerFormat recognizes Douyin ftypmsf1 animated HEIF sequence`() {
+        // Real ByteDance animated HEIF sequence header: ftyp(24B) msf1 + msf1/hevc + moov
+        val douyinHeifSeq = hexToBytes(
+            "00000018667479706d736631000000006d73663168657663000003c96d6f6f76"
+        )
+        assertEquals("heif-seq", AnimatedMediaExtractor.detectContainerFormat(douyinHeifSeq))
+        assertEquals("heif", AnimatedMediaExtractor.detectAnimatedExt(douyinHeifSeq))
+
+        // AVIF image sequence (avis)
+        val avisSeq = hexToBytes(
+            "00000018667479706176697300000000617669666d736631"
+        )
+        assertEquals("heif-seq", AnimatedMediaExtractor.detectContainerFormat(avisSeq))
+    }
+
+    @Test
+    fun `detectContainerFormat rejects static ftypheic without msf1 avis or moov`() {
+        val staticHeic = hexToBytes(
+            "0000001c6674797068656963000000006d69663168656963000000006d657461"
+        )
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(staticHeic))
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(staticHeic))
+
+        val shortStaticHeic = hexToBytes(
+            "0000001c6674797068656963000000006d69663168656963"
+        )
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(shortStaticHeic))
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(shortStaticHeic))
+    }
+
+    @Test
+    fun `frescoCacheRelativePath computes v2 ols100 cnt layout`() {
+        val rel = AnimatedMediaExtractor.frescoCacheRelativePath("https://example.com/sticker.gif")
+        assertTrue(rel.startsWith("v2.ols100.1/"))
+        assertTrue(rel.endsWith(".cnt"))
+        val resId = AnimatedMediaExtractor.frescoResourceId("https://example.com/sticker.gif")
+        assertEquals(27, resId.length)
+        assertTrue(rel.endsWith("/$resId.cnt"))
+    }
+
+    @Test
+    fun `wechat cache paths animated class names and wxgf rejection`() {
+        assertTrue(AnimatedMediaExtractor.isTrackedCachePath("/data/user/0/com.tencent.mm/MicroMsg/abc/image2/00/11/th_123"))
+        assertTrue(AnimatedMediaExtractor.isTrackedCachePath("/data/user/0/com.tencent.mm/MicroMsg/abc/emoji/newemoji/sticker"))
+        assertFalse(AnimatedMediaExtractor.isTrackedCachePath("/data/user/0/com.tencent.mm/databases/EnMicroMsg.db"))
+
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.tencent.mm.plugin.gif.MMAnimateView"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.tencent.mm.ui.chatting.viewitems.ChattingEmojiView"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.tencent.mm.emoji.view.EmojiStatusView"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.tencent.mm.emoji.view.BaseEmojiView"))
+        assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.tencent.mm.magicbrush.plugin.emoji.ui.MEHolderView"))
+        assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("android.widget.LinearLayout"))
+
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.tencent.mm.plugin.gif.MMWXGFDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.tencent.mm.plugin.gif.k"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.tencent.mm.plugin.gif.u"))
+        assertTrue(AnimatedMediaExtractor.isOpaqueWeChatWxgfClassName("com.tencent.mm.plugin.gif.MMWXGFDrawable"))
+        assertFalse(AnimatedMediaExtractor.isOpaqueWeChatWxgfClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
+
+        // Encrypted WeChat WXGF payload must be rejected in O(1) by magic-byte inspection
+        val encryptedWxgf = "wxgf\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b".toByteArray(Charsets.US_ASCII)
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(encryptedWxgf))
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(encryptedWxgf))
+    }
+
+    @Test
+    fun `loading and placeholder drawables are rejected`() {
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.drawee.drawable.AutoRotateDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.bytedance.ies.dmt.ui.widget.DoubleColorBallAnimationView"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("android.graphics.drawable.CircularProgressDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.ss.android.ugc.aweme.LoadingDrawable"))
+        assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
+        assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
+    }
+}

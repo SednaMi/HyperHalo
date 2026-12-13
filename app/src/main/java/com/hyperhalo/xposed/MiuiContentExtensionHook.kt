@@ -1,0 +1,323 @@
+package com.hyperhalo.xposed
+
+import android.app.Service
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.Point
+import android.graphics.PointF
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.SystemClock
+import com.hyperhalo.BuildConfig
+import com.hyperhalo.core.PayloadType
+import com.hyperhalo.core.PortalBridgeProvider
+import com.hyperhalo.core.PortalContentFilter
+import com.hyperhalo.core.PortalSide
+import com.hyperhalo.overlay.PortalOverlayService
+import io.github.libxposed.api.XposedInterface
+import java.lang.reflect.Method
+
+/**
+ * Hooks HyperOS Content Extension (com.miui.contentextension.services.TextContentExtensionService):
+ * - Respects user blacklist (e.g. MT Manager) so file managers never trigger accidental grabs.
+ * - Filters Douyin / video player edge speed-up zones and accessibility noise ("暂停视频，按钮").
+ * - Deduplicates rapid double-triggers within 750ms.
+ * - Routes directly to HyperHalo with exact touch coordinates and configured dock side.
+ */
+object MiuiContentExtensionHook {
+
+    private const val TAG = "HyperHalo.ContentExt"
+    private const val SERVICE_CLASS = "com.miui.contentextension.services.TextContentExtensionService"
+    private const val DEBOUNCE_WINDOW_MS = 750L
+
+    @Volatile
+    private var lastTriggerTimeMs: Long = 0L
+
+    fun install(
+        xposed: XposedInterface,
+        pkgName: String,
+        classLoader: ClassLoader,
+        prefs: SharedPreferences?
+    ) {
+        val svcClass = runCatching {
+            XposedReflect.findClass(SERVICE_CLASS, classLoader)
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "service class not found: ${err.message}")
+        }.getOrNull() ?: return
+
+        val textHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, svcClass, "startPickTextTask") { chain ->
+                try {
+                    val svc = chain.thisObject as? Service ?: return@hookAllMethods chain.proceed()
+                    val sourcePkg = readSourcePackage(svcClass, svc, pkgName)
+                    if (isSourceBlacklisted(sourcePkg, prefs)) return@hookAllMethods chain.proceed()
+
+                    val text = (readField(svcClass, svc, "sContent", "mContent") as? String)
+                        ?.trim().orEmpty()
+                    if (text.isBlank()) return@hookAllMethods chain.proceed()
+
+                    val (touchX, touchY) = readTouchCoordinates(svcClass, svc)
+                    val screenW = svc.resources.displayMetrics.widthPixels
+
+                    if (PortalContentFilter.isNoisePlayerText(text) ||
+                        PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)
+                    ) {
+                        if (shouldTakeoverPopup(prefs)) {
+                            suppressLegacyTaplus(svc, svcClass)
+                            return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                        }
+                        return@hookAllMethods chain.proceed()
+                    }
+
+                    if (isDuplicateTrigger()) {
+                        if (shouldTakeoverPopup(prefs)) {
+                            suppressLegacyTaplus(svc, svcClass)
+                            return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                        }
+                        return@hookAllMethods chain.proceed()
+                    }
+
+                    val side = resolvePreferredSide(svc, touchX, prefs)
+                    val contentRect = readContentRect(svcClass, svc)
+
+                    ContentCaptureHook.sendToPortal(
+                        context = svc,
+                        type = PayloadType.TEXT,
+                        text = text,
+                        imagePath = null,
+                        sourcePkg = sourcePkg,
+                        side = side,
+                        touchX = touchX,
+                        touchY = touchY,
+                        contentRect = contentRect,
+                        requireCharge = true
+                    )
+                    if (BuildConfig.DEBUG) {
+                        XposedReflect.logInfo(
+                            xposed,
+                            TAG,
+                            "routed Taplus text (len=${text.length}) from $sourcePkg @($touchX,$touchY) -> $side"
+                        )
+                    }
+
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                    }
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "startPickTextTask error: ${t.message}")
+                }
+                chain.proceed()
+            }
+            true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "hook startPickTextTask failed: ${err.message}")
+        }.getOrDefault(false)
+
+        val imageHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, svcClass, "startPickImageTask") { chain ->
+                try {
+                    val svc = chain.thisObject as? Service ?: return@hookAllMethods chain.proceed()
+                    val sourcePkg = readSourcePackage(svcClass, svc, pkgName)
+                    if (isSourceBlacklisted(sourcePkg, prefs)) return@hookAllMethods chain.proceed()
+
+                    val (touchX, touchY) = readTouchCoordinates(svcClass, svc)
+                    val screenW = svc.resources.displayMetrics.widthPixels
+                    if (PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)) {
+                        if (shouldTakeoverPopup(prefs)) {
+                            suppressLegacyTaplus(svc, svcClass)
+                            return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                        }
+                        return@hookAllMethods chain.proceed()
+                    }
+
+                    val bmp = readCapturedBitmap(svcClass, svc) ?: return@hookAllMethods chain.proceed()
+
+                    if (isDuplicateTrigger()) {
+                        if (shouldTakeoverPopup(prefs)) {
+                            suppressLegacyTaplus(svc, svcClass)
+                            return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                        }
+                        return@hookAllMethods chain.proceed()
+                    }
+
+                    val consumeStartMs = SystemClock.uptimeMillis()
+                    val recentMedia = consumeRecentAnimatedMedia(xposed, svc, sourcePkg, touchX, touchY)
+                    val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
+                    val (payloadType, imagePath) = if (recentMedia != null) {
+                        recentMedia
+                    } else {
+                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp)
+                            ?: return@hookAllMethods chain.proceed()
+                        PayloadType.IMAGE to bmpPath
+                    }
+                    val side = resolvePreferredSide(svc, touchX, prefs)
+                    val contentRect = readContentRect(svcClass, svc)
+
+                    ContentCaptureHook.sendToPortal(
+                        context = svc,
+                        type = payloadType,
+                        text = "",
+                        imagePath = imagePath,
+                        sourcePkg = sourcePkg,
+                        side = side,
+                        touchX = touchX,
+                        touchY = touchY,
+                        contentRect = contentRect,
+                        requireCharge = true
+                    )
+                    if (BuildConfig.DEBUG) {
+                        XposedReflect.logInfo(
+                            xposed,
+                            TAG,
+                            "routed Taplus ${payloadType.name} (recentHit=${recentMedia != null}, wait=${consumeWaitMs}ms) from $sourcePkg -> $side"
+                        )
+                    }
+
+                    if (shouldTakeoverPopup(prefs)) {
+                        suppressLegacyTaplus(svc, svcClass)
+                        return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
+                    }
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "startPickImageTask error: ${t.message}")
+                }
+                chain.proceed()
+            }
+            true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "hook startPickImageTask failed: ${err.message}")
+        }.getOrDefault(false)
+
+        if (textHooked || imageHooked) {
+            XposedReflect.logInfo(
+                xposed,
+                TAG,
+                "hooked TextContentExtensionService (text=$textHooked, image=$imageHooked)"
+            )
+        }
+    }
+
+    private fun defaultInterceptResult(method: Method?): Any? {
+        val returnType = method?.returnType ?: return null
+        return when (returnType) {
+            Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> false
+            Int::class.javaPrimitiveType, Int::class.javaObjectType -> 0
+            Long::class.javaPrimitiveType, Long::class.javaObjectType -> 0L
+            else -> null
+        }
+    }
+
+    private fun consumeRecentAnimatedMedia(
+        xposed: XposedInterface,
+        svc: Service,
+        sourcePkg: String,
+        touchX: Float,
+        touchY: Float
+    ): Pair<PayloadType, String>? {
+        return runCatching {
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, sourcePkg)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+            }
+            val res = svc.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_CONSUME_RECENT_MEDIA,
+                null,
+                extras
+            ) ?: return@runCatching null
+            if (!res.getBoolean("hit", false)) return@runCatching null
+            val path = res.getString(PortalOverlayService.EXTRA_IMAGE_PATH)?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            val type = runCatching {
+                PayloadType.valueOf(res.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.GIF.name)
+            }.getOrDefault(PayloadType.GIF)
+            type to path
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "consume_recent_media failed for $sourcePkg: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun isSourceBlacklisted(sourcePkg: String, prefs: SharedPreferences?): Boolean {
+        val blacklist = runCatching {
+            prefs?.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
+        }.getOrNull() ?: PortalContentFilter.DEFAULT_BLACKLIST
+        return sourcePkg in blacklist
+    }
+
+    @Synchronized
+    private fun isDuplicateTrigger(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTriggerTimeMs < DEBOUNCE_WINDOW_MS) {
+            return true
+        }
+        lastTriggerTimeMs = now
+        return false
+    }
+
+    private fun readField(svcClass: Class<*>, svc: Service, vararg names: String): Any? {
+        for (name in names) {
+            val staticVal = runCatching { XposedReflect.getStaticObjectField(svcClass, name) }.getOrNull()
+            if (staticVal != null) return staticVal
+            val instanceVal = runCatching { XposedReflect.getObjectField(svc, name) }.getOrNull()
+            if (instanceVal != null) return instanceVal
+        }
+        return null
+    }
+
+    private fun readTouchCoordinates(svcClass: Class<*>, svc: Service): Pair<Float, Float> {
+        val ptF = readField(svcClass, svc, "sFirstTouchPoint", "mFirstTouchPoint") as? PointF
+        if (ptF != null && (ptF.x > 0f || ptF.y > 0f)) {
+            return ptF.x to ptF.y
+        }
+        val pt = readField(svcClass, svc, "sInjectorPoint", "mInjectorPoint") as? Point
+        if (pt != null && (pt.x > 0 || pt.y > 0)) {
+            return pt.x.toFloat() to pt.y.toFloat()
+        }
+        val rect = readField(svcClass, svc, "sContentRect", "mContentRect") as? Rect
+        if (rect != null && !rect.isEmpty) {
+            return rect.centerX().toFloat() to rect.centerY().toFloat()
+        }
+        return -1f to -1f
+    }
+
+    private fun readContentRect(svcClass: Class<*>, svc: Service): Rect? {
+        val rect = readField(svcClass, svc, "sContentRect", "mContentRect") as? Rect
+        return rect?.takeIf { !it.isEmpty }
+    }
+
+    private fun readCapturedBitmap(svcClass: Class<*>, svc: Service): Bitmap? {
+        val primary = (readField(svcClass, svc, "sBitmap", "mBitmap") as? Bitmap)
+            ?.takeIf { !it.isRecycled }
+        if (primary != null) return primary
+
+        return (readField(svcClass, svc, "sBackupBitmap", "mBackupBitmap") as? Bitmap)
+            ?.takeIf { !it.isRecycled }
+    }
+
+    private fun readSourcePackage(svcClass: Class<*>, svc: Service, fallback: String): String {
+        return (readField(svcClass, svc, "sInjectorPackage", "mInjectorPackage") as? String)
+            ?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    private fun resolvePreferredSide(svc: Service, touchX: Float, prefs: SharedPreferences?): PortalSide {
+        val prefSide = runCatching { prefs?.getString("default_dock_side", "RIGHT") }.getOrNull()
+        return when (prefSide) {
+            "LEFT" -> PortalSide.LEFT
+            "AUTO", "SMART" -> {
+                val width = svc.resources.displayMetrics.widthPixels.coerceAtLeast(1)
+                if (touchX >= 0f && touchX < width * 0.42f) PortalSide.LEFT else PortalSide.RIGHT
+            }
+            else -> PortalSide.RIGHT
+        }
+    }
+
+    private fun shouldTakeoverPopup(prefs: SharedPreferences?): Boolean =
+        runCatching { prefs?.getBoolean("takeover_taplus_popup", true) ?: true }.getOrDefault(true)
+
+    private fun suppressLegacyTaplus(svc: Service, svcClass: Class<*>) {
+        runCatching { XposedReflect.setStaticBooleanField(svcClass, "sIsTaskFinished", true) }
+        runCatching { XposedReflect.callMethod(svc, "destroySplashFloatView") }
+        runCatching { XposedReflect.callMethod(svc, "destroyFloatView") }
+    }
+}

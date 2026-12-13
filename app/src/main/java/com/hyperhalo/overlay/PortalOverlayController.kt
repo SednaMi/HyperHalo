@@ -1,0 +1,1968 @@
+package com.hyperhalo.overlay
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.app.Dialog
+import android.content.ClipboardManager
+import android.content.ComponentCallbacks
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Outline
+import android.graphics.PixelFormat
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Choreographer
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.hyperhalo.core.GallerySaver
+import com.hyperhalo.core.HyperFreeformLauncher
+import com.hyperhalo.core.HyperMaterialHelper
+import com.hyperhalo.core.IntentRouter
+import com.hyperhalo.core.PayloadType
+import com.hyperhalo.core.PortalPayload
+import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.PortalSide
+import com.hyperhalo.core.RootScreenCapture
+import com.hyperhalo.core.RouteMatch
+import com.hyperhalo.core.RouteRule
+import com.hyperhalo.ui.BuiltInRuleIcons
+import com.hyperhalo.xposed.SystemServerHook
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * Application-scoped floating portal controller using WindowManager + Dialog overlays directly
+ * without any Foreground Service or persistent notification.
+ */
+class PortalOverlayController private constructor(private val appContext: Context) {
+
+    private data class DockTarget(
+        val match: RouteMatch,
+        val view: View,
+        val highlightView: View,
+        val isPinned: Boolean = false
+    ) {
+        val label: String get() = match.rule.name
+    }
+
+    private data class LiftedPayloadViews(
+        val rootView: View,
+        val cardView: View,
+        val isWindowGlass: Boolean
+    )
+
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val windowManager: WindowManager? =
+        appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+
+    private var backdropView: View? = null
+    private var dockDialog: Dialog? = null
+    private var dragDialog: Dialog? = null
+    private var bigBangController: BigBangPanelController? = null
+    private var activeAnimatedDrawable: AnimatedImageDrawable? = null
+    private var dragIsWindowGlass = false
+    private var activeAutoScrollStop: (() -> Unit)? = null
+
+    private var leftHandle: View? = null
+    private var rightHandle: View? = null
+    private var handleOffsetY = 0
+    private var captureJob: Job? = null
+    private var dismissing = false
+    private var pointerSessionActive = false
+    private var pointerSessionPilfered = false
+    private val activeAnimators = mutableListOf<ValueAnimator>()
+    private val dialogAnimators = mutableMapOf<Dialog, ValueAnimator>()
+
+    private var chargingView: GlowHaloView? = null
+    private var chargingAnimator: ValueAnimator? = null
+    private var isCharging = false
+
+    private var cachedInstalledPkgs: Set<String> = emptySet()
+    private var lastPkgScanMs: Long = 0L
+    private val roundedIconCache = LinkedHashMap<String, Bitmap>()
+
+    private var activePointerCallback: ((Int, Float, Float) -> Unit)? = null
+    private val pointerMessenger = Messenger(
+        Handler(Looper.getMainLooper()) { msg: Message ->
+            activePointerCallback?.invoke(msg.what, msg.arg1.toFloat(), msg.arg2.toFloat())
+            true
+        }
+    )
+
+    private var lastNightModeMask: Int =
+        appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+
+    private val configObserver = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            val nextMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            if (nextMask != lastNightModeMask) {
+                lastNightModeMask = nextMask
+                if (dockDialog?.isShowing == true) {
+                    dismissOverlayImmediate()
+                }
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+    }
+
+    init {
+        PortalPrefs.init(appContext)
+        appContext.registerComponentCallbacks(configObserver)
+    }
+
+    fun refreshEdgeHandles() {
+        removeEdgeHandles()
+        if (!Settings.canDrawOverlays(appContext)) return
+        val settings = PortalPrefs.settings.value
+        if (!settings.moduleEnabled || !settings.showEdgeHandle) return
+
+        if (settings.enableLeftEdge) {
+            leftHandle = buildEdgeHandle(PortalSide.LEFT)
+            addHandleToWindow(leftHandle!!, PortalSide.LEFT)
+        }
+        if (settings.enableRightEdge) {
+            rightHandle = buildEdgeHandle(PortalSide.RIGHT)
+            addHandleToWindow(rightHandle!!, PortalSide.RIGHT)
+        }
+    }
+
+    private fun addHandleToWindow(view: View, side: PortalSide) {
+        val params = WindowManager.LayoutParams(
+            dp(22),
+            dp(76),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = (if (side == PortalSide.LEFT) Gravity.START else Gravity.END) or Gravity.CENTER_VERTICAL
+            y = handleOffsetY
+        }
+        runCatching { windowManager?.addView(view, params) }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildEdgeHandle(side: PortalSide): View {
+        val wrapper = FrameLayout(appContext)
+        val pill = View(appContext).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#88FFFFFF"))
+                cornerRadius = dp(4).toFloat()
+                setStroke(dp(1), Color.parseColor("#44000000"))
+            }
+        }
+        val pillLp = FrameLayout.LayoutParams(dp(5), dp(62)).apply {
+            gravity = (if (side == PortalSide.LEFT) Gravity.START else Gravity.END) or Gravity.CENTER_VERTICAL
+            if (side == PortalSide.LEFT) leftMargin = dp(2) else rightMargin = dp(2)
+        }
+        wrapper.addView(pill, pillLp)
+
+        var downX = 0f
+        var downY = 0f
+        var startOffsetY = 0
+        var draggedVertically = false
+        var triggeredSwipe = false
+
+        wrapper.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startOffsetY = handleOffsetY
+                    draggedVertically = false
+                    triggeredSwipe = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    val inward = if (side == PortalSide.LEFT) dx > dp(24) else dx < -dp(24)
+                    if (!triggeredSwipe && inward && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f) {
+                        triggeredSwipe = true
+                        openFromEdgeHandle(side, event.rawX, event.rawY)
+                    } else if (!triggeredSwipe && kotlin.math.abs(dy) > dp(14) && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                        draggedVertically = true
+                        handleOffsetY = (startOffsetY + dy.toInt()).coerceIn(-dp(240), dp(240))
+                        val lp = v.layoutParams as? WindowManager.LayoutParams
+                        if (lp != null) {
+                            lp.y = handleOffsetY
+                            runCatching { windowManager?.updateViewLayout(v, lp) }
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (!draggedVertically && !triggeredSwipe) {
+                        openFromEdgeHandle(side, event.rawX, event.rawY)
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+        return wrapper
+    }
+
+    private fun openFromEdgeHandle(side: PortalSide, touchX: Float, touchY: Float) {
+        val clipText = readClipboardText()
+        showPortal(
+            PortalPayload(
+                type = PayloadType.TEXT,
+                text = clipText,
+                sourcePackage = appContext.packageName,
+                preferredSide = side,
+                touchX = touchX,
+                touchY = touchY
+            )
+        )
+    }
+
+    private fun readClipboardText(): String {
+        return runCatching {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+            val item = cm.primaryClip?.getItemAt(0) ?: return ""
+            item.coerceToText(appContext)?.toString()?.trim().orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun removeEdgeHandles() {
+        leftHandle?.let { runCatching { windowManager?.removeView(it) } }
+        rightHandle?.let { runCatching { windowManager?.removeView(it) } }
+        leftHandle = null
+        rightHandle = null
+    }
+
+    fun triggerScreenCapture(side: PortalSide) {
+        if (!Settings.canDrawOverlays(appContext)) {
+            Toast.makeText(appContext, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
+            return
+        }
+        captureJob?.cancel()
+        captureJob = controllerScope.launch {
+            dismissOverlayImmediate()
+            removeEdgeHandles()
+            delay(130)
+            val result = RootScreenCapture.captureScreenToCache(appContext)
+            refreshEdgeHandles()
+            result.onSuccess { file ->
+                showPortal(
+                    PortalPayload(
+                        type = PayloadType.SCREENSHOT,
+                        text = "",
+                        imagePath = file.absolutePath,
+                        sourcePackage = appContext.packageName,
+                        preferredSide = side
+                    )
+                )
+            }.onFailure { err ->
+                Toast.makeText(
+                    appContext,
+                    "截屏失败：${err.message ?: "请检查 Root 权限"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun showPortal(
+        payload: PortalPayload,
+        overrideSide: PortalSide? = null,
+        forceSmartHold: Boolean = false
+    ) {
+        if (!Settings.canDrawOverlays(appContext)) {
+            Toast.makeText(appContext, "请先在 HyperHalo 中授予悬浮窗权限", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (payload.requireCharge && overrideSide == null && !forceSmartHold) {
+            startChargingSequence(payload)
+            return
+        }
+        cancelChargingSequence(fadeOut = false)
+        showPortalNow(payload, overrideSide, forceSmartHold)
+    }
+
+    private fun startChargingSequence(payload: PortalPayload) {
+        dismissOverlayImmediate()
+
+        val dm = appContext.resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val hasRawRect = payload.contentLeft >= 0 && payload.contentTop >= 0 &&
+            payload.contentRight > payload.contentLeft && payload.contentBottom > payload.contentTop
+        val rawW = if (hasRawRect) payload.contentRight - payload.contentLeft else 0
+        val rawH = if (hasRawRect) payload.contentBottom - payload.contentTop else 0
+
+        val isFullScreenContainer = rawW >= screenW - dp(2) && rawH >= screenH * 0.88f
+
+        val (rect, haloCornerRadius) = if (
+            hasRawRect &&
+            !isFullScreenContainer &&
+            rawW >= dp(24) &&
+            rawH >= dp(20)
+        ) {
+            val left = payload.contentLeft.coerceIn(dp(2), (screenW - dp(26)).coerceAtLeast(dp(2)))
+            val top = payload.contentTop.coerceIn(dp(24), (screenH - dp(26)).coerceAtLeast(dp(24)))
+            val right = payload.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
+            val bottom = payload.contentBottom.coerceIn(top + dp(20), (screenH - dp(24)).coerceAtLeast(top + dp(20)))
+            val r = android.graphics.Rect(left, top, right, bottom)
+            val radius = minOf(dp(20).toFloat(), minOf(r.width(), r.height()) / 2f)
+            r to radius
+        } else {
+            val orbSize = dp(76)
+            val cx = (if (payload.touchX >= 0f) payload.touchX else screenW / 2f).roundToInt()
+            val cy = (if (payload.touchY >= 0f) payload.touchY else screenH / 2f).roundToInt()
+            val left = (cx - orbSize / 2).coerceIn(dp(10), (screenW - dp(10) - orbSize).coerceAtLeast(dp(10)))
+            val top = (cy - orbSize / 2).coerceIn(dp(36), (screenH - dp(36) - orbSize).coerceAtLeast(dp(36)))
+            android.graphics.Rect(left, top, left + orbSize, top + orbSize) to dp(38).toFloat()
+        }
+
+        val haloPad = dp(22)
+        val glowView = GlowHaloView(appContext).apply {
+            cornerRadiusPx = haloCornerRadius
+            haloInsetPx = dp(20).toFloat()
+            progress = 0f
+            sweepAngle = 0f
+        }
+        val lp = WindowManager.LayoutParams(
+            rect.width() + haloPad * 2,
+            rect.height() + haloPad * 2,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.left - haloPad
+            y = rect.top - haloPad
+        }
+
+        runCatching { windowManager?.addView(glowView, lp) }
+            .onFailure {
+                showPortalNow(payload.copy(requireCharge = false), overrideSide = null)
+                return
+            }
+
+        chargingView = glowView
+        isCharging = true
+
+        var chargeStartX = payload.touchX
+        var chargeStartY = payload.touchY
+        val cancelSlop = dp(20).toFloat()
+
+        activePointerCallback = { action, rawX, rawY ->
+            if (isCharging) {
+                when (action) {
+                    MotionEvent.ACTION_MOVE -> {
+                        if (chargeStartX < 0f && chargeStartY < 0f) {
+                            chargeStartX = rawX
+                            chargeStartY = rawY
+                        } else if (hypot(rawX - chargeStartX, rawY - chargeStartY) > cancelSlop) {
+                            cancelChargingSequence(fadeOut = true)
+                        }
+                    }
+
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        cancelChargingSequence(fadeOut = true)
+                    }
+                }
+            }
+        }
+        setPointerSessionActive(active = true, pilfer = false, requireFingerDown = true)
+
+        val chargeDuration = (PortalPrefs.settings.value.longPressDelayMs - 160)
+            .coerceIn(360, 880)
+            .toLong()
+
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            startDelay = 120L
+            duration = chargeDuration
+            interpolator = DecelerateInterpolator(1.2f)
+            var cancelled = false
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                glowView.progress = f
+                glowView.sweepAngle = f * 260f
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    chargingAnimator = null
+                    if (!cancelled && isCharging) {
+                        isCharging = false
+                        val completedView = chargingView
+                        chargingView = null
+                        completedView?.animate()
+                            ?.alpha(0f)
+                            ?.setDuration(100)
+                            ?.withEndAction { runCatching { windowManager?.removeView(completedView) } }
+                            ?.start()
+                        showPortalNow(payload.copy(requireCharge = false), overrideSide = null)
+                    }
+                }
+            })
+        }
+        chargingAnimator = animator
+        animator.start()
+    }
+
+    private fun cancelChargingSequence(fadeOut: Boolean) {
+        if (!isCharging && chargingView == null && chargingAnimator == null) return
+        isCharging = false
+        activePointerCallback = null
+        setPointerSessionActive(false)
+        chargingAnimator?.cancel()
+        chargingAnimator = null
+        val view = chargingView ?: return
+        chargingView = null
+        if (fadeOut) {
+            view.animate()
+                .alpha(0f)
+                .setDuration(110)
+                .withEndAction { runCatching { windowManager?.removeView(view) } }
+                .start()
+        } else {
+            runCatching { windowManager?.removeView(view) }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showPortalNow(
+        payload: PortalPayload,
+        overrideSide: PortalSide? = null,
+        forceSmartHold: Boolean = false
+    ) {
+        dismissOverlayImmediate()
+        dismissing = false
+
+        val settings = PortalPrefs.settings.value
+        val smartHoldMode = forceSmartHold ||
+            (overrideSide == null && (settings.defaultDockSide == "SMART" || settings.defaultDockSide == "AUTO"))
+        val side = overrideSide ?: when (settings.defaultDockSide) {
+            "LEFT" -> PortalSide.LEFT
+            else -> PortalSide.RIGHT
+        }
+        val isDark = isSystemDarkMode()
+
+        val installedPkgs = getInstalledPackagesCached()
+        val matches = IntentRouter.matchLocal(payload, installedPkgs, onlyInstalled = true)
+            .ifEmpty { IntentRouter.matchLocal(payload, installedPkgs, onlyInstalled = false) }
+        val pinnedMatches = IntentRouter.pinnedTextMatches(payload)
+        val hasPinnedZone = pinnedMatches.isNotEmpty()
+
+        val dm = appContext.resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+
+        // Window 1: Subtle transparent backdrop (tap outside to dismiss)
+        val backdrop = FrameLayout(appContext).apply {
+            setBackgroundColor(Color.parseColor(if (isDark) "#16000000" else "#0A000000"))
+            alpha = 0f
+        }
+        val backdropParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        backdropView = backdrop
+        windowManager?.addView(backdrop, backdropParams)
+        backdrop.animate().alpha(1f).setDuration(150).start()
+
+        // Window 2: Side Icon Dock Dialog (Hardware Blur)
+        val dDialog = createOverlayDialog(touchable = true, noLimits = true)
+        val dockTargets = mutableListOf<DockTarget>()
+        val dockWidth = dp(66)
+        val dockCard = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = true
+            clipToPadding = true
+            setPadding(dp(3), dp(8), dp(3), dp(8))
+        }
+
+        // Window 3: Lifted Draggable Payload Dialog (Hardware Blur for text, padded rounded frame for image)
+        val pDialog = createOverlayDialog(noLimits = true)
+        val lifted = buildLiftedPayloadView(payload, isDark)
+        val dragRoot = lifted.rootView
+        val dragCard = lifted.cardView
+        dragIsWindowGlass = lifted.isWindowGlass
+
+        pDialog.setContentView(
+            dragRoot,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        pDialog.window?.let { win ->
+            if (lifted.isWindowGlass) {
+                HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(18).toFloat(), isDark)
+            } else {
+                win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            }
+            win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            win.attributes = win.attributes.apply {
+                width = WindowManager.LayoutParams.WRAP_CONTENT
+                height = WindowManager.LayoutParams.WRAP_CONTENT
+                gravity = Gravity.TOP or Gravity.START
+                x = if (side == PortalSide.RIGHT) (screenW * 0.35f).toInt() else (screenW * 0.30f).toInt()
+                y = (screenH * 0.42f).toInt()
+                if (lifted.isWindowGlass) {
+                    alpha = 0f
+                }
+            }
+        }
+        dragDialog = pDialog
+
+        var currentDockSide: PortalSide? = if (smartHoldMode) null else side
+        var dockExpanded = !smartHoldMode
+        var currentDockRuleIds: List<String> = emptyList()
+        lateinit var dragController: DragController
+
+        val isBigBangTarget: (DockTarget) -> Boolean = { target ->
+            target.match.rule.id == "bigbang" || target.match.rule.schemeTemplate == "action://big_bang"
+        }
+
+        val iconListLayout = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+        }
+
+        val dockVerticalPadPx = dp(16)
+        val pinnedReservePx = if (hasPinnedZone) {
+            pinnedMatches.size * dp(48) +
+                (pinnedMatches.size - 1).coerceAtLeast(0) * dp(6) +
+                dp(22) +
+                dockVerticalPadPx
+        } else {
+            dockVerticalPadPx
+        }
+        val totalMaxDockH = (screenH * 0.58f).toInt()
+        val scrollMaxH = (totalMaxDockH - pinnedReservePx).coerceAtLeast(dp(200))
+
+        val dockScroll = MaxHeightScrollView(appContext, scrollMaxH).apply {
+            isVerticalScrollBarEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            layoutParams = LinearLayout.LayoutParams(
+                dp(60),
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(iconListLayout)
+        }
+        dockCard.addView(dockScroll)
+
+        lateinit var rebuildDockTargets: (List<RouteMatch>) -> Unit
+
+        val executeTarget: (DockTarget) -> Unit = { target ->
+            HyperFreeformLauncher.launchMatch(appContext, target.match, payload)
+            dismissOverlayImmediate()
+        }
+
+        val openBigBangPanel: (DockTarget) -> Unit = { target ->
+            target.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            activePointerCallback = null
+            setPointerSessionActive(false)
+
+            val activeSide = currentDockSide ?: side
+            currentDockSide = activeSide
+            dockExpanded = true
+
+            dialogAnimators.remove(dDialog)?.cancel()
+            dDialog.window?.let { win ->
+                val lp = win.attributes
+                lp.gravity = (if (activeSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
+                    Gravity.CENTER_VERTICAL
+                lp.x = dp(11)
+                lp.alpha = 1f
+                if (dDialog.isShowing && win.decorView.isAttachedToWindow) {
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                        .onFailure { win.attributes = lp }
+                } else {
+                    win.attributes = lp
+                }
+            }
+            if (!dDialog.isShowing) {
+                dDialog.show()
+            }
+            dragController.lockDockSide(activeSide)
+
+            dialogAnimators.remove(pDialog)?.cancel()
+            runCatching { pDialog.dismiss() }
+            if (dragDialog === pDialog) {
+                dragDialog = null
+            }
+
+            bigBangController?.dismissImmediate()
+            val controller = BigBangPanelController(
+                appContext = appContext,
+                windowManager = windowManager,
+                activeSide = activeSide,
+                isDark = isDark,
+                dockCard = dockCard,
+                initialText = payload.text,
+                onSelectionChanged = { selectedText, baseText ->
+                    if (!dismissing) {
+                        val effectiveText = selectedText.ifBlank { baseText }
+                        val nextPayload = payload.copy(text = effectiveText)
+                        val updatedMatches = IntentRouter.matchLocal(nextPayload, installedPkgs, onlyInstalled = true)
+                            .ifEmpty { IntentRouter.matchLocal(nextPayload, installedPkgs, onlyInstalled = false) }
+                        val nextIds = updatedMatches.map { it.rule.id }
+                        if (nextIds != currentDockRuleIds) {
+                            currentDockRuleIds = nextIds
+                            rebuildDockTargets(updatedMatches)
+                            dockScroll.scrollTo(0, 0)
+                        }
+                    }
+                },
+                onDragHover = { rawX, rawY ->
+                    dragController.updateHover(rawX, rawY)
+                },
+                onDragFinish = { isUp, selectedText ->
+                    val hovered = dragController.consumeHoverTarget()
+                    if (isUp && hovered != null) {
+                        hovered.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        if (isBigBangTarget(hovered)) {
+                            BigBangPanelController.DropOutcome.RETOKENIZE_IN_PLACE
+                        } else {
+                            HyperFreeformLauncher.launchMatch(
+                                appContext,
+                                hovered.match.copy(queryText = selectedText),
+                                payload.copy(text = selectedText)
+                            )
+                            dismissOverlayImmediate()
+                            BigBangPanelController.DropOutcome.LAUNCHED_AND_DISMISSED
+                        }
+                    } else {
+                        BigBangPanelController.DropOutcome.RELEASED_OFF_TARGET
+                    }
+                }
+            )
+            bigBangController = controller
+            controller.show()
+        }
+
+        val insertAndExecute: (DockTarget) -> Unit = { target ->
+            if (!dismissing) {
+                if (isBigBangTarget(target)) {
+                    openBigBangPanel(target)
+                } else {
+                    dismissing = true
+                    setPointerSessionActive(false)
+                    target.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+
+                    target.view.animate()
+                        .scaleX(0.88f)
+                        .scaleY(0.88f)
+                        .setDuration(75)
+                        .withEndAction {
+                            target.view.animate().scaleX(1f).scaleY(1f).setDuration(85).start()
+                        }
+                        .start()
+
+                    val dragAlpha = pDialog.window?.attributes?.alpha ?: 1f
+                    val onDragFinished = {
+                        val curX = dDialog.window?.attributes?.x ?: dp(11)
+                        val curAlpha = dDialog.window?.attributes?.alpha ?: 1f
+                        backdrop.animate().alpha(0f).setDuration(105).start()
+                        animateDialogWindow(
+                            dialog = dDialog,
+                            fromX = curX,
+                            toX = -dp(64),
+                            fromAlpha = curAlpha,
+                            toAlpha = 0f,
+                            durationMs = 105L,
+                            interpolator = AccelerateInterpolator()
+                        ) {
+                            executeTarget(target)
+                        }
+                    }
+
+                    if (lifted.isWindowGlass) {
+                        val activeSide = currentDockSide ?: side
+                        val curDragX = pDialog.window?.attributes?.x ?: 0
+                        val insertShift = if (activeSide == PortalSide.RIGHT) dp(24) else -dp(24)
+                        animateDialogWindow(
+                            dialog = pDialog,
+                            fromX = curDragX,
+                            toX = curDragX + insertShift,
+                            fromAlpha = dragAlpha,
+                            toAlpha = 0f,
+                            durationMs = 115L,
+                            interpolator = AccelerateInterpolator(),
+                            onEnd = onDragFinished
+                        )
+                    } else {
+                        dragCard.animate()
+                            .scaleX(0.22f)
+                            .scaleY(0.22f)
+                            .setDuration(115)
+                            .setInterpolator(AccelerateInterpolator())
+                            .start()
+
+                        animateDialogWindow(
+                            dialog = pDialog,
+                            fromX = null,
+                            toX = null,
+                            fromAlpha = dragAlpha,
+                            toAlpha = 0f,
+                            durationMs = 115L,
+                            interpolator = AccelerateInterpolator(),
+                            onEnd = onDragFinished
+                        )
+                    }
+                }
+            }
+        }
+
+        val createSlotClickListener: (DockTarget) -> View.OnClickListener = { target ->
+            View.OnClickListener {
+                val activeBigBang = bigBangController
+                if (activeBigBang != null) {
+                    val selected = activeBigBang.currentSelectedText
+                    if (isBigBangTarget(target)) {
+                        if (selected.isNotBlank()) {
+                            target.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            activeBigBang.reTokenize(selected)
+                        }
+                    } else {
+                        val effective = selected.ifBlank { activeBigBang.currentBaseText }
+                        target.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        HyperFreeformLauncher.launchMatch(
+                            appContext,
+                            target.match.copy(queryText = effective),
+                            payload.copy(text = effective)
+                        )
+                        dismissOverlayImmediate()
+                    }
+                } else {
+                    insertAndExecute(target)
+                }
+            }
+        }
+
+        val pinnedTargets = ArrayList<DockTarget>(pinnedMatches.size)
+        if (hasPinnedZone) {
+            val dividerThickness = dp(1).coerceAtLeast(1)
+            val dividerGroup = LinearLayout(appContext).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(4)
+                }
+            }
+            val topEtch = View(appContext).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dividerThickness)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isDark) "#59FFFFFF" else "#42000000"))
+                    cornerRadius = dividerThickness / 2f
+                }
+            }
+            val bottomHighlight = View(appContext).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isDark) "#52000000" else "#7AFFFFFF"))
+                    cornerRadius = 0.5f
+                }
+            }
+            dividerGroup.addView(topEtch)
+            dividerGroup.addView(bottomHighlight)
+            dockCard.addView(dividerGroup)
+
+            val pinnedLayout = LinearLayout(appContext).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+            }
+            val glyphSizePx = dp(44).coerceAtLeast(1)
+            pinnedMatches.forEachIndexed { idx, match ->
+                val slotFrame = FrameLayout(appContext).apply {
+                    val size = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                        bottomMargin = if (idx == pinnedMatches.lastIndex) 0 else dp(6)
+                    }
+                    clipChildren = false
+                    clipToPadding = false
+                    background = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        cornerRadius = dp(13).toFloat()
+                    }
+                    setPadding(dp(2), dp(2), dp(2), dp(2))
+                }
+                val iconView = ImageView(appContext).apply {
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setImageBitmap(BuiltInRuleIcons.loadPinnedUtilityIcon(match.rule.id, glyphSizePx, isDark))
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                }
+                slotFrame.addView(iconView)
+                val target = DockTarget(match, slotFrame, slotFrame, isPinned = true)
+                slotFrame.setOnClickListener(createSlotClickListener(target))
+                pinnedLayout.addView(slotFrame)
+                pinnedTargets += target
+            }
+            dockCard.addView(pinnedLayout)
+        }
+
+        rebuildDockTargets = { targetMatches ->
+            iconListLayout.removeAllViews()
+            dockTargets.clear()
+            targetMatches.forEachIndexed { idx, match ->
+                val slotFrame = FrameLayout(appContext).apply {
+                    val size = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                        bottomMargin = if (idx == targetMatches.lastIndex) 0 else dp(8)
+                    }
+                    clipChildren = false
+                    clipToPadding = false
+                    background = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        cornerRadius = dp(13).toFloat()
+                    }
+                    setPadding(dp(1), dp(1), dp(1), dp(1))
+                }
+
+                val iconView = ImageView(appContext).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageBitmap(loadCachedRuleIconBitmap(match.rule))
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                }
+                slotFrame.addView(iconView)
+
+                val target = DockTarget(match, slotFrame, slotFrame, isPinned = false)
+                slotFrame.setOnClickListener(createSlotClickListener(target))
+                iconListLayout.addView(slotFrame)
+                dockTargets += target
+            }
+            dockTargets += pinnedTargets
+            if (dDialog.isShowing) {
+                dDialog.window?.decorView?.post {
+                    dDialog.window?.decorView?.invalidateOutline()
+                }
+            }
+        }
+        currentDockRuleIds = matches.map { it.rule.id }
+        rebuildDockTargets(matches)
+
+        dDialog.setContentView(
+            dockCard,
+            ViewGroup.LayoutParams(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        dDialog.window?.let { win ->
+            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(20).toFloat(), isDark)
+            win.setLayout(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            win.attributes = win.attributes.apply {
+                width = dockWidth
+                height = WindowManager.LayoutParams.WRAP_CONTENT
+                gravity = (if (side == PortalSide.LEFT) Gravity.START else Gravity.END) or Gravity.CENTER_VERTICAL
+                x = -dp(80)
+                alpha = 0f
+            }
+        }
+        dockDialog = dDialog
+
+        backdrop.setOnClickListener {
+            animateAndDismiss(dragCard, backdrop)
+        }
+
+        // Show Dock immediately in fixed mode; in Smart Hold mode it expands on first horizontal drag
+        if (!smartHoldMode) {
+            dDialog.show()
+            animateDialogWindow(
+                dialog = dDialog,
+                fromX = -dp(80),
+                toX = dp(11),
+                fromAlpha = 0f,
+                toAlpha = 1f,
+                durationMs = 200L,
+                interpolator = DecelerateInterpolator(1.6f)
+            )
+        }
+
+        if (lifted.isWindowGlass) {
+            dragCard.alpha = 1f
+            dragCard.scaleX = 1f
+            dragCard.scaleY = 1f
+        } else {
+            dragCard.alpha = 0f
+            dragCard.scaleX = 0.84f
+            dragCard.scaleY = 0.84f
+        }
+        pDialog.show()
+
+        // Position lifted item right under user's finger (touchX, touchY) once measured
+        var continuousDragging = false
+        val defaultX = when {
+            smartHoldMode -> screenW * 0.50f
+            side == PortalSide.RIGHT -> screenW * 0.44f
+            else -> screenW * 0.56f
+        }
+        val defaultY = screenH * 0.46f
+        val rawAnchorX = if (payload.touchX >= 0f) payload.touchX else defaultX
+        val rawAnchorY = if (payload.touchY >= 0f) payload.touchY else defaultY
+
+        dragRoot.post {
+            val w = dragRoot.width.coerceAtLeast(dp(108))
+            val h = dragRoot.height.coerceAtLeast(dp(64))
+            val minX = if (!smartHoldMode && side == PortalSide.LEFT) dp(87) else dp(20)
+            val maxX = if (!smartHoldMode && side == PortalSide.RIGHT) screenW - dp(87) - w else screenW - dp(20) - w
+            val safeMaxX = maxX.coerceAtLeast(minX)
+            val startX = (rawAnchorX - w / 2f).toInt().coerceIn(minX, safeMaxX)
+            val startY = (rawAnchorY - h / 2f).toInt().coerceIn(dp(64), (screenH - dp(80) - h).coerceAtLeast(dp(64)))
+
+            if (!continuousDragging) {
+                updateDialogWindowPosition(pDialog, startX, startY)
+            }
+
+            dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (lifted.isWindowGlass) {
+                pDialog.window?.decorView?.invalidateOutline()
+                animateDialogWindow(
+                    dialog = pDialog,
+                    fromX = null,
+                    toX = null,
+                    fromAlpha = pDialog.window?.attributes?.alpha ?: 0f,
+                    toAlpha = 1f,
+                    durationMs = 155L,
+                    interpolator = DecelerateInterpolator(1.5f)
+                )
+            } else {
+                dragCard.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(175)
+                    .setInterpolator(OvershootInterpolator(1.15f))
+                    .start()
+            }
+        }
+
+        val expandOrSwitchDock: (PortalSide) -> Unit = { newSide ->
+            if (!dismissing) {
+                if (!dockExpanded) {
+                    dockExpanded = true
+                    currentDockSide = newSide
+                    dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    dDialog.window?.let { win ->
+                        win.attributes = win.attributes.apply {
+                            gravity = (if (newSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
+                                Gravity.CENTER_VERTICAL
+                            x = -dp(80)
+                            alpha = 0f
+                        }
+                    }
+                    if (!dDialog.isShowing) {
+                        dDialog.show()
+                    }
+                    dragController.setDockSide(newSide, expanded = true)
+                    animateDialogWindow(
+                        dialog = dDialog,
+                        fromX = -dp(80),
+                        toX = dp(11),
+                        fromAlpha = 0f,
+                        toAlpha = 1f,
+                        durationMs = 180L,
+                        interpolator = DecelerateInterpolator(1.6f)
+                    )
+                } else if (currentDockSide != newSide) {
+                    currentDockSide = newSide
+                    dragController.setDockSide(newSide, expanded = false)
+                    dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    val curX = dDialog.window?.attributes?.x ?: dp(11)
+                    val curAlpha = dDialog.window?.attributes?.alpha ?: 1f
+                    animateDialogWindow(
+                        dialog = dDialog,
+                        fromX = curX,
+                        toX = -dp(72),
+                        fromAlpha = curAlpha,
+                        toAlpha = 0f,
+                        durationMs = 95L,
+                        interpolator = AccelerateInterpolator()
+                    ) {
+                        if (dismissing) return@animateDialogWindow
+                        val targetSide = currentDockSide ?: PortalSide.RIGHT
+                        dDialog.window?.let { win ->
+                            val lp = win.attributes
+                            lp.gravity = (if (targetSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
+                                Gravity.CENTER_VERTICAL
+                            lp.x = -dp(72)
+                            lp.alpha = 0f
+                            runCatching {
+                                windowManager?.updateViewLayout(win.decorView, lp)
+                            }.onFailure {
+                                win.attributes = lp
+                            }
+                        }
+                        dockScroll.scrollTo(0, 0)
+                        dragController.setDockSide(targetSide, expanded = true)
+                        animateDialogWindow(
+                            dialog = dDialog,
+                            fromX = -dp(72),
+                            toX = dp(11),
+                            fromAlpha = 0f,
+                            toAlpha = 1f,
+                            durationMs = 165L,
+                            interpolator = DecelerateInterpolator(1.6f)
+                        )
+                    }
+                }
+            }
+        }
+
+        dragController = DragController(
+            dragDialog = pDialog,
+            dragContent = dragCard,
+            isWindowGlass = lifted.isWindowGlass,
+            dockCard = dockCard,
+            dockScroll = dockScroll,
+            iconListLayout = iconListLayout,
+            backdrop = backdrop,
+            initialSide = side,
+            initialDockExpanded = !smartHoldMode,
+            smartHoldMode = smartHoldMode,
+            initialAnchorX = rawAnchorX,
+            screenWidthPx = screenW,
+            isDark = isDark,
+            hasPinnedZone = hasPinnedZone,
+            dockTargets = dockTargets,
+            onSmartSideChanged = expandOrSwitchDock,
+            onDropTarget = insertAndExecute
+        )
+        activeAutoScrollStop = { dragController.stopAutoScroll() }
+        dragRoot.setOnTouchListener(dragController)
+
+        // Start global continuous single-finger drag bridge when triggered from a live touch
+        if (payload.touchX >= 0f || payload.touchY >= 0f) {
+            var continuousStartX = -1f
+            var continuousStartY = -1f
+            var continuousMoved = false
+            val moveSlop = dp(6).toFloat()
+
+            activePointerCallback = { action, rawX, rawY ->
+                if (!dismissing) {
+                    when (action) {
+                        MotionEvent.ACTION_MOVE -> {
+                            if (continuousStartX < 0f) {
+                                continuousStartX = rawX
+                                continuousStartY = rawY
+                                dragController.resetSmartAnchor(rawX)
+                            }
+                            val totalDist = hypot(rawX - continuousStartX, rawY - continuousStartY)
+                            if (!continuousMoved && totalDist > moveSlop) {
+                                continuousMoved = true
+                                continuousDragging = true
+                                if (!lifted.isWindowGlass) {
+                                    dragCard.animate().scaleX(1.05f).scaleY(1.05f).setDuration(90).start()
+                                }
+                            }
+                            if (continuousMoved) {
+                                val w = dragRoot.width.coerceAtLeast(dp(108))
+                                val h = dragRoot.height.coerceAtLeast(dp(64))
+                                updateDialogWindowPosition(
+                                    pDialog,
+                                    (rawX - w / 2f).roundToInt(),
+                                    (rawY - h / 2f).roundToInt()
+                                )
+                                dragController.updateHover(rawX, rawY)
+                            }
+                        }
+
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            pointerSessionActive = false
+                            pointerSessionPilfered = false
+                            activePointerCallback = null
+                            dragController.finishDrag(action == MotionEvent.ACTION_UP)
+                        }
+                    }
+                }
+            }
+            setPointerSessionActive(active = true, pilfer = true)
+        }
+    }
+
+    private fun createOverlayDialog(
+        touchable: Boolean = true,
+        noLimits: Boolean = false
+    ): Dialog {
+        return Dialog(appContext, android.R.style.Theme_Translucent_NoTitleBar).apply {
+            setCancelable(false)
+            window?.let { win ->
+                win.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+                var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                if (!touchable) {
+                    flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                }
+                if (noLimits) {
+                    flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                }
+                win.addFlags(flags)
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            }
+        }
+    }
+
+    private fun updateDialogWindowPosition(dialog: Dialog, x: Int, y: Int) {
+        val win = dialog.window ?: return
+        val lp = win.attributes
+        if (lp.x == x && lp.y == y) return
+        lp.x = x
+        lp.y = y
+        runCatching {
+            windowManager?.updateViewLayout(win.decorView, lp)
+        }.onFailure {
+            win.attributes = lp
+        }
+    }
+
+    private fun offsetDialogWindowPosition(dialog: Dialog, dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val win = dialog.window ?: return
+        val lp = win.attributes
+        lp.x += dx
+        lp.y += dy
+        runCatching {
+            windowManager?.updateViewLayout(win.decorView, lp)
+        }.onFailure {
+            win.attributes = lp
+        }
+    }
+
+    private fun animateDialogWindow(
+        dialog: Dialog?,
+        fromX: Int?,
+        toX: Int?,
+        fromAlpha: Float,
+        toAlpha: Float,
+        durationMs: Long,
+        interpolator: TimeInterpolator,
+        onEnd: (() -> Unit)? = null
+    ) {
+        if (dialog == null) {
+            onEnd?.invoke()
+            return
+        }
+        dialogAnimators.remove(dialog)?.cancel()
+
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            this.interpolator = interpolator
+            var cancelled = false
+            addUpdateListener { anim ->
+                val win = dialog.window ?: return@addUpdateListener
+                if (!dialog.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                val f = anim.animatedFraction
+                val lp = win.attributes
+                if (fromX != null && toX != null) {
+                    lp.x = (fromX + (toX - fromX) * f).roundToInt()
+                }
+                lp.alpha = fromAlpha + (toAlpha - fromAlpha) * f
+                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                    if (dialogAnimators[dialog] === animation) {
+                        dialogAnimators.remove(dialog)
+                    }
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    activeAnimators.remove(animation)
+                    if (dialogAnimators[dialog] === animation) {
+                        dialogAnimators.remove(dialog)
+                    }
+                    if (!cancelled) {
+                        onEnd?.invoke()
+                    }
+                }
+            })
+        }
+        dialogAnimators[dialog] = animator
+        activeAnimators.add(animator)
+        animator.start()
+    }
+
+    private inner class DragController(
+        private val dragDialog: Dialog,
+        private val dragContent: View,
+        private val isWindowGlass: Boolean,
+        private val dockCard: View,
+        private val dockScroll: ScrollView,
+        private val iconListLayout: View,
+        private val backdrop: View,
+        initialSide: PortalSide,
+        initialDockExpanded: Boolean,
+        private val smartHoldMode: Boolean,
+        initialAnchorX: Float,
+        private val screenWidthPx: Int,
+        private val isDark: Boolean,
+        private val hasPinnedZone: Boolean,
+        private val dockTargets: List<DockTarget>,
+        private val onSmartSideChanged: (PortalSide) -> Unit,
+        private val onDropTarget: (DockTarget) -> Unit
+    ) : View.OnTouchListener {
+
+        private var side: PortalSide = initialSide
+        private var dockExpanded: Boolean = initialDockExpanded
+        private var allowSmartSideSwitch: Boolean = smartHoldMode
+        private var smartAnchorX: Float = initialAnchorX
+
+        private var lastRawX = 0f
+        private var lastRawY = 0f
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var movedDuringTouch = false
+        private var activeTarget: DockTarget? = null
+        private var isHoveringDock = false
+        private val dockLoc = IntArray(2)
+        private val scrollLoc = IntArray(2)
+        private val targetLoc = IntArray(2)
+        private val highlightColor = Color.parseColor(if (isDark) "#593B82F6" else "#402563EB")
+        private val highlightStrokeColor = Color.parseColor(if (isDark) "#8C60A5FA" else "#803B82F6")
+        private val pinnedHoverColor = Color.parseColor(if (isDark) "#38FFFFFF" else "#7AFFFFFF")
+        private val pinnedHoverStrokeColor = Color.parseColor(if (isDark) "#59FFFFFF" else "#B8FFFFFF")
+        private val slotStrokeWidthPx = dp(1).coerceAtLeast(1)
+        private val touchSlop = dp(10).toFloat()
+        private val density = appContext.resources.displayMetrics.density
+
+        private val choreographer = Choreographer.getInstance()
+        private var lastHoverRawX = 0f
+        private var lastHoverRawY = 0f
+        private var lastAutoScrollFrameNanos = 0L
+        private var scrollRemainderPx = 0f
+        private var lastHapticMs = 0L
+        private var autoScrollRunning = false
+        private val autoScrollFrameCallback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!autoScrollRunning || dismissing || !isInDockColumn(lastHoverRawX)) {
+                    autoScrollRunning = false
+                    lastAutoScrollFrameNanos = 0L
+                    scrollRemainderPx = 0f
+                    return
+                }
+                val dtSec = if (lastAutoScrollFrameNanos == 0L) {
+                    1f / 120f
+                } else {
+                    ((frameTimeNanos - lastAutoScrollFrameNanos).coerceIn(1_000_000L, 40_000_000L)) / 1_000_000_000f
+                }
+                lastAutoScrollFrameNanos = frameTimeNanos
+
+                val velocityPxPerSec = computeAutoScrollVelocityPxPerSec(lastHoverRawY)
+                if (velocityPxPerSec != 0f) {
+                    if (scrollRemainderPx * velocityPxPerSec < 0f) {
+                        scrollRemainderPx = 0f
+                    }
+                    scrollRemainderPx += velocityPxPerSec * dtSec
+                    val wholePx = scrollRemainderPx.toInt()
+                    if (wholePx != 0) {
+                        scrollRemainderPx -= wholePx
+                        dockScroll.scrollBy(0, wholePx)
+                        updateHover(lastHoverRawX, lastHoverRawY, fromAutoScroll = true)
+                    }
+                    choreographer.postFrameCallback(this)
+                } else {
+                    autoScrollRunning = false
+                    lastAutoScrollFrameNanos = 0L
+                    scrollRemainderPx = 0f
+                    updateHover(lastHoverRawX, lastHoverRawY, fromAutoScroll = true)
+                }
+            }
+        }
+
+        fun stopAutoScroll() {
+            if (autoScrollRunning) {
+                autoScrollRunning = false
+                choreographer.removeFrameCallback(autoScrollFrameCallback)
+            }
+            lastAutoScrollFrameNanos = 0L
+            scrollRemainderPx = 0f
+        }
+
+        fun setDockSide(newSide: PortalSide, expanded: Boolean) {
+            side = newSide
+            dockExpanded = expanded
+            if (!expanded) {
+                clearActive()
+            }
+        }
+
+        fun lockDockSide(lockedSide: PortalSide) {
+            allowSmartSideSwitch = false
+            side = lockedSide
+            dockExpanded = true
+            clearActive()
+        }
+
+        fun consumeHoverTarget(): DockTarget? {
+            stopAutoScroll()
+            val target = activeTarget
+            clearActive()
+            return target
+        }
+
+        fun resetSmartAnchor(x: Float) {
+            smartAnchorX = x
+        }
+
+        private fun isInDockColumn(rawX: Float): Boolean {
+            if (dockTargets.isEmpty()) return false
+            dockCard.getLocationOnScreen(dockLoc)
+            val activeColumn = isHoveringDock || autoScrollRunning
+            val inwardPad = if (activeColumn) dp(56) else dp(38)
+            val outwardPad = dp(24)
+            val dockLeft = if (side == PortalSide.RIGHT) dockLoc[0] - inwardPad else dockLoc[0] - outwardPad
+            val dockRight = if (side == PortalSide.LEFT) {
+                dockLoc[0] + dockCard.width + inwardPad
+            } else {
+                dockLoc[0] + dockCard.width + outwardPad
+            }
+            return rawX in dockLeft.toFloat()..dockRight.toFloat()
+        }
+
+        private fun computeAutoScrollVelocityPxPerSec(rawY: Float): Float {
+            dockScroll.getLocationOnScreen(scrollLoc)
+            dockCard.getLocationOnScreen(dockLoc)
+            val stepDp = computeAutoScrollStepDp(
+                rawY = rawY,
+                scrollTop = scrollLoc[1].toFloat(),
+                scrollBottom = (scrollLoc[1] + dockScroll.height).toFloat(),
+                dockBottom = (dockLoc[1] + dockCard.height).toFloat(),
+                hasPinnedZone = hasPinnedZone,
+                canScrollUp = dockScroll.canScrollVertically(-1),
+                canScrollDown = dockScroll.canScrollVertically(1),
+                density = density
+            )
+            return stepDp * 60f * density
+        }
+
+        private fun ensureAutoScrollState() {
+            if (dismissing || !isInDockColumn(lastHoverRawX)) {
+                stopAutoScroll()
+                return
+            }
+            val canScroll = computeAutoScrollVelocityPxPerSec(lastHoverRawY) != 0f
+            if (canScroll && !autoScrollRunning) {
+                autoScrollRunning = true
+                lastAutoScrollFrameNanos = 0L
+                scrollRemainderPx = 0f
+                choreographer.postFrameCallback(autoScrollFrameCallback)
+            } else if (!canScroll) {
+                stopAutoScroll()
+            }
+        }
+
+        fun updateHover(rawX: Float, rawY: Float, fromAutoScroll: Boolean = false) {
+            lastHoverRawX = rawX
+            lastHoverRawY = rawY
+            if (allowSmartSideSwitch && !fromAutoScroll) {
+                val thresholdPx = dp(20).toFloat()
+                val nextSide = SmartHoldSideResolver.resolveNextSide(
+                    currentSide = if (dockExpanded) side else null,
+                    rawX = rawX,
+                    anchorX = smartAnchorX,
+                    screenW = screenWidthPx,
+                    dragThresholdPx = thresholdPx
+                )
+                if (nextSide != null && (!dockExpanded || nextSide != side)) {
+                    onSmartSideChanged(nextSide)
+                }
+            }
+            if (!dockExpanded) {
+                return
+            }
+            val inColumn = isInDockColumn(rawX)
+            val hit = if (inColumn) findHitTargetInColumn(rawY) else null
+            val willAutoScroll = inColumn && computeAutoScrollVelocityPxPerSec(rawY) != 0f
+            val nowHovering = hit != null || willAutoScroll
+
+            if (nowHovering != isHoveringDock) {
+                isHoveringDock = nowHovering
+                if (dragDialog.isShowing) {
+                    if (isWindowGlass) {
+                        val curAlpha = dragDialog.window?.attributes?.alpha ?: if (nowHovering) 1f else 0.84f
+                        animateDialogWindow(
+                            dialog = dragDialog,
+                            fromX = null,
+                            toX = null,
+                            fromAlpha = curAlpha,
+                            toAlpha = if (nowHovering) 0.84f else 1f,
+                            durationMs = 90L,
+                            interpolator = DecelerateInterpolator()
+                        )
+                    } else {
+                        val targetScale = if (nowHovering) 0.78f else 1.05f
+                        dragContent.animate()
+                            .scaleX(targetScale)
+                            .scaleY(targetScale)
+                            .setDuration(110)
+                            .start()
+                    }
+                }
+            }
+
+            if (hit !== activeTarget) {
+                activeTarget?.let { prev ->
+                    prev.view.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+                    applySlotRestingStyle(prev)
+                }
+                activeTarget = hit
+                if (hit != null) {
+                    hit.view.animate().scaleX(1.12f).scaleY(1.12f).setDuration(110).start()
+                    applySlotHoverStyle(hit)
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (nowMs - lastHapticMs >= 55L) {
+                        lastHapticMs = nowMs
+                        dockCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                }
+            }
+
+            if (!fromAutoScroll) {
+                ensureAutoScrollState()
+            }
+        }
+
+        private fun applySlotRestingStyle(slot: DockTarget) {
+            val bg = slot.highlightView.background as? GradientDrawable ?: return
+            bg.setColor(Color.TRANSPARENT)
+            bg.setStroke(0, Color.TRANSPARENT)
+        }
+
+        private fun applySlotHoverStyle(slot: DockTarget) {
+            val bg = slot.highlightView.background as? GradientDrawable ?: return
+            if (slot.isPinned) {
+                bg.setColor(pinnedHoverColor)
+                bg.setStroke(slotStrokeWidthPx, pinnedHoverStrokeColor)
+            } else {
+                bg.setColor(highlightColor)
+                bg.setStroke(slotStrokeWidthPx, highlightStrokeColor)
+            }
+        }
+
+        fun finishDrag(isUp: Boolean) {
+            stopAutoScroll()
+            val target = activeTarget
+            clearActive()
+            if (target != null && isUp) {
+                onDropTarget(target)
+            } else {
+                animateAndDismiss(dragContent, backdrop)
+            }
+        }
+
+        private fun clearActive() {
+            stopAutoScroll()
+            activeTarget?.let { prev ->
+                prev.view.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+                applySlotRestingStyle(prev)
+            }
+            activeTarget = null
+            isHoveringDock = false
+        }
+
+        private fun findHitTargetInColumn(rawY: Float): DockTarget? {
+            val bottomPad = if (hasPinnedZone) dp(4) else dp(10)
+            if (rawY < dockLoc[1] - dp(10) || rawY > dockLoc[1] + dockCard.height + bottomPad) return null
+
+            dockScroll.getLocationOnScreen(scrollLoc)
+            val scrollTop = scrollLoc[1].toFloat()
+            val scrollBottom = (scrollLoc[1] + dockScroll.height).toFloat()
+            val baseOffsetY = scrollTop + iconListLayout.top - dockScroll.scrollY
+            val visTop = scrollTop - dp(6)
+            val visBottom = scrollBottom + dp(4)
+            val inPinnedRegion = hasPinnedZone && rawY >= scrollBottom
+
+            var bestTarget: DockTarget? = null
+            var bestScore = Float.MAX_VALUE
+            var bestRawDist = Float.MAX_VALUE
+            for (target in dockTargets) {
+                val visualCenterY = if (target.isPinned) {
+                    if (!inPinnedRegion && rawY < scrollBottom - dp(4)) continue
+                    target.view.getLocationOnScreen(targetLoc)
+                    targetLoc[1] + target.view.height / 2f
+                } else {
+                    if (inPinnedRegion) continue
+                    val cy = baseOffsetY + target.view.top + target.view.height / 2f
+                    if (cy < visTop || cy > visBottom) continue
+                    cy
+                }
+                val rawDist = kotlin.math.abs(rawY - visualCenterY)
+                val score = if (target === activeTarget) rawDist - dp(4) else rawDist
+                if (score < bestScore) {
+                    bestScore = score
+                    bestTarget = target
+                    bestRawDist = rawDist
+                }
+            }
+            val chosen = bestTarget ?: return null
+            val maxDist = chosen.view.height / 2f + dp(10)
+            return if (bestRawDist <= maxDist) chosen else null
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouch(v: View, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activePointerCallback = null
+                    setPointerSessionActive(false)
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    lastRawX = event.rawX
+                    lastRawY = event.rawY
+                    if (!dockExpanded) {
+                        resetSmartAnchor(event.rawX)
+                    }
+                    movedDuringTouch = false
+                    if (!isWindowGlass) {
+                        dragContent.animate().scaleX(1.05f).scaleY(1.05f).setDuration(90).start()
+                    }
+                    return true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - lastRawX
+                    val dy = event.rawY - lastRawY
+                    lastRawX = event.rawX
+                    lastRawY = event.rawY
+                    if (!movedDuringTouch && hypot(event.rawX - downRawX, event.rawY - downRawY) > touchSlop) {
+                        movedDuringTouch = true
+                    }
+                    offsetDialogWindowPosition(dragDialog, dx.roundToInt(), dy.roundToInt())
+                    updateHover(event.rawX, event.rawY)
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val target = activeTarget
+                    clearActive()
+                    if (target != null && event.actionMasked == MotionEvent.ACTION_UP) {
+                        onDropTarget(target)
+                    } else if (movedDuringTouch) {
+                        animateAndDismiss(dragContent, backdrop)
+                    } else if (!isWindowGlass) {
+                        dragContent.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    private fun animateAndDismiss(
+        dragContent: View?,
+        backdrop: View?
+    ) {
+        if (dismissing) return
+        dismissing = true
+        activeAutoScrollStop?.invoke()
+        activeAutoScrollStop = null
+        setPointerSessionActive(false)
+        activePointerCallback = null
+
+        bigBangController?.animateOut(145L)
+        bigBangController = null
+
+        if (!dragIsWindowGlass) {
+            dragContent?.animate()
+                ?.scaleX(0.55f)
+                ?.scaleY(0.55f)
+                ?.setDuration(145)
+                ?.setInterpolator(AccelerateInterpolator())
+                ?.start()
+        }
+
+        dragDialog?.let { dlg ->
+            val curAlpha = dlg.window?.attributes?.alpha ?: 1f
+            animateDialogWindow(dlg, null, null, curAlpha, 0f, 145L, AccelerateInterpolator())
+        }
+
+        backdrop?.animate()
+            ?.alpha(0f)
+            ?.setDuration(160)
+            ?.start()
+
+        val dDlg = dockDialog
+        if (dDlg != null && dDlg.isShowing) {
+            val curX = dDlg.window?.attributes?.x ?: dp(11)
+            val curAlpha = dDlg.window?.attributes?.alpha ?: 1f
+            animateDialogWindow(
+                dialog = dDlg,
+                fromX = curX,
+                toX = -dp(80),
+                fromAlpha = curAlpha,
+                toAlpha = 0f,
+                durationMs = 165L,
+                interpolator = AccelerateInterpolator(1.4f)
+            ) {
+                dismissOverlayImmediate()
+            }
+        } else {
+            backdrop?.postDelayed({ dismissOverlayImmediate() }, 160L) ?: dismissOverlayImmediate()
+        }
+    }
+
+    private fun setPointerSessionActive(
+        active: Boolean,
+        pilfer: Boolean = true,
+        requireFingerDown: Boolean = false
+    ) {
+        if (active == pointerSessionActive && (!active || pilfer == pointerSessionPilfered)) return
+        pointerSessionActive = active
+        pointerSessionPilfered = active && pilfer
+        runCatching {
+            val intent = Intent(SystemServerHook.ACTION_POINTER_SESSION).apply {
+                putExtra("active", active)
+                putExtra("pilfer", pilfer)
+                putExtra("require_finger_down", requireFingerDown)
+                if (active) {
+                    putExtra("messenger", pointerMessenger)
+                }
+            }
+            appContext.sendBroadcast(intent)
+        }
+    }
+
+    private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
+        val animatedPreview = payload.imagePath?.let { path ->
+            val file = File(path)
+            val isAnim = payload.type == PayloadType.GIF ||
+                (file.exists() && GallerySaver.detectImageFormat(
+                    GallerySaver.readFileHeader(file),
+                    file.extension
+                ).isAnimated)
+            if (isAnim) decodeAnimatedPreview(path, dp(140)) else null
+        }
+
+        if (animatedPreview != null) {
+            val (animDrawable, rawW, rawH) = animatedPreview
+            activeAnimatedDrawable = animDrawable
+            animDrawable.start()
+            return buildImageFramePayloadView(isDark, rawW, rawH) { img ->
+                img.setImageDrawable(animDrawable)
+            }
+        }
+
+        val thumbBitmap = payload.imagePath?.let { decodeThumbnail(it, dp(140)) }
+        if (thumbBitmap != null) {
+            return buildImageFramePayloadView(isDark, thumbBitmap.width, thumbBitmap.height) { img ->
+                img.setImageBitmap(thumbBitmap)
+            }
+        }
+
+        val textCard = FrameLayout(appContext).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            background = null
+            elevation = 0f
+        }
+        val textView = TextView(appContext).apply {
+            text = payload.text.trim().ifBlank { "拖拽到侧边图标" }
+            setTextColor(Color.parseColor(if (isDark) "#F5FFFFFF" else "#EB161920"))
+            setShadowLayer(
+                dp(2).toFloat(),
+                0f,
+                0f,
+                Color.parseColor(if (isDark) "#66000000" else "#80FFFFFF")
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(176)
+            setPadding(dp(15), dp(11), dp(15), dp(11))
+        }
+        textCard.addView(textView)
+        return LiftedPayloadViews(rootView = textCard, cardView = textCard, isWindowGlass = true)
+    }
+
+    private class MaxHeightScrollView(
+        context: Context,
+        private val maxHeightPx: Int
+    ) : ScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            super.onMeasure(widthMeasureSpec, cappedSpec)
+        }
+    }
+
+    private fun isSystemDarkMode(): Boolean {
+        val mask = appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return mask == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun loadCachedRuleIconBitmap(rule: RouteRule): Bitmap {
+        val key = BuiltInRuleIcons.cacheKey(appContext, rule)
+        roundedIconCache[key]?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+        val sizePx = dp(48).coerceAtLeast(1)
+        val out = BuiltInRuleIcons.loadRoundedIcon(appContext, rule, sizePx)
+        if (roundedIconCache.size >= 64) {
+            roundedIconCache.clear()
+        }
+        roundedIconCache[key] = out
+        return out
+    }
+
+    private fun buildImageFramePayloadView(
+        isDark: Boolean,
+        srcWidth: Int,
+        srcHeight: Int,
+        bindImage: (ImageView) -> Unit
+    ): LiftedPayloadViews {
+        val pad = dp(14)
+        val wrapper = FrameLayout(appContext).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(pad, pad, pad, pad)
+        }
+        val maxSide = dp(108)
+        val safeW = srcWidth.coerceAtLeast(1)
+        val safeH = srcHeight.coerceAtLeast(1)
+        val ratio = safeW.toFloat() / safeH.toFloat()
+        val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
+        val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
+
+        val frame = FrameLayout(appContext).apply {
+            layoutParams = FrameLayout.LayoutParams(targetW, targetH)
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
+            }
+            elevation = dp(14).toFloat()
+        }
+        val img = ImageView(appContext).apply {
+            bindImage(this)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(17).toFloat())
+                }
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        frame.addView(img)
+        wrapper.addView(frame)
+        return LiftedPayloadViews(rootView = wrapper, cardView = frame, isWindowGlass = false)
+    }
+
+    private fun decodeAnimatedPreview(
+        path: String,
+        maxDimPx: Int
+    ): Triple<AnimatedImageDrawable, Int, Int>? {
+        return runCatching {
+            val file = File(path)
+            if (!file.exists()) return null
+            var decodedW = maxDimPx
+            var decodedH = maxDimPx
+            val drawable = ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val scale = minOf(1f, maxDimPx.toFloat() / maxOf(w, h).toFloat())
+                decodedW = (w * scale).roundToInt().coerceAtLeast(1)
+                decodedH = (h * scale).roundToInt().coerceAtLeast(1)
+                decoder.setTargetSize(decodedW, decodedH)
+            }
+            if (drawable is AnimatedImageDrawable) {
+                Triple(drawable, decodedW, decodedH)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeThumbnail(path: String, reqWidth: Int): Bitmap? {
+        return runCatching {
+            val file = File(path)
+            if (!file.exists()) return null
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, opts)
+            var sample = 1
+            while (opts.outWidth / sample > reqWidth * 2) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(path, decodeOpts)
+        }.getOrNull()
+    }
+
+    private fun getInstalledPackagesCached(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (cachedInstalledPkgs.isNotEmpty() && now - lastPkgScanMs < 10_000L) {
+            return cachedInstalledPkgs
+        }
+        cachedInstalledPkgs = runCatching {
+            appContext.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
+        }.getOrDefault(emptySet())
+        lastPkgScanMs = now
+        return cachedInstalledPkgs
+    }
+
+    fun dismissOverlay() {
+        dismissOverlayImmediate()
+    }
+
+    fun dismissOverlayImmediate() {
+        cancelChargingSequence(fadeOut = false)
+        activeAutoScrollStop?.invoke()
+        activeAutoScrollStop = null
+        dialogAnimators.values.toList().forEach { it.cancel() }
+        dialogAnimators.clear()
+        activeAnimators.toList().forEach { it.cancel() }
+        activeAnimators.clear()
+        activePointerCallback = null
+        setPointerSessionActive(false)
+        dismissing = false
+        dragIsWindowGlass = false
+        activeAnimatedDrawable?.stop()
+        activeAnimatedDrawable = null
+        bigBangController?.dismissImmediate()
+        bigBangController = null
+        dragDialog?.let { runCatching { it.dismiss() } }
+        dockDialog?.let { runCatching { it.dismiss() } }
+        backdropView?.let { runCatching { windowManager?.removeView(it) } }
+        dragDialog = null
+        dockDialog = null
+        backdropView = null
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            appContext.resources.displayMetrics
+        ).toInt()
+
+    companion object {
+        @Volatile
+        private var instance: PortalOverlayController? = null
+
+        fun getInstance(context: Context): PortalOverlayController {
+            val appCtx = context.applicationContext ?: context
+            return instance ?: synchronized(this) {
+                instance ?: PortalOverlayController(appCtx).also { instance = it }
+            }
+        }
+
+        internal fun computeProgressiveScrollStepDp(depthDp: Float, edgeZoneDp: Float = 48f): Float {
+            if (depthDp <= 0f) return 0f
+            val edgeProgress = (depthDp / edgeZoneDp).coerceIn(0f, 1f)
+            val outsideProgress = ((depthDp - edgeZoneDp) / 140f).coerceIn(0f, 1.4f)
+            return (1.5f + 4.0f * edgeProgress * edgeProgress + 24.0f * outsideProgress * outsideProgress)
+                .coerceAtMost(38f)
+        }
+
+        internal fun computeAutoScrollStepDp(
+            rawY: Float,
+            scrollTop: Float,
+            scrollBottom: Float,
+            dockBottom: Float,
+            hasPinnedZone: Boolean,
+            canScrollUp: Boolean,
+            canScrollDown: Boolean,
+            density: Float
+        ): Float {
+            if (density <= 0f) return 0f
+            val edgeZoneDp = 48f
+            val edgeZonePx = edgeZoneDp * density
+
+            if (rawY < scrollTop + edgeZonePx && canScrollUp) {
+                val depthDp = ((scrollTop + edgeZonePx) - rawY) / density
+                return -computeProgressiveScrollStepDp(depthDp, edgeZoneDp)
+            }
+
+            if (hasPinnedZone) {
+                val pinnedGuardBottom = dockBottom + 4f * density
+                // Never scroll while the dragged card/finger is hovering over the fixed bottom utility zone.
+                if (rawY >= scrollBottom && rawY <= pinnedGuardBottom) {
+                    return 0f
+                }
+                if (rawY > pinnedGuardBottom && canScrollDown) {
+                    val depthDp = edgeZoneDp + (rawY - pinnedGuardBottom) / density
+                    return computeProgressiveScrollStepDp(depthDp, edgeZoneDp)
+                }
+                if (rawY > scrollBottom - edgeZonePx && rawY < scrollBottom && canScrollDown) {
+                    val depthDp = (rawY - (scrollBottom - edgeZonePx)) / density
+                    return computeProgressiveScrollStepDp(depthDp, edgeZoneDp)
+                }
+            } else {
+                if (rawY > scrollBottom - edgeZonePx && canScrollDown) {
+                    val depthDp = (rawY - (scrollBottom - edgeZonePx)) / density
+                    return computeProgressiveScrollStepDp(depthDp, edgeZoneDp)
+                }
+            }
+            return 0f
+        }
+    }
+}

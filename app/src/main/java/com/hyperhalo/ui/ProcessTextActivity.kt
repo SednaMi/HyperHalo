@@ -1,0 +1,47 @@
+package com.hyperhalo.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.os.Bundle
+import com.hyperhalo.core.PayloadType
+import com.hyperhalo.core.PortalPayload
+import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.PortalSide
+import com.hyperhalo.overlay.PortalOverlayService
+
+/**
+ * Handles Android system text-selection menu ("任意门" via ACTION_PROCESS_TEXT).
+ * Allows lifting any selectable text directly into HyperHalo without long-press conflicts.
+ */
+class ProcessTextActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        PortalPrefs.init(applicationContext)
+
+        val selectedText = intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+
+        if (selectedText.isNotBlank()) {
+            val side = when (PortalPrefs.settings.value.defaultDockSide) {
+                "LEFT" -> PortalSide.LEFT
+                else -> PortalSide.RIGHT
+            }
+            PortalOverlayService.openFromBridge(
+                applicationContext,
+                PortalPayload(
+                    type = PayloadType.TEXT,
+                    text = selectedText,
+                    sourcePackage = callingPackage ?: packageName,
+                    preferredSide = side
+                )
+            )
+        }
+
+        finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+    }
+}

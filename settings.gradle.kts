@@ -20,7 +20,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "HyperPortal"
+rootProject.name = "HyperHalo"
 include(":app")
 if (file("demo").exists()) {
     include(":demo")
