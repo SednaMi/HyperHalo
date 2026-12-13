@@ -2,7 +2,6 @@
 
 基于 **LSPosed (libxposed API 102) + Miuix (Compose)** 构建的 HyperOS 4 跨应用任意门模块（原 `HyperPortal`），面向具备 Root 权限的设备。深度接入系统传送门抓取与底层指针接管，实现长按即提、单指连续拖拽、智感握持双侧弹出、文字大爆炸、跨应用动图原图抓取、**HyperLight SFG 柔光玻璃侧边栏**与多应用自由小窗直达。
 
-仓库地址：https://github.com/SednaMi/HyperHalo
 
 ## 核心特性
 
