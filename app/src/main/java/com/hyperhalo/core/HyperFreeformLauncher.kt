@@ -6,11 +6,20 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import androidx.core.content.FileProvider
+import com.hyperhalo.HyperHaloApp
+import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
 
 /**
@@ -35,19 +44,13 @@ object HyperFreeformLauncher {
         if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
             val textToCopy = match.queryText.ifBlank { payload.text }.trim()
             if (textToCopy.isBlank()) return false
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("HyperHalo", textToCopy))
+            copyTextReliably(context, textToCopy)
             SystemToastHelper.show(context, "已复制到剪贴板")
             return true
         }
         val settings = PortalPrefs.settings.value
-        val freeform = settings.openInFreeform
+        val freeform = match.rule.openInFreeform ?: settings.openInFreeform
         val textToCopy = match.queryText.ifBlank { payload.text }.trim()
-
-        if ((settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) && textToCopy.isNotBlank()) {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("HyperHalo", textToCopy))
-        }
 
         val resolvedPackage = if (match.rule.id == "browser") {
             UrlExtractor.resolveDefaultBrowserPackage(context).orEmpty()
@@ -55,35 +58,214 @@ object HyperFreeformLauncher {
             match.rule.packageName
         }
 
+        if (match.rule.id == "baidunetdisk" && payload.type == PayloadType.TEXT) {
+            val cleanRules = PortalPrefs.getUrlCleanRules()
+            val cleanUrl = UrlExtractor.extractFirstUrl(match.queryText, cleanRules)
+                ?: UrlExtractor.extractFirstUrl(payload.text, cleanRules)
+            if (cleanUrl != null && cleanUrl.contains("pan.baidu.com", ignoreCase = true)) {
+                val shareCode = UrlExtractor.extractShareCode(match.queryText)
+                    ?: UrlExtractor.extractShareCode(payload.text)
+                val fullUrl = UrlExtractor.appendBaiduPanPwdIfNeeded(cleanUrl, shareCode)
+                copyTextReliably(context, fullUrl)
+                val pkg = resolvedPackage.ifBlank { "com.baidu.netdisk" }
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (freeform) {
+                        putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
+                    }
+                }
+                if (launchIntent != null) {
+                    val launched = startWithFreeform(context, launchIntent, pkg, fullUrl, freeform)
+                    if (launched) {
+                        val toastMsg = if (shareCode != null) {
+                            "已复制完整网盘链接（含提取码），正在打开百度网盘"
+                        } else {
+                            "已复制完整网盘链接，正在打开百度网盘"
+                        }
+                        SystemToastHelper.show(context, toastMsg)
+                    }
+                    return launched
+                }
+            }
+        }
+
         val intent = buildIntent(context, match, payload, resolvedPackage) ?: return false
+        val shareCode = maybeApplyShareCodeToLinkIntent(intent, match, payload)
+
+        if (shareCode != null) {
+            // Write extraction code before launching target app so it is immediately available on resume.
+            copyTextReliably(context, shareCode)
+        } else if (
+            (settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) &&
+            textToCopy.isNotBlank()
+        ) {
+            copyTextReliably(context, textToCopy)
+        }
+
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (freeform) {
             intent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
         }
 
-        return startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+        val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+        if (launched && shareCode != null) {
+            SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
+        }
+        return launched
+    }
+
+    private fun maybeApplyShareCodeToLinkIntent(
+        intent: Intent,
+        match: RouteMatch,
+        payload: PortalPayload
+    ): String? {
+        if (intent.action != Intent.ACTION_VIEW) return null
+        val dataStr = intent.dataString?.trim().orEmpty()
+        if (!dataStr.startsWith("http://", ignoreCase = true) &&
+            !dataStr.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        // Skip generic web search fallbacks (e.g. Bing search for non-URL phrases).
+        val template = match.rule.schemeTemplate.trim()
+        if (match.rule.kind != TargetKind.REGEX && template.contains("{q}")) {
+            val searchPrefix = template.substringBefore("{q}")
+            if (searchPrefix.isNotBlank() && dataStr.startsWith(searchPrefix, ignoreCase = true)) {
+                return null
+            }
+        }
+        val code = UrlExtractor.extractShareCode(match.queryText)
+            ?: UrlExtractor.extractShareCode(payload.text)
+            ?: return null
+        val upgradedUrl = UrlExtractor.appendBaiduPanPwdIfNeeded(dataStr, code)
+        if (upgradedUrl != dataStr) {
+            intent.data = Uri.parse(upgradedUrl)
+        }
+        return code
+    }
+
+    /**
+     * Writes text to the system clipboard reliably even when HyperHalo only has
+     * FLAG_NOT_FOCUSABLE overlay windows on Android 10–16 / HyperOS 4:
+     * 1. Direct ClipboardManager.setPrimaryClip (instant when app has focus).
+     * 2. system_server uid=1000 broadcast bridge (immune to foreground focus restrictions).
+     * 3. 1x1 transparent focusable overlay window probe (works even before system_server reboot).
+     */
+    fun copyTextReliably(context: Context, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        val clip = ClipData.newPlainText("HyperHalo", clean)
+
+        runCatching {
+            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(clip)
+        }
+
+        // Always fire system_server uid=1000 clipboard bridge (harmless no-op if hook inactive;
+        // do NOT gate on HyperHaloApp.isModuleActivated() which can be false in background processes).
+        runCatching {
+            val intent = Intent(SystemServerHook.ACTION_SYSTEM_CLIPBOARD).apply {
+                setPackage(appCtx.packageName)
+                putExtra("text", clean)
+            }
+            appCtx.sendBroadcast(intent)
+        }
+
+        if (Settings.canDrawOverlays(appCtx)) {
+            val writeWithFocus = Runnable {
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@Runnable
+                var removed = false
+                var probeView: View? = null
+                val cleanup = Runnable {
+                    if (!removed) {
+                        removed = true
+                        probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
+                    }
+                }
+                val handler = Handler(Looper.getMainLooper())
+                probeView = object : View(appCtx) {
+                    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                        super.onWindowFocusChanged(hasWindowFocus)
+                        if (hasWindowFocus && !removed) {
+                            runCatching {
+                                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(clip)
+                            }
+                            handler.removeCallbacks(cleanup)
+                            handler.post(cleanup)
+                        }
+                    }
+                }
+                val lp = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    alpha = 0.01f
+                }
+                val added = runCatching {
+                    wm.addView(probeView, lp)
+                    true
+                }.getOrDefault(false)
+                if (added) {
+                    handler.postDelayed(cleanup, 350L)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                writeWithFocus.run()
+            } else {
+                Handler(Looper.getMainLooper()).post(writeWithFocus)
+            }
+        }
     }
 
     fun launchDirectUri(
         context: Context,
         uriString: String,
-        targetPackage: String? = null
+        targetPackage: String? = null,
+        sourceText: String = ""
     ): Boolean {
-        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
-        val scheme = parsed.scheme?.lowercase().orEmpty()
+        val rawUri = uriString.trim()
+        val parsedInitial = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return false
+        val scheme = parsedInitial.scheme?.lowercase().orEmpty()
         if (scheme !in SAFE_DIRECT_SCHEMES) return false
+
+        val isWebLink = scheme == "http" || scheme == "https"
+        val shareCode = if (isWebLink) {
+            UrlExtractor.extractShareCode(sourceText).takeIf { !it.isNullOrBlank() }
+                ?: UrlExtractor.extractShareCode(rawUri)
+        } else {
+            null
+        }
+        val finalUriStr = if (shareCode != null) {
+            UrlExtractor.appendBaiduPanPwdIfNeeded(rawUri, shareCode)
+        } else {
+            rawUri
+        }
+        val parsed = runCatching { Uri.parse(finalUriStr) }.getOrNull() ?: parsedInitial
 
         val freeform = PortalPrefs.settings.value.openInFreeform
         val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (!targetPackage.isNullOrBlank() && scheme != "http" && scheme != "https") {
+            if (!targetPackage.isNullOrBlank() && !isWebLink) {
                 setPackage(targetPackage)
             }
             if (freeform) {
                 putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
             }
         }
-        return startWithFreeform(context, intent, targetPackage.orEmpty(), uriString, freeform)
+        if (shareCode != null) {
+            copyTextReliably(context, shareCode)
+        }
+        val launched = startWithFreeform(context, intent, targetPackage.orEmpty(), finalUriStr, freeform)
+        if (launched && shareCode != null) {
+            SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
+        }
+        return launched
     }
 
     private fun startWithFreeform(
@@ -225,12 +407,15 @@ object HyperFreeformLauncher {
             }
         }
 
-        if (match.rule.schemeTemplate == "action://process_text") {
+        if (match.rule.schemeTemplate == "action://process_text" || match.rule.kind == TargetKind.PROCESS_TEXT) {
             val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_PROCESS_TEXT, match.queryText)
                 putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
-                if (match.rule.packageName.isNotBlank()) {
+                val actName = match.rule.activityName?.takeIf { it.isNotBlank() }
+                if (actName != null && match.rule.packageName.isNotBlank()) {
+                    component = ComponentName(match.rule.packageName, actName)
+                } else if (match.rule.packageName.isNotBlank()) {
                     setPackage(match.rule.packageName)
                 }
             }
@@ -297,7 +482,12 @@ object HyperFreeformLauncher {
             }
         }
 
-        val targetUri = IntentRouter.buildTargetUri(match.rule, match.queryText)
+        val targetUri = IntentRouter.buildTargetUri(
+            rule = match.rule,
+            query = match.queryText,
+            extractedGroups = match.extractedGroups,
+            manualSelection = match.manualSelection
+        )
         return Intent(Intent.ACTION_VIEW, Uri.parse(targetUri)).apply {
             if (match.rule.id == "netease") {
                 component = ComponentName(

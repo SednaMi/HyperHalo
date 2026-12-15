@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -84,5 +85,97 @@ class BigBangTokenizerTest {
         assertEquals("https://github.com/foo/bar", urlTokens[0].text)
         assertTrue(tokens.any { it.kind == TokenKind.WORD && it.text == "快看" })
         assertTrue(tokens.any { it.kind == TokenKind.WORD && it.text == "不错" })
+    }
+
+    @Test
+    fun preservesParagraphsMergesConsecutivePunctuationAndResolvesAnchor() {
+        val raw = "第一段内容……\u200B\n\n第二段在这里！？\n第三段结尾"
+        val tokens = BigBangTokenizer.tokenize(raw)
+
+        assertTrue(tokens.none { it.text.isBlank() || it.text.contains('\u200B') })
+        assertTrue(tokens.any { it.kind == TokenKind.PUNCT && it.text == "……" })
+        assertTrue(tokens.any { it.kind == TokenKind.PUNCT && it.text == "！？" })
+
+        val para0 = tokens.filter { it.paragraphIndex == 0 }
+        val para1 = tokens.filter { it.paragraphIndex == 1 }
+        val para2 = tokens.filter { it.paragraphIndex == 2 }
+        assertTrue(para0.isNotEmpty() && para1.isNotEmpty() && para2.isNotEmpty())
+
+        val joined = BigBangTokenizer.joinSelectedTokens(
+            tokens,
+            setOf(para0.first().index, para1.first().index)
+        )
+        assertTrue(joined.contains('\n'))
+
+        val secondParaStart = raw.indexOf("第二段")
+        assertEquals(1, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorCharOffset = secondParaStart))
+        assertEquals(2, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = 0.95f))
+    }
+
+    @Test
+    fun collapsesSpacedObfuscationCjkInsideUrlWithoutMergingNormalConjunctions() {
+        val obfuscated = "网盘链接 https://1827929890.share.12 删3pan.cn/123pan/khcujv-iVF0d?pwd=mmgg# 提取码"
+        val tokens = BigBangTokenizer.tokenize(obfuscated)
+        val urlTokens = tokens.filter { it.kind == TokenKind.URL }
+        assertEquals(1, urlTokens.size)
+        assertEquals("https://1827929890.share.123pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#", urlTokens[0].text)
+
+        val bothSpaces = "https://1827929890.share.12 删 3pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#"
+        val bothSpaceUrls = BigBangTokenizer.tokenize(bothSpaces).filter { it.kind == TokenKind.URL }
+        assertEquals(1, bothSpaceUrls.size)
+        assertEquals("https://1827929890.share.123pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#", bothSpaceUrls[0].text)
+
+        // Normal Chinese conjunction between two separate URLs must NOT be merged
+        val twoUrls = "对比 a.com 和 b.com 哪个快"
+        val splitUrls = BigBangTokenizer.tokenize(twoUrls).filter { it.kind == TokenKind.URL }
+        assertEquals(2, splitUrls.size)
+        assertEquals("a.com", splitUrls[0].text)
+        assertEquals("b.com", splitUrls[1].text)
+    }
+
+    @Test
+    fun seamlesslyJoinsAdjacentUrlFragmentsAndRoutesDirectInBrowser() {
+        val tokens = listOf(
+            BigBangToken(0, "https://1827929890.share.12", TokenKind.URL),
+            BigBangToken(1, "3pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#", TokenKind.URL),
+            BigBangToken(2, "https://example.com/other", TokenKind.URL)
+        )
+
+        // Adjacent URL fragment without http(s):// joins seamlessly without space
+        val stitched = BigBangTokenizer.joinSelectedTokens(tokens, setOf(0, 1))
+        assertEquals("https://1827929890.share.123pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#", stitched)
+
+        // Two distinct full URLs still keep a space between them
+        val twoFull = BigBangTokenizer.joinSelectedTokens(tokens, setOf(0, 2))
+        assertEquals("https://1827929890.share.12 https://example.com/other", twoFull)
+        assertFalse(UrlExtractor.isDirectUrlQuery(twoFull))
+
+        // Spaced URL fragments still qualify as direct URL query and open directly in browser
+        val spacedFragment = "https://1827929890.share.12 3pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#"
+        assertTrue(UrlExtractor.isDirectUrlQuery(spacedFragment))
+        assertEquals(
+            "https://1827929890.share.123pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#",
+            UrlExtractor.resolveDirectUrl(spacedFragment)
+        )
+
+        val browserRule = IntentRouter.builtInRules.first { it.id == "browser" }
+        assertEquals(
+            "https://1827929890.share.123pan.cn/123pan/khcujv-iVF0d?pwd=mmgg#",
+            IntentRouter.buildTargetUri(browserRule, spacedFragment, manualSelection = true)
+        )
+    }
+
+    @Test
+    fun keepsBracketedEmojiTagsIntactAsSingleTokens() {
+        val raw = "太强了[酷币][滑稽]真的[doge]！"
+        val tokens = BigBangTokenizer.tokenize(raw)
+        val texts = tokens.map { it.text }
+
+        assertTrue("Expected [酷币] as a single token in $texts", "[酷币]" in texts)
+        assertTrue("Expected [滑稽] as a single token in $texts", "[滑稽]" in texts)
+        assertTrue("Expected [doge] as a single token in $texts", "[doge]" in texts)
+        assertFalse("Must not split '[' into separate punct token in $texts", "[" in texts)
+        assertFalse("Must not split '][' into separate punct token in $texts", "][" in texts)
+        assertEquals(raw, tokens.joinToString("") { it.text })
     }
 }

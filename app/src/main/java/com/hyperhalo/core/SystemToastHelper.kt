@@ -20,12 +20,16 @@ object SystemToastHelper {
 
     private const val TAG = "HyperHalo.Toast"
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var activeToast: Toast? = null
 
     fun show(context: Context, message: String, duration: Int = Toast.LENGTH_SHORT) {
         val clean = message.trim()
         if (clean.isEmpty()) return
         val appCtx = context.applicationContext ?: context
         val dispatch = Runnable {
+            runCatching { activeToast?.cancel() }
+            activeToast = null
+
             val notificationsEnabled = runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)
                     ?.areNotificationsEnabled() == true
@@ -33,7 +37,9 @@ object SystemToastHelper {
 
             if (notificationsEnabled) {
                 val shown = runCatching {
-                    Toast.makeText(appCtx, clean, duration).show()
+                    val toast = Toast.makeText(appCtx, clean, duration)
+                    activeToast = toast
+                    toast.show()
                     if (BuildConfig.DEBUG) Log.i(TAG, "direct text toast shown")
                     true
                 }.getOrDefault(false)
@@ -55,7 +61,9 @@ object SystemToastHelper {
             }
 
             runCatching {
-                Toast.makeText(appCtx, clean, duration).show()
+                val toast = Toast.makeText(appCtx, clean, duration)
+                activeToast = toast
+                toast.show()
                 if (BuildConfig.DEBUG) Log.i(TAG, "fallback text toast shown")
             }
         }

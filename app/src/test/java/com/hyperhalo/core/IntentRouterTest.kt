@@ -166,7 +166,10 @@ class IntentRouterTest {
         assertTrue("dianping" in ids)
         assertTrue("rikkahub" in ids)
         assertEquals("", IntentRouter.builtInRules.first { it.id == "browser" }.packageName)
-        assertEquals(setOf("bigbang", "copy", "browser", "gallery"), IntentRouter.alwaysAvailableIds)
+        assertEquals(
+            setOf("bigbang", "copy", "browser", "gallery"),
+            IntentRouter.alwaysAvailableIds
+        )
 
         val netease = IntentRouter.builtInRules.first { it.id == "netease" }
         assertEquals("orpheus://nm/search/result?keyword=%E6%99%B4%E5%A4%A9", IntentRouter.buildTargetUri(netease, "晴天"))
@@ -218,5 +221,118 @@ class IntentRouterTest {
             PortalPayload(type = PayloadType.TEXT, text = "你好")
         )
         assertTrue(textMatches.none { it.rule.id == "gallery" })
+    }
+
+    @Test
+    fun pinnedUtilityMatches_includesBigBangForImageOcrEntry() {
+        val imagePayload = PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.png")
+        val pinned = IntentRouter.pinnedUtilityMatches(imagePayload)
+        assertEquals(listOf("bigbang"), pinned.map { it.rule.id })
+    }
+
+    @Test
+    fun regexTargets_stayHiddenWhenUnmatchedAndAutoPinWithGroupExtraction() {
+        val normalMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "今天天气真不错")
+        )
+        assertTrue(normalMatches.none { it.rule.id == "regex_bilibili_bv" })
+        assertTrue(normalMatches.none { it.rule.id == "regex_baidu_pan" || it.rule.id == "regex_express" })
+
+        val bvMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "推荐这个视频 BV1xx411c7mD 太强了")
+        )
+        assertEquals("regex_bilibili_bv", bvMatches.first().rule.id)
+        val bvUri = IntentRouter.buildTargetUri(
+            rule = bvMatches.first().rule,
+            query = bvMatches.first().queryText,
+            extractedGroups = bvMatches.first().extractedGroups
+        )
+        assertEquals("bilibili://video/BV1xx411c7mD", bvUri)
+
+        // Express tracking: prefers installed express app, falls back to Alipay express query
+        val sfPayload = PortalPayload(type = PayloadType.TEXT, text = "顺丰单号 SF1234567890123 已发出")
+        val sfWithCainiao = IntentRouter.matchLocal(
+            sfPayload,
+            installedPackages = setOf("com.cainiao.wireless", "com.eg.android.AlipayGphone"),
+            onlyInstalled = true
+        )
+        assertEquals("cainiao", sfWithCainiao.first().rule.id)
+        assertEquals("SF1234567890123", sfWithCainiao.first().queryText)
+
+        val sfFallbackAlipay = IntentRouter.matchLocal(
+            sfPayload,
+            installedPackages = setOf("com.eg.android.AlipayGphone"),
+            onlyInstalled = true
+        )
+        assertEquals("alipay", sfFallbackAlipay.first().rule.id)
+        assertEquals("SF1234567890123", sfFallbackAlipay.first().queryText)
+
+        // Cloud drive link: prefers installed drive app, falls back to default browser
+        val baiduPayload = PortalPayload(
+            type = PayloadType.TEXT,
+            text = "链接：https://pan.baidu.com/s/EXAMPLE-0000-FAKE\n提取码：0000"
+        )
+        val baiduWithApp = IntentRouter.matchLocal(
+            baiduPayload,
+            installedPackages = setOf("com.baidu.netdisk"),
+            onlyInstalled = true
+        )
+        assertEquals("baidunetdisk", baiduWithApp.first().rule.id)
+
+        val baiduNoApp = IntentRouter.matchLocal(
+            baiduPayload,
+            installedPackages = emptySet(),
+            onlyInstalled = true
+        )
+        assertEquals("browser", baiduNoApp.first().rule.id)
+    }
+
+    @Test
+    fun buildTargetUri_manualSelectionTakesPriorityOverEmbeddedUrl() {
+        val browser = IntentRouter.builtInRules.first { it.id == "browser" }
+        // Manual non-URL phrase with an incidental domain word should search, not hijack as URL
+        val manualSearch = IntentRouter.buildTargetUri(
+            rule = browser,
+            query = "看看 github.com/foo 教程",
+            manualSelection = true
+        )
+        assertTrue(manualSearch.startsWith("https://www.bing.com/search?q="))
+
+        // Manual direct URL still opens directly
+        val manualUrl = IntentRouter.buildTargetUri(
+            rule = browser,
+            query = "https://github.com/foo",
+            manualSelection = true
+        )
+        assertEquals("https://github.com/foo", manualUrl)
+    }
+
+    @Test
+    fun extractExpressNumber_recognizesExpandedPrefixesAndFormatsAndAvoidsFalsePositives() {
+        val cainiaoOnly = setOf("com.cainiao.wireless")
+
+        // PHK prefix (user-reported case)
+        val phkStandalone = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "PHK0011541300526"),
+            installedPackages = cainiaoOnly,
+            onlyInstalled = true
+        )
+        assertEquals("cainiao", phkStandalone.first().rule.id)
+        assertEquals("PHK0011541300526", phkStandalone.first().queryText)
+
+        assertEquals("PHK0011541300526", IntentRouter.extractExpressNumber("您的快递 PHK0011541300526 已派送"))
+        assertEquals("JDV001234567890", IntentRouter.extractExpressNumber("京东快递 jdv001234567890"))
+        assertEquals("DPK123456789012", IntentRouter.extractExpressNumber("德邦 DPK123456789012"))
+        assertEquals("EA123456789CN", IntentRouter.extractExpressNumber("国际邮政 EA123456789CN 已发出"))
+        assertEquals("1Z999AA10123456784", IntentRouter.extractExpressNumber("UPS 1Z999AA10123456784"))
+        assertEquals("78123456789012", IntentRouter.extractExpressNumber("单号 78123456789012"))
+        assertEquals("773123456789012", IntentRouter.extractExpressNumber("773123456789012"))
+        assertEquals("431234567890123", IntentRouter.extractExpressNumber("431234567890123"))
+        assertEquals("123456789012", IntentRouter.extractExpressNumber("快递单号 123456789012"))
+
+        // Negative cases: URLs, mobile numbers, generic IDs
+        assertEquals(null, IntentRouter.extractExpressNumber("https://example.com/PHK0011541300526"))
+        assertEquals(null, IntentRouter.extractExpressNumber("快递员电话 13800138000"))
+        assertEquals(null, IntentRouter.extractExpressNumber("ID1234567890"))
     }
 }

@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperhalo.BuildConfig
+import com.hyperhalo.core.DiagnosticLogger
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
@@ -52,6 +53,7 @@ fun SettingsScreen(contentPadding: PaddingValues) {
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateStatusText by remember { mutableStateOf<String?>(null) }
     var latestUpdateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var logExportStatus by remember { mutableStateOf<String?>(null) }
 
     var newBlacklistPkg by remember { mutableStateOf("") }
 
@@ -75,6 +77,14 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                     checked = settings.hookMiuiContentExtension,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(hookMiuiContentExtension = checked) }
+                    }
+                )
+                SwitchPreference(
+                    title = "解除系统传送门云控黑名单",
+                    summary = "放开小米云控对部分应用的传送门屏蔽（仍遵守下方自定义防误触黑名单，重启传送门生效）",
+                    checked = settings.bypassTaplusCloudBlacklist,
+                    onCheckedChange = { checked ->
+                        PortalPrefs.update { it.copy(bypassTaplusCloudBlacklist = checked) }
                     }
                 )
                 SwitchPreference(
@@ -200,6 +210,35 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                             }
                         }
                     }
+                }
+
+                ArrowPreference(
+                    title = "导出运行日志",
+                    summary = "一键打包设备信息、规则状态与最近运行日志，便于排查问题与反馈",
+                    onClick = {
+                        DiagnosticLogger.exportToCacheFile(context)
+                            .onSuccess { file ->
+                                DiagnosticLogger.shareExportedLog(context, file)
+                                    .onSuccess {
+                                        logExportStatus = "已导出：${file.name}"
+                                    }
+                                    .onFailure { err ->
+                                        logExportStatus = "调起分享失败：${err.message}"
+                                    }
+                            }
+                            .onFailure { err ->
+                                logExportStatus = "导出日志失败：${err.message}"
+                            }
+                    }
+                )
+
+                logExportStatus?.let { logMsg ->
+                    Text(
+                        text = logMsg,
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
                 }
 
                 ArrowPreference(

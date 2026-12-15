@@ -6,7 +6,6 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.provider.Settings
 import com.hyperhalo.core.PayloadType
 import com.hyperhalo.core.PortalPayload
 import com.hyperhalo.core.PortalSide
@@ -37,7 +36,9 @@ class PortalOverlayService : Service() {
                     contentTop = intent.getIntExtra(EXTRA_CONTENT_TOP, -1),
                     contentRight = intent.getIntExtra(EXTRA_CONTENT_RIGHT, -1),
                     contentBottom = intent.getIntExtra(EXTRA_CONTENT_BOTTOM, -1),
-                    requireCharge = intent.getBooleanExtra(EXTRA_REQUIRE_CHARGE, false)
+                    requireCharge = intent.getBooleanExtra(EXTRA_REQUIRE_CHARGE, false),
+                    anchorCharOffset = intent.getIntExtra(EXTRA_ANCHOR_OFFSET, -1),
+                    anchorParagraphRatio = intent.getFloatExtra(EXTRA_ANCHOR_RATIO, -1f)
                 )
                 controller.showPortal(payload)
             }
@@ -48,7 +49,6 @@ class PortalOverlayService : Service() {
                 }.getOrDefault(PortalSide.RIGHT)
             )
 
-            ACTION_SYNC_HANDLES -> controller.refreshEdgeHandles()
             ACTION_CLOSE_PORTAL -> controller.dismissOverlay()
         }
         stopSelf(startId)
@@ -61,7 +61,6 @@ class PortalOverlayService : Service() {
         const val ACTION_OPEN_PORTAL = "com.hyperhalo.action.OPEN_PORTAL"
         const val ACTION_CLOSE_PORTAL = "com.hyperhalo.action.CLOSE_PORTAL"
         const val ACTION_CAPTURE_SCREEN = "com.hyperhalo.action.CAPTURE_SCREEN"
-        const val ACTION_SYNC_HANDLES = "com.hyperhalo.action.SYNC_HANDLES"
 
         const val EXTRA_TYPE = "extra_type"
         const val EXTRA_TEXT = "extra_text"
@@ -75,6 +74,8 @@ class PortalOverlayService : Service() {
         const val EXTRA_CONTENT_RIGHT = "extra_content_right"
         const val EXTRA_CONTENT_BOTTOM = "extra_content_bottom"
         const val EXTRA_REQUIRE_CHARGE = "extra_require_charge"
+        const val EXTRA_ANCHOR_OFFSET = "extra_anchor_offset"
+        const val EXTRA_ANCHOR_RATIO = "extra_anchor_ratio"
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -86,12 +87,6 @@ class PortalOverlayService : Service() {
         ) {
             val controller = PortalOverlayController.getInstance(context)
             mainHandler.post { controller.showPortal(payload, overrideSide, forceSmartHold) }
-        }
-
-        fun syncEdgeHandle(context: Context) {
-            if (!Settings.canDrawOverlays(context)) return
-            val controller = PortalOverlayController.getInstance(context)
-            mainHandler.post { controller.refreshEdgeHandles() }
         }
 
         fun triggerCapture(context: Context, side: PortalSide = PortalSide.RIGHT) {

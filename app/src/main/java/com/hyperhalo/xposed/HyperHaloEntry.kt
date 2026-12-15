@@ -2,6 +2,7 @@ package com.hyperhalo.xposed
 
 import com.hyperhalo.core.PortalContentFilter
 import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.ProcessFilter
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 
@@ -22,7 +23,10 @@ class HyperHaloEntry : XposedModule() {
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         runCatching {
             if (!param.isFirstPackage) return@runCatching
-            if (param.packageName == "com.hyperhalo") return@runCatching
+            val processName = ProcessFilter.currentProcessName()
+            if (!ProcessFilter.shouldHookProcess(param.packageName, processName)) {
+                return@runCatching
+            }
 
             val prefs = runCatching { getRemotePreferences(PortalPrefs.PREFS_NAME) }.getOrNull()
             val enabled = runCatching { prefs?.getBoolean("module_enabled", true) ?: true }.getOrDefault(true)

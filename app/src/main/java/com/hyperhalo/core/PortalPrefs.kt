@@ -14,17 +14,23 @@ data class PortalSettings(
     val enableLeftEdge: Boolean = true,
     val enableRightEdge: Boolean = true,
     val defaultDockSide: String = "SMART",
-    val showEdgeHandle: Boolean = false,
     val hoverToPin: Boolean = true,
     val openInFreeform: Boolean = true,
     val bypassAppLongPressBlock: Boolean = true,
     val hookMiuiContentExtension: Boolean = true,
     val takeoverTaplusPopup: Boolean = true,
+    val bypassTaplusCloudBlacklist: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
     val longPressDelayMs: Int = 680,
     val disabledRuleIds: Set<String> = emptySet(),
     val blacklistedPackages: Set<String> = PortalContentFilter.DEFAULT_BLACKLIST,
     val ruleOrderIds: List<String> = emptyList()
+)
+
+@kotlinx.serialization.Serializable
+data class RulesExportBundle(
+    val rules: List<RouteRule> = emptyList(),
+    val urlCleanRules: List<UrlCleanRule> = emptyList()
 )
 
 object PortalPrefs {
@@ -34,17 +40,18 @@ object PortalPrefs {
     private const val KEY_LEFT_EDGE = "enable_left_edge"
     private const val KEY_RIGHT_EDGE = "enable_right_edge"
     private const val KEY_DEFAULT_DOCK_SIDE = "default_dock_side"
-    private const val KEY_SHOW_EDGE_HANDLE = "show_edge_handle"
     private const val KEY_HOVER_PIN = "hover_to_pin"
     private const val KEY_FREEFORM = "open_in_freeform"
     private const val KEY_BYPASS_LONG_PRESS = "bypass_long_press"
     private const val KEY_HOOK_CONTENT_EXT = "hook_content_extension"
     private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
+    private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_LONG_PRESS_DELAY = "long_press_delay_ms"
     private const val KEY_DISABLED_RULES = "disabled_rule_ids"
     private const val KEY_BLACKLIST = "blacklisted_packages"
     private const val KEY_CUSTOM_RULES_JSON = "custom_rules_json"
+    private const val KEY_URL_CLEAN_RULES_JSON = "url_clean_rules_json"
     private const val KEY_RULE_ORDER_IDS_JSON = "rule_order_ids_json"
 
     private lateinit var prefs: SharedPreferences
@@ -63,12 +70,32 @@ object PortalPrefs {
     private val _customRules = MutableStateFlow<List<RouteRule>>(emptyList())
     val customRules: StateFlow<List<RouteRule>> = _customRules.asStateFlow()
 
+    private val _urlCleanRules = MutableStateFlow<List<UrlCleanRule>>(emptyList())
+    val urlCleanRules: StateFlow<List<UrlCleanRule>> = _urlCleanRules.asStateFlow()
+
+    @Volatile
+    private var usingDeviceProtectedPrefs: Boolean = false
+
     @Synchronized
     fun init(context: Context) {
-        if (::prefs.isInitialized) return
+        if (::prefs.isInitialized && !usingDeviceProtectedPrefs) return
         val appCtx = context.applicationContext ?: context
-        prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        reload()
+        val cePrefs = runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull()
+        if (cePrefs != null) {
+            prefs = cePrefs
+            usingDeviceProtectedPrefs = false
+            reload()
+            return
+        }
+        // Direct Boot (before user unlocks device): avoid IllegalStateException crash on startup.
+        if (!::prefs.isInitialized) {
+            prefs = appCtx.createDeviceProtectedStorageContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            usingDeviceProtectedPrefs = true
+            reload()
+        }
     }
 
     @Synchronized
@@ -78,15 +105,23 @@ object PortalPrefs {
         remotePrefs = remote
         if (remote.all.isEmpty()) {
             writeSettingsTo(remote, _settings.value)
-            remote.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value)).apply()
+            remote.edit()
+                .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value))
+                .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(_urlCleanRules.value))
+                .apply()
         } else {
             val loaded = readSettingsFrom(remote)
             val loadedRules = readCustomRulesFrom(remote)
+            val loadedCleanRules = readUrlCleanRulesFrom(remote)
             _settings.value = loaded
             _customRules.value = loadedRules
+            _urlCleanRules.value = loadedCleanRules
             if (::prefs.isInitialized) {
                 writeSettingsTo(prefs, loaded)
-                prefs.edit().putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules)).apply()
+                prefs.edit()
+                    .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules))
+                    .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(loadedCleanRules))
+                    .apply()
             }
         }
     }
@@ -95,6 +130,7 @@ object PortalPrefs {
         val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return
         _settings.value = readSettingsFrom(source)
         _customRules.value = readCustomRulesFrom(source)
+        _urlCleanRules.value = readUrlCleanRulesFrom(source)
     }
 
     private fun readSettingsFrom(source: SharedPreferences): PortalSettings {
@@ -106,12 +142,12 @@ object PortalPrefs {
                 "AUTO" -> "SMART"
                 else -> source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }
             },
-            showEdgeHandle = source.getBoolean(KEY_SHOW_EDGE_HANDLE, false),
             hoverToPin = source.getBoolean(KEY_HOVER_PIN, true),
             openInFreeform = source.getBoolean(KEY_FREEFORM, true),
             bypassAppLongPressBlock = source.getBoolean(KEY_BYPASS_LONG_PRESS, true),
             hookMiuiContentExtension = source.getBoolean(KEY_HOOK_CONTENT_EXT, true),
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
+            bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             longPressDelayMs = source.getInt(KEY_LONG_PRESS_DELAY, 680),
             disabledRuleIds = source.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
@@ -139,12 +175,12 @@ object PortalPrefs {
             .putBoolean(KEY_LEFT_EDGE, next.enableLeftEdge)
             .putBoolean(KEY_RIGHT_EDGE, next.enableRightEdge)
             .putString(KEY_DEFAULT_DOCK_SIDE, next.defaultDockSide)
-            .putBoolean(KEY_SHOW_EDGE_HANDLE, next.showEdgeHandle)
             .putBoolean(KEY_HOVER_PIN, next.hoverToPin)
             .putBoolean(KEY_FREEFORM, next.openInFreeform)
             .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
             .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
             .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
+            .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
             .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
             .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
             .putStringSet(KEY_DISABLED_RULES, next.disabledRuleIds)
@@ -222,6 +258,25 @@ object PortalPrefs {
         remotePrefs?.edit()?.putString(KEY_CUSTOM_RULES_JSON, encoded)?.apply()
     }
 
+    fun getUrlCleanRules(): List<UrlCleanRule> {
+        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return _urlCleanRules.value
+        return readUrlCleanRulesFrom(source)
+    }
+
+    private fun readUrlCleanRulesFrom(source: SharedPreferences): List<UrlCleanRule> {
+        val raw = source.getString(KEY_URL_CLEAN_RULES_JSON, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<UrlCleanRule>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun saveUrlCleanRules(rules: List<UrlCleanRule>) {
+        _urlCleanRules.value = rules
+        val encoded = json.encodeToString(rules)
+        if (::prefs.isInitialized) {
+            prefs.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply()
+        }
+        remotePrefs?.edit()?.putString(KEY_URL_CLEAN_RULES_JSON, encoded)?.apply()
+    }
+
     fun addCustomRule(rule: RouteRule) {
         val cleanId = rule.id.trim()
         if (cleanId.isBlank() || rule.name.isBlank() || rule.schemeTemplate.isBlank()) return
@@ -229,7 +284,9 @@ object PortalPrefs {
             id = cleanId,
             name = rule.name.trim(),
             packageName = rule.packageName.trim(),
-            schemeTemplate = rule.schemeTemplate.trim()
+            schemeTemplate = rule.schemeTemplate.trim(),
+            matchRegex = rule.matchRegex?.trim()?.takeIf { it.isNotEmpty() },
+            activityName = rule.activityName?.trim()?.takeIf { it.isNotEmpty() }
         )
         val merged = _customRules.value.filterNot { it.id == cleanId } + normalized
         saveCustomRules(merged)
@@ -239,24 +296,61 @@ object PortalPrefs {
         saveCustomRules(_customRules.value.filterNot { it.id == ruleId })
     }
 
-    fun exportCustomRulesJson(): String = json.encodeToString(_customRules.value)
+    fun exportCustomRulesJson(): String {
+        val cleanRules = _urlCleanRules.value
+        return if (cleanRules.isEmpty()) {
+            json.encodeToString(_customRules.value)
+        } else {
+            json.encodeToString(RulesExportBundle(rules = _customRules.value, urlCleanRules = cleanRules))
+        }
+    }
 
     fun importCustomRulesJson(rawJson: String): Result<Int> = runCatching {
-        val parsed = json.decodeFromString<List<RouteRule>>(rawJson.trim())
-        val valid = parsed.filter {
+        val trimmed = stripMarkdownJsonFence(rawJson.trim())
+        val (parsedRules, parsedCleanRules) = if (trimmed.startsWith("{")) {
+            val bundle = json.decodeFromString<RulesExportBundle>(trimmed)
+            bundle.rules to bundle.urlCleanRules
+        } else {
+            json.decodeFromString<List<RouteRule>>(trimmed) to emptyList()
+        }
+
+        val valid = parsedRules.filter {
             it.id.isNotBlank() && it.name.isNotBlank() && it.schemeTemplate.isNotBlank()
         }.map {
             it.copy(
                 id = it.id.trim(),
                 name = it.name.trim(),
                 packageName = it.packageName.trim(),
-                schemeTemplate = it.schemeTemplate.trim()
+                schemeTemplate = it.schemeTemplate.trim(),
+                matchRegex = it.matchRegex?.trim()?.takeIf { r -> r.isNotEmpty() },
+                activityName = it.activityName?.trim()?.takeIf { a -> a.isNotEmpty() }
             )
         }
-        require(valid.isNotEmpty()) { "未解析到有效的自定义规则（需包含 id、name、schemeTemplate）" }
-        val byId = _customRules.value.associateBy { it.id }.toMutableMap()
-        valid.forEach { byId[it.id] = it }
-        saveCustomRules(byId.values.toList())
-        valid.size
+        val validClean = parsedCleanRules.filter {
+            it.id.isNotBlank() && it.pattern.isNotBlank()
+        }
+        require(valid.isNotEmpty() || validClean.isNotEmpty()) {
+            "未解析到有效的自定义规则（需包含 id、name、schemeTemplate）"
+        }
+        if (valid.isNotEmpty()) {
+            val byId = _customRules.value.associateBy { it.id }.toMutableMap()
+            valid.forEach { byId[it.id] = it }
+            saveCustomRules(byId.values.toList())
+        }
+        if (validClean.isNotEmpty()) {
+            val cleanById = _urlCleanRules.value.associateBy { it.id }.toMutableMap()
+            validClean.forEach { cleanById[it.id] = it }
+            saveUrlCleanRules(cleanById.values.toList())
+        }
+        valid.size + validClean.size
+    }
+
+    private fun stripMarkdownJsonFence(input: String): String {
+        if (!input.startsWith("```")) return input
+        val firstNewline = input.indexOf('\n')
+        if (firstNewline < 0) return input
+        val withoutOpen = input.substring(firstNewline + 1)
+        val closeIdx = withoutOpen.lastIndexOf("```")
+        return if (closeIdx >= 0) withoutOpen.substring(0, closeIdx).trim() else withoutOpen.trim()
     }
 }

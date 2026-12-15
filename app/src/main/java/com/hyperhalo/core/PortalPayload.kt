@@ -32,8 +32,17 @@ data class PortalPayload(
     val contentRight: Int = -1,
     val contentBottom: Int = -1,
     val requireCharge: Boolean = false,
+    val anchorCharOffset: Int = -1,
+    val anchorParagraphRatio: Float = -1f,
     val timestamp: Long = System.currentTimeMillis()
 )
+
+@Serializable
+enum class TargetKind {
+    APP,
+    REGEX,
+    PROCESS_TEXT
+}
 
 @Serializable
 enum class IntentCategory(val displayName: String) {
@@ -56,7 +65,13 @@ data class RouteRule(
     val schemeTemplate: String,
     val supportsText: Boolean = true,
     val supportsImage: Boolean = false,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val kind: TargetKind = TargetKind.APP,
+    val matchRegex: String? = null,
+    val extractGroup: Int = 0,
+    val openInFreeform: Boolean? = null,
+    val hideWhenUnmatched: Boolean = false,
+    val activityName: String? = null
 )
 
 @Serializable
@@ -64,5 +79,16 @@ data class RouteMatch(
     val rule: RouteRule,
     val queryText: String,
     val confidence: Float,
-    val reason: String
+    val reason: String,
+    val extractedGroups: List<String> = emptyList(),
+    val manualSelection: Boolean = false
+)
+
+@Serializable
+data class UrlCleanRule(
+    val id: String,
+    val name: String,
+    val pattern: String,
+    val replacement: String = "",
+    val enabled: Boolean = true
 )

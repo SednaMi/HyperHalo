@@ -102,7 +102,9 @@ class PortalBridgeProvider : ContentProvider() {
                     contentTop = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_TOP, -1),
                     contentRight = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_RIGHT, -1),
                     contentBottom = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_BOTTOM, -1),
-                    requireCharge = bundle.getBoolean(PortalOverlayService.EXTRA_REQUIRE_CHARGE, false)
+                    requireCharge = bundle.getBoolean(PortalOverlayService.EXTRA_REQUIRE_CHARGE, false),
+                    anchorCharOffset = bundle.getInt(PortalOverlayService.EXTRA_ANCHOR_OFFSET, -1),
+                    anchorParagraphRatio = bundle.getFloat(PortalOverlayService.EXTRA_ANCHOR_RATIO, -1f)
                 )
                 PortalOverlayService.openFromBridge(ctx.applicationContext ?: ctx, payload)
                 Bundle().apply { putBoolean("ok", true) }

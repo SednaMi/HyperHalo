@@ -2,10 +2,8 @@ package com.hyperhalo
 
 import android.app.Application
 import android.app.NotificationManager
-import android.provider.Settings
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
-import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,9 +31,6 @@ class HyperHaloApp : Application() {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.cancel(4096)
             nm?.deleteNotificationChannel("hyper_halo_overlay")
-        }
-        if (PortalPrefs.settings.value.showEdgeHandle && Settings.canDrawOverlays(this)) {
-            PortalOverlayService.syncEdgeHandle(this)
         }
     }
 

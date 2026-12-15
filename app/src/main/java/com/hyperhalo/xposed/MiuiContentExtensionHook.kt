@@ -79,6 +79,11 @@ object MiuiContentExtensionHook {
 
                     val side = resolvePreferredSide(svc, touchX, prefs)
                     val contentRect = readContentRect(svcClass, svc)
+                    val anchorRatio = if (contentRect != null && contentRect.height() > 0 && touchY >= 0f) {
+                        ((touchY - contentRect.top) / contentRect.height().toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        -1f
+                    }
 
                     ContentCaptureHook.sendToPortal(
                         context = svc,
@@ -90,7 +95,8 @@ object MiuiContentExtensionHook {
                         touchX = touchX,
                         touchY = touchY,
                         contentRect = contentRect,
-                        requireCharge = true
+                        requireCharge = true,
+                        anchorParagraphRatio = anchorRatio
                     )
                     if (BuildConfig.DEBUG) {
                         XposedReflect.logInfo(
@@ -188,13 +194,136 @@ object MiuiContentExtensionHook {
             XposedReflect.logWarn(xposed, TAG, "hook startPickImageTask failed: ${err.message}")
         }.getOrDefault(false)
 
-        if (textHooked || imageHooked) {
+        val cloudBypassCount = if (shouldBypassCloudBlacklist(prefs)) {
+            hookCloudBlacklistBypass(xposed, classLoader, prefs)
+        } else {
+            0
+        }
+
+        if (textHooked || imageHooked || cloudBypassCount > 0) {
             XposedReflect.logInfo(
                 xposed,
                 TAG,
-                "hooked TextContentExtensionService (text=$textHooked, image=$imageHooked)"
+                "hooked TextContentExtensionService (text=$textHooked, image=$imageHooked, cloudBlacklistBypass=$cloudBypassCount)"
             )
         }
+    }
+
+    private fun shouldBypassCloudBlacklist(prefs: SharedPreferences?): Boolean =
+        runCatching { prefs?.getBoolean("bypass_taplus_cloud_blacklist", true) ?: true }.getOrDefault(true)
+
+    /**
+     * Unlocks Xiaomi Taplus cloud-control app blacklists inside com.miui.contentextension,
+     * while still strictly honoring HyperHalo's own user-configured blacklist.
+     */
+    private fun hookCloudBlacklistBypass(
+        xposed: XposedInterface,
+        classLoader: ClassLoader,
+        prefs: SharedPreferences?
+    ): Int {
+        var hookedMethods = 0
+
+        // Exact HyperOS 4 Taplus cloud blacklist utility:
+        // com.miui.contentextension.setting.whitelist.utils.BlacklistUtils
+        val exactBlacklistClass = runCatching {
+            XposedReflect.findClass(
+                "com.miui.contentextension.setting.whitelist.utils.BlacklistUtils",
+                classLoader
+            )
+        }.getOrNull()
+        if (exactBlacklistClass != null) {
+            val exactListMethods = setOf(
+                "getBlackListFromCloud",
+                "getBlacklistFromAssets",
+                "getBlacklistFromCloudOrAssets",
+                "getBlackListFromSP",
+                "getAllBlacklist"
+            )
+            val exactMapMethods = setOf(
+                "getBlackPageConfig",
+                "getBlackPageConfigFromAssets",
+                "getPreloadBlackPageConfig"
+            )
+            for (method in exactBlacklistClass.declaredMethods) {
+                if (java.lang.reflect.Modifier.isAbstract(method.modifiers)) continue
+                val name = method.name
+                val rt = method.returnType
+                val handler: ((io.github.libxposed.api.XposedInterface.Chain) -> Any?)? = when {
+                    name in exactListMethods && List::class.java.isAssignableFrom(rt) -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else emptyList<String>()
+                    }
+                    name in exactMapMethods && Map::class.java.isAssignableFrom(rt) -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else emptyMap<Any, Any>()
+                    }
+                    name == "getCurrentSettingBlacklist" && rt == String::class.java -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else ""
+                    }
+                    else -> null
+                }
+                if (handler != null) {
+                    runCatching {
+                        xposed.hook(method).intercept(handler)
+                        hookedMethods++
+                    }
+                }
+            }
+        }
+
+        val candidateClasses = listOf(
+            SERVICE_CLASS,
+            "com.miui.contentextension.utils.ContentCatcherUtil",
+            "com.miui.contentextension.utils.CloudControlUtils",
+            "com.miui.contentextension.utils.TaplusSetting",
+            "com.miui.contentextension.utils.ContentExtensionUtils",
+            "com.miui.contentextension.setting.TaplusSetting",
+            "com.miui.contentextension.setting.BlackListUtils",
+            "com.miui.contentextension.cloud.CloudDataManager",
+            "com.miui.contentextension.cloud.CloudControlManager"
+        )
+        val boolBlacklistMethodHints = listOf(
+            "blacklist", "blocklist", "notsupport", "unsupport", "filteredapp", "disabledapp"
+        )
+        val collectionBlacklistMethodHints = listOf(
+            "getblacklist", "getcloudblacklist", "getappblacklist", "getblocklist"
+        )
+
+        for (className in candidateClasses) {
+            val clazz = runCatching { XposedReflect.findClass(className, classLoader) }.getOrNull() ?: continue
+            for (method in clazz.declaredMethods) {
+                if (java.lang.reflect.Modifier.isAbstract(method.modifiers)) continue
+                val lower = method.name.lowercase()
+                val rt = method.returnType
+                val isBoolCheck = (rt == Boolean::class.javaPrimitiveType || rt == Boolean::class.javaObjectType) &&
+                    boolBlacklistMethodHints.any { lower.contains(it) }
+                val isCollectionGetter = (Collection::class.java.isAssignableFrom(rt) || rt == Array<String>::class.java) &&
+                    collectionBlacklistMethodHints.any { lower.contains(it) }
+
+                if (!isBoolCheck && !isCollectionGetter) continue
+
+                runCatching {
+                    xposed.hook(method).intercept { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) {
+                            return@intercept chain.proceed()
+                        }
+                        if (isBoolCheck) {
+                            val pkgArg = chain.args.firstOrNull { it is String && it.contains('.') } as? String
+                            if (pkgArg != null && isSourceBlacklisted(pkgArg, prefs)) {
+                                return@intercept true
+                            }
+                            return@intercept false
+                        }
+                        when {
+                            Set::class.java.isAssignableFrom(rt) -> emptySet<String>()
+                            List::class.java.isAssignableFrom(rt) -> emptyList<String>()
+                            rt == Array<String>::class.java -> emptyArray<String>()
+                            else -> chain.proceed()
+                        }
+                    }
+                    hookedMethods++
+                }
+            }
+        }
+        return hookedMethods
     }
 
     private fun defaultInterceptResult(method: Method?): Any? {

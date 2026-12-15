@@ -64,9 +64,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
         if (hasRoot) {
             RootScreenCapture.ensureMiuiAutoStartAllowed(context.packageName)
             RootScreenCapture.ensureMiuiAutoStartAllowed("com.kiminonawa.HyperLight")
-        }
-        if (canDrawOverlays && settings.moduleEnabled && settings.showEdgeHandle) {
-            PortalOverlayService.syncEdgeHandle(context)
+            RootScreenCapture.ensureUsageStatsAllowed(context.packageName)
         }
         UpdateChecker.checkLatestRelease().onSuccess { info ->
             if (info.hasUpdate) {
@@ -225,7 +223,6 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     checked = settings.moduleEnabled,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(moduleEnabled = checked) }
-                        PortalOverlayService.syncEdgeHandle(context)
                     }
                 )
                 SwitchPreference(
@@ -280,15 +277,6 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
                 }
-                SwitchPreference(
-                    title = "显示备用边缘触发条",
-                    summary = "仅在不用传送门时作为补充，轻点或内滑即可呼出剪贴板内容",
-                    checked = settings.showEdgeHandle,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(showEdgeHandle = checked) }
-                        PortalOverlayService.syncEdgeHandle(context)
-                    }
-                )
                 Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)

@@ -99,6 +99,7 @@ object AnimatedMediaExtractor {
 
     private val frescoRootsCache = ConcurrentHashMap<String, CachedRoots>()
     private val runtimeHooksInstalled = AtomicBoolean(false)
+    private val fisHookInstalled = AtomicBoolean(false)
     private val recentFilesLock = Any()
     private val recentOpenedFiles = ArrayDeque<RecentFileEntry>(RECENT_FILES_MAX)
     private val drawableSourceFiles: MutableMap<Any, File> =
@@ -166,29 +167,14 @@ object AnimatedMediaExtractor {
     }
 
     /**
-     * Installs lightweight, fail-safe runtime hooks inside QQ and Douyin to track live disk cache
-     * reads (`/v2.ols100.1/`, `/chatpic/`) and QQ Libra `GifDrawable(File, ...)` source files.
+     * Installs lightweight, fail-safe runtime hooks inside QQ and WeChat during startup.
+     * FileInputStream(File) hook is intentionally deferred to [ensureFileInputStreamHookInstalled]
+     * (triggered on first image touch) so heavy apps like Douyin suffer zero cold-start slowdown.
      */
     fun installRuntimeHooks(xposed: XposedInterface, pkgName: String, classLoader: ClassLoader?) {
         if (pkgName != PKG_DOUYIN && pkgName != PKG_QQ && pkgName != PKG_WECHAT) return
         if (!runtimeHooksInstalled.compareAndSet(false, true)) return
         xposedRef = xposed
-
-        val fisHooked = runCatching {
-            val ctor = FileInputStream::class.java.getDeclaredConstructor(File::class.java)
-            xposed.hook(ctor).intercept { chain ->
-                val result = chain.proceed()
-                runCatching {
-                    val file = chain.getArg(0) as? File ?: return@runCatching
-                    val path = file.path
-                    if (isTrackedCachePath(path) && file.length() >= 16L) {
-                        recordRecentOpenedFile(file, path)
-                    }
-                }
-                result
-            }
-            true
-        }.getOrDefault(false)
 
         val libraHooked = if (pkgName == PKG_QQ && classLoader != null) {
             runCatching {
@@ -247,8 +233,40 @@ object AnimatedMediaExtractor {
         XposedReflect.logInfo(
             xposed,
             TAG,
-            "runtime hooks in $pkgName (fis=$fisHooked, libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
+            "runtime hooks in $pkgName (fis=deferred, libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
         )
+    }
+
+    /**
+     * Lazily installs the FileInputStream(File) cache-tracker hook on first image interaction
+     * so cold-start file I/O (especially in Douyin) is completely unimpacted.
+     */
+    fun ensureFileInputStreamHookInstalled(xposed: XposedInterface, pkgName: String) {
+        if (pkgName != PKG_DOUYIN && pkgName != PKG_QQ && pkgName != PKG_WECHAT) return
+        if (!fisHookInstalled.compareAndSet(false, true)) return
+        xposedRef = xposed
+
+        val fisHooked = runCatching {
+            val ctor = FileInputStream::class.java.getDeclaredConstructor(File::class.java)
+            xposed.hook(ctor).intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val file = chain.getArg(0) as? File ?: return@runCatching
+                    val path = file.path
+                    if (path.length >= 12 && isTrackedCachePath(path) && file.length() >= 16L) {
+                        recordRecentOpenedFile(file, path)
+                    }
+                }
+                result
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!fisHooked) {
+            fisHookInstalled.set(false)
+        } else {
+            XposedReflect.logInfo(xposed, TAG, "lazy FileInputStream hook activated in $pkgName")
+        }
     }
 
     private fun recordWeChatCacheKeyBytes(key: String?, bytes: ByteArray) {

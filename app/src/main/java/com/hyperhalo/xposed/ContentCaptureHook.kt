@@ -164,6 +164,7 @@ object ContentCaptureHook {
 
         val appCtx = decor.context?.applicationContext ?: decor.context ?: return
         val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        AnimatedMediaExtractor.ensureFileInputStreamHookInstalled(xposed, hostPkg)
         dispatchAsyncPreExtract(
             xposed = xposed,
             appCtx = appCtx,
@@ -408,13 +409,41 @@ object ContentCaptureHook {
                 val raw = view.text?.toString().orEmpty()
                 val selStart = view.selectionStart
                 val selEnd = view.selectionEnd
-                val selected = if (selStart >= 0 && selEnd > selStart && selEnd <= raw.length) {
+                val hasExplicitSelection = selStart >= 0 && selEnd > selStart && selEnd <= raw.length
+                val selected = if (hasExplicitSelection) {
                     raw.substring(selStart, selEnd).trim()
                 } else {
                     raw.trim()
                 }
                 if (selected.isNotBlank() && !PortalContentFilter.isNoisePlayerText(selected)) {
-                    sendToPortal(ctx, PayloadType.TEXT, selected, null, pkgName, side, touchX, touchY)
+                    val loc = IntArray(2)
+                    view.getLocationOnScreen(loc)
+                    val rect = android.graphics.Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+                    val localX = (touchX - loc[0]).coerceIn(0f, view.width.toFloat().coerceAtLeast(1f))
+                    val localY = (touchY - loc[1]).coerceIn(0f, view.height.toFloat().coerceAtLeast(1f))
+                    val anchorOffset = if (!hasExplicitSelection && touchX >= 0f && touchY >= 0f) {
+                        runCatching { view.getOffsetForPosition(localX, localY) }.getOrDefault(-1)
+                    } else {
+                        -1
+                    }
+                    val anchorRatio = if (view.height > 0 && touchY >= 0f) {
+                        ((touchY - loc[1]) / view.height.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        -1f
+                    }
+                    sendToPortal(
+                        context = ctx,
+                        type = PayloadType.TEXT,
+                        text = selected,
+                        imagePath = null,
+                        sourcePkg = pkgName,
+                        side = side,
+                        touchX = touchX,
+                        touchY = touchY,
+                        contentRect = rect,
+                        anchorCharOffset = anchorOffset,
+                        anchorParagraphRatio = anchorRatio
+                    )
                 }
             }
 
@@ -690,7 +719,9 @@ object ContentCaptureHook {
         touchX: Float = -1f,
         touchY: Float = -1f,
         contentRect: android.graphics.Rect? = null,
-        requireCharge: Boolean = false
+        requireCharge: Boolean = false,
+        anchorCharOffset: Int = -1,
+        anchorParagraphRatio: Float = -1f
     ) {
         val extras = Bundle().apply {
             putString(PortalOverlayService.EXTRA_TYPE, type.name)
@@ -707,6 +738,12 @@ object ContentCaptureHook {
                 putInt(PortalOverlayService.EXTRA_CONTENT_BOTTOM, contentRect.bottom)
             }
             putBoolean(PortalOverlayService.EXTRA_REQUIRE_CHARGE, requireCharge)
+            if (anchorCharOffset >= 0) {
+                putInt(PortalOverlayService.EXTRA_ANCHOR_OFFSET, anchorCharOffset)
+            }
+            if (anchorParagraphRatio in 0f..1f) {
+                putFloat(PortalOverlayService.EXTRA_ANCHOR_RATIO, anchorParagraphRatio)
+            }
         }
 
         val bridged = runCatching {

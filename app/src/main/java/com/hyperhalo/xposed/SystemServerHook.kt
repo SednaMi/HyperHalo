@@ -1,16 +1,23 @@
 package com.hyperhalo.xposed
 
 import android.app.ActivityOptions
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.Parcel
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.widget.Toast
@@ -19,8 +26,13 @@ import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,6 +56,10 @@ object SystemServerHook {
 
     const val ACTION_POINTER_SESSION = "com.hyperhalo.INTERNAL_POINTER_SESSION"
     const val ACTION_SYSTEM_TOAST = "com.hyperhalo.INTERNAL_SYSTEM_TOAST"
+    const val ACTION_SYSTEM_CLIPBOARD = "com.hyperhalo.INTERNAL_SYSTEM_CLIPBOARD"
+    const val ACTION_SYSTEM_OCR = "com.hyperhalo.INTERNAL_SYSTEM_OCR"
+
+    private val ocrExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
@@ -546,7 +562,11 @@ object SystemServerHook {
                     val intent = chain.args.firstOrNull { it is Intent } as? Intent
                         ?: return@hookAllMethods chain.proceed()
                     val action = intent.action
-                    if (action != ACTION_SYSTEM_TOAST && action != ACTION_POINTER_SESSION) {
+                    if (action != ACTION_SYSTEM_TOAST &&
+                        action != ACTION_POINTER_SESSION &&
+                        action != ACTION_SYSTEM_CLIPBOARD &&
+                        action != ACTION_SYSTEM_OCR
+                    ) {
                         return@hookAllMethods chain.proceed()
                     }
 
@@ -566,6 +586,25 @@ object SystemServerHook {
                         }.getOrDefault(Toast.LENGTH_SHORT)
                         if (message != null) {
                             showSystemToast(xposed, message, duration)
+                        }
+                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
+                    }
+
+                    if (action == ACTION_SYSTEM_CLIPBOARD) {
+                        val text = runCatching {
+                            intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
+                        }.getOrNull()
+                        if (text != null) {
+                            writeSystemClipboard(xposed, text)
+                        }
+                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
+                    }
+
+                    if (action == ACTION_SYSTEM_OCR) {
+                        val replyMessenger = extractMessenger(intent)
+                        val imageBytes = runCatching { intent.getByteArrayExtra("image_bytes") }.getOrNull()
+                        if (replyMessenger != null && imageBytes != null && imageBytes.isNotEmpty()) {
+                            handleSystemAicrOcr(xposed, imageBytes, replyMessenger)
                         }
                         return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
                     }
@@ -767,6 +806,361 @@ object SystemServerHook {
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
+    }
+
+    private fun resolveSystemContext(): Context? {
+        return wmsContext ?: runCatching {
+            val atClass = XposedReflect.findClass("android.app.ActivityThread", systemClassLoader)
+            val thread = XposedReflect.callStaticMethod(atClass, "currentActivityThread")
+            thread?.let { XposedReflect.callMethod(it, "getSystemContext") as? Context }
+        }.getOrNull() ?: runCatching {
+            val atClass = XposedReflect.findClass("android.app.ActivityThread", systemClassLoader)
+            XposedReflect.callStaticMethod(atClass, "currentApplication") as? Context
+        }.getOrNull()
+    }
+
+    private fun writeSystemClipboard(xposed: XposedInterface, text: String) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val ctx = resolveSystemContext() ?: return
+            Handler(Looper.getMainLooper()).post {
+                val innerIdentity = Binder.clearCallingIdentity()
+                try {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("HyperHalo", text))
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "system clipboard write failed: ${t.message}")
+                } finally {
+                    Binder.restoreCallingIdentity(innerIdentity)
+                }
+            }
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun handleSystemAicrOcr(
+        xposed: XposedInterface,
+        imageBytes: ByteArray,
+        replyMessenger: Messenger
+    ) {
+        val ctx = resolveSystemContext()
+        if (ctx == null) {
+            sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "systemContext unavailable")
+            return
+        }
+        ocrExecutor.execute {
+            val identity = Binder.clearCallingIdentity()
+            val bitmap = runCatching {
+                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+            }.getOrNull()
+            if (bitmap == null) {
+                Binder.restoreCallingIdentity(identity)
+                sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "bitmap decode failed in system_server")
+                return@execute
+            }
+
+            val latch = CountDownLatch(1)
+            val binderRef = AtomicReference<IBinder?>(null)
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                    binderRef.set(service)
+                    latch.countDown()
+                }
+                override fun onServiceDisconnected(name: ComponentName?) {
+                    binderRef.set(null)
+                }
+                override fun onBindingDied(name: ComponentName?) {
+                    latch.countDown()
+                }
+                override fun onNullBinding(name: ComponentName?) {
+                    latch.countDown()
+                }
+            }
+
+            var bound = false
+            try {
+                val bindIntent = Intent("com.xiaomi.aicr.access.AICR_ENGINE").apply {
+                    component = ComponentName("com.xiaomi.aicr", "com.xiaomi.aicr.access.AiCrCoreService")
+                }
+                bound = ctx.bindService(bindIntent, conn, Context.BIND_AUTO_CREATE)
+                if (!bound || !latch.await(4000L, TimeUnit.MILLISECONDS)) {
+                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server bind AiCrCoreService timeout (bound=$bound)")
+                    return@execute
+                }
+                val binder = binderRef.get()
+                if (binder == null) {
+                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server AiCrCoreService binder null")
+                    return@execute
+                }
+                val descriptor = runCatching { binder.interfaceDescriptor }.getOrNull().orEmpty()
+                val pkgCtx = ctx.createPackageContext(
+                    "com.xiaomi.aicr",
+                    Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY
+                )
+                val cl = pkgCtx.classLoader
+                val coreStub = Class.forName(
+                    if (descriptor.isNotBlank()) "$descriptor\$Stub" else "com.xiaomi.aicr.IAiCrCoreService\$Stub",
+                    false,
+                    cl
+                )
+                val coreProxy = coreStub.getDeclaredMethod("asInterface", IBinder::class.java)
+                    .invoke(null, binder)
+                if (coreProxy == null) {
+                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "IAiCrCoreService proxy null")
+                    return@execute
+                }
+
+                val clientKey = "android:hyperhalo"
+                try {
+                    val cbInterface = Class.forName("com.xiaomi.aicr.ICoreServiceCallback", false, cl)
+                    val cbBinder = object : Binder() {
+                        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                            if (code == INTERFACE_TRANSACTION) {
+                                reply?.writeString("com.xiaomi.aicr.ICoreServiceCallback")
+                                return true
+                            }
+                            return super.onTransact(code, data, reply, flags)
+                        }
+                    }
+                    val cbProxy = Proxy.newProxyInstance(cl, arrayOf(cbInterface)) { _, method, _ ->
+                        when (method.name) {
+                            "asBinder" -> cbBinder
+                            "toString" -> "SystemHyperHaloAicrCb"
+                            "hashCode" -> System.identityHashCode(cbBinder)
+                            "equals" -> false
+                            else -> null
+                        }
+                    }
+                    val getPluginMethod = coreProxy.javaClass.getMethod(
+                        "getPluginBinder",
+                        cbInterface,
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        Bundle::class.java
+                    )
+                    var visionBinder: IBinder? = null
+                    var lastDiag = "descriptor=$descriptor"
+                    val candidates = listOf(
+                        "com.xiaomi.aicr.plugin.IVisionService" to "",
+                        "com.xiaomi.aicr.plugin.IVisionService" to "V2",
+                        "OCR_Plugin" to "",
+                        "VisionPlugIn" to ""
+                    )
+                    for ((pluginName, minVersion) in candidates) {
+                        val outBundle = Bundle()
+                        val candidate = runCatching {
+                            getPluginMethod.invoke(coreProxy, cbProxy, clientKey, pluginName, minVersion, outBundle) as? IBinder
+                        }.getOrNull()
+                        val outInfo = runCatching {
+                            outBundle.keySet().joinToString(",") { key ->
+                                "$key=${@Suppress("DEPRECATION") outBundle.get(key)}"
+                            }
+                        }.getOrDefault(outBundle.toString())
+                        lastDiag = "plugin=$pluginName ver=$minVersion binder=${candidate != null} out={$outInfo}"
+                        if (candidate != null) {
+                            visionBinder = candidate
+                            break
+                        }
+                    }
+                    if (visionBinder == null) {
+                        sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server no vision binder ($lastDiag)")
+                        return@execute
+                    }
+                    val visionDesc = runCatching { visionBinder.interfaceDescriptor }.getOrNull().orEmpty()
+                    val visionStub = Class.forName(
+                        if (visionDesc.isNotBlank()) "$visionDesc\$Stub" else "com.xiaomi.aicr.plugin.IVisionService\$Stub",
+                        false,
+                        cl
+                    )
+                    val visionProxy = visionStub.getDeclaredMethod("asInterface", IBinder::class.java)
+                        .invoke(null, visionBinder)
+                    if (visionProxy == null) {
+                        sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "IVisionService proxy null")
+                        return@execute
+                    }
+                    val imgId = (visionProxy.javaClass.getMethod("setImage", android.graphics.Bitmap::class.java)
+                        .invoke(visionProxy, bitmap) as? Int) ?: 0
+                    val locations = visionProxy.javaClass.getMethod("doOCRDetect", Int::class.javaPrimitiveType)
+                        .invoke(visionProxy, imgId) as? Array<*>
+                    val ocrRes = if (!locations.isNullOrEmpty()) {
+                        visionProxy.javaClass.getMethod("doOCRRecognize", Int::class.javaPrimitiveType)
+                            .invoke(visionProxy, imgId)
+                    } else {
+                        null
+                    }
+                    val text = extractSystemOcrText(ocrRes).orEmpty().trim()
+                    XposedReflect.logInfo(
+                        xposed,
+                        TAG,
+                        "system_server AICR OCR done (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
+                    )
+                    sendOcrReply(
+                        replyMessenger,
+                        ok = true,
+                        text = text,
+                        diagnostic = "system_server ok (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
+                    )
+                } finally {
+                    runCatching {
+                        coreProxy.javaClass.getMethod("releaseConnect", String::class.java)
+                            .invoke(coreProxy, clientKey)
+                    }
+                }
+            } catch (t: Throwable) {
+                XposedReflect.logWarn(xposed, TAG, "system_server AICR OCR error: ${t.cause?.message ?: t.message}")
+                sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server error: ${t.cause?.message ?: t.message}")
+            } finally {
+                if (bound) runCatching { ctx.unbindService(conn) }
+                if (!bitmap.isRecycled) bitmap.recycle()
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private data class OcrLineRecord(
+        val text: String,
+        val top: Float?,
+        val bottom: Float?,
+        val paraGroup: Int
+    )
+
+    private val ocrListPrefixRegex = Regex("""^\s*(?:\d+[.、)）]|[（(]\d+[)）]|[•·●○▪■◆▶\-—*#])\s*""")
+
+    private fun extractOcrLineBounds(lineObj: Any): Pair<Float, Float>? {
+        val loc = runCatching { lineObj.javaClass.getField("location").get(lineObj) }.getOrNull() ?: return null
+        val box = runCatching { loc.javaClass.getField("box").get(loc) as? FloatArray }.getOrNull()
+        if (box != null && box.size >= 4) {
+            val top = minOf(box[1], box[3])
+            val bottom = maxOf(box[1], box[3])
+            if (bottom > top) return top to bottom
+        }
+        val poly = runCatching { loc.javaClass.getField("poly").get(loc) as? FloatArray }.getOrNull()
+        if (poly != null && poly.size >= 8) {
+            val ys = listOf(poly[1], poly[3], poly[5], poly[7])
+            val top = ys.minOrNull() ?: return null
+            val bottom = ys.maxOrNull() ?: return null
+            if (bottom > top) return top to bottom
+        }
+        return null
+    }
+
+    private fun formatOcrLineRecords(records: List<OcrLineRecord>): String {
+        if (records.isEmpty()) return ""
+        val sb = StringBuilder()
+        var prev: OcrLineRecord? = null
+        for (curr in records) {
+            val text = curr.text.trim()
+            if (text.isEmpty()) continue
+            if (prev != null) {
+                val isNewParagraph = shouldBreakOcrParagraph(prev, curr)
+                if (isNewParagraph) {
+                    sb.append('\n')
+                } else if (needsOcrInlineSpace(prev.text, text)) {
+                    sb.append(' ')
+                }
+            }
+            sb.append(text)
+            prev = curr.copy(text = text)
+        }
+        return sb.toString()
+    }
+
+    private fun shouldBreakOcrParagraph(prev: OcrLineRecord, curr: OcrLineRecord): Boolean {
+        if (ocrListPrefixRegex.containsMatchIn(curr.text)) return true
+        // Lines inside the same OCRParagraph represent visual line wraps of a single paragraph.
+        if (prev.paraGroup >= 0 && curr.paraGroup == prev.paraGroup) return false
+
+        if (prev.top != null && prev.bottom != null && curr.top != null && curr.bottom != null) {
+            val prevH = (prev.bottom - prev.top).coerceAtLeast(1f)
+            val currH = (curr.bottom - curr.top).coerceAtLeast(1f)
+            val avgH = (prevH + currH) * 0.5f
+            val vGap = curr.top - prev.bottom
+            if (vGap > avgH * 1.05f) return true
+            val sizeRatio = maxOf(prevH, currH) / minOf(prevH, currH)
+            if (sizeRatio > 1.55f) return true
+        }
+        val lastChar = prev.text.lastOrNull() ?: return false
+        return lastChar in "。！？!?；;：:"
+    }
+
+    private fun needsOcrInlineSpace(left: String, right: String): Boolean {
+        val l = left.lastOrNull() ?: return false
+        val r = right.firstOrNull() ?: return false
+        val lAscii = l in 'A'..'Z' || l in 'a'..'z' || l in '0'..'9' || l in ",.;:!?)]}"
+        val rAscii = r in 'A'..'Z' || r in 'a'..'z' || r in '0'..'9'
+        return lAscii && rAscii
+    }
+
+    private fun extractSystemOcrText(result: Any?): String? {
+        if (result == null) return null
+        if (result is CharSequence) return result.toString()
+
+        val records = mutableListOf<OcrLineRecord>()
+        val paragraphs = runCatching { result.javaClass.getField("paragraphs").get(result) as? Array<*> }.getOrNull()
+        if (!paragraphs.isNullOrEmpty()) {
+            paragraphs.forEachIndexed { pIdx, p ->
+                if (p == null) return@forEachIndexed
+                val pLines = runCatching { p.javaClass.getField("lines").get(p) as? Array<*> }.getOrNull()
+                if (!pLines.isNullOrEmpty()) {
+                    for (l in pLines) {
+                        if (l == null) continue
+                        val lt = runCatching { l.javaClass.getField("line_text").get(l) as? String }
+                            .getOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                        val bounds = extractOcrLineBounds(l)
+                        records += OcrLineRecord(lt, bounds?.first, bounds?.second, pIdx)
+                    }
+                } else {
+                    val pText = runCatching { p.javaClass.getField("paragraph_text").get(p) as? String }
+                        .getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    if (pText != null) {
+                        pText.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { lt ->
+                            records += OcrLineRecord(lt, null, null, pIdx)
+                        }
+                    }
+                }
+            }
+            if (records.isNotEmpty()) {
+                return formatOcrLineRecords(records)
+            }
+        }
+
+        val lines = runCatching { result.javaClass.getField("lines").get(result) as? Array<*> }.getOrNull()
+        if (!lines.isNullOrEmpty()) {
+            for (l in lines) {
+                if (l == null) continue
+                val lt = runCatching { l.javaClass.getField("line_text").get(l) as? String }
+                    .getOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val bounds = extractOcrLineBounds(l)
+                records += OcrLineRecord(lt, bounds?.first, bounds?.second, -1)
+            }
+            if (records.isNotEmpty()) {
+                return formatOcrLineRecords(records)
+            }
+        }
+
+        val total = runCatching { result.javaClass.getField("total_text").get(result) as? String }.getOrNull()
+        if (!total.isNullOrBlank()) {
+            val fallbackRecords = total.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { OcrLineRecord(it, null, null, -1) }
+            return formatOcrLineRecords(fallbackRecords)
+        }
+        return null
+    }
+
+    private fun sendOcrReply(messenger: Messenger, ok: Boolean, text: String, diagnostic: String) {
+        val msg = Message.obtain().apply {
+            what = if (ok) 1 else 0
+            data = Bundle().apply {
+                putBoolean("ok", ok)
+                putString("text", text)
+                putString("diagnostic", diagnostic)
+            }
+        }
+        runCatching { messenger.send(msg) }
     }
 
     @Suppress("DEPRECATION")

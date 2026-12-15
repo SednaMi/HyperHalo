@@ -49,6 +49,21 @@ object RootScreenCapture {
         }.getOrDefault(false)
     }
 
+    suspend fun ensureUsageStatsAllowed(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (packageName.isBlank()) return@withContext false
+        runCatching {
+            val process = ProcessBuilder("su", "-c", "appops set $packageName GET_USAGE_STATS allow")
+                .redirectErrorStream(true)
+                .start()
+            val finished = process.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return@withContext false
+            }
+            process.exitValue() == 0
+        }.getOrDefault(false)
+    }
+
     suspend fun captureScreenToCache(context: Context): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val process = ProcessBuilder("su", "-c", "screencap -p")

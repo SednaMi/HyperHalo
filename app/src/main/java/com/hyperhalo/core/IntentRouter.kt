@@ -9,6 +9,22 @@ object IntentRouter {
 
     private val taobaoCodeRegex = Regex("""[￥₤₴€$][\w]{8,14}[￥₤₴€$]|tb\.cn|m\.tb\.cn""")
     private val jdCodeRegex = Regex("""3\.cn|jd\.com|京东口令""")
+    private val expressPrefixedRegex = Regex("""(?<![A-Za-z0-9])([A-Za-z]{2,4}\d{10,16})(?![A-Za-z0-9])""")
+    private val expressPrefixStoplist = setOf(
+        "ID", "NO", "QQ", "WX", "TEL", "UID", "PID", "OID", "HTTP", "ISBN", "ISSN",
+        "CODE", "PASS", "PWD", "USER", "ROOM", "CARD", "BANK", "ACCT", "TIME", "DATE",
+        "YEAR", "TEST", "DEMO", "TEMP", "NULL", "NONE", "TRUE", "FALSE"
+    )
+    private val expressS10Regex = Regex("""(?<![A-Za-z0-9])([A-Za-z]{2}\d{9}[A-Za-z]{2})(?![A-Za-z0-9])""")
+    private val expressUpsRegex = Regex("""(?<![A-Za-z0-9])(1Z[0-9A-Za-z]{16})(?![A-Za-z0-9])""")
+    private val expressStrictNumericRegex = Regex("""(?<![A-Za-z0-9])(77\d{13}|7[358]\d{12}|4[36]\d{13}|4[36]\d{11}|9[78]\d{11})(?![A-Za-z0-9])""")
+    private val expressHintRegex = Regex(
+        """快递|单号|运单|物流|包裹|签收|派送|派件|揽收|取件|菜鸟|顺丰|中通|圆通|申通|韵达|极兔|邮政|EMS|京东物流|德邦|跨越|丹鸟|丰网|百世|宅急送""",
+        RegexOption.IGNORE_CASE
+    )
+    private val expressNumericCandidateRegex = Regex("""(?<![A-Za-z0-9])(\d{10,16})(?![A-Za-z0-9])""")
+    private val mobileNumberRegex = Regex("""^1[3-9]\d{9}$""")
+    private val unixMsTimestampRegex = Regex("""^1[5-9]\d{11}$""")
     private val addressHintRegex = Regex("""(省|市|区|县|街道|路|大道|广场|中心|大厦|酒店|站|机场|地铁|万科|车公庙|万象城|城|湾|商场|购物|公园|医院|学校|大学|小区|花园|馆|院|店|碰面|见面|口附近|导航|怎么去|多久|位置|地址|高德|百度)""")
     private val hotelHintRegex = Regex("""(酒店|民宿|宾馆|住宿|订房|攻略|附近住)""")
     private val foodHintRegex = Regex("""(吃什么|去哪吃|外卖|麦当劳|肯德基|奶茶|火锅|烧烤|点餐|套餐|鸡丁|探鱼)""")
@@ -17,6 +33,36 @@ object IntentRouter {
 
     val alwaysAvailableIds: Set<String> = setOf("bigbang", "copy", "browser", "gallery")
     val pinnedTextActionIds: Set<String> = setOf("bigbang", "copy")
+
+    private data class CloudDriveAppSpec(
+        val id: String,
+        val name: String,
+        val packageName: String,
+        val hostRegex: Regex
+    )
+
+    private val cloudDriveSpecs = listOf(
+        CloudDriveAppSpec("baidunetdisk", "百度网盘", "com.baidu.netdisk", Regex("""(?i)(?:^|//)(?:[^/]*\.)?pan\.baidu\.com/""")),
+        CloudDriveAppSpec("quark", "夸克", "com.quark.browser", Regex("""(?i)(?:^|//)(?:[^/]*\.)?pan\.quark\.cn/""")),
+        CloudDriveAppSpec("alipan", "阿里云盘", "com.alicloud.databox", Regex("""(?i)(?:^|//)(?:[^/]*\.)?(?:aliyundrive|alipan)\.com/""")),
+        CloudDriveAppSpec("pan123", "123云盘", "com.pan123.app", Regex("""(?i)(?:^|//)(?:[^/]*\.)?(?:123pan\.(?:com|cn)|123684\.com|123865\.com|123912\.com)/""")),
+        CloudDriveAppSpec("cloud189", "天翼云盘", "com.cn21.ecloud", Regex("""(?i)(?:^|//)(?:[^/]*\.)?cloud\.189\.cn/""")),
+        CloudDriveAppSpec("xunlei", "迅雷", "com.xunlei.downloadprovider", Regex("""(?i)(?:^|//)(?:[^/]*\.)?pan\.xunlei\.com/"""))
+    )
+
+    private data class ExpressAppSpec(
+        val id: String,
+        val name: String,
+        val packageName: String,
+        val schemeTemplate: String,
+        val prefixFilter: String? = null
+    )
+
+    private val expressAppSpecs = listOf(
+        ExpressAppSpec("sf_express", "顺丰速运", "com.sf.activity", "action://share", prefixFilter = "SF"),
+        ExpressAppSpec("cainiao", "菜鸟", "com.cainiao.wireless", "cainiao://guoguo.cn/search?mailNo={q}"),
+        ExpressAppSpec("kuaidi100", "快递100", "com.Kingdee.Express", "kuaidi100://")
+    )
     private val urlAwareBrowserIds = setOf("browser", "chrome", "quark", "edge")
     private val browserPackages = setOf(
         "com.android.browser",
@@ -46,7 +92,7 @@ object IntentRouter {
             category = IntentCategory.SEARCH,
             schemeTemplate = "action://big_bang",
             supportsText = true,
-            supportsImage = false
+            supportsImage = true
         ),
         RouteRule(
             id = "copy",
@@ -387,6 +433,21 @@ object IntentRouter {
             category = IntentCategory.SOCIAL,
             schemeTemplate = "action://share",
             supportsImage = true
+        ),
+        // 正则直达预设（平时静默隐藏，不占常驻位；命中正则时自动浮现并置顶）
+        RouteRule(
+            id = "regex_bilibili_bv",
+            name = "B站 BV 直达",
+            packageName = "tv.danmaku.bili",
+            category = IntentCategory.MEDIA,
+            schemeTemplate = "bilibili://video/{1}",
+            supportsText = true,
+            supportsImage = false,
+            kind = TargetKind.REGEX,
+            matchRegex = """\b(BV[0-9A-Za-z]{10})\b""",
+            extractGroup = 1,
+            openInFreeform = true,
+            hideWhenUnmatched = true
         )
     )
 
@@ -427,12 +488,13 @@ object IntentRouter {
         val rule: RouteRule,
         val pinPriority: Int,
         val baseIndex: Int,
-        val reason: String
+        val reason: String,
+        val extractedGroups: List<String> = emptyList(),
+        val queryOverride: String? = null
     )
 
     /**
-     * Fixed bottom utility slots for text payloads ("bigbang", "copy") shown in the
-     * lower section of the single-capsule dock, separated from user apps.
+     * Fixed bottom utility slots for text payloads ("bigbang", "copy").
      */
     fun pinnedTextMatches(payload: PortalPayload): List<RouteMatch> {
         if (payload.type != PayloadType.TEXT) return emptyList()
@@ -450,9 +512,33 @@ object IntentRouter {
     }
 
     /**
+     * Fixed bottom utility slots for both text ("bigbang", "copy") and image ("bigbang" -> AICR OCR).
+     */
+    fun pinnedUtilityMatches(payload: PortalPayload): List<RouteMatch> {
+        if (payload.type == PayloadType.TEXT) return pinnedTextMatches(payload)
+        val isImage = payload.type in setOf(
+            PayloadType.IMAGE,
+            PayloadType.SCREENSHOT,
+            PayloadType.GIF,
+            PayloadType.LIVE_PHOTO
+        )
+        if (!isImage) return emptyList()
+        val bigBang = allRules().firstOrNull { it.id == "bigbang" && it.enabled && it.supportsImage }
+            ?: return emptyList()
+        return listOf(
+            RouteMatch(
+                rule = bigBang,
+                queryText = "",
+                confidence = 1.0f,
+                reason = "图片识字 / 大爆炸"
+            )
+        )
+    }
+
+    /**
      * Stage 1: Instant local routing (< 30ms).
-     * Follows custom or default rule order, with temporary smart-intent pinning for high-signal
-     * text payloads (shopping codes, URLs, addresses, hotels, food, shopping, media).
+     * Follows custom or default rule order, with temporary smart-intent pinning for regex-direct
+     * targets and high-signal text payloads (shopping codes, URLs, addresses, hotels, food, shopping, media).
      */
     fun matchLocal(
         payload: PortalPayload,
@@ -462,6 +548,7 @@ object IntentRouter {
     ): List<RouteMatch> {
         val effectiveOrder = customOrderOverride ?: PortalPrefs.settings.value.ruleOrderIds
         val activeRules = orderedRules(effectiveOrder).filter { it.enabled }
+        val customCleanRules = PortalPrefs.getUrlCleanRules()
         val text = payload.text.trim()
         val isImage = payload.type in setOf(
             PayloadType.IMAGE,
@@ -470,9 +557,42 @@ object IntentRouter {
             PayloadType.LIVE_PHOTO
         )
 
+        val cleanedUrl = if (!isImage) UrlExtractor.extractFirstUrl(text, customCleanRules) else null
+        val regexProbeText = if (!cleanedUrl.isNullOrBlank() && cleanedUrl !in text) {
+            "$text\n$cleanedUrl"
+        } else {
+            text
+        }
+
         val hasTaobaoCode = !isImage && taobaoCodeRegex.containsMatchIn(text)
         val hasJdCode = !isImage && jdCodeRegex.containsMatchIn(text)
-        val hasUrl = !isImage && UrlExtractor.extractFirstUrl(text) != null
+        val hasUrl = !isImage && cleanedUrl != null
+        val matchedCloudSpec = if (cleanedUrl != null) {
+            cloudDriveSpecs.firstOrNull { it.hostRegex.containsMatchIn(cleanedUrl) }
+        } else {
+            null
+        }
+        val installedCloudSpec = matchedCloudSpec?.takeIf { spec ->
+            installedPackages != null && spec.packageName in installedPackages
+        }
+        val matchedExpressNo = if (!isImage) {
+            extractExpressNumber(text, customCleanRules)
+        } else {
+            null
+        }
+        val installedExpressSpec = if (matchedExpressNo != null && installedPackages != null) {
+            expressAppSpecs.firstOrNull { spec ->
+                (spec.prefixFilter == null || matchedExpressNo.startsWith(spec.prefixFilter, ignoreCase = true)) &&
+                    spec.packageName in installedPackages
+            }
+        } else {
+            null
+        }
+        val alipayInstalledForExpress = matchedExpressNo != null &&
+            installedExpressSpec == null &&
+            (installedPackages == null || "com.eg.android.AlipayGphone" in installedPackages) &&
+            activeRules.any { it.id == "alipay" && it.supportsText }
+
         val browserEnabled = activeRules.any { it.id == "browser" && it.supportsText }
         val hasAddressHint = !isImage && addressHintRegex.containsMatchIn(text)
         val hasHotelHint = !isImage && hotelHintRegex.containsMatchIn(text)
@@ -481,6 +601,43 @@ object IntentRouter {
         val hasMediaHint = !isImage && mediaHintRegex.containsMatchIn(text)
 
         val candidates = mutableListOf<RankedCandidate>()
+        val activeRuleIds = activeRules.map { it.id }.toSet()
+
+        if (installedCloudSpec != null && cleanedUrl != null && installedCloudSpec.id !in activeRuleIds) {
+            candidates += RankedCandidate(
+                rule = RouteRule(
+                    id = installedCloudSpec.id,
+                    name = installedCloudSpec.name,
+                    packageName = installedCloudSpec.packageName,
+                    category = IntentCategory.SEARCH,
+                    schemeTemplate = cleanedUrl,
+                    supportsText = true,
+                    supportsImage = false
+                ),
+                pinPriority = 110,
+                baseIndex = -2,
+                reason = "网盘直达",
+                queryOverride = cleanedUrl
+            )
+        }
+
+        if (installedExpressSpec != null && matchedExpressNo != null && installedExpressSpec.id !in activeRuleIds) {
+            candidates += RankedCandidate(
+                rule = RouteRule(
+                    id = installedExpressSpec.id,
+                    name = installedExpressSpec.name,
+                    packageName = installedExpressSpec.packageName,
+                    category = IntentCategory.SEARCH,
+                    schemeTemplate = installedExpressSpec.schemeTemplate,
+                    supportsText = true,
+                    supportsImage = false
+                ),
+                pinPriority = 110,
+                baseIndex = -1,
+                reason = "查快递",
+                queryOverride = matchedExpressNo
+            )
+        }
 
         activeRules.forEachIndexed { baseIndex, rule ->
             if (rule.id in pinnedTextActionIds) return@forEachIndexed
@@ -492,9 +649,47 @@ object IntentRouter {
 
             var pinPriority = 0
             var reason = defaultReasonFor(rule, isImage)
+            var extractedGroups: List<String> = emptyList()
+            var queryOverride: String? = null
 
-            if (!isImage && !uninstalled) {
+            val pattern = rule.matchRegex?.takeIf { it.isNotBlank() }
+            if (pattern != null) {
+                val matched = if (!isImage && regexProbeText.isNotBlank()) {
+                    runCatching { Regex(pattern, RegexOption.IGNORE_CASE).find(regexProbeText) }.getOrNull()
+                } else {
+                    null
+                }
+                if (matched != null) {
+                    extractedGroups = matched.groupValues
+                    if (!uninstalled) {
+                        pinPriority = 110
+                        reason = "正则直达"
+                    }
+                } else if (rule.hideWhenUnmatched || rule.kind == TargetKind.REGEX) {
+                    // Silent standby when regex does not match
+                    return@forEachIndexed
+                }
+            }
+
+            if (pinPriority == 0 && !isImage && !uninstalled) {
                 when {
+                    installedCloudSpec != null && rule.id == installedCloudSpec.id -> {
+                        pinPriority = 110
+                        reason = "网盘直达"
+                    }
+
+                    alipayInstalledForExpress && rule.id == "alipay" && matchedExpressNo != null -> {
+                        pinPriority = 110
+                        reason = "支付宝查快递"
+                        queryOverride = matchedExpressNo
+                    }
+
+                    matchedExpressNo != null && installedExpressSpec == null && !alipayInstalledForExpress && rule.id == "browser" -> {
+                        pinPriority = 105
+                        reason = "查快递"
+                        queryOverride = "https://m.kuaidi100.com/result.jsp?nu=$matchedExpressNo"
+                    }
+
                     hasTaobaoCode && rule.id == "taobao" -> {
                         pinPriority = 100
                         reason = "识别到淘口令"
@@ -506,8 +701,8 @@ object IntentRouter {
                     }
 
                     hasUrl && rule.id == "browser" -> {
-                        pinPriority = 99
-                        reason = "打开链接"
+                        pinPriority = if (matchedCloudSpec != null && installedCloudSpec == null) 105 else 99
+                        reason = if (matchedCloudSpec != null && installedCloudSpec == null) "打开网盘链接" else "打开链接"
                     }
 
                     hasUrl && !browserEnabled && isUrlAwareBrowser(rule) -> {
@@ -551,7 +746,9 @@ object IntentRouter {
                 rule = rule,
                 pinPriority = pinPriority,
                 baseIndex = baseIndex,
-                reason = reason
+                reason = reason,
+                extractedGroups = extractedGroups,
+                queryOverride = queryOverride
             )
         }
 
@@ -571,9 +768,10 @@ object IntentRouter {
             val confidence = (0.99f - idx * step).coerceIn(0.20f, 0.99f)
             RouteMatch(
                 rule = item.rule,
-                queryText = text,
+                queryText = item.queryOverride ?: text,
                 confidence = confidence,
-                reason = item.reason
+                reason = item.reason,
+                extractedGroups = item.extractedGroups
             )
         }
     }
@@ -609,12 +807,58 @@ object IntentRouter {
         return rule.packageName !in installedPackages
     }
 
-    fun buildTargetUri(rule: RouteRule, query: String): String {
+    fun buildTargetUri(
+        rule: RouteRule,
+        query: String,
+        extractedGroups: List<String> = emptyList(),
+        manualSelection: Boolean = false
+    ): String {
         val trimmed = query.trim()
+        val customCleanRules = PortalPrefs.getUrlCleanRules()
+
+        // Regex-direct template substitution ({1}, {2}, {0}, {match}, {q})
+        val effectiveGroups = if (extractedGroups.isNotEmpty()) {
+            extractedGroups
+        } else {
+            rule.matchRegex?.takeIf { it.isNotBlank() }?.let { pat ->
+                runCatching { Regex(pat, RegexOption.IGNORE_CASE).find(trimmed)?.groupValues }.getOrNull()
+            }.orEmpty()
+        }
+        if (effectiveGroups.isNotEmpty() && !rule.matchRegex.isNullOrBlank()) {
+            val primaryVal = effectiveGroups.getOrNull(rule.extractGroup)
+                ?: effectiveGroups.firstOrNull().orEmpty()
+            val tpl = rule.schemeTemplate.trim()
+            if (tpl == "{0}" || tpl == "{1}" || tpl == "{match}" || tpl == "{q}") {
+                return if (primaryVal.startsWith("http://", ignoreCase = true) ||
+                    primaryVal.startsWith("https://", ignoreCase = true) ||
+                    primaryVal.contains("://")
+                ) {
+                    primaryVal
+                } else {
+                    UrlExtractor.normalizeUrl(primaryVal)
+                }
+            }
+            var resolved = tpl
+                .replace("{match}", encodeQueryParam(primaryVal))
+                .replace("{q}", encodeQueryParam(primaryVal))
+            for (i in effectiveGroups.indices) {
+                val rawGroup = effectiveGroups[i]
+                resolved = resolved.replace("{$i}", encodeQueryParam(rawGroup))
+            }
+            return resolved
+        }
+
         if (isUrlAwareBrowser(rule)) {
-            val extractedUrl = UrlExtractor.extractFirstUrl(trimmed)
-            if (extractedUrl != null) {
-                return extractedUrl
+            if (manualSelection) {
+                // Manual BigBang selection has highest priority: only open directly if the
+                // selected text itself IS a URL (including stitched URL fragments); otherwise search.
+                val directUrl = UrlExtractor.resolveDirectUrl(trimmed, customCleanRules)
+                if (directUrl != null) return directUrl
+            } else {
+                val extractedUrl = UrlExtractor.extractFirstUrl(trimmed, customCleanRules)
+                if (extractedUrl != null) {
+                    return extractedUrl
+                }
             }
         }
         return rule.schemeTemplate.replace("{q}", encodeQueryParam(trimmed))
@@ -626,6 +870,58 @@ object IntentRouter {
             .replace(Regex("""\s+"""), " ")
             .trim()
         return stripped.ifBlank { trimmed }
+    }
+
+    internal fun extractExpressNumber(
+        text: String,
+        customCleanRules: List<UrlCleanRule> = emptyList()
+    ): String? {
+        if (text.isBlank()) return null
+        val urlSpans = UrlExtractor.findUrlSpans(text, customCleanRules)
+        val maskedText = if (urlSpans.isEmpty()) {
+            text
+        } else {
+            val chars = text.toCharArray()
+            for (span in urlSpans) {
+                val s = span.start.coerceIn(0, chars.size)
+                val e = span.end.coerceIn(s, chars.size)
+                for (i in s until e) {
+                    chars[i] = ' '
+                }
+            }
+            String(chars)
+        }
+
+        for (match in expressPrefixedRegex.findAll(maskedText)) {
+            val value = match.groupValues[1]
+            val prefix = value.takeWhile { it.isLetter() }.uppercase()
+            if (prefix !in expressPrefixStoplist) {
+                return value.uppercase()
+            }
+        }
+
+        expressS10Regex.find(maskedText)?.groupValues?.getOrNull(1)?.let {
+            return it.uppercase()
+        }
+
+        expressUpsRegex.find(maskedText)?.groupValues?.getOrNull(1)?.let {
+            return it.uppercase()
+        }
+
+        expressStrictNumericRegex.find(maskedText)?.groupValues?.getOrNull(1)?.let {
+            return it
+        }
+
+        if (expressHintRegex.containsMatchIn(maskedText)) {
+            for (match in expressNumericCandidateRegex.findAll(maskedText)) {
+                val digits = match.groupValues[1]
+                if (!mobileNumberRegex.matches(digits) && !unixMsTimestampRegex.matches(digits)) {
+                    return digits
+                }
+            }
+        }
+
+        return null
     }
 
     internal fun encodeQueryParam(value: String): String =

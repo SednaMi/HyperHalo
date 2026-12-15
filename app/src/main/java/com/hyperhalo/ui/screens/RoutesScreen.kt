@@ -56,7 +56,9 @@ import androidx.compose.ui.zIndex
 import com.hyperhalo.core.IntentCategory
 import com.hyperhalo.core.IntentRouter
 import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.ProcessTextScanner
 import com.hyperhalo.core.RouteRule
+import com.hyperhalo.core.TargetKind
 import com.hyperhalo.ui.BuiltInRuleIcons
 import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.SelectablePillChip
@@ -73,6 +75,69 @@ private enum class RoutesTab(val label: String) {
     SIDEBAR_ORDER("侧边栏排序"),
     RULES_AND_SWITCHES("规则与开关")
 }
+
+private const val HYPERHALO_AI_REGEX_RULE_GUIDE = """你是一个 Android 规则配置生成器。请根据我的需求，为 HyperHalo（任意门）生成可直接批量导入的自定义正则规则 JSON。
+
+【输出要求】
+1. 只输出合法的纯 JSON（可放在 ```json 代码块中，不要夹杂注释或多余解释），支持批量生成多条规则。
+2. 最外层支持两种格式：
+   - 仅导入正则/应用规则：JSON 数组 `[ RouteRule, ... ]`
+   - 同时导入正则规则与网址清洗规则：JSON 对象 `{ "rules": [ RouteRule, ... ], "urlCleanRules": [ UrlCleanRule, ... ] }`
+
+【RouteRule 字段说明（区分大小写）】
+- id (String, 必填): 唯一英文标识，建议 `regex_` 开头（如 `"regex_bvid"`），同 id 导入时会覆盖更新。
+- name (String, 必填): 侧边栏显示的简短名称（如 `"B站直达"`）。
+- packageName (String, 必填): 目标 App 包名；若用默认浏览器打开网页可留空 `""`。
+- category (枚举, 必填): 仅限以下 8 个值之一：
+  `"NAVIGATION"` | `"TRAVEL"` | `"MEDIA"` | `"SHOPPING"` | `"FOOD"` | `"SEARCH"` | `"SOCIAL"` | `"AI"`
+- schemeTemplate (String, 必填): 跳转 URL 或 App DeepLink 模板。
+  - 支持占位符：`{0}` 完整正则匹配、`{1}`/`{2}` 对应正则捕获组、`{match}` 等价于 `extractGroup` 指定的组、`{q}` 同样等价于主提取组。
+  - 若正则提取本身就是完整链接，可直接写 `"{0}"` 或 `"{1}"`。
+- kind (枚举, 正则规则必填 `"REGEX"`): `"REGEX"`（正则直达）| `"APP"`（普通应用）。
+- matchRegex (String, 正则规则必填): Kotlin/Java 正则表达式（匹配时自动忽略大小写；JSON 中反斜杠必须双写，如 `\\d`、`\\w`）。
+- extractGroup (Int, 可选, 默认 0): `{match}` / `{q}` 对应的捕获组序号。
+- hideWhenUnmatched (Boolean, 推荐 true): 为 `true` 时未命中正则在侧边栏隐藏，命中后自动置顶出现。
+- openInFreeform (Boolean, 可选, 默认 true): 是否以 HyperOS 自由小窗拉起。
+- supportsText (Boolean, 可选, 默认 true) / supportsImage (Boolean, 可选, 默认 false) / enabled (Boolean, 可选, 默认 true)。
+
+【UrlCleanRule 字段说明（可选，用于清洗网址中的防和谐字符）】
+- id (String, 必填): 唯一标识，如 `"clean_custom_1"`。
+- name (String, 必填): 规则名称。
+- pattern (String, 必填): Kotlin/Java 正则表达式。
+- replacement (String, 可选, 默认 `""`): 替换文本。
+- enabled (Boolean, 可选, 默认 true)。
+
+【批量导入 JSON 示例】
+```json
+[
+  {
+    "id": "regex_bvid",
+    "name": "B站视频直达",
+    "packageName": "tv.danmaku.bili",
+    "category": "MEDIA",
+    "schemeTemplate": "bilibili://video/{0}",
+    "kind": "REGEX",
+    "matchRegex": "BV[0-9A-Za-z]{10}",
+    "extractGroup": 0,
+    "hideWhenUnmatched": true,
+    "openInFreeform": true
+  },
+  {
+    "id": "regex_github_repo",
+    "name": "GitHub 仓库",
+    "packageName": "",
+    "category": "SEARCH",
+    "schemeTemplate": "https://github.com/{1}/{2}",
+    "kind": "REGEX",
+    "matchRegex": "(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{2,39})/([A-Za-z0-9_.-]{2,100})(?![A-Za-z0-9_.-])",
+    "extractGroup": 0,
+    "hideWhenUnmatched": true,
+    "openInFreeform": true
+  }
+]
+```
+
+请根据我接下来描述的场景，生成符合以上规范的批量导入 JSON："""
 
 @Composable
 fun RoutesScreen(contentPadding: PaddingValues) {
@@ -94,8 +159,15 @@ fun RoutesScreen(contentPadding: PaddingValues) {
     var ruleName by remember { mutableStateOf("") }
     var rulePkg by remember { mutableStateOf("") }
     var ruleScheme by remember { mutableStateOf("") }
+    var ruleMatchRegex by remember { mutableStateOf("") }
+    var ruleExtractGroup by remember { mutableStateOf("0") }
+    var ruleHideWhenUnmatched by remember { mutableStateOf(true) }
+    var ruleOpenInFreeform by remember { mutableStateOf(true) }
     var selectedCategory by remember { mutableStateOf(IntentCategory.SEARCH) }
     var supportsImage by remember { mutableStateOf(false) }
+
+    var showProcessTextPanel by remember { mutableStateOf(false) }
+    var processTextScanTick by remember { mutableStateOf(0) }
 
     var showJsonPanel by remember { mutableStateOf(false) }
     var jsonText by remember { mutableStateOf("") }
@@ -103,6 +175,13 @@ fun RoutesScreen(contentPadding: PaddingValues) {
 
     val allRules = IntentRouter.builtInRules + customRules
     val customIds = customRules.map { it.id }.toSet()
+    val discoveredProcessTextServices = remember(showProcessTextPanel, processTextScanTick, customRules) {
+        if (showProcessTextPanel) {
+            ProcessTextScanner.scanAvailableServices(context, allRules)
+        } else {
+            emptyList()
+        }
+    }
     val grouped = IntentCategory.entries.mapNotNull { cat ->
         val list = allRules.filter { it.category == cat }
             .sortedByDescending { it.packageName.isBlank() || it.packageName in installedPackages }
@@ -217,7 +296,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                     val caps = buildList {
                                         if (rule.supportsText) add("文本")
                                         if (rule.supportsImage) add("图片")
-                                    }.joinToString("/")
+                                        if (!rule.matchRegex.isNullOrBlank()) {
+                                            add(if (rule.hideWhenUnmatched) "正则静默待命" else "正则直达")
+                                        }
+                                        if (rule.kind == TargetKind.PROCESS_TEXT) add("文本服务")
+                                    }.joinToString(" · ")
 
                                     Row(
                                         modifier = Modifier
@@ -401,8 +484,8 @@ fun RoutesScreen(contentPadding: PaddingValues) {
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     ArrowPreference(
-                        title = if (showEditor) "收起新增规则" else "新增自定义应用规则",
-                        summary = "支持任意 Scheme 模板（用 {q} 占位内容）",
+                        title = if (showEditor) "收起新增目标" else "新增自定义目标 / 正则直达",
+                        summary = "统一支持普通应用、正则直达（用 {q} / {1} 占位）与小窗设置",
                         onClick = { showEditor = !showEditor }
                     )
 
@@ -414,7 +497,7 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             TextField(
                                 value = ruleName,
                                 onValueChange = { ruleName = it },
-                                label = "规则名称（如 豆瓣搜索）",
+                                label = "目标名称（如 豆瓣搜索 / 夸克网盘）",
                                 modifier = Modifier.fillMaxWidth()
                             )
                             TextField(
@@ -426,9 +509,29 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             TextField(
                                 value = ruleScheme,
                                 onValueChange = { ruleScheme = it },
-                                label = "Scheme 模板（如 douban://douban.com/search?q={q}）",
+                                label = "跳转模板（如 bilibili://video/{1} 或 douban://...?q={q}）",
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            TextField(
+                                value = ruleMatchRegex,
+                                onValueChange = { ruleMatchRegex = it },
+                                label = "匹配正则（可选，如 (BV[0-9A-Za-z]{10})；留空为常驻应用）",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (ruleMatchRegex.isNotBlank()) {
+                                TextField(
+                                    value = ruleExtractGroup,
+                                    onValueChange = { ruleExtractGroup = it.filter { ch -> ch.isDigit() } },
+                                    label = "提取正则分组序号（默认 0 为完整匹配，1 为首个括号组）",
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                SwitchPreference(
+                                    title = "未命中时静默隐藏",
+                                    summary = "平时不占侧边栏常驻位，仅文字命中正则时自动浮现并置顶",
+                                    checked = ruleHideWhenUnmatched,
+                                    onCheckedChange = { ruleHideWhenUnmatched = it }
+                                )
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -444,16 +547,30 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                 }
                             }
                             SwitchPreference(
+                                title = "以自由小窗拉起",
+                                summary = "覆盖此目标的默认拉起方式",
+                                checked = ruleOpenInFreeform,
+                                onCheckedChange = { ruleOpenInFreeform = it }
+                            )
+                            SwitchPreference(
                                 title = "支持图片直达（ACTION_SEND）",
                                 checked = supportsImage,
                                 onCheckedChange = { supportsImage = it }
                             )
                             Button(
                                 onClick = {
+                                    val regexTrimmed = ruleMatchRegex.trim()
                                     if (ruleName.isBlank() || ruleScheme.isBlank()) {
-                                        statusMessage = "请填写规则名称与 Scheme 模板"
+                                        statusMessage = "请填写目标名称与跳转模板"
+                                    } else if (regexTrimmed.isNotEmpty() && runCatching { Regex(regexTrimmed) }.isFailure) {
+                                        statusMessage = "正则表达式语法无效，请检查后重试"
                                     } else {
-                                        val generatedId = "custom_${System.currentTimeMillis()}"
+                                        val isRegexRule = regexTrimmed.isNotEmpty()
+                                        val generatedId = if (isRegexRule) {
+                                            "regex_${System.currentTimeMillis()}"
+                                        } else {
+                                            "custom_${System.currentTimeMillis()}"
+                                        }
                                         PortalPrefs.addCustomRule(
                                             RouteRule(
                                                 id = generatedId,
@@ -462,27 +579,103 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                                 category = selectedCategory,
                                                 schemeTemplate = ruleScheme,
                                                 supportsText = true,
-                                                supportsImage = supportsImage
+                                                supportsImage = supportsImage && !isRegexRule,
+                                                kind = if (isRegexRule) TargetKind.REGEX else TargetKind.APP,
+                                                matchRegex = regexTrimmed.ifEmpty { null },
+                                                extractGroup = ruleExtractGroup.toIntOrNull() ?: 0,
+                                                openInFreeform = ruleOpenInFreeform,
+                                                hideWhenUnmatched = if (isRegexRule) ruleHideWhenUnmatched else false
                                             )
                                         )
                                         ruleName = ""
                                         rulePkg = ""
                                         ruleScheme = ""
+                                        ruleMatchRegex = ""
+                                        ruleExtractGroup = "0"
+                                        ruleHideWhenUnmatched = true
+                                        ruleOpenInFreeform = true
                                         supportsImage = false
                                         showEditor = false
-                                        statusMessage = "已添加自定义规则"
+                                        statusMessage = if (isRegexRule) "已添加正则直达目标" else "已添加自定义目标"
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(text = "保存自定义规则")
+                                Text(text = "保存目标")
+                            }
+                        }
+                    }
+
+                    ArrowPreference(
+                        title = if (showProcessTextPanel) "收起系统文本服务" else "添加系统文本服务（ACTION_PROCESS_TEXT）",
+                        summary = "扫描已安装的翻译、词典等文本处理服务，拖词直达并支持自由小窗",
+                        onClick = {
+                            showProcessTextPanel = !showProcessTextPanel
+                            if (showProcessTextPanel) {
+                                processTextScanTick += 1
+                            }
+                        }
+                    )
+
+                    if (showProcessTextPanel) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (discoveredProcessTextServices.isEmpty()) {
+                                Text(
+                                    text = "未发现新的系统文本服务（已自动过滤与现有拖拽功能重复或已添加的项）。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            } else {
+                                discoveredProcessTextServices.forEach { svc ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = svc.label,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MiuixTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${svc.appName} · ${svc.packageName}",
+                                                fontSize = 11.sp,
+                                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                PortalPrefs.addCustomRule(svc.toRouteRule())
+                                                processTextScanTick += 1
+                                                statusMessage = "已添加文本服务：${svc.label}"
+                                            }
+                                        ) {
+                                            Text(text = "添加")
+                                        }
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = { processTextScanTick += 1 },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(text = "重新扫描系统文本服务")
                             }
                         }
                     }
 
                     ArrowPreference(
                         title = if (showJsonPanel) "收起 JSON 导入 / 导出" else "JSON 批量导入 / 导出",
-                        summary = "当前共有 ${customRules.size} 条自定义规则",
+                        summary = "统一分享自定义应用、正则直达、文本服务与网址清洗规则（当前 ${customRules.size} 条）",
                         onClick = {
                             showJsonPanel = !showJsonPanel
                             if (showJsonPanel && jsonText.isBlank()) {
@@ -496,10 +689,27 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            Text(
+                                text = "支持直接粘贴纯 JSON 或 AI 输出的 ```json 代码块，点击下方按钮可一键复制给 AI 的完整正则规则规范说明。",
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            Button(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(
+                                        ClipData.newPlainText("HyperHaloAiRegexGuide", HYPERHALO_AI_REGEX_RULE_GUIDE)
+                                    )
+                                    statusMessage = "已复制 AI 规则生成说明，直接发给 AI 即可生成批量导入 JSON"
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(text = "复制 AI 正则规则说明（供 AI 批量生成）")
+                            }
                             TextField(
                                 value = jsonText,
                                 onValueChange = { jsonText = it },
-                                label = "自定义规则 JSON 数组",
+                                label = "自定义规则 JSON 数组或对象",
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Row(
@@ -557,6 +767,10 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             val caps = buildList {
                                 if (rule.supportsText) add("文本")
                                 if (rule.supportsImage) add("图片")
+                                if (!rule.matchRegex.isNullOrBlank()) {
+                                    add(if (rule.hideWhenUnmatched) "正则静默待命" else "正则直达")
+                                }
+                                if (rule.kind == TargetKind.PROCESS_TEXT) add("文本服务")
                             }.joinToString("/")
 
                             SwitchPreference(
