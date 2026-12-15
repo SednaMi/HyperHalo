@@ -31,7 +31,7 @@
    ```bash
    ./gradlew :app:assembleRelease
    ```
-2. 安装生成的 APK（若此前安装过旧包名 `HyperPortal v0.2.0`，请先卸载旧版再安装 `HyperHalo`）。
+2. 安装生成的 APK（若此前安装过旧包名 `com.hyperhalo` 的 `v0.4.0` 及以前版本，请先导出规则并卸载旧版，再安装当前 `io.github.sednami.hyperhalo` 正式包，以支持 LSPosed 官方仓库直接更新）。
 3. 在 **LSPosed** 中启用 **HyperHalo**，勾选作用域：
    - `系统框架`（`system`）
    - `传送门`（`com.miui.contentextension`）

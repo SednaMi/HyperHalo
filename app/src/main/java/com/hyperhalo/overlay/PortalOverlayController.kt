@@ -134,6 +134,75 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private val activeAnimators = mutableListOf<ValueAnimator>()
     private val dialogAnimators = mutableMapOf<Dialog, ValueAnimator>()
 
+    private var pendingDragDialog: Dialog? = null
+    private var pendingDragX = 0
+    private var pendingDragY = 0
+    private var pendingHoverRawX = 0f
+    private var pendingHoverRawY = 0f
+    private var pendingDragHoverHandler: ((Float, Float) -> Unit)? = null
+    private var hasPendingDragFrame = false
+    private var dragFrameScheduled = false
+    private val dragFrameCallback = Choreographer.FrameCallback {
+        dragFrameScheduled = false
+        if (!hasPendingDragFrame || dismissing) {
+            hasPendingDragFrame = false
+            pendingDragDialog = null
+            pendingDragHoverHandler = null
+            return@FrameCallback
+        }
+        val dlg = pendingDragDialog
+        val x = pendingDragX
+        val y = pendingDragY
+        val hx = pendingHoverRawX
+        val hy = pendingHoverRawY
+        val hoverHandler = pendingDragHoverHandler
+        hasPendingDragFrame = false
+        if (dlg != null && dlg.isShowing) {
+            dialogAnimators.remove(dlg)?.let { anim ->
+                anim.cancel()
+                dlg.window?.let { win ->
+                    val lp = win.attributes
+                    if (lp.alpha < 0.99f && !lp.alpha.isNaN()) {
+                        lp.alpha = 1f
+                    }
+                }
+            }
+            updateDialogWindowPosition(dlg, x, y)
+        }
+        hoverHandler?.invoke(hx, hy)
+    }
+
+    private fun scheduleDragFrame(
+        dialog: Dialog,
+        targetX: Int,
+        targetY: Int,
+        hoverRawX: Float,
+        hoverRawY: Float,
+        onHover: (Float, Float) -> Unit
+    ) {
+        pendingDragDialog = dialog
+        pendingDragX = targetX
+        pendingDragY = targetY
+        pendingHoverRawX = hoverRawX
+        pendingHoverRawY = hoverRawY
+        pendingDragHoverHandler = onHover
+        hasPendingDragFrame = true
+        if (!dragFrameScheduled) {
+            dragFrameScheduled = true
+            Choreographer.getInstance().postFrameCallback(dragFrameCallback)
+        }
+    }
+
+    private fun cancelPendingDragFrame() {
+        if (dragFrameScheduled) {
+            Choreographer.getInstance().removeFrameCallback(dragFrameCallback)
+        }
+        dragFrameScheduled = false
+        hasPendingDragFrame = false
+        pendingDragDialog = null
+        pendingDragHoverHandler = null
+    }
+
     private var chargingView: GlowHaloView? = null
     private var chargingAnimator: ValueAnimator? = null
     private var isCharging = false
@@ -1132,6 +1201,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         if (payload.touchX >= 0f || payload.touchY >= 0f) {
             var continuousStartX = -1f
             var continuousStartY = -1f
+            var lastContinuousRawX = rawAnchorX
+            var lastContinuousRawY = rawAnchorY
             var continuousMoved = false
             val moveSlop = dp(6).toFloat()
 
@@ -1139,6 +1210,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 if (!dismissing) {
                     when (action) {
                         MotionEvent.ACTION_MOVE -> {
+                            lastContinuousRawX = rawX
+                            lastContinuousRawY = rawY
                             if (continuousStartX < 0f) {
                                 continuousStartX = rawX
                                 continuousStartY = rawY
@@ -1155,19 +1228,26 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             if (continuousMoved) {
                                 val w = dragRoot.width.coerceAtLeast(dp(108))
                                 val h = dragRoot.height.coerceAtLeast(dp(64))
-                                updateDialogWindowPosition(
-                                    pDialog,
-                                    (rawX - w / 2f).roundToInt(),
-                                    (rawY - h / 2f).roundToInt()
-                                )
-                                dragController.updateHover(rawX, rawY)
+                                scheduleDragFrame(
+                                    dialog = pDialog,
+                                    targetX = (rawX - w / 2f).roundToInt(),
+                                    targetY = (rawY - h / 2f).roundToInt(),
+                                    hoverRawX = rawX,
+                                    hoverRawY = rawY
+                                ) { hx, hy ->
+                                    dragController.updateHover(hx, hy)
+                                }
                             }
                         }
 
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            cancelPendingDragFrame()
                             pointerSessionActive = false
                             pointerSessionPilfered = false
                             activePointerCallback = null
+                            if (action == MotionEvent.ACTION_UP && continuousMoved) {
+                                dragController.updateHover(lastContinuousRawX, lastContinuousRawY)
+                            }
                             dragController.finishDrag(action == MotionEvent.ACTION_UP)
                         }
                     }
@@ -1311,6 +1391,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private var lastRawY = 0f
         private var downRawX = 0f
         private var downRawY = 0f
+        private var downWindowX = 0
+        private var downWindowY = 0
         private var movedDuringTouch = false
         private var activeTarget: DockTarget? = null
         private var isHoveringDock = false
@@ -1435,12 +1517,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return stepDp * 60f * density
         }
 
-        private fun ensureAutoScrollState() {
-            if (dismissing || !isInDockColumn(lastHoverRawX)) {
+        private fun ensureAutoScrollState(
+            inColumn: Boolean = isInDockColumn(lastHoverRawX),
+            canScroll: Boolean = computeAutoScrollVelocityPxPerSec(lastHoverRawY) != 0f
+        ) {
+            if (dismissing || !inColumn) {
                 stopAutoScroll()
                 return
             }
-            val canScroll = computeAutoScrollVelocityPxPerSec(lastHoverRawY) != 0f
             if (canScroll && !autoScrollRunning) {
                 autoScrollRunning = true
                 lastAutoScrollFrameNanos = 0L
@@ -1479,16 +1563,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 isHoveringDock = nowHovering
                 if (dragDialog.isShowing) {
                     if (isWindowGlass) {
-                        val curAlpha = dragDialog.window?.attributes?.alpha ?: if (nowHovering) 1f else 0.84f
-                        animateDialogWindow(
-                            dialog = dragDialog,
-                            fromX = null,
-                            toX = null,
-                            fromAlpha = curAlpha,
-                            toAlpha = if (nowHovering) 0.84f else 1f,
-                            durationMs = 90L,
-                            interpolator = DecelerateInterpolator()
-                        )
+                        dialogAnimators.remove(dragDialog)?.cancel()
+                        dragDialog.window?.let { win ->
+                            val lp = win.attributes
+                            val targetAlpha = if (nowHovering) 0.84f else 1f
+                            if (lp.alpha != targetAlpha) {
+                                lp.alpha = targetAlpha
+                                if (!dragFrameScheduled && win.decorView.isAttachedToWindow) {
+                                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                                }
+                            }
+                        }
                     } else {
                         val targetScale = if (nowHovering) 0.78f else 1.05f
                         dragContent.animate()
@@ -1518,7 +1603,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
 
             if (!fromAutoScroll) {
-                ensureAutoScrollState()
+                ensureAutoScrollState(inColumn = inColumn, canScroll = willAutoScroll)
             }
         }
 
@@ -1609,6 +1694,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     downRawY = event.rawY
                     lastRawX = event.rawX
                     lastRawY = event.rawY
+                    downWindowX = dragDialog.window?.attributes?.x ?: 0
+                    downWindowY = dragDialog.window?.attributes?.y ?: 0
                     if (!dockExpanded) {
                         resetSmartAnchor(event.rawX)
                     }
@@ -1620,19 +1707,30 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - lastRawX
-                    val dy = event.rawY - lastRawY
                     lastRawX = event.rawX
                     lastRawY = event.rawY
                     if (!movedDuringTouch && hypot(event.rawX - downRawX, event.rawY - downRawY) > touchSlop) {
                         movedDuringTouch = true
                     }
-                    offsetDialogWindowPosition(dragDialog, dx.roundToInt(), dy.roundToInt())
-                    updateHover(event.rawX, event.rawY)
+                    val targetX = (downWindowX + (event.rawX - downRawX)).roundToInt()
+                    val targetY = (downWindowY + (event.rawY - downRawY)).roundToInt()
+                    scheduleDragFrame(
+                        dialog = dragDialog,
+                        targetX = targetX,
+                        targetY = targetY,
+                        hoverRawX = event.rawX,
+                        hoverRawY = event.rawY
+                    ) { hx, hy ->
+                        updateHover(hx, hy)
+                    }
                     return true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cancelPendingDragFrame()
+                    if (event.actionMasked == MotionEvent.ACTION_UP && movedDuringTouch) {
+                        updateHover(event.rawX, event.rawY)
+                    }
                     val target = activeTarget
                     clearActive()
                     if (target != null && event.actionMasked == MotionEvent.ACTION_UP) {
@@ -1654,6 +1752,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         backdrop: View?
     ) {
         if (dismissing) return
+        cancelPendingDragFrame()
         uninstallOverlaySystemGuards()
         dismissing = true
         activeAutoScrollStop?.invoke()
@@ -2060,6 +2159,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     fun dismissOverlayImmediate() {
+        cancelPendingDragFrame()
         uninstallOverlaySystemGuards()
         ocrJob?.cancel()
         ocrJob = null

@@ -410,6 +410,11 @@ object ContentCaptureHook {
                 val selStart = view.selectionStart
                 val selEnd = view.selectionEnd
                 val hasExplicitSelection = selStart >= 0 && selEnd > selStart && selEnd <= raw.length
+                val leadingTrim = if (hasExplicitSelection) {
+                    0
+                } else {
+                    raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                }
                 val selected = if (hasExplicitSelection) {
                     raw.substring(selStart, selEnd).trim()
                 } else {
@@ -422,7 +427,8 @@ object ContentCaptureHook {
                     val localX = (touchX - loc[0]).coerceIn(0f, view.width.toFloat().coerceAtLeast(1f))
                     val localY = (touchY - loc[1]).coerceIn(0f, view.height.toFloat().coerceAtLeast(1f))
                     val anchorOffset = if (!hasExplicitSelection && touchX >= 0f && touchY >= 0f) {
-                        runCatching { view.getOffsetForPosition(localX, localY) }.getOrDefault(-1)
+                        val rawOffset = runCatching { view.getOffsetForPosition(localX, localY) }.getOrDefault(-1)
+                        if (rawOffset >= 0) (rawOffset - leadingTrim).coerceIn(0, selected.length) else -1
                     } else {
                         -1
                     }
@@ -761,7 +767,7 @@ object ContentCaptureHook {
         // Fallback for text payloads when bridge is unreachable
         runCatching {
             val intent = Intent(PortalOverlayService.ACTION_OPEN_PORTAL).apply {
-                component = ComponentName("com.hyperhalo", PortalOverlayService::class.java.name)
+                component = ComponentName(BuildConfig.APPLICATION_ID, PortalOverlayService::class.java.name)
                 putExtras(extras)
             }
             context.startService(intent)

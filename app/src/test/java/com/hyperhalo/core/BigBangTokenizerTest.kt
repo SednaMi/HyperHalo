@@ -178,4 +178,40 @@ class BigBangTokenizerTest {
         assertFalse("Must not split '][' into separate punct token in $texts", "][" in texts)
         assertEquals(raw, tokens.joinToString("") { it.text })
     }
+
+    @Test
+    fun resolvesAnchorParagraphUsingVisualHeightWhenParagraphLengthsVary() {
+        val raw = """
+            原文：Antigravity 官方发布了后台日志狂写硬盘问题的修复。CLI 在 12 月 15 日发了 1.5.31，更新日志说后台任务日志改为只追加新输出。桌面版 2.40.1（更新日志标注 12 月 14 日）说会减少活跃会话和长时间后台命令期间的磁盘写入，逐步推送，可能还没到你手上。
+            	
+            后台命令只要还在输出，agy 就每秒把整份任务日志从头重写一遍，日志越长，写得越多。
+            	
+            后果是大量反复写盘。issue 发起人在 agy 1.5.11 和 Linux 上实测：一份 25MB 的日志，约 3.5 小时里进程累计写入 287GB，这是他一个人的数据。报告人和评论者担心，这会白白消耗 SSD 寿命。评论区有 4 位 macOS 用户、2 位 Windows 用户（其中 1 位用桌面版）贴了自测数据。
+            	
+            我没有实测 1.5.31，这条 issue 截至 12 月 15 日还开着。X 上有位 Windows 用户称，他的桌面版 2.40.1 开了不到 2 小时，两个进程合计写了 5.7GB，只是他一个人的反馈。
+            	
+            升级和检查：
+            1. 运行 agy --version，低于 1.5.31 就运行 agy update，桌面版可升到 2.40.1 以上。
+            2. Linux 或 macOS 上用 CLI 的，可以看一眼大于 10 MiB 的任务日志：
+            find ~/.gemini/antigravity-cli/brain -path '*/tasks/task-*.log' -size +10M -exec ls -lh {} +
+            它只适用于 Linux 和 macOS 上的 CLI。
+            	
+            你那边已经升到新版本了吗？
+            #Antigravity #AI编程 #谷歌 #SSD #程序员
+        """.trimIndent()
+        val tokens = BigBangTokenizer.tokenize(raw)
+
+        // Paragraph 3 ("我没有实测 1.5.31...") sits around 50%..60% of the visual height;
+        // linear paragraph-count mapping used to jump down to paragraph 6 ("2. Linux 或 macOS...").
+        for (ratio in listOf(0.50f, 0.55f, 0.60f)) {
+            assertEquals(
+                "Expected ratio=$ratio to resolve to paragraph 3",
+                3,
+                BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = ratio, rawText = raw)
+            )
+        }
+        assertEquals(0, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = 0.05f, rawText = raw))
+        val maxPara = tokens.maxOf { it.paragraphIndex }
+        assertEquals(maxPara, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = 0.98f, rawText = raw))
+    }
 }

@@ -111,13 +111,24 @@ object PortalPrefs {
                 .apply()
         } else {
             val loaded = readSettingsFrom(remote)
+            val mergedLoaded = if (
+                loaded.ruleOrderIds.isEmpty() &&
+                !remote.contains(KEY_RULE_ORDER_IDS_JSON) &&
+                _settings.value.ruleOrderIds.isNotEmpty()
+            ) {
+                loaded.copy(ruleOrderIds = _settings.value.ruleOrderIds).also {
+                    writeSettingsTo(remote, it)
+                }
+            } else {
+                loaded
+            }
             val loadedRules = readCustomRulesFrom(remote)
             val loadedCleanRules = readUrlCleanRulesFrom(remote)
-            _settings.value = loaded
+            _settings.value = mergedLoaded
             _customRules.value = loadedRules
             _urlCleanRules.value = loadedCleanRules
             if (::prefs.isInitialized) {
-                writeSettingsTo(prefs, loaded)
+                writeSettingsTo(prefs, mergedLoaded)
                 prefs.edit()
                     .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules))
                     .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(loadedCleanRules))
@@ -170,23 +181,27 @@ object PortalPrefs {
     }
 
     private fun writeSettingsTo(target: SharedPreferences, next: PortalSettings) {
-        target.edit()
-            .putBoolean(KEY_MODULE_ENABLED, next.moduleEnabled)
-            .putBoolean(KEY_LEFT_EDGE, next.enableLeftEdge)
-            .putBoolean(KEY_RIGHT_EDGE, next.enableRightEdge)
-            .putString(KEY_DEFAULT_DOCK_SIDE, next.defaultDockSide)
-            .putBoolean(KEY_HOVER_PIN, next.hoverToPin)
-            .putBoolean(KEY_FREEFORM, next.openInFreeform)
-            .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
-            .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
-            .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
-            .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
-            .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
-            .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
-            .putStringSet(KEY_DISABLED_RULES, next.disabledRuleIds)
-            .putStringSet(KEY_BLACKLIST, next.blacklistedPackages)
-            .putString(KEY_RULE_ORDER_IDS_JSON, json.encodeToString(next.ruleOrderIds))
-            .apply()
+        runCatching {
+            target.edit()
+                .putBoolean(KEY_MODULE_ENABLED, next.moduleEnabled)
+                .putBoolean(KEY_LEFT_EDGE, next.enableLeftEdge)
+                .putBoolean(KEY_RIGHT_EDGE, next.enableRightEdge)
+                .putString(KEY_DEFAULT_DOCK_SIDE, next.defaultDockSide)
+                .putBoolean(KEY_HOVER_PIN, next.hoverToPin)
+                .putBoolean(KEY_FREEFORM, next.openInFreeform)
+                .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
+                .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
+                .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
+                .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
+                .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
+                .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
+                .putStringSet(KEY_DISABLED_RULES, HashSet(next.disabledRuleIds))
+                .putStringSet(KEY_BLACKLIST, HashSet(next.blacklistedPackages))
+                .putString(KEY_RULE_ORDER_IDS_JSON, json.encodeToString(next.ruleOrderIds))
+                .apply()
+        }.onFailure { err ->
+            DiagnosticLogger.w("PortalPrefs", "writeSettingsTo failed: ${err.message}")
+        }
     }
 
     fun update(transform: (PortalSettings) -> PortalSettings) {

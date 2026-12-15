@@ -273,7 +273,7 @@ class PortalBridgeProvider : ContentProvider() {
     ): Int = 0
 
     companion object {
-        const val AUTHORITY = "com.hyperhalo.bridge"
+        const val AUTHORITY = "io.github.sednami.hyperhalo.bridge"
         val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")
 
         const val METHOD_ALLOC_CAPTURE = "alloc_capture"

@@ -2,7 +2,7 @@ package com.hyperhalo.core
 
 import java.text.BreakIterator
 import java.util.Locale
-import kotlin.math.roundToInt
+import kotlin.math.ceil
 
 enum class TokenKind {
     WORD,
@@ -80,6 +80,14 @@ object BigBangTokenizer {
         return mergeConsecutivePunctuation(result)
     }
 
+    private const val ESTIMATED_CHARS_PER_LINE = 22f
+
+    private data class ParagraphVisualSpan(
+        val paragraphIndex: Int,
+        val topLine: Float,
+        val bottomLine: Float
+    )
+
     /**
      * Resolves the paragraph index nearest to [anchorCharOffset] (exact TextView offset)
      * or [anchorParagraphRatio] (0f..1f estimated from touchY inside contentRect).
@@ -87,7 +95,8 @@ object BigBangTokenizer {
     fun resolveAnchorParagraph(
         tokens: List<BigBangToken>,
         anchorCharOffset: Int = -1,
-        anchorParagraphRatio: Float = -1f
+        anchorParagraphRatio: Float = -1f,
+        rawText: String = ""
     ): Int {
         if (tokens.isEmpty()) return -1
         if (anchorCharOffset >= 0) {
@@ -105,9 +114,93 @@ object BigBangTokenizer {
         if (anchorParagraphRatio in 0f..1f) {
             val maxPara = tokens.maxOf { it.paragraphIndex }
             if (maxPara <= 0) return 0
-            return (anchorParagraphRatio * maxPara).roundToInt().coerceIn(0, maxPara)
+            val (spans, totalLines) = if (rawText.isNotBlank()) {
+                buildVisualSpansFromRawText(rawText)
+            } else {
+                buildVisualSpansFromTokens(tokens)
+            }
+            if (spans.isEmpty() || totalLines <= 0f) return 0
+            val targetLine = anchorParagraphRatio.coerceIn(0f, 1f) * totalLines
+            val hit = spans.firstOrNull { targetLine in it.topLine..it.bottomLine }
+                ?: spans.minByOrNull { span ->
+                    when {
+                        targetLine < span.topLine -> span.topLine - targetLine
+                        targetLine > span.bottomLine -> targetLine - span.bottomLine
+                        else -> 0f
+                    }
+                }
+            return (hit?.paragraphIndex ?: 0).coerceIn(0, maxPara)
         }
         return -1
+    }
+
+    private fun estimateVisualWidth(text: String): Float {
+        var width = 0f
+        for (ch in text) {
+            width += when {
+                ch.isWhitespace() -> 0.4f
+                ch.code < 128 -> 0.55f
+                else -> 1.0f
+            }
+        }
+        return width
+    }
+
+    private fun buildVisualSpansFromRawText(rawText: String): Pair<List<ParagraphVisualSpan>, Float> {
+        val spans = mutableListOf<ParagraphVisualSpan>()
+        val len = rawText.length
+        var lineStart = 0
+        var paragraphIndex = 0
+        var cursorLine = 0f
+
+        while (lineStart <= len) {
+            var lineEnd = lineStart
+            while (lineEnd < len && rawText[lineEnd] != '\n' && rawText[lineEnd] != '\r') {
+                lineEnd++
+            }
+            val line = rawText.substring(lineStart, lineEnd)
+            val cleaned = cleanVisibleToken(line)
+            if (cleaned.isNotEmpty()) {
+                val lineCount = ceil(estimateVisualWidth(cleaned) / ESTIMATED_CHARS_PER_LINE).coerceAtLeast(1f)
+                val top = cursorLine
+                val bottom = top + lineCount
+                spans += ParagraphVisualSpan(paragraphIndex, top, bottom)
+                cursorLine = bottom + 0.35f
+                paragraphIndex++
+            } else if (spans.isNotEmpty()) {
+                cursorLine += 1.0f
+            }
+
+            if (lineEnd >= len) break
+            lineStart = if (rawText[lineEnd] == '\r' && lineEnd + 1 < len && rawText[lineEnd + 1] == '\n') {
+                lineEnd + 2
+            } else {
+                lineEnd + 1
+            }
+        }
+        if (spans.isEmpty()) return emptyList<ParagraphVisualSpan>() to 0f
+        val totalLines = maxOf(spans.last().bottomLine, cursorLine - 0.35f).coerceAtLeast(1f)
+        return spans to totalLines
+    }
+
+    private fun buildVisualSpansFromTokens(tokens: List<BigBangToken>): Pair<List<ParagraphVisualSpan>, Float> {
+        val grouped = tokens.groupBy { it.paragraphIndex }.toSortedMap()
+        if (grouped.isEmpty()) return emptyList<ParagraphVisualSpan>() to 0f
+        val spans = mutableListOf<ParagraphVisualSpan>()
+        var cursorLine = 0f
+        for ((paraIdx, paraTokens) in grouped) {
+            var width = 0f
+            for (token in paraTokens) {
+                width += estimateVisualWidth(token.text)
+            }
+            val lineCount = ceil(width / ESTIMATED_CHARS_PER_LINE).coerceAtLeast(1f)
+            val top = cursorLine
+            val bottom = top + lineCount
+            spans += ParagraphVisualSpan(paraIdx, top, bottom)
+            cursorLine = bottom + 0.35f
+        }
+        val totalLines = spans.last().bottomLine.coerceAtLeast(1f)
+        return spans to totalLines
     }
 
     fun joinSelectedTokens(tokens: List<BigBangToken>, selectedIndices: Set<Int>): String {

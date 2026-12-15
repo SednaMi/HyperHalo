@@ -11,7 +11,7 @@ import java.io.File
  */
 object ProcessFilter {
 
-    private const val HYPER_HALO_PKG = "com.hyperhalo"
+    private val HYPER_HALO_PKGS = setOf("io.github.sednami.hyperhalo", "com.hyperhalo")
     private const val MIUI_CONTENT_EXT_PKG = "com.miui.contentextension"
 
     private val IRRELEVANT_PACKAGE_PREFIXES = listOf(
@@ -55,7 +55,7 @@ object ProcessFilter {
      */
     fun shouldHookProcess(packageName: String, processName: String?): Boolean {
         val pkg = packageName.trim()
-        if (pkg.isEmpty() || pkg == HYPER_HALO_PKG) return false
+        if (pkg.isEmpty() || pkg in HYPER_HALO_PKGS) return false
 
         // Always allow Xiaomi Taplus / ContentExtension service process and system_server
         if (pkg == MIUI_CONTENT_EXT_PKG) return true

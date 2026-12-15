@@ -14,6 +14,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -80,7 +81,12 @@ internal class BigBangPanelController(
     private var tokens: List<BigBangToken> =
         BigBangTokenizer.tokenize(initialText, PortalPrefs.getUrlCleanRules())
     private var focusedParagraphIndex: Int =
-        BigBangTokenizer.resolveAnchorParagraph(tokens, anchorCharOffset, anchorParagraphRatio)
+        BigBangTokenizer.resolveAnchorParagraph(
+            tokens = tokens,
+            anchorCharOffset = anchorCharOffset,
+            anchorParagraphRatio = anchorParagraphRatio,
+            rawText = initialText
+        )
     private var hasUserInteracted: Boolean = false
     private val selectedIndices = linkedSetOf<Int>()
     private val chipViews = mutableMapOf<Int, TextView>()
@@ -116,6 +122,40 @@ internal class BigBangPanelController(
 
     private val runningAnimators = mutableListOf<ValueAnimator>()
     private val dialogAnimators = mutableMapOf<Dialog, ValueAnimator>()
+    private var pendingTempDragRawX = 0f
+    private var pendingTempDragRawY = 0f
+    private var hasPendingTempDragFrame = false
+    private var tempDragFrameScheduled = false
+    private val tempDragFrameCallback = Choreographer.FrameCallback {
+        tempDragFrameScheduled = false
+        if (!hasPendingTempDragFrame || dismissed) {
+            hasPendingTempDragFrame = false
+            return@FrameCallback
+        }
+        val rawX = pendingTempDragRawX
+        val rawY = pendingTempDragRawY
+        hasPendingTempDragFrame = false
+        moveTempDragCard(rawX, rawY)
+        onDragHover(rawX, rawY)
+    }
+
+    private fun scheduleTempDragFrame(rawX: Float, rawY: Float) {
+        pendingTempDragRawX = rawX
+        pendingTempDragRawY = rawY
+        hasPendingTempDragFrame = true
+        if (!tempDragFrameScheduled) {
+            tempDragFrameScheduled = true
+            Choreographer.getInstance().postFrameCallback(tempDragFrameCallback)
+        }
+    }
+
+    private fun cancelPendingTempDragFrame() {
+        if (tempDragFrameScheduled) {
+            Choreographer.getInstance().removeFrameCallback(tempDragFrameCallback)
+        }
+        tempDragFrameScheduled = false
+        hasPendingTempDragFrame = false
+    }
     private var focusGlowAnimator: ValueAnimator? = null
     private var pendingFocusGlowRunnable: Runnable? = null
     private val focusGlowTargets = mutableListOf<BigBangToken>()
@@ -364,6 +404,7 @@ internal class BigBangPanelController(
     fun dismissImmediate() {
         dismissed = true
         bottomVisible = false
+        cancelPendingTempDragFrame()
         cancelFocusGlow(restoreStyle = false)
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
@@ -1056,8 +1097,7 @@ internal class BigBangPanelController(
                         }
                     }
                     if (dragging) {
-                        moveTempDragCard(event.rawX, event.rawY)
-                        onDragHover(event.rawX, event.rawY)
+                        scheduleTempDragFrame(event.rawX, event.rawY)
                         return true
                     }
                     return super.dispatchTouchEvent(event)
@@ -1067,9 +1107,13 @@ internal class BigBangPanelController(
                     if (dragging) {
                         dragging = false
                         scrollingPreview = false
+                        cancelPendingTempDragFrame()
                         val selected = activeDraggedText.ifBlank { currentSelectedText }
                         activeDraggedText = ""
                         val isUp = event.actionMasked == MotionEvent.ACTION_UP
+                        if (isUp) {
+                            onDragHover(event.rawX, event.rawY)
+                        }
                         when (onDragFinish(isUp, selected)) {
                             DropOutcome.LAUNCHED_AND_DISMISSED -> {
                                 dismissTempDragCardImmediate()
@@ -1243,6 +1287,7 @@ internal class BigBangPanelController(
     }
 
     private fun dismissTempDragCardImmediate() {
+        cancelPendingTempDragFrame()
         tempDragDialog?.let { dlg ->
             dialogAnimators.remove(dlg)?.cancel()
             runCatching { dlg.dismiss() }

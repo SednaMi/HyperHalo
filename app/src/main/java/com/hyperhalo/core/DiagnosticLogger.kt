@@ -140,7 +140,7 @@ object DiagnosticLogger {
     }
 
     fun shareExportedLog(context: Context, file: File): Result<Unit> = runCatching {
-        val uri = FileProvider.getUriForFile(context, "com.hyperhalo.fileprovider", file)
+        val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)

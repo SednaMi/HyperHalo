@@ -49,7 +49,7 @@ import org.json.JSONObject
 object SystemServerHook {
 
     private const val TAG = "HyperHalo.SystemServer"
-    private const val HYPER_HALO_PKG = "com.hyperhalo"
+    private const val HYPER_HALO_PKG = "io.github.sednami.hyperhalo"
     private const val BARD_PKG = "com.google.android.apps.bard"
     private const val GOOGLE_APP_PKG = "com.google.android.googlequicksearchbox"
     private const val WINDOWING_MODE_FREEFORM = 5

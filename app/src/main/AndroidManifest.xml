@@ -73,14 +73,14 @@
         <!-- Cross-process IPC bridge for hooked apps (safe image write + portal trigger) -->
         <provider
             android:name=".core.PortalBridgeProvider"
-            android:authorities="com.hyperhalo.bridge"
+            android:authorities="${applicationId}.bridge"
             android:exported="true"
             tools:ignore="ExportedContentProvider" />
 
         <!-- Share captured images / screenshots safely to target apps -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="com.hyperhalo.fileprovider"
+            android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data

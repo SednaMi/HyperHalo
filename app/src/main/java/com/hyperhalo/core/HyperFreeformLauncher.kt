@@ -346,7 +346,7 @@ object HyperFreeformLauncher {
                     payloadType = payload.type
                 )
                 val uri = runCatching {
-                    FileProvider.getUriForFile(context, "com.hyperhalo.fileprovider", prepared.file)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", prepared.file)
                 }.getOrNull()
                 if (uri != null) {
                     if (targetPkg.isNotBlank() && targetPkg != context.packageName) {

@@ -24,6 +24,7 @@ class ProcessFilterTest {
         assertFalse(ProcessFilter.shouldHookProcess("com.example.app", "com.other.unrelated"))
         assertFalse(ProcessFilter.shouldHookProcess("com.xiaomi.xmsf", "com.xiaomi.xmsf"))
         assertFalse(ProcessFilter.shouldHookProcess("com.google.android.gms", "com.google.android.gms"))
+        assertFalse(ProcessFilter.shouldHookProcess("io.github.sednami.hyperhalo", "io.github.sednami.hyperhalo"))
         assertFalse(ProcessFilter.shouldHookProcess("com.hyperhalo", "com.hyperhalo"))
     }
 }
