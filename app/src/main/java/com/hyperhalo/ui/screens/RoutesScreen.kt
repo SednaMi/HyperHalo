@@ -3,6 +3,15 @@ package com.hyperhalo.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -241,7 +250,15 @@ fun RoutesScreen(contentPadding: PaddingValues) {
 
         if (activeTab == RoutesTab.SIDEBAR_ORDER) {
             item(key = "sort_tip_card") {
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(140)
+                        )
+                ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -251,7 +268,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             fontSize = 13.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
-                        if (settings.ruleOrderIds.isNotEmpty()) {
+                        AnimatedVisibility(
+                            visible = settings.ruleOrderIds.isNotEmpty(),
+                            enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+                            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                        ) {
                             Button(
                                 onClick = {
                                     PortalPrefs.resetRuleOrder()
@@ -267,11 +288,27 @@ fun RoutesScreen(contentPadding: PaddingValues) {
             }
 
             item(key = "sort_list_header") {
-                SmallTitle(text = "侧边栏应用顺序（共 ${localOrder.size} 项）")
+                Box(
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = tween(180),
+                        placementSpec = tween(220),
+                        fadeOutSpec = tween(140)
+                    )
+                ) {
+                    SmallTitle(text = "侧边栏应用顺序（共 ${localOrder.size} 项）")
+                }
             }
 
             item(key = "sort_list_card") {
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(140)
+                        )
+                ) {
                     if (localOrder.isEmpty()) {
                         Text(
                             text = "暂无已启用且已安装的应用规则，请切换到「规则与开关」启用。",
@@ -288,6 +325,25 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             localOrder.forEachIndexed { index, rule ->
                                 key(rule.id) {
                                     val isDragging = draggingRuleId == rule.id
+                                    val dragScale by animateFloatAsState(
+                                        targetValue = if (isDragging) 1.02f else 1f,
+                                        animationSpec = tween(130),
+                                        label = "drag_scale"
+                                    )
+                                    val dragAlpha by animateFloatAsState(
+                                        targetValue = if (isDragging) 0.94f else 1f,
+                                        animationSpec = tween(130),
+                                        label = "drag_alpha"
+                                    )
+                                    val dragBg by animateColorAsState(
+                                        targetValue = if (isDragging) {
+                                            MiuixTheme.colorScheme.primary.copy(alpha = 0.08f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                        animationSpec = tween(130),
+                                        label = "drag_bg"
+                                    )
                                     val iconCacheKey = BuiltInRuleIcons.cacheKey(context, rule)
                                     val iconBitmap = remember(iconCacheKey, iconSizePx) {
                                         BuiltInRuleIcons.loadRoundedIcon(context, rule, iconSizePx)
@@ -311,17 +367,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                             }
                                             .graphicsLayer {
                                                 translationY = if (isDragging) dragOffsetY else 0f
-                                                scaleX = if (isDragging) 1.02f else 1f
-                                                scaleY = if (isDragging) 1.02f else 1f
-                                                alpha = if (isDragging) 0.94f else 1f
+                                                scaleX = dragScale
+                                                scaleY = dragScale
+                                                alpha = dragAlpha
                                             }
-                                            .background(
-                                                if (isDragging) {
-                                                    MiuixTheme.colorScheme.primary.copy(alpha = 0.08f)
-                                                } else {
-                                                    Color.Transparent
-                                                }
-                                            )
+                                            .background(dragBg)
                                             .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
@@ -479,17 +529,39 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                 }
             }
         } else {
-            item { SmallTitle(text = "自定义应用与规则管理") }
+            item(key = "custom_header") {
+                Box(
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = tween(180),
+                        placementSpec = tween(220),
+                        fadeOutSpec = tween(140)
+                    )
+                ) {
+                    SmallTitle(text = "自定义应用与规则管理")
+                }
+            }
 
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+            item(key = "custom_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(140)
+                        )
+                ) {
                     ArrowPreference(
                         title = if (showEditor) "收起新增目标" else "新增自定义目标 / 正则直达",
                         summary = "统一支持普通应用、正则直达（用 {q} / {1} 占位）与小窗设置",
                         onClick = { showEditor = !showEditor }
                     )
 
-                    if (showEditor) {
+                    AnimatedVisibility(
+                        visible = showEditor,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                    ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -518,19 +590,25 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                 label = "匹配正则（可选，如 (BV[0-9A-Za-z]{10})；留空为常驻应用）",
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            if (ruleMatchRegex.isNotBlank()) {
-                                TextField(
-                                    value = ruleExtractGroup,
-                                    onValueChange = { ruleExtractGroup = it.filter { ch -> ch.isDigit() } },
-                                    label = "提取正则分组序号（默认 0 为完整匹配，1 为首个括号组）",
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                SwitchPreference(
-                                    title = "未命中时静默隐藏",
-                                    summary = "平时不占侧边栏常驻位，仅文字命中正则时自动浮现并置顶",
-                                    checked = ruleHideWhenUnmatched,
-                                    onCheckedChange = { ruleHideWhenUnmatched = it }
-                                )
+                            AnimatedVisibility(
+                                visible = ruleMatchRegex.isNotBlank(),
+                                enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+                                exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    TextField(
+                                        value = ruleExtractGroup,
+                                        onValueChange = { ruleExtractGroup = it.filter { ch -> ch.isDigit() } },
+                                        label = "提取正则分组序号（默认 0 为完整匹配，1 为首个括号组）",
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    SwitchPreference(
+                                        title = "未命中时静默隐藏",
+                                        summary = "平时不占侧边栏常驻位，仅文字命中正则时自动浮现并置顶",
+                                        checked = ruleHideWhenUnmatched,
+                                        onCheckedChange = { ruleHideWhenUnmatched = it }
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier
@@ -617,7 +695,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                         }
                     )
 
-                    if (showProcessTextPanel) {
+                    AnimatedVisibility(
+                        visible = showProcessTextPanel,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                    ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -684,7 +766,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                         }
                     )
 
-                    if (showJsonPanel) {
+                    AnimatedVisibility(
+                        visible = showJsonPanel,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                    ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -742,23 +828,46 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                         }
                     }
 
-                    statusMessage?.let { msg ->
-                        Text(
-                            text = msg,
-                            fontSize = 12.sp,
-                            color = MiuixTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                        )
+                    AnimatedVisibility(
+                        visible = statusMessage != null,
+                        enter = expandVertically(tween(160)) + fadeIn(tween(160)),
+                        exit = shrinkVertically(tween(140)) + fadeOut(tween(120))
+                    ) {
+                        statusMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                 }
             }
 
             grouped.forEach { (category, rules) ->
                 item(key = "header_${category.name}") {
-                    SmallTitle(text = category.displayName)
+                    Box(
+                        modifier = Modifier.animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(140)
+                        )
+                    ) {
+                        SmallTitle(text = category.displayName)
+                    }
                 }
                 item(key = "card_${category.name}") {
-                    Card(modifier = Modifier.fillMaxWidth()) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = tween(220),
+                                fadeOutSpec = tween(140)
+                            )
+                            .animateContentSize(animationSpec = tween(200))
+                    ) {
                         rules.forEach { rule ->
                             val enabled = rule.id !in settings.disabledRuleIds
                             val isCustom = rule.id in customIds

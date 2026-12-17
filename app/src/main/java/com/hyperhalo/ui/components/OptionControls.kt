@@ -1,5 +1,7 @@
 package com.hyperhalo.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,12 +41,26 @@ fun <T> SegmentedOptionRow(
     ) {
         options.forEach { (value, label) ->
             val isSelected = value == selected
+            val bgColor by animateColorAsState(
+                targetValue = if (isSelected) MiuixTheme.colorScheme.primary else Color.Transparent,
+                animationSpec = tween(durationMillis = 180),
+                label = "segment_bg"
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (isSelected) {
+                    MiuixTheme.colorScheme.onPrimary
+                } else {
+                    MiuixTheme.colorScheme.onSurface.copy(alpha = 0.78f)
+                },
+                animationSpec = tween(durationMillis = 180),
+                label = "segment_text"
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(38.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(if (isSelected) MiuixTheme.colorScheme.primary else Color.Transparent)
+                    .background(bgColor)
                     .clickable { onSelect(value) }
                     .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center
@@ -52,11 +69,7 @@ fun <T> SegmentedOptionRow(
                     text = label,
                     fontSize = 13.5.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isSelected) {
-                        MiuixTheme.colorScheme.onPrimary
-                    } else {
-                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.78f)
-                    },
+                    color = textColor,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
@@ -73,17 +86,29 @@ fun SelectablePillChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
+            MiuixTheme.colorScheme.primary
+        } else {
+            MiuixTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "pill_bg"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) {
+            MiuixTheme.colorScheme.onPrimary
+        } else {
+            MiuixTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "pill_text"
+    )
     Box(
         modifier = modifier
             .height(36.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(
-                if (selected) {
-                    MiuixTheme.colorScheme.primary
-                } else {
-                    MiuixTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                }
-            )
+            .background(bgColor)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center
@@ -92,11 +117,7 @@ fun SelectablePillChip(
             text = label,
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) {
-                MiuixTheme.colorScheme.onPrimary
-            } else {
-                MiuixTheme.colorScheme.onSurface.copy(alpha = 0.82f)
-            },
+            color = textColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis

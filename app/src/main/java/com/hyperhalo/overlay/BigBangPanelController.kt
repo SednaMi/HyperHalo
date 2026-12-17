@@ -25,6 +25,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ScrollView
@@ -289,6 +290,7 @@ internal class BigBangPanelController(
         hasUserInteracted = false
         selectedIndices.clear()
         populateChips()
+        animateRetokenizedChips()
         topScrollView?.scrollTo(0, 0)
 
         val topMetrics = measureTopCardSize()
@@ -702,11 +704,62 @@ internal class BigBangPanelController(
         val chip = chipViews[tokenIndex]
         if (token != null && chip != null) {
             applyChipStyle(chip, token, selected)
+            animateChipToggle(chip, selected)
         }
         val joined = currentSelectedText
         syncCardLayout(joined, animate = true)
         onSelectionChanged(joined, baseText)
         return true
+    }
+
+    private fun animateChipToggle(chip: TextView, selected: Boolean) {
+        chip.animate().cancel()
+        chip.alpha = 1f
+        chip.translationY = 0f
+        if (selected) {
+            chip.scaleX = 0.92f
+            chip.scaleY = 0.92f
+            chip.animate()
+                .setStartDelay(0L)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(145L)
+                .setInterpolator(OvershootInterpolator(1.35f))
+                .start()
+        } else {
+            chip.scaleX = 1.03f
+            chip.scaleY = 1.03f
+            chip.animate()
+                .setStartDelay(0L)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(110L)
+                .setInterpolator(DecelerateInterpolator(1.5f))
+                .start()
+        }
+    }
+
+    private fun animateRetokenizedChips() {
+        val offsetPx = dp(5).toFloat()
+        val interp = DecelerateInterpolator(1.6f)
+        tokens.forEachIndexed { idx, token ->
+            val chip = chipViews[token.index] ?: return@forEachIndexed
+            chip.animate().cancel()
+            chip.alpha = 0f
+            chip.scaleX = 0.90f
+            chip.scaleY = 0.90f
+            chip.translationY = offsetPx
+            val delayMs = idx.coerceAtMost(12) * 14L
+            chip.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationY(0f)
+                .setStartDelay(delayMs)
+                .setDuration(165L)
+                .setInterpolator(interp)
+                .start()
+        }
     }
 
     private data class TopMetrics(
@@ -991,13 +1044,23 @@ internal class BigBangPanelController(
     private fun hideBottomDialog(animate: Boolean) {
         if (!bottomVisible) return
         bottomVisible = false
-        bottomTextView?.text = ""
 
-        val bDlg = bottomDialog ?: return
-        if (!bDlg.isShowing) return
+        val bDlg = bottomDialog
+        if (bDlg == null || !bDlg.isShowing) {
+            bottomTextView?.text = ""
+            return
+        }
         if (animate) {
             val curY = bDlg.window?.attributes?.y ?: bottomCardY
             val curA = bDlg.window?.attributes?.alpha ?: 1f
+            bottomScrollView?.animate()?.cancel()
+            bottomScrollView?.animate()
+                ?.setStartDelay(0L)
+                ?.scaleX(0.94f)
+                ?.scaleY(0.94f)
+                ?.setDuration(210L)
+                ?.setInterpolator(exitInterpolator)
+                ?.start()
             animateDialogWindow(
                 dialog = bDlg,
                 fromX = null,
@@ -1010,10 +1073,12 @@ internal class BigBangPanelController(
                 interpolator = exitInterpolator
             ) {
                 if (!bottomVisible && !dismissed) {
+                    bottomTextView?.text = ""
                     runCatching { bDlg.dismiss() }
                 }
             }
         } else {
+            bottomTextView?.text = ""
             dialogAnimators.remove(bDlg)?.cancel()
             runCatching { bDlg.dismiss() }
         }
@@ -1201,12 +1266,6 @@ internal class BigBangPanelController(
     private fun showTempDragCard(text: String, rawX: Float, rawY: Float) {
         dismissTempDragCardImmediate()
         val dlg = createPanelDialog(touchable = false, noLimits = true)
-        val card = FrameLayout(appContext).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
         val tv = TextView(appContext).apply {
             this.text = text.trim()
             setTextColor(Color.parseColor(if (isDark) "#F5FFFFFF" else "#EB161920"))
@@ -1221,8 +1280,39 @@ internal class BigBangPanelController(
             ellipsize = TextUtils.TruncateAt.END
             maxWidth = dp(176)
             setPadding(dp(15), dp(11), dp(15), dp(11))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val halo = GlowHaloView(appContext).apply {
+            compact = true
+            cornerRadiusPx = dp(18).toFloat()
+            haloInsetPx = dp(2).toFloat()
+            layoutParams = FrameLayout.LayoutParams(0, 0)
+            enableAmbient(0.55f)
+        }
+        val card = object : FrameLayout(appContext) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                measureChild(tv, widthMeasureSpec, heightMeasureSpec)
+                val w = tv.measuredWidth
+                val h = tv.measuredHeight
+                halo.measure(
+                    MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+                )
+                setMeasuredDimension(w, h)
+            }
+        }.apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         card.addView(tv)
+        card.addView(halo)
+        card.scaleX = 0.90f
+        card.scaleY = 0.90f
         card.measure(
             View.MeasureSpec.makeMeasureSpec(dp(176), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -1250,7 +1340,14 @@ internal class BigBangPanelController(
         }
         tempDragRoot = card
         tempDragDialog = dlg
-        runCatching { dlg.show() }.onFailure { err ->
+        runCatching { dlg.show() }.onSuccess {
+            card.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(130L)
+                .setInterpolator(DecelerateInterpolator(1.5f))
+                .start()
+        }.onFailure { err ->
             DiagnosticLogger.w("BigBangPanel", "Failed to show tempDragDialog", err)
         }
     }
@@ -1440,6 +1537,7 @@ internal class BigBangPanelController(
                 val chip = chipViews[idx]
                 if (token != null && chip != null) {
                     applyChipStyle(chip, token, nowSelected)
+                    animateChipToggle(chip, nowSelected)
                 }
             }
         }

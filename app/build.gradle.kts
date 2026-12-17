@@ -102,5 +102,8 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 
+    // Offline QR decoding for the hover capsule (image -> WeChat / Alipay / browser)
+    implementation(libs.zxing.core)
+
     testImplementation(libs.junit)
 }

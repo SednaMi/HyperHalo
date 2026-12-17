@@ -4,6 +4,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,10 +65,16 @@ private fun HyperHaloRoot() {
             }
         }
     ) { innerPadding ->
-        when (selectedTab) {
-            0 -> OverviewScreen(contentPadding = innerPadding)
-            1 -> RoutesScreen(contentPadding = innerPadding)
-            else -> SettingsScreen(contentPadding = innerPadding)
+        Crossfade(
+            targetState = selectedTab,
+            animationSpec = tween(durationMillis = 180),
+            label = "main_tab"
+        ) { tab ->
+            when (tab) {
+                0 -> OverviewScreen(contentPadding = innerPadding)
+                1 -> RoutesScreen(contentPadding = innerPadding)
+                else -> SettingsScreen(contentPadding = innerPadding)
+            }
         }
     }
 }
