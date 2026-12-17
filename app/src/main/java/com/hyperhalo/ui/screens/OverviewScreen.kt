@@ -110,6 +110,9 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         null -> "Root：检测中…"
                     }
                     val sfgLabel = when {
+                        !settings.useHyperLightSfg -> {
+                            "  ·  材质：${HyperMaterialHelper.resolveSystemMaterialMode(context).displayName}"
+                        }
                         sfgSnapshot?.active == true -> "  ·  SFG：已联动"
                         sfgSnapshot?.connected == true -> "  ·  SFG：已接入(未开启)"
                         else -> ""

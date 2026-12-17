@@ -2,14 +2,18 @@ package com.hyperhalo.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,9 +26,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperhalo.BuildConfig
 import com.hyperhalo.core.DiagnosticLogger
+import com.hyperhalo.core.FxRateCache
+import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.QuickConversionEngine
 import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
+import com.hyperhalo.ui.components.SelectablePillChip
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
@@ -44,6 +52,7 @@ private val BLACKLIST_PRESETS = listOf(
     "崩坏：星穹铁道" to "com.miHoYo.hkrpg"
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(contentPadding: PaddingValues) {
     val context = LocalContext.current
@@ -56,6 +65,16 @@ fun SettingsScreen(contentPadding: PaddingValues) {
     var logExportStatus by remember { mutableStateOf<String?>(null) }
 
     var newBlacklistPkg by remember { mutableStateOf("") }
+    var fxStatusText by remember { mutableStateOf<String?>(null) }
+    var currencyPickerExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        FxRateCache.refreshIfNeeded(context, force = false)
+            .onSuccess { ts ->
+                val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                fxStatusText = "汇率缓存已更新（${fmt.format(java.util.Date(ts))}）"
+            }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -67,6 +86,96 @@ fun SettingsScreen(contentPadding: PaddingValues) {
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item { SmallTitle(text = "外观与模糊材质") }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                SwitchPreference(
+                    title = "HyperLight 柔光玻璃（SFG）",
+                    summary = "开启后联动 HyperLight SFG 自定义参数；关闭则跟随系统「材质风格」（柔光玻璃 / 轻透磨砂）",
+                    checked = settings.useHyperLightSfg,
+                    onCheckedChange = { checked ->
+                        PortalPrefs.update { it.copy(useHyperLightSfg = checked) }
+                        HyperMaterialHelper.reapplyForSettingsChange(context)
+                    }
+                )
+            }
+        }
+
+        item { SmallTitle(text = "顺手换算") }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                val selectedCurrencySummary = settings.targetCurrencies
+                    .map { code ->
+                        QuickConversionEngine.SUPPORTED_TARGET_CURRENCIES
+                            .firstOrNull { it.first == code }?.second ?: code
+                    }
+                    .joinToString(" · ")
+                    .ifBlank { "人民币 (CNY)" }
+                ArrowPreference(
+                    title = "换算目标货币",
+                    summary = "$selectedCurrencySummary（最多选 2 种）",
+                    onClick = { currencyPickerExpanded = !currencyPickerExpanded }
+                )
+                AnimatedVisibility(visible = currencyPickerExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "点击切换顺手换算的目标货币（卡片底部注解展示，最多 2 种）",
+                            fontSize = 12.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            QuickConversionEngine.SUPPORTED_TARGET_CURRENCIES.forEach { (code, label) ->
+                                val selected = code in settings.targetCurrencies
+                                val shortLabel = label.substringBefore(" (") + " " + code
+                                SelectablePillChip(
+                                    label = shortLabel,
+                                    selected = selected,
+                                    onClick = {
+                                        PortalPrefs.update { cur ->
+                                            val next = if (!selected) {
+                                                (cur.targetCurrencies + code).distinct().takeLast(2)
+                                            } else {
+                                                cur.targetCurrencies.filterNot { it == code }.ifEmpty { listOf("CNY") }
+                                            }
+                                            cur.copy(targetCurrencies = next)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                ArrowPreference(
+                    title = "静默更新离线汇率缓存",
+                    summary = fxStatusText ?: "抓取时零网络请求；仅在此处或空闲时静默刷新基准汇率",
+                    onClick = {
+                        fxStatusText = "正在静默刷新汇率…"
+                        scope.launch {
+                            FxRateCache.refreshIfNeeded(context, force = true)
+                                .onSuccess { ts ->
+                                    val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                    fxStatusText = "汇率缓存已更新（${fmt.format(java.util.Date(ts))}）"
+                                }
+                                .onFailure { err ->
+                                    fxStatusText = "刷新失败，将继续使用离线基准表（${err.message ?: "网络不可用"}）"
+                                }
+                        }
+                    }
+                )
+            }
+        }
+
         item { SmallTitle(text = "底层 Hook 与抓取能力") }
 
         item {
@@ -89,7 +198,7 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                 )
                 SwitchPreference(
                     title = "应用内动图与图片抓取（GIF）",
-                    summary = "在抖音、QQ、微信等已勾选作用域的应用中自动提取原版 GIF 动图，并支持长按横滑抓取",
+                    summary = "在抖音、QQ、TIM、微信等已勾选作用域的应用中自动提取原版 GIF 动图，并支持长按横滑抓取",
                     checked = settings.bypassAppLongPressBlock,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(bypassAppLongPressBlock = checked) }

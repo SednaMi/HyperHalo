@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import android.database.ContentObserver
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -15,6 +16,9 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -113,6 +117,12 @@ object HyperMaterialHelper {
     enum class GlassSurfaceStyle {
         DEFAULT,
         READABLE_PANEL
+    }
+
+    enum class SystemMaterialMode(val displayName: String) {
+        SOFT_GLASS("系统柔光玻璃"),
+        LIGHT_FROSTED("系统轻透磨砂"),
+        BLUR_DISABLED("系统模糊已关闭")
     }
 
     private data class TrackedWindow(
@@ -319,8 +329,127 @@ object HyperMaterialHelper {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
+    /**
+     * Airy light-frosted optical surface ("轻透磨砂风格") paired with system Window blur
+     * when the user turns off HyperLight SFG soft-glass mode.
+     */
+    internal class SystemLightFrostedDrawable(
+        private val cornerRadiusPx: Float,
+        private val isDark: Boolean,
+        private val density: Float,
+        surfaceStyle: GlassSurfaceStyle = GlassSurfaceStyle.DEFAULT
+    ) : Drawable() {
+
+        private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val frostSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val contourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val bodyRect = RectF()
+        private val rimRect = RectF()
+        private val contourRect = RectF()
+
+        private val topTintAlpha: Int
+        private val bottomTintAlpha: Int
+        private val rimTopAlpha: Int
+        private val rimMidAlpha: Int
+        private val rimBottomAlpha: Int
+
+        init {
+            val isReadable = surfaceStyle == GlassSurfaceStyle.READABLE_PANEL
+            // Light & airy frosted tint: crisp legibility while preserving soft translucent depth
+            bodyPaint.color = if (isDark) {
+                Color.parseColor(if (isReadable) "#BD181C24" else "#8A1F242E")
+            } else {
+                Color.parseColor(if (isReadable) "#CCF7F9FC" else "#9CF7F9FC")
+            }
+            topTintAlpha = if (isDark) 0x16 else 0x38
+            bottomTintAlpha = if (isDark) 0x0A else 0x1A
+            rimTopAlpha = if (isDark) 0x3A else 0xB8
+            rimMidAlpha = if (isDark) 0x14 else 0x4C
+            rimBottomAlpha = if (isDark) 0x24 else 0x72
+
+            rimPaint.strokeWidth = (0.75f * density).coerceAtLeast(1.2f)
+            contourPaint.strokeWidth = (0.5f * density).coerceAtLeast(1f)
+            contourPaint.color = Color.parseColor(if (isDark) "#26000000" else "#12000000")
+        }
+
+        override fun onBoundsChange(bounds: android.graphics.Rect) {
+            super.onBoundsChange(bounds)
+            val w = bounds.width().toFloat()
+            val h = bounds.height().toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            bodyRect.set(0f, 0f, w, h)
+            val rimInset = 0.4f * density
+            rimRect.set(rimInset, rimInset, w - rimInset, h - rimInset)
+            val contourInset = 0.25f * density
+            contourRect.set(contourInset, contourInset, w - contourInset, h - contourInset)
+
+            frostSheenPaint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                intArrayOf(
+                    Color.argb(topTintAlpha, 255, 255, 255),
+                    Color.TRANSPARENT,
+                    Color.argb(bottomTintAlpha, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP
+            )
+
+            rimPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(
+                    Color.argb(rimTopAlpha, 255, 255, 255),
+                    Color.argb(rimMidAlpha, 255, 255, 255),
+                    Color.argb(rimBottomAlpha, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+
+        override fun getOutline(outline: Outline) {
+            val w = bounds.width()
+            val h = bounds.height()
+            if (w > 0 && h > 0) {
+                val r = cornerRadiusPx.coerceIn(0f, minOf(w, h) / 2f)
+                outline.setRoundRect(bounds, r)
+            } else {
+                outline.setRoundRect(0, 0, 1, 1, cornerRadiusPx.coerceAtLeast(0f))
+            }
+            outline.alpha = 1f
+        }
+
+        override fun draw(canvas: Canvas) {
+            val w = bodyRect.width()
+            val h = bodyRect.height()
+            if (w <= 0f || h <= 0f) return
+            val r = cornerRadiusPx.coerceIn(0f, minOf(w, h) / 2f)
+            canvas.drawRoundRect(bodyRect, r, r, bodyPaint)
+            canvas.drawRoundRect(bodyRect, r, r, frostSheenPaint)
+            val rimRadius = (r - 0.4f * density).coerceAtLeast(0f)
+            canvas.drawRoundRect(rimRect, rimRadius, rimRadius, rimPaint)
+            val contourRadius = (r - 0.25f * density).coerceAtLeast(0f)
+            canvas.drawRoundRect(contourRect, contourRadius, contourRadius, contourPaint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            bodyPaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            bodyPaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
     @Volatile
     private var sfgClient: HyperLightSoftGlassClient? = null
+
+    @Volatile
+    private var systemMaterialObserverRegistered: Boolean = false
 
     @Volatile
     private var passBlurAllowedInProcess: Boolean? = null
@@ -337,6 +466,26 @@ object HyperMaterialHelper {
     }
     private val methodClearMiBackgroundBlendColor: Method? by lazy {
         findClassMethod(View::class.java, "clearMiBackgroundBlendColor")
+    }
+    private val methodAddMiBackgroundBlendColor: Method? by lazy {
+        findClassMethod(
+            View::class.java,
+            "addMiBackgroundBlendColor",
+            Int::class.javaPrimitiveType!!,
+            Int::class.javaPrimitiveType!!
+        )
+    }
+    private val methodSetMiViewMaterialType: Method? by lazy {
+        findClassMethod(View::class.java, "setMiViewMaterialType", Int::class.javaPrimitiveType!!)
+    }
+    private val methodSetMiViewBlurMode: Method? by lazy {
+        findClassMethod(View::class.java, "setMiViewBlurMode", Int::class.javaPrimitiveType!!)
+    }
+    private val methodSetMiBackgroundBlurMode: Method? by lazy {
+        findClassMethod(View::class.java, "setMiBackgroundBlurMode", Int::class.javaPrimitiveType!!)
+    }
+    private val methodSetMiBackgroundBlurRadius: Method? by lazy {
+        findClassMethod(View::class.java, "setMiBackgroundBlurRadius", Int::class.javaPrimitiveType!!)
     }
     private val methodSetPassWindowBlurEnabled: Method? by lazy {
         findClassMethod(View::class.java, "setPassWindowBlurEnabled", Boolean::class.javaPrimitiveType!!)
@@ -362,6 +511,42 @@ object HyperMaterialHelper {
         }
         sfgClient = client
         client.start()
+        registerSystemMaterialObserver(appCtx)
+    }
+
+    private fun registerSystemMaterialObserver(appCtx: Context) {
+        if (systemMaterialObserverRegistered) return
+        systemMaterialObserverRegistered = true
+        runCatching {
+            val cr = appCtx.contentResolver
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    if (!PortalPrefs.settings.value.useHyperLightSfg) {
+                        reapplyForSettingsChange(appCtx)
+                    }
+                }
+            }
+            cr.registerContentObserver(Settings.Secure.getUriFor("material_style"), false, observer)
+            cr.registerContentObserver(Settings.Secure.getUriFor("material_style_selected"), false, observer)
+            cr.registerContentObserver(Settings.Secure.getUriFor("background_blur_enable"), false, observer)
+        }
+    }
+
+    fun resolveSystemMaterialMode(context: Context): SystemMaterialMode {
+        val cr = context.contentResolver
+        val blurEnabled = runCatching {
+            Settings.Secure.getInt(cr, "background_blur_enable", 1)
+        }.getOrDefault(1)
+        if (blurEnabled == 0) return SystemMaterialMode.BLUR_DISABLED
+
+        val style = runCatching {
+            Settings.Secure.getInt(cr, "material_style", -1)
+        }.getOrDefault(-1).let { value ->
+            if (value >= 0) value else runCatching {
+                Settings.Secure.getInt(cr, "material_style_selected", 0)
+            }.getOrDefault(0)
+        }
+        return if (style == 1) SystemMaterialMode.SOFT_GLASS else SystemMaterialMode.LIGHT_FROSTED
     }
 
     fun getSfgSnapshot(context: Context, forceRefresh: Boolean = false): SfgSnapshot {
@@ -438,6 +623,89 @@ object HyperMaterialHelper {
         runCatching { method.invoke(view, path) }
     }
 
+    fun reapplyForSettingsChange(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val sfg = getSfgSnapshot(appCtx)
+        reapplyTrackedWindows(appCtx, sfg)
+    }
+
+    internal fun computeSystemFrostedBlurRadiusPx(surfaceStyle: GlassSurfaceStyle): Int =
+        if (surfaceStyle == GlassSurfaceStyle.READABLE_PANEL) 104 else 88
+
+    private fun applySystemFrostedBlur(
+        context: Context,
+        window: Window,
+        decor: View,
+        targetView: View,
+        cornerRadiusPx: Float,
+        isDark: Boolean,
+        surfaceStyle: GlassSurfaceStyle
+    ): Int {
+        HyperLightSoftGlassClient.clearSystemGlass(targetView)
+        if (decor !== targetView) {
+            HyperLightSoftGlassClient.clearSystemGlass(decor)
+        }
+        val blurRadius = computeSystemFrostedBlurRadiusPx(surfaceStyle)
+        configureRoundedClip(decor, cornerRadiusPx)
+        targetView.background = null
+        decor.background = null
+        window.setBackgroundDrawable(
+            SystemLightFrostedDrawable(
+                cornerRadiusPx = cornerRadiusPx,
+                isDark = isDark,
+                density = context.resources.displayMetrics.density,
+                surfaceStyle = surfaceStyle
+            )
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { window.setBackgroundBlurRadius(blurRadius) }
+        }
+        decor.invalidateOutline()
+        decor.invalidate()
+        Log.i(TAG, "applySystemFrostedBlur: blur=$blurRadius isDark=$isDark style=$surfaceStyle")
+        return blurRadius
+    }
+
+    private fun applySolidSurface(
+        context: Context,
+        window: Window,
+        decor: View,
+        targetView: View,
+        cornerRadiusPx: Float,
+        isDark: Boolean,
+        surfaceStyle: GlassSurfaceStyle
+    ): Int {
+        HyperLightSoftGlassClient.clearSystemGlass(targetView)
+        if (decor !== targetView) {
+            HyperLightSoftGlassClient.clearSystemGlass(decor)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { window.setBackgroundBlurRadius(0) }
+        }
+        val density = context.resources.displayMetrics.density
+        val isReadable = surfaceStyle == GlassSurfaceStyle.READABLE_PANEL
+        val fillColor = if (isDark) {
+            Color.parseColor(if (isReadable) "#F21E2026" else "#EA23262E")
+        } else {
+            Color.parseColor(if (isReadable) "#F5FFFFFF" else "#EEF7F8FA")
+        }
+        val strokeColor = Color.parseColor(if (isDark) "#29FFFFFF" else "#1A000000")
+        configureRoundedClip(decor, cornerRadiusPx)
+        targetView.background = null
+        decor.background = null
+        window.setBackgroundDrawable(
+            GradientDrawable().apply {
+                setColor(fillColor)
+                cornerRadius = cornerRadiusPx
+                setStroke((0.75f * density).roundToInt().coerceAtLeast(1), strokeColor)
+            }
+        )
+        decor.invalidateOutline()
+        decor.invalidate()
+        Log.i(TAG, "applySolidSurface: isDark=$isDark style=$surfaceStyle")
+        return 0
+    }
+
     private fun applyGlassToWindow(
         context: Context,
         window: Window,
@@ -454,29 +722,51 @@ object HyperMaterialHelper {
         val targetView = resolveGlassTargetView(window)
         configureRoundedClip(targetView, cornerRadiusPx)
 
-        val miGlassSupported = HyperLightSoftGlassClient.isSystemGlassSupported()
-        if (miGlassSupported && passBlurAllowedInProcess == true && targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
-            commitNativeMiGlass(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true)
-            val (_, bigPx) = computeScaledRadiiForSnapshot(sfg)
-            return bigPx
+        val useHyperLightSfg = PortalPrefs.settings.value.useHyperLightSfg
+        val sysMode = if (useHyperLightSfg) null else resolveSystemMaterialMode(context)
+        val effectiveSfg = if (useHyperLightSfg) sfg else SfgSnapshot()
+
+        if (sysMode == SystemMaterialMode.BLUR_DISABLED) {
+            return applySolidSurface(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle)
         }
 
-        // Always apply clean SurfaceFlinger Window blur + SoftGlassOpticalDrawable immediately
-        // so frame 0 before attach/probe never shows unstyled/black glass.
-        val blurRadius = applyWindowBlurFallback(context, window, decor, targetView, cornerRadiusPx, isDark, sfg, surfaceStyle)
+        val miGlassSupported = HyperLightSoftGlassClient.isSystemGlassSupported()
+        if (miGlassSupported && passBlurAllowedInProcess == true && targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
+            return commitNativeMaterial(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true)
+        }
+
+        // Always apply clean SurfaceFlinger Window blur immediately so frame 0 before
+        // attach/probe never shows unstyled/black glass.
+        val blurRadius = if (useHyperLightSfg || sysMode == SystemMaterialMode.SOFT_GLASS) {
+            applyWindowBlurFallback(context, window, decor, targetView, cornerRadiusPx, isDark, effectiveSfg, surfaceStyle)
+        } else {
+            applySystemFrostedBlur(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle)
+        }
 
         if (miGlassSupported && passBlurAllowedInProcess != false) {
             ensureLifecycleAttached(targetView) { attachedTarget ->
-                val latestSfg = getSfgSnapshot(context)
-                if (probeOrCheckPassBlurAllowed(attachedTarget)) {
-                    commitNativeMiGlass(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true)
-                } else {
-                    applyWindowBlurFallback(context, window, decor, attachedTarget, cornerRadiusPx, isDark, latestSfg, surfaceStyle)
+                val latestUseSfg = PortalPrefs.settings.value.useHyperLightSfg
+                val latestSysMode = if (latestUseSfg) null else resolveSystemMaterialMode(context)
+                val latestRawSfg = getSfgSnapshot(context)
+                val latestEffectiveSfg = if (latestUseSfg) latestRawSfg else SfgSnapshot()
+                when {
+                    latestSysMode == SystemMaterialMode.BLUR_DISABLED -> {
+                        applySolidSurface(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle)
+                    }
+                    probeOrCheckPassBlurAllowed(attachedTarget) -> {
+                        commitNativeMaterial(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true)
+                    }
+                    latestUseSfg || latestSysMode == SystemMaterialMode.SOFT_GLASS -> {
+                        applyWindowBlurFallback(context, window, decor, attachedTarget, cornerRadiusPx, isDark, latestEffectiveSfg, surfaceStyle)
+                    }
+                    else -> {
+                        applySystemFrostedBlur(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle)
+                    }
                 }
             }
             if (targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
                 if (probeOrCheckPassBlurAllowed(targetView)) {
-                    commitNativeMiGlass(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true)
+                    return commitNativeMaterial(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true)
                 }
             }
         } else {
@@ -486,6 +776,147 @@ object HyperMaterialHelper {
             }
         }
         return blurRadius
+    }
+
+    private fun commitNativeMaterial(
+        context: Context,
+        window: Window,
+        decor: View,
+        targetView: View,
+        cornerRadiusPx: Float,
+        isDark: Boolean,
+        surfaceStyle: GlassSurfaceStyle,
+        force: Boolean
+    ): Int {
+        if (PortalPrefs.settings.value.useHyperLightSfg) {
+            commitNativeMiGlass(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force)
+            val (_, bigPx) = computeScaledRadiiForSnapshot(getSfgSnapshot(context))
+            return bigPx
+        }
+        return when (resolveSystemMaterialMode(context)) {
+            SystemMaterialMode.BLUR_DISABLED -> {
+                applySolidSurface(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle)
+            }
+            SystemMaterialMode.SOFT_GLASS -> {
+                commitNativeMiGlass(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force)
+                baseGlassBlurRadii.second
+            }
+            SystemMaterialMode.LIGHT_FROSTED -> {
+                commitHyperOsAdvancedMaterial(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle)
+            }
+        }
+    }
+
+    /**
+     * HyperOS 4 native Advanced Material (高级材质 / 弥散毛玻璃):
+     * Uses View-level PassBlur (`setPassWindowBlurEnabled`) + `MiBackgroundBlur` (`setMiBackgroundBlurMode(1)`)
+     * + dual-layer `MiBackgroundBlendColor`, explicitly disabling `MiGlass` (`setMiViewMaterialType(0)`).
+     */
+    private fun commitHyperOsAdvancedMaterial(
+        context: Context,
+        window: Window,
+        decor: View,
+        targetView: View,
+        cornerRadiusPx: Float,
+        isDark: Boolean,
+        surfaceStyle: GlassSurfaceStyle
+    ): Int {
+        val density = context.resources.displayMetrics.density
+        val isReadable = surfaceStyle == GlassSurfaceStyle.READABLE_PANEL
+        val blurRadiusPx = if (isReadable) {
+            (density * 52f).roundToInt().coerceIn(110, 200)
+        } else {
+            (density * 42f).roundToInt().coerceIn(84, 160)
+        }
+
+        // Clear any residual MiGlass state from both target and decor views
+        HyperLightSoftGlassClient.clearSystemGlass(targetView)
+        if (decor !== targetView) {
+            HyperLightSoftGlassClient.clearSystemGlass(decor)
+            decor.clipToOutline = false
+        }
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        decor.background = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { window.setBackgroundBlurRadius(0) }
+        }
+
+        configureRoundedClip(targetView, cornerRadiusPx)
+        // Hairline specular rim only; body remains transparent so hardware MiBackgroundBlur + BlendColor shines cleanly
+        targetView.background = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            cornerRadius = cornerRadiusPx
+            setStroke(
+                (0.75f * density).roundToInt().coerceAtLeast(1),
+                Color.parseColor(if (isDark) "#2BFFFFFF" else "#59FFFFFF")
+            )
+        }
+        targetView.setWillNotDraw(false)
+
+        // Explicitly select HyperOS Advanced Material (MaterialType = 0, PassBlur + MiBackgroundBlur + BlendColor)
+        HyperLightSoftGlassClient.markExternalManaged(targetView)
+        runCatching { methodSetMiViewMaterialType?.invoke(targetView, 0) }
+        runCatching { methodSetPassWindowBlurEnabled?.invoke(targetView, true) }
+        runCatching { methodSetMiViewBlurMode?.invoke(targetView, 1) }
+        runCatching { methodSetMiBackgroundBlurMode?.invoke(targetView, 1) }
+        runCatching { methodSetMiBackgroundBlurRadius?.invoke(targetView, blurRadiusPx) }
+        runCatching { methodClearMiBackgroundBlendColor?.invoke(targetView) }
+
+        val (blendColors, blendModes) = resolveHyperOsBlendLayers(isDark, isReadable)
+        val addBlend = methodAddMiBackgroundBlendColor
+        if (addBlend != null) {
+            for (i in blendColors.indices) {
+                if (i < blendModes.size) {
+                    runCatching { addBlend.invoke(targetView, blendColors[i], blendModes[i]) }
+                }
+            }
+        }
+        applyMiBackgroundBlurRoundRectPath(targetView, cornerRadiusPx)
+        targetView.invalidateOutline()
+        targetView.invalidate()
+
+        Log.i(TAG, "commitHyperOsAdvancedMaterial: blur=$blurRadiusPx isDark=$isDark readable=$isReadable blendCount=${blendColors.size}")
+        return blurRadiusPx
+    }
+
+    internal fun resolveHyperOsBlendLayers(isDark: Boolean, isReadable: Boolean): Pair<IntArray, IntArray> {
+        // Try reading system miuix.theme.token.BlurToken if present on device classpath
+        val tokenPair = runCatching {
+            val colorGroup = Class.forName(
+                if (isDark) "miuix.theme.token.BlurToken\$BlendColor\$Dark"
+                else "miuix.theme.token.BlurToken\$BlendColor\$Light"
+            )
+            val modeGroup = Class.forName(
+                if (isDark) "miuix.theme.token.BlurToken\$BlendMode\$Dark"
+                else "miuix.theme.token.BlurToken\$BlendMode\$Light"
+            )
+            val fieldName = if (isReadable) "HEAVY" else "DEFAULT"
+            val colors = colorGroup.getField(fieldName).get(null) as? IntArray
+            val modes = modeGroup.getField("DEFAULT").get(null) as? IntArray
+            if (colors != null && modes != null && colors.isNotEmpty() && colors.size == modes.size) {
+                colors to modes
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (tokenPair != null) return tokenPair
+
+        // Verified HyperOS 4 Advanced Material dual-layer light-frosted blend colors & modes
+        return if (isDark) {
+            val colors = if (isReadable) {
+                intArrayOf(0x4C8A8A8A, 0xB01A1C22.toInt())
+            } else {
+                intArrayOf(0x388A8A8A, 0x781E2026.toInt())
+            }
+            colors to intArrayOf(19, 100)
+        } else {
+            val colors = if (isReadable) {
+                intArrayOf(0x70FFFFFF, 0xA8F7F7F7.toInt())
+            } else {
+                intArrayOf(0x4DFFFFFF, 0x6EF7F7F7.toInt())
+            }
+            colors to intArrayOf(18, 100)
+        }
     }
 
     private fun probeOrCheckPassBlurAllowed(target: View): Boolean {
@@ -510,6 +941,7 @@ object HyperMaterialHelper {
         surfaceStyle: GlassSurfaceStyle,
         force: Boolean
     ) {
+        val useHyperLightSfg = PortalPrefs.settings.value.useHyperLightSfg
         val sfg = getSfgSnapshot(context)
         val client = sfgClient
         var params42: FloatArray
@@ -517,7 +949,7 @@ object HyperMaterialHelper {
         var bigPx: Int
         var bgBlurPx: Int
 
-        if (client != null && sfg.connected && sfg.softGlassEnabled) {
+        if (useHyperLightSfg && client != null && sfg.connected && sfg.softGlassEnabled) {
             val (baseSmall, baseBig) = baseGlassBlurRadii
             params42 = client.tuneGlassParams(
                 null,
@@ -532,6 +964,7 @@ object HyperMaterialHelper {
             bigPx = blurPair[1]
             bgBlurPx = client.tuneBackgroundBlurRadius(DEFAULT_BG_BLUR_RADIUS)
         } else {
+            // HyperOS 4 native default stock MiGlass material (no HyperLight SFG overrides)
             val (baseSmall, baseBig) = baseGlassBlurRadii
             params42 = DEFAULT_UNIFIED_BASE_PARAMS.clone()
             smallPx = baseSmall

@@ -21,6 +21,8 @@ data class PortalSettings(
     val takeoverTaplusPopup: Boolean = true,
     val bypassTaplusCloudBlacklist: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
+    val useHyperLightSfg: Boolean = true,
+    val targetCurrencies: List<String> = listOf("CNY"),
     val longPressDelayMs: Int = 680,
     val disabledRuleIds: Set<String> = emptySet(),
     val blacklistedPackages: Set<String> = PortalContentFilter.DEFAULT_BLACKLIST,
@@ -47,6 +49,8 @@ object PortalPrefs {
     private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
     private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
+    private const val KEY_USE_HYPERLIGHT_SFG = "use_hyperlight_sfg"
+    private const val KEY_TARGET_CURRENCIES_JSON = "target_currencies_json"
     private const val KEY_LONG_PRESS_DELAY = "long_press_delay_ms"
     private const val KEY_DISABLED_RULES = "disabled_rule_ids"
     private const val KEY_BLACKLIST = "blacklisted_packages"
@@ -160,6 +164,8 @@ object PortalPrefs {
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
             bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
+            useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
+            targetCurrencies = readTargetCurrenciesFrom(source),
             longPressDelayMs = source.getInt(KEY_LONG_PRESS_DELAY, 680),
             disabledRuleIds = source.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
             blacklistedPackages = source.getStringSet(
@@ -180,6 +186,18 @@ object PortalPrefs {
         }.getOrDefault(emptyList())
     }
 
+    private fun readTargetCurrenciesFrom(source: SharedPreferences): List<String> {
+        val raw = source.getString(KEY_TARGET_CURRENCIES_JSON, null) ?: return listOf("CNY")
+        return runCatching {
+            json.decodeFromString<List<String>>(raw)
+                .map { it.trim().uppercase() }
+                .filter { it in QuickConversionEngine.BASELINE_RATES_PER_USD }
+                .distinct()
+                .take(2)
+                .ifEmpty { listOf("CNY") }
+        }.getOrDefault(listOf("CNY"))
+    }
+
     private fun writeSettingsTo(target: SharedPreferences, next: PortalSettings) {
         runCatching {
             target.edit()
@@ -194,6 +212,8 @@ object PortalPrefs {
                 .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
+                .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)
+                .putString(KEY_TARGET_CURRENCIES_JSON, json.encodeToString(next.targetCurrencies.take(2)))
                 .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
                 .putStringSet(KEY_DISABLED_RULES, HashSet(next.disabledRuleIds))
                 .putStringSet(KEY_BLACKLIST, HashSet(next.blacklistedPackages))
