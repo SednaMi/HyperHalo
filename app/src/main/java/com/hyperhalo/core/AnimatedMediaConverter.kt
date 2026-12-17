@@ -26,7 +26,7 @@ object AnimatedMediaConverter {
     private const val MAX_TRANSCODE_SIDE = 360
     private const val MAX_TRANSCODE_FRAMES = 36
     private const val DEFAULT_FRAME_DELAY_MS = 80
-    private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq")
+    private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
 
     data class PreparedMedia(
         val file: File,

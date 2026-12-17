@@ -85,7 +85,11 @@ object AnimatedMediaExtractor {
     private const val TAG = "HyperHalo.Extractor"
     private const val PKG_DOUYIN = "com.ss.android.ugc.aweme"
     private const val PKG_QQ = "com.tencent.mobileqq"
+    private const val PKG_TIM = "com.tencent.tim"
     private const val PKG_WECHAT = "com.tencent.mm"
+
+    private fun isQqFamilyPackage(pkgName: String): Boolean =
+        pkgName == PKG_QQ || pkgName == PKG_TIM
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
     private const val MAX_CACHED_BYTES = 8 * 1024 * 1024
     private const val CACHE_ROOT_TTL_MS = 30_000L
@@ -172,11 +176,11 @@ object AnimatedMediaExtractor {
      * (triggered on first image touch) so heavy apps like Douyin suffer zero cold-start slowdown.
      */
     fun installRuntimeHooks(xposed: XposedInterface, pkgName: String, classLoader: ClassLoader?) {
-        if (pkgName != PKG_DOUYIN && pkgName != PKG_QQ && pkgName != PKG_WECHAT) return
+        if (pkgName != PKG_DOUYIN && !isQqFamilyPackage(pkgName) && pkgName != PKG_WECHAT) return
         if (!runtimeHooksInstalled.compareAndSet(false, true)) return
         xposedRef = xposed
 
-        val libraHooked = if (pkgName == PKG_QQ && classLoader != null) {
+        val libraHooked = if (isQqFamilyPackage(pkgName) && classLoader != null) {
             runCatching {
                 val gifCls = XposedReflect.findClass(
                     "com.tencent.libra.extension.gif.GifDrawable",
@@ -242,7 +246,7 @@ object AnimatedMediaExtractor {
      * so cold-start file I/O (especially in Douyin) is completely unimpacted.
      */
     fun ensureFileInputStreamHookInstalled(xposed: XposedInterface, pkgName: String) {
-        if (pkgName != PKG_DOUYIN && pkgName != PKG_QQ && pkgName != PKG_WECHAT) return
+        if (pkgName != PKG_DOUYIN && !isQqFamilyPackage(pkgName) && pkgName != PKG_WECHAT) return
         if (!fisHookInstalled.compareAndSet(false, true)) return
         xposedRef = xposed
 
@@ -553,7 +557,9 @@ object AnimatedMediaExtractor {
             path.contains("/chatpic/") ||
             path.contains("/marketface/") ||
             path.contains("/emoji") ||
-            path.contains("/image2/")
+            path.contains("/image2/") ||
+            path.contains("/nt_qq/") ||
+            path.contains("/diskcache/")
     }
 
     private fun recordRecentOpenedFile(file: File, path: String) {

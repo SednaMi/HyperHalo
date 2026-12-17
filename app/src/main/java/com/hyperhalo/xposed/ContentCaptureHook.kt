@@ -68,6 +68,7 @@ object ContentCaptureHook {
     private val GIF_TARGET_PACKAGES = setOf(
         "com.ss.android.ugc.aweme",
         "com.tencent.mobileqq",
+        "com.tencent.tim",
         "com.tencent.mm"
     )
 
