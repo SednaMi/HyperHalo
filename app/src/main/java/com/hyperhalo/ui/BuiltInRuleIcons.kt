@@ -61,6 +61,20 @@ object BuiltInRuleIcons {
                     drawGalleryFallbackIcon(safeSize, cornerPx)
                 }
             }
+            "calendar" -> {
+                val drawable = listOf(
+                    rule.packageName,
+                    "com.android.calendar",
+                    "com.google.android.calendar"
+                ).filter { it.isNotBlank() }
+                    .distinct()
+                    .firstNotNullOfOrNull { loadAppIconDrawable(context, it) }
+                if (drawable != null) {
+                    renderDrawableAsSquircle(drawable, safeSize, cornerPx)
+                } else {
+                    drawLetterFallbackIcon(rule, safeSize, cornerPx)
+                }
+            }
             else -> {
                 val drawable = rule.packageName.takeIf { it.isNotBlank() }?.let { loadAppIconDrawable(context, it) }
                 if (drawable != null) {

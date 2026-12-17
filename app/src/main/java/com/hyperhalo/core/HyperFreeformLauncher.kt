@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.CalendarContract
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -201,7 +202,8 @@ object HyperFreeformLauncher {
                     1,
                     1,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
@@ -212,7 +214,7 @@ object HyperFreeformLauncher {
                     true
                 }.getOrDefault(false)
                 if (added) {
-                    handler.postDelayed(cleanup, 350L)
+                    handler.postDelayed(cleanup, 600L)
                 }
             }
             if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -383,6 +385,42 @@ object HyperFreeformLauncher {
                     }
                 }
             }
+        }
+
+        if (match.rule.schemeTemplate == "action://create_calendar_event" || match.rule.id == "calendar") {
+            val rawText = match.queryText.ifBlank { payload.text }.trim()
+            val event = CalendarEventExtractor.extractOrFallback(rawText)
+            val calIntent = Intent(Intent.ACTION_INSERT).apply {
+                data = CalendarContract.Events.CONTENT_URI
+                putExtra(CalendarContract.Events.TITLE, event.title)
+                putExtra(CalendarContract.Events.DESCRIPTION, event.description)
+                event.location?.takeIf { it.isNotBlank() }?.let {
+                    putExtra(CalendarContract.Events.EVENT_LOCATION, it)
+                }
+                event.beginTimeMillis?.let {
+                    putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, it)
+                }
+                event.endTimeMillis?.let {
+                    putExtra(CalendarContract.EXTRA_EVENT_END_TIME, it)
+                }
+                if (event.allDay) {
+                    putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                }
+            }
+            val preferredPkg = listOf(
+                resolvedPackage,
+                "com.android.calendar",
+                "com.google.android.calendar"
+            ).firstOrNull { pkg ->
+                pkg.isNotBlank() && context.packageManager.resolveActivity(
+                    Intent(calIntent).setPackage(pkg),
+                    0
+                ) != null
+            }
+            if (preferredPkg != null) {
+                calIntent.setPackage(preferredPkg)
+            }
+            return calIntent
         }
 
         if (match.rule.id == "gemini") {

@@ -165,9 +165,11 @@ class IntentRouterTest {
         assertTrue("piliplus" in ids)
         assertTrue("dianping" in ids)
         assertTrue("rikkahub" in ids)
+        assertTrue("tim" in ids)
+        assertTrue("calendar" in ids)
         assertEquals("", IntentRouter.builtInRules.first { it.id == "browser" }.packageName)
         assertEquals(
-            setOf("bigbang", "copy", "browser", "gallery"),
+            setOf("bigbang", "copy", "browser", "gallery", "calendar"),
             IntentRouter.alwaysAvailableIds
         )
 
@@ -184,6 +186,15 @@ class IntentRouterTest {
             PortalPayload(type = PayloadType.TEXT, text = "晚上 7 点在深圳湾万象城 L2 碰面")
         )
         assertTrue(matches.take(3).any { it.rule.id == "amap" })
+    }
+
+    @Test
+    fun matchLocal_prioritizesCalendarOnDateTimeScheduleText() {
+        val matches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "明天下午3点半牙科复诊")
+        )
+        assertEquals("calendar", matches.first().rule.id)
+        assertEquals("创建日程", matches.first().reason)
     }
 
     @Test

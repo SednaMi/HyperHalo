@@ -31,7 +31,7 @@ object IntentRouter {
     private val mediaHintRegex = Regex("""(电视剧|电影|动漫|番剧|小说|听歌|音乐|更新了|好看|修仙|庆余年|渡口|视频|歌|单曲|专辑|歌手|网易云|游戏|攻略|b站|up主|插画)""")
     private val shoppingHintRegex = Regex("""(同款|买一个|推荐一款|猫砂盆|显卡|耳机|手机|电脑|性价比|优惠|淘宝|京东|闲鱼)""")
 
-    val alwaysAvailableIds: Set<String> = setOf("bigbang", "copy", "browser", "gallery")
+    val alwaysAvailableIds: Set<String> = setOf("bigbang", "copy", "browser", "gallery", "calendar")
     val pinnedTextActionIds: Set<String> = setOf("bigbang", "copy")
 
     private data class CloudDriveAppSpec(
@@ -80,8 +80,8 @@ object IntentRouter {
 
     private val DEFAULT_RULE_ORDER: List<String> = listOf(
         "gallery", "gemini", "wechat", "browser", "deepseek",
-        "taobao", "jd", "amap", "xhs", "bilibili", "piliplus", "douyin",
-        "netease", "qq", "notes", "quark", "chrome", "edge", "coolapk", "zhihu", "weibo"
+        "taobao", "jd", "amap", "calendar", "xhs", "bilibili", "piliplus", "douyin",
+        "netease", "qq", "tim", "notes", "quark", "chrome", "edge", "coolapk", "zhihu", "weibo"
     )
 
     val builtInRules: List<RouteRule> = listOf(
@@ -402,6 +402,24 @@ object IntentRouter {
             supportsImage = true
         ),
         RouteRule(
+            id = "tim",
+            name = "TIM",
+            packageName = "com.tencent.tim",
+            category = IntentCategory.SOCIAL,
+            schemeTemplate = "action://share",
+            supportsText = true,
+            supportsImage = true
+        ),
+        RouteRule(
+            id = "calendar",
+            name = "日历",
+            packageName = "com.android.calendar",
+            category = IntentCategory.SOCIAL,
+            schemeTemplate = "action://create_calendar_event",
+            supportsText = true,
+            supportsImage = false
+        ),
+        RouteRule(
             id = "notes",
             name = "小米笔记",
             packageName = "com.miui.notes",
@@ -594,6 +612,7 @@ object IntentRouter {
             activeRules.any { it.id == "alipay" && it.supportsText }
 
         val browserEnabled = activeRules.any { it.id == "browser" && it.supportsText }
+        val hasCalendarEvent = !isImage && CalendarEventExtractor.hasCalendarSignal(text)
         val hasAddressHint = !isImage && addressHintRegex.containsMatchIn(text)
         val hasHotelHint = !isImage && hotelHintRegex.containsMatchIn(text)
         val hasFoodHint = !isImage && foodHintRegex.containsMatchIn(text)
@@ -710,6 +729,11 @@ object IntentRouter {
                         reason = "打开链接"
                     }
 
+                    hasCalendarEvent && rule.id == "calendar" -> {
+                        pinPriority = 96
+                        reason = "创建日程"
+                    }
+
                     hasAddressHint && rule.category == IntentCategory.NAVIGATION -> {
                         pinPriority = 95
                         reason = "导航直达"
@@ -792,6 +816,8 @@ object IntentRouter {
         rule.id == "piliplus" -> "PiliPlus 搜索"
         rule.id == "coolapk" -> "酷安搜索"
         rule.id == "qq" -> "发送给 QQ 好友"
+        rule.id == "tim" -> "发送给 TIM 好友"
+        rule.id == "calendar" -> "创建日历日程"
         rule.id == "notes" -> "存为小米笔记"
         rule.id == "doubao" || rule.id == "rikkahub" -> "发送到 ${rule.name}"
         rule.id == "dianping" -> "大众点评搜索"
