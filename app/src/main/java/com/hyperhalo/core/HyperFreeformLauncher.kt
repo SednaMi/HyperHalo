@@ -29,10 +29,11 @@ import java.io.File
 object HyperFreeformLauncher {
     private const val TAG = "HyperFreeformLauncher"
     const val EXTRA_HYPER_HALO_FREEFORM = "com.hyperhalo.EXTRA_FREEFORM"
+    const val EXTRA_WECHAT_SCAN_IMAGE_URI = "com.hyperhalo.EXTRA_WECHAT_SCAN_IMAGE_URI"
     private const val WINDOWING_MODE_FREEFORM = 5
 
     private val SAFE_DIRECT_SCHEMES = setOf(
-        "http", "https", "androidamap", "baidumap", "ctrip", "fliggy",
+        "http", "https", "androidamap", "amapuri", "baidumap", "ctrip", "fliggy",
         "taobao", "fleamarket", "openapp.jdmobile", "pinduoduo", "imeituan", "eleme",
         "snssdk1128", "bilibili", "iqiyi", "youku", "qqmusic", "dragonread",
         "xhsdiscover", "zhihu", "sinaweibo", "orpheus", "coolmarket", "dianping", "taptap", "alipays"
@@ -470,6 +471,29 @@ object HyperFreeformLauncher {
             }
         }
 
+        if (match.rule.schemeTemplate == "action://wechat_scan") {
+            val scanUri = prepareWeChatScanImageUri(context, payload.imagePath)
+            val attachScanUri: Intent.() -> Unit = {
+                if (scanUri != null) {
+                    putExtra(EXTRA_WECHAT_SCAN_IMAGE_URI, scanUri.toString())
+                    clipData = ClipData.newUri(context.contentResolver, "HyperHaloQr", scanUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            val shortcutIntent = Intent("com.tencent.mm.ui.ShortCutDispatchAction").apply {
+                component = ComponentName("com.tencent.mm", "com.tencent.mm.ui.ShortCutDispatchActivity")
+                putExtra("LauncherUI.Shortcut.LaunchType", "launch_type_scan_qrcode")
+                attachScanUri()
+            }
+            if (context.packageManager.resolveActivity(shortcutIntent, 0) != null) {
+                return shortcutIntent
+            }
+            return context.packageManager.getLaunchIntentForPackage("com.tencent.mm")?.apply {
+                putExtra("LauncherUI.From.Scaner.Shortcut", true)
+                attachScanUri()
+            }
+        }
+
         if (match.rule.schemeTemplate == "action://share") {
             return Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -536,6 +560,31 @@ object HyperFreeformLauncher {
                 setPackage(resolvedPackage)
             }
         }
+    }
+
+    private fun prepareWeChatScanImageUri(context: Context, imagePath: String?): Uri? {
+        val path = imagePath?.trim().orEmpty()
+        if (path.isEmpty()) return null
+        val srcFile = File(path)
+        if (!srcFile.exists() || srcFile.length() <= 0L) return null
+
+        val authority = "${context.packageName}.fileprovider"
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, authority, srcFile)
+        }.getOrElse {
+            runCatching {
+                val dir = PortalBridgeProvider.captureDir(context)
+                val ext = srcFile.extension.ifBlank { "png" }
+                val staged = File(dir, "qr_scan_${System.currentTimeMillis()}.$ext")
+                srcFile.copyTo(staged, overwrite = true)
+                FileProvider.getUriForFile(context, authority, staged)
+            }.getOrNull()
+        } ?: return null
+
+        runCatching {
+            context.grantUriPermission("com.tencent.mm", uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return uri
     }
 
     private fun createFreeformOptions(context: Context, targetPackage: String): ActivityOptions? {

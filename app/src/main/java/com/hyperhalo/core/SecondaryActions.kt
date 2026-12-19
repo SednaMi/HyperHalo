@@ -3,113 +3,74 @@ package com.hyperhalo.core
 /**
  * One entry of the secondary bubble capsule that expands after hovering a dock slot for ~0.5s.
  *
- * @param copyBeforeLaunch text silently copied to the clipboard before launching (e.g. an address for apps
- * that cannot take it through a deep link).
+ * @param copyBeforeLaunch text silently copied to the clipboard before launching (e.g. decoded QR content
+ * for WeChat Scan).
  */
 data class SubAction(
     val id: String,
     val label: String,
     val match: RouteMatch,
-    val copyBeforeLaunch: String? = null
+    val copyBeforeLaunch: String? = null,
+    val copyToast: String? = null
 )
 
 /**
  * Pure resolver that decides which secondary actions a hovered dock target offers.
- *  - Address text hovering a navigation app  -> taxi / route planning in other map and ride apps.
- *  - Image containing a QR code              -> open the decoded content in WeChat / Alipay / browser / copy.
+ *  - Image containing a QR code hovering WeChat -> open/scan the decoded QR content in WeChat.
  */
 object SecondaryActions {
-    private const val PKG_DIDI = "com.sdu.didi.psnger"
-    private const val PKG_AMAP = "com.autonavi.minimap"
-    private const val PKG_BAIDU_MAP = "com.baidu.BaiduMap"
     private const val PKG_WECHAT = "com.tencent.mm"
-    private const val MAX_ADDRESS_CHARS = 120
 
     private val noSecondaryRuleIds = setOf("bigbang", "gallery", "copy", "calendar")
+    private val noSecondarySchemes = setOf(
+        "action://big_bang",
+        "action://copy_text",
+        "action://save_gallery",
+        "action://create_calendar_event"
+    )
     private val imageTypes = setOf(
         PayloadType.IMAGE, PayloadType.SCREENSHOT, PayloadType.GIF, PayloadType.LIVE_PHOTO
     )
-    private val webUrlRegex = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE)
+    private val wechatDirectQrRegex = Regex("""^(?:weixin://\S+|https?://weixin\.qq\.com/r/\S+)$""", RegexOption.IGNORE_CASE)
 
-    fun resolve(parent: RouteMatch, payload: PortalPayload, qrText: String?): List<SubAction> {
+    fun isWeChatRule(rule: RouteRule): Boolean =
+        rule.packageName == PKG_WECHAT || rule.id == "wechat"
+
+    fun resolve(
+        parent: RouteMatch,
+        payload: PortalPayload,
+        qrText: String?,
+        installedPackages: Set<String> = emptySet()
+    ): List<SubAction> {
         val rule = parent.rule
-        if (rule.id in noSecondaryRuleIds || rule.schemeTemplate.startsWith("action://")) {
+        if (rule.id in noSecondaryRuleIds || rule.schemeTemplate in noSecondarySchemes) {
+            return emptyList()
+        }
+        if (!isWeChatRule(rule)) {
             return emptyList()
         }
         val isImagePayload = payload.type in imageTypes && !payload.imagePath.isNullOrBlank()
-        return when {
-            isImagePayload -> qrActions(qrText)
-            rule.category == IntentCategory.NAVIGATION -> {
-                val address = parent.queryText.ifBlank { payload.text }.trim().take(MAX_ADDRESS_CHARS)
-                taxiActions(address).filter { it.match.rule.packageName != rule.packageName }
-            }
-            else -> emptyList()
+        if (!isImagePayload) {
+            return emptyList()
         }
+        return wechatQrActions(qrText, installedPackages)
     }
 
-    fun isWebUrl(text: String): Boolean = webUrlRegex.matches(text.trim())
+    private fun isAppAvailable(pkg: String, installedPackages: Set<String>): Boolean =
+        installedPackages.isEmpty() || pkg.isBlank() || pkg in installedPackages
 
-    internal fun taxiActions(address: String): List<SubAction> {
-        if (address.isBlank()) return emptyList()
-        fun match(rule: RouteRule) = RouteMatch(
-            rule = rule,
-            queryText = address,
-            confidence = 1f,
-            reason = "二级菜单",
-            manualSelection = true
-        )
-        return listOf(
-            SubAction(
-                id = "taxi_didi",
-                label = "滴滴打车",
-                match = match(
-                    RouteRule(
-                        id = "taxi_didi",
-                        name = "滴滴出行",
-                        packageName = PKG_DIDI,
-                        category = IntentCategory.NAVIGATION,
-                        schemeTemplate = "diditaxi://"
-                    )
-                ),
-                copyBeforeLaunch = address
-            ),
-            SubAction(
-                id = "route_amap",
-                label = "高德路线",
-                match = match(
-                    RouteRule(
-                        id = "route_amap",
-                        name = "高德路线",
-                        packageName = PKG_AMAP,
-                        category = IntentCategory.NAVIGATION,
-                        schemeTemplate = "amapuri://route/plan/?dname={q}&dev=0&t=0&sourceApplication=HyperHalo"
-                    )
-                )
-            ),
-            SubAction(
-                id = "route_baidu",
-                label = "百度路线",
-                match = match(
-                    RouteRule(
-                        id = "route_baidu",
-                        name = "百度路线",
-                        packageName = PKG_BAIDU_MAP,
-                        category = IntentCategory.NAVIGATION,
-                        schemeTemplate = "baidumap://map/direction?destination={q}&mode=driving&src=HyperHalo"
-                    )
-                )
-            )
-        )
-    }
-
-    internal fun qrActions(qrText: String?): List<SubAction> {
+    internal fun wechatQrActions(
+        qrText: String?,
+        installedPackages: Set<String> = emptySet()
+    ): List<SubAction> {
         val content = qrText?.trim().orEmpty()
-        if (content.isEmpty()) return emptyList()
-        val isUrl = isWebUrl(content)
+        if (content.isEmpty() || !isAppAvailable(PKG_WECHAT, installedPackages)) {
+            return emptyList()
+        }
 
-        fun match(rule: RouteRule) = RouteMatch(
+        fun match(rule: RouteRule, query: String = content) = RouteMatch(
             rule = rule,
-            queryText = content,
+            queryText = query,
             confidence = 1f,
             reason = "二维码内容",
             manualSelection = true
@@ -127,60 +88,37 @@ object SecondaryActions {
             extractGroup = 1
         )
 
-        val actions = mutableListOf<SubAction>()
-        if (isUrl) {
-            actions += SubAction(
-                id = "qr_wechat",
-                label = "微信",
-                match = match(passthroughRule("qr_wechat", "微信", PKG_WECHAT, "{1}"))
-            )
-        }
-        actions += SubAction(
-            id = "qr_alipay",
-            label = "支付宝",
-            match = match(
-                passthroughRule(
-                    id = "qr_alipay",
-                    name = "支付宝",
-                    pkg = "com.eg.android.AlipayGphone",
-                    template = "alipays://platformapi/startapp?saId=10000007&qrcode={1}"
+        return if (wechatDirectQrRegex.matches(content)) {
+            val normalized = if (content.startsWith("https://weixin.qq.com/r/", ignoreCase = true)) {
+                "http://" + content.substring("https://".length)
+            } else {
+                content
+            }
+            listOf(
+                SubAction(
+                    id = "qr_wechat",
+                    label = "微信打开",
+                    match = match(passthroughRule("qr_wechat", "微信", PKG_WECHAT, "{1}"), query = normalized)
                 )
-            )
-        )
-        actions += if (isUrl) {
-            SubAction(
-                id = "browser",
-                label = "浏览器",
-                match = match(passthroughRule("browser", "浏览器", "", "{1}"))
             )
         } else {
-            SubAction(
-                id = "browser",
-                label = "搜索",
-                match = match(
-                    RouteRule(
-                        id = "browser",
-                        name = "浏览器",
-                        packageName = "",
-                        category = IntentCategory.SEARCH,
-                        schemeTemplate = "https://www.bing.com/search?q={q}"
-                    )
+            listOf(
+                SubAction(
+                    id = "qr_wechat",
+                    label = "微信扫码",
+                    match = match(
+                        RouteRule(
+                            id = "qr_wechat",
+                            name = "微信扫码",
+                            packageName = PKG_WECHAT,
+                            category = IntentCategory.SOCIAL,
+                            schemeTemplate = "action://wechat_scan"
+                        )
+                    ),
+                    copyBeforeLaunch = content,
+                    copyToast = "正在打开微信识别二维码"
                 )
             )
         }
-        actions += SubAction(
-            id = "qr_copy",
-            label = "复制",
-            match = match(
-                RouteRule(
-                    id = "copy",
-                    name = "复制",
-                    packageName = "",
-                    category = IntentCategory.SEARCH,
-                    schemeTemplate = "action://copy_text"
-                )
-            )
-        )
-        return actions
     }
 }

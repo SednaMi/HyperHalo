@@ -96,10 +96,10 @@ class GlowHaloView(context: Context) : View(context) {
             softHaloPaint.maskFilter = null
             midGlowPaint.maskFilter = null
             if (compact) {
-                outerBloomPaint.strokeWidth = dp(5.5f)
-                softHaloPaint.strokeWidth = dp(3.4f)
-                midGlowPaint.strokeWidth = dp(2.0f)
-                crispRimPaint.strokeWidth = dp(1.2f)
+                outerBloomPaint.strokeWidth = dp(6.0f)
+                softHaloPaint.strokeWidth = dp(3.8f)
+                midGlowPaint.strokeWidth = dp(2.2f)
+                crispRimPaint.strokeWidth = dp(1.3f)
             } else {
                 outerBloomPaint.strokeWidth = dp(11f)
                 softHaloPaint.strokeWidth = dp(6.8f)
@@ -190,39 +190,41 @@ class GlowHaloView(context: Context) : View(context) {
         activeShader.setLocalMatrix(shaderMatrix)
 
         val breathe = if (hardwareGlow) 0f else dp(6f) * (1f - progress)
-        val minInset = if (compact) dp(1.5f) else dp(6f)
+        val minInset = if (compact) dp(0.5f) else dp(6f)
         val inset = (haloInsetPx - breathe).coerceAtLeast(minInset)
         drawRect.set(inset, inset, width - inset, height - inset)
         if (drawRect.width() <= 0f || drawRect.height() <= 0f) return
+        val maxR = minOf(drawRect.width(), drawRect.height()) / 2f
+        val drawRadius = (if (compact) cornerRadiusPx - inset else cornerRadiusPx).coerceIn(0f, maxR)
 
         if (hardwareGlow) {
             outerBloomPaint.shader = activeShader
             outerBloomPaint.alpha = (progress * 44f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, outerBloomPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
 
             softHaloPaint.shader = activeShader
             softHaloPaint.alpha = (progress * 88f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, softHaloPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, softHaloPaint)
 
             midGlowPaint.shader = activeShader
             midGlowPaint.alpha = (progress * 155f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, midGlowPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
 
             crispRimPaint.shader = activeShader
             crispRimPaint.alpha = (progress * 235f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, crispRimPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
         } else {
             outerBloomPaint.shader = activeShader
             outerBloomPaint.alpha = (progress * 215f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, outerBloomPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
 
             midGlowPaint.shader = activeShader
             midGlowPaint.alpha = (progress * 240f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, midGlowPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
 
             crispRimPaint.shader = activeShader
             crispRimPaint.alpha = (progress * 255f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, cornerRadiusPx, cornerRadiusPx, crispRimPaint)
+            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
         }
     }
 

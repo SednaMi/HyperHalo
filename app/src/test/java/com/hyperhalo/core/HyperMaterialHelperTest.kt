@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HyperMaterialHelperTest {
@@ -153,5 +154,76 @@ class HyperMaterialHelperTest {
         assertEquals(24, small)
         assertEquals(280, big)
         assertEquals(64, bg)
+    }
+
+    @Test
+    fun tuneStockSoftGlassParams_brightensLightModeAndProtectsDarkMode() {
+        val light = HyperMaterialHelper.tuneStockSoftGlassParams(
+            HyperMaterialHelper.DEFAULT_UNIFIED_BASE_PARAMS,
+            isDark = false
+        )
+        assertTrue(light[6] >= 0.14f)
+        assertTrue(light[7] <= 0.05f)
+        assertTrue(light[11] >= 0.94f)
+        assertTrue(light[12] >= 0.95f)
+        assertTrue(light[13] >= 0.98f)
+        assertTrue(light[14] in 0.16f..0.36f)
+        assertTrue(light[16] >= 0.55f)
+        assertTrue(light[34] >= 0.45f)
+
+        val brightDarkInput = HyperMaterialHelper.DEFAULT_UNIFIED_BASE_PARAMS.clone().apply {
+            this[34] = 0.6f
+        }
+        val dark = HyperMaterialHelper.tuneStockSoftGlassParams(brightDarkInput, isDark = true)
+        assertTrue(dark[34] <= 0.10f)
+    }
+
+    @Test
+    fun shouldDeferPreAttachFallback_onlyWhenNativePassBlurConfirmedAndDetached() {
+        assertTrue(
+            HyperMaterialHelper.shouldDeferPreAttachFallback(
+                miGlassSupported = true,
+                passBlurAllowed = true,
+                isAttached = false
+            )
+        )
+        assertEquals(
+            false,
+            HyperMaterialHelper.shouldDeferPreAttachFallback(
+                miGlassSupported = true,
+                passBlurAllowed = null,
+                isAttached = false
+            )
+        )
+        assertEquals(
+            false,
+            HyperMaterialHelper.shouldDeferPreAttachFallback(
+                miGlassSupported = true,
+                passBlurAllowed = false,
+                isAttached = false
+            )
+        )
+        assertEquals(
+            false,
+            HyperMaterialHelper.shouldDeferPreAttachFallback(
+                miGlassSupported = true,
+                passBlurAllowed = true,
+                isAttached = true
+            )
+        )
+        assertEquals(
+            false,
+            HyperMaterialHelper.shouldDeferPreAttachFallback(
+                miGlassSupported = false,
+                passBlurAllowed = true,
+                isAttached = false
+            )
+        )
+    }
+
+    @Test
+    fun warmupHiddenAlpha_isNonZeroForSurfaceFlingerYetVisuallyInvisible() {
+        assertTrue(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA > 0f)
+        assertEquals(0, kotlin.math.round(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA * 255f).toInt())
     }
 }

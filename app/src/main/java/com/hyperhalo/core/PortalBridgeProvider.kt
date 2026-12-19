@@ -11,6 +11,7 @@ import com.hyperhalo.overlay.PortalOverlayService
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.hypot
@@ -60,7 +61,7 @@ class PortalBridgeProvider : ContentProvider() {
                 }
                 val dir = captureDir(ctx)
                 pruneOldCaptures(dir)
-                val filename = "cap_${System.currentTimeMillis()}.$ext"
+                val filename = "cap_${System.currentTimeMillis()}_${captureSeq.incrementAndGet()}.$ext"
                 val targetFile = File(dir, filename)
                 Bundle().apply {
                     putString(KEY_FILENAME, filename)
@@ -170,11 +171,20 @@ class PortalBridgeProvider : ContentProvider() {
                 Bundle().apply { putBoolean("ok", true) }
             }
 
+            METHOD_CLEAR_RECENT_MEDIA -> {
+                mediaLock.withLock {
+                    recentMediaEntry = null
+                    pendingMediaEntry = null
+                    mediaCondition.signalAll()
+                }
+                Bundle().apply { putBoolean("ok", true) }
+            }
+
             METHOD_CONSUME_RECENT_MEDIA -> {
                 val reqPkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val reqX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
                 val reqY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
-                val maxDistPx = 96f * ctx.resources.displayMetrics.density
+                val maxDistPx = 64f * ctx.resources.displayMetrics.density
                 val waitStartMs = SystemClock.uptimeMillis()
 
                 mediaLock.withLock {
@@ -185,7 +195,7 @@ class PortalBridgeProvider : ContentProvider() {
                             val ageMs = now - entry.timestampMs
                             if (ageMs > RECENT_MEDIA_TTL_MS || !File(entry.imagePath).exists()) {
                                 recentMediaEntry = null
-                            } else if (matchesMediaRequest(entry.sourcePkg, entry.touchX, entry.touchY, reqPkg, reqX, reqY, maxDistPx)) {
+                            } else if (matchesMediaRequest(entry.sourcePkg, entry.touchX, entry.touchY, reqPkg, reqX, reqY, maxDistPx, ageMs)) {
                                 recentMediaEntry = null
                                 return Bundle().apply {
                                     putBoolean("hit", true)
@@ -201,7 +211,7 @@ class PortalBridgeProvider : ContentProvider() {
                             pendingMediaEntry = null
                             break
                         }
-                        if (!matchesMediaRequest(pending.sourcePkg, pending.touchX, pending.touchY, reqPkg, reqX, reqY, maxDistPx)) {
+                        if (!matchesMediaRequest(pending.sourcePkg, pending.touchX, pending.touchY, reqPkg, reqX, reqY, maxDistPx, pendingAgeMs)) {
                             break
                         }
 
@@ -274,13 +284,14 @@ class PortalBridgeProvider : ContentProvider() {
 
     companion object {
         const val AUTHORITY = "io.github.sednami.hyperhalo.bridge"
-        val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")
+        val CONTENT_URI: Uri by lazy { Uri.parse("content://$AUTHORITY") }
 
         const val METHOD_ALLOC_CAPTURE = "alloc_capture"
         const val METHOD_OPEN_PORTAL = "open_portal"
         const val METHOD_BEGIN_RECENT_MEDIA = "begin_recent_media"
         const val METHOD_CACHE_RECENT_MEDIA = "cache_recent_media"
         const val METHOD_ABORT_RECENT_MEDIA = "abort_recent_media"
+        const val METHOD_CLEAR_RECENT_MEDIA = "clear_recent_media"
         const val METHOD_CONSUME_RECENT_MEDIA = "consume_recent_media"
 
         const val KEY_FILENAME = "filename"
@@ -288,11 +299,13 @@ class PortalBridgeProvider : ContentProvider() {
         const val KEY_WRITE_URI = "write_uri"
         const val KEY_TOKEN = "token"
 
-        private const val RECENT_MEDIA_TTL_MS = 3000L
+        private const val RECENT_MEDIA_TTL_MS = 2200L
         private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
         private const val PENDING_WAIT_TIMEOUT_MS = 2200L
-        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+\.(jpg|png|gif|webp)$""")
+        private const val MISSING_COORD_MAX_AGE_MS = 1200L
+        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+(?:_\d+)?\.(jpg|png|gif|webp)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt", "rw", "rwt")
+        private val captureSeq = AtomicLong(0L)
 
         private val mediaLock = ReentrantLock()
         private val mediaCondition = mediaLock.newCondition()
@@ -310,20 +323,23 @@ class PortalBridgeProvider : ContentProvider() {
             return sourcePkg.isBlank() || pending.sourcePkg.isBlank() || pending.sourcePkg == sourcePkg
         }
 
-        private fun matchesMediaRequest(
+        internal fun matchesMediaRequest(
             entryPkg: String,
             entryX: Float,
             entryY: Float,
             reqPkg: String,
             reqX: Float,
             reqY: Float,
-            maxDistPx: Float
+            maxDistPx: Float,
+            ageMs: Long = 0L
         ): Boolean {
             if (reqPkg.isNotBlank() && entryPkg.isNotBlank() && reqPkg != entryPkg) {
                 return false
             }
-            return reqX < 0f || reqY < 0f || entryX < 0f || entryY < 0f ||
-                hypot(reqX - entryX, reqY - entryY) <= maxDistPx
+            if (reqX >= 0f && reqY >= 0f && entryX >= 0f && entryY >= 0f) {
+                return hypot(reqX - entryX, reqY - entryY) <= maxDistPx
+            }
+            return ageMs <= MISSING_COORD_MAX_AGE_MS && reqPkg.isNotBlank() && reqPkg == entryPkg
         }
 
         fun captureDir(context: android.content.Context): File =

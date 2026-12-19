@@ -122,4 +122,28 @@ class QuickConversionEngineTest {
             }
         }
     }
+
+    @Test
+    fun convert_multiAmountRangeAndIndividualSelection() {
+        val range = QuickConversionEngine.convert(
+            rawText = "同一个会员，20 美元到 500 美元",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(range)
+        range!!
+        assertEquals(QuickConversionEngine.Kind.CURRENCY, range.kind)
+        assertTrue("Expected both 20 USD and 500 USD in ${range.displayLine}", range.displayLine.contains("¥144.8") && range.displayLine.contains("¥3,620"))
+        assertTrue(range.displayLine.contains("~"))
+
+        val single = QuickConversionEngine.convert(
+            rawText = "500 美元",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(single)
+        assertTrue(single!!.displayLine.contains("¥3,620"))
+    }
 }

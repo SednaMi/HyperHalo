@@ -47,6 +47,10 @@ class HyperHaloEntry : XposedModule() {
                 return@runCatching
             }
 
+            if (param.packageName == "com.tencent.mm") {
+                WeChatScanHook.install(this, param.packageName)
+            }
+
             ContentCaptureHook.install(this, param.packageName, param.classLoader, prefs)
         }.onFailure { err ->
             XposedReflect.logWarn(

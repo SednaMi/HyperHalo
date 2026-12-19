@@ -28,14 +28,18 @@ import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.hyperhalo.core.BigBangToken
 import com.hyperhalo.core.BigBangTokenizer
 import com.hyperhalo.core.DiagnosticLogger
+import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
+import com.hyperhalo.core.QuickConversionEngine
+import com.hyperhalo.core.SystemToastHelper
 import com.hyperhalo.core.TokenKind
 import kotlin.math.PI
 import kotlin.math.abs
@@ -60,6 +64,7 @@ internal class BigBangPanelController(
     initialText: String,
     private val anchorCharOffset: Int = -1,
     private val anchorParagraphRatio: Float = -1f,
+    private val conversionProvider: ((String) -> QuickConversionEngine.ConversionResult?)? = null,
     private val onSelectionChanged: (selectedText: String, baseText: String) -> Unit,
     private val onDragHover: (rawX: Float, rawY: Float) -> Unit,
     private val onDragFinish: (isUp: Boolean, selectedText: String) -> DropOutcome
@@ -99,8 +104,12 @@ internal class BigBangPanelController(
 
     private var topScrollView: ScrollView? = null
     private var chipLayout: WrapChipLayout? = null
+    private var bottomContainerView: LinearLayout? = null
     private var bottomScrollView: PreviewScrollView? = null
     private var bottomTextView: TextView? = null
+    private var bottomConversionDivider: View? = null
+    private var bottomConversionView: TextView? = null
+    private var activeBottomConversion: QuickConversionEngine.ConversionResult? = null
 
     private var screenW = 0
     private var screenH = 0
@@ -419,8 +428,12 @@ internal class BigBangPanelController(
         bottomDialog = null
         topScrollView = null
         chipLayout = null
+        bottomContainerView = null
         bottomScrollView = null
         bottomTextView = null
+        bottomConversionDivider = null
+        bottomConversionView = null
+        activeBottomConversion = null
         chipViews.clear()
     }
 
@@ -803,7 +816,10 @@ internal class BigBangPanelController(
         val lineCount: Int
     )
 
-    private fun measureBottomCardSize(text: String): BottomMetrics {
+    private fun measureBottomCardSize(
+        text: String,
+        conversion: QuickConversionEngine.ConversionResult?
+    ): BottomMetrics {
         val minW = dp(112)
         val maxW = cardMaxW
         val hPad = dp(32)
@@ -824,6 +840,19 @@ internal class BigBangPanelController(
             val w = initialLayout.getLineWidth(i)
             if (w > widestLine) widestLine = w
         }
+        if (conversion != null) {
+            val convPaint = bottomConversionView?.paint ?: TextPaint().apply {
+                isAntiAlias = true
+                textSize = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    13f,
+                    appContext.resources.displayMetrics
+                )
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val convWidth = convPaint.measureText(conversion.displayLine)
+            if (convWidth > widestLine) widestLine = convWidth
+        }
         val targetW = (ceil(widestLine.toDouble()).toInt() + dp(4) + hPad).coerceIn(minW, maxW)
         val finalLayout = if (targetW < maxW) {
             val innerW = (targetW - hPad).coerceAtLeast(1)
@@ -837,7 +866,9 @@ internal class BigBangPanelController(
         } else {
             initialLayout
         }
-        val targetH = (finalLayout.height + vPad).coerceIn(dp(50), dp(112))
+        val textH = (finalLayout.height + vPad).coerceIn(dp(50), dp(112))
+        val convExtraH = if (conversion != null) dp(34) else 0
+        val targetH = textH + convExtraH
         return BottomMetrics(targetW, targetH, finalLayout.lineCount)
     }
 
@@ -873,20 +904,72 @@ internal class BigBangPanelController(
             )
         }
         val scroll = PreviewScrollView(appContext).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
             )
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = true
             addView(previewText)
         }
+        val convDivider = View(appContext).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1
+            ).apply {
+                leftMargin = dp(14)
+                rightMargin = dp(14)
+            }
+            setBackgroundColor(Color.parseColor(if (isDark) "#2EFFFFFF" else "#1A000000"))
+            visibility = View.GONE
+        }
+        val convText = TextView(appContext).apply {
+            text = ""
+            setTextColor(Color.parseColor(if (isDark) "#FFE5E7EB" else "#E61F2937"))
+            setShadowLayer(
+                dp(2).toFloat(),
+                0f,
+                0f,
+                Color.parseColor(if (isDark) "#66000000" else "#80FFFFFF")
+            )
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(16), dp(7), dp(16), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            visibility = View.GONE
+            setOnClickListener { view ->
+                val conv = activeBottomConversion ?: return@setOnClickListener
+                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                HyperFreeformLauncher.copyTextReliably(appContext, conv.copyValue)
+                SystemToastHelper.show(appContext, "已复制换算结果：${conv.copyValue}")
+            }
+        }
+        val container = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(scroll)
+            addView(convDivider)
+            addView(convText)
+        }
+        bottomContainerView = container
         bottomTextView = previewText
         bottomScrollView = scroll
+        bottomConversionDivider = convDivider
+        bottomConversionView = convText
 
         bDialog.setContentView(
-            scroll,
+            container,
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -922,7 +1005,9 @@ internal class BigBangPanelController(
 
         if (hasSelection) {
             val bDlg = ensureBottomDialog()
-            val metrics = measureBottomCardSize(selectedText)
+            val conversion = conversionProvider?.invoke(selectedText)
+            activeBottomConversion = conversion
+            val metrics = measureBottomCardSize(selectedText, conversion)
             val newW = metrics.width
             val newH = metrics.height
             val newTopY = computeTopY(topCardH, includeBottom = true, bottomH = newH)
@@ -950,15 +1035,22 @@ internal class BigBangPanelController(
                 }
                 text = selectedText
             }
-            bottomScrollView?.apply {
-                layoutParams?.let { slp ->
-                    slp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                    slp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            bottomConversionDivider?.visibility = if (conversion != null) View.VISIBLE else View.GONE
+            bottomConversionView?.apply {
+                if (conversion != null) {
+                    text = conversion.displayLine
+                    visibility = View.VISIBLE
+                } else {
+                    text = ""
+                    visibility = View.GONE
                 }
+            }
+            bottomScrollView?.apply {
                 scrollTo(0, 0)
                 requestLayout()
             }
             bottomTextView?.requestLayout()
+            bottomContainerView?.requestLayout()
 
             bDlg.window?.let { win ->
                 val lp = win.attributes
@@ -972,13 +1064,13 @@ internal class BigBangPanelController(
                     win.setLayout(newW, newH)
                     win.attributes = lp
                     if (animate) {
-                        bottomScrollView?.apply {
+                        bottomContainerView?.apply {
                             animate().cancel()
                             scaleX = 0.93f
                             scaleY = 0.93f
                         }
                     } else {
-                        bottomScrollView?.apply {
+                        bottomContainerView?.apply {
                             animate().cancel()
                             scaleX = 1f
                             scaleY = 1f
@@ -997,7 +1089,7 @@ internal class BigBangPanelController(
                             if (dismissed || !bottomVisible || bottomDialog !== bDlg || !bDlg.isShowing) {
                                 return@runWhenWindowReady
                             }
-                            bottomScrollView?.animate()
+                            bottomContainerView?.animate()
                                 ?.scaleX(1f)
                                 ?.scaleY(1f)
                                 ?.setDuration(290L)
@@ -1020,7 +1112,7 @@ internal class BigBangPanelController(
                     lp.x = newBottomX
                     lp.y = newBottomY
                     lp.alpha = 1f
-                    bottomScrollView?.apply {
+                    bottomContainerView?.apply {
                         scaleX = 1f
                         scaleY = 1f
                     }
@@ -1035,6 +1127,7 @@ internal class BigBangPanelController(
                 }
             }
         } else {
+            activeBottomConversion = null
             val newTopY = computeTopY(topCardH, includeBottom = false, bottomH = 0)
             animateTopDialogY(newTopY, animate)
             hideBottomDialog(animate)
@@ -1053,8 +1146,8 @@ internal class BigBangPanelController(
         if (animate) {
             val curY = bDlg.window?.attributes?.y ?: bottomCardY
             val curA = bDlg.window?.attributes?.alpha ?: 1f
-            bottomScrollView?.animate()?.cancel()
-            bottomScrollView?.animate()
+            bottomContainerView?.animate()?.cancel()
+            bottomContainerView?.animate()
                 ?.setStartDelay(0L)
                 ?.scaleX(0.94f)
                 ?.scaleY(0.94f)

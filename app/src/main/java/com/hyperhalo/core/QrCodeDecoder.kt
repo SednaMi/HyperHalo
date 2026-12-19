@@ -7,6 +7,7 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 
 /**
@@ -14,15 +15,30 @@ import com.google.zxing.common.HybridBinarizer
  */
 object QrCodeDecoder {
     private const val MAX_SIDE_PX = 1600
+    private const val FALLBACK_SIDE_PX = 720
 
     fun decodeFile(path: String): String? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE_PX) sample *= 2
-        val bitmap = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        var primarySample = 1
+        while (maxSide / primarySample > MAX_SIDE_PX) primarySample *= 2
+
+        decodeWithSample(path, primarySample)?.let { return@runCatching it }
+
+        // Retry with a smaller sample size for high-res screenshots / posters where HybridBinarizer misses small codes.
+        var fallbackSample = primarySample
+        while (maxSide / fallbackSample > FALLBACK_SIDE_PX) fallbackSample *= 2
+        if (fallbackSample > primarySample) {
+            decodeWithSample(path, fallbackSample)?.let { return@runCatching it }
+        }
+        null
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun decodeWithSample(path: String, sampleSize: Int): String? {
+        val bitmap = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sampleSize })
             ?: return null
         try {
             val w = bitmap.width
@@ -34,23 +50,30 @@ object QrCodeDecoder {
                 setHints(
                     mapOf(
                         DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                        DecodeHintType.TRY_HARDER to true
+                        DecodeHintType.TRY_HARDER to true,
+                        DecodeHintType.ALSO_INVERTED to true,
+                        DecodeHintType.CHARACTER_SET to "UTF-8"
                     )
                 )
             }
-            try {
-                reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-            } catch (_: NotFoundException) {
-                // Light-on-dark codes: retry on an inverted luminance source.
+            val attempts = listOf(
+                { BinaryBitmap(HybridBinarizer(source)) },
+                { BinaryBitmap(GlobalHistogramBinarizer(source)) },
+                { BinaryBitmap(HybridBinarizer(source.invert())) },
+                { BinaryBitmap(GlobalHistogramBinarizer(source.invert())) }
+            )
+            for (makeBitmap in attempts) {
                 try {
                     reader.reset()
-                    reader.decodeWithState(BinaryBitmap(HybridBinarizer(source.invert()))).text
+                    val decoded = reader.decodeWithState(makeBitmap()).text
+                    if (!decoded.isNullOrBlank()) return decoded
                 } catch (_: NotFoundException) {
-                    null
+                    // Try next binarizer / polarity.
                 }
             }
+            return null
         } finally {
             bitmap.recycle()
         }
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
 }

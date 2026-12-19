@@ -126,7 +126,7 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "点击切换顺手换算的目标货币（卡片底部注解展示，最多 2 种）",
+                            text = "点击切换顺手换算的目标货币（拖拽卡片上方气泡展示，最多 2 种）",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )

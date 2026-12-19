@@ -1,0 +1,143 @@
+package com.hyperhalo.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class BackdropContrastResolverTest {
+
+    private fun buildRawScreencap(
+        width: Int,
+        height: Int,
+        format: Int,
+        pixelProvider: (x: Int, y: Int) -> Int
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(16 + width * height * 4).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(width)
+        buf.putInt(height)
+        buf.putInt(format)
+        buf.putInt(2) // dataspace
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val argb = pixelProvider(x, y)
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+                val a = (argb ushr 24) and 0xFF
+                if (format == 5) {
+                    // BGRA_8888
+                    buf.put(b.toByte())
+                    buf.put(g.toByte())
+                    buf.put(r.toByte())
+                    buf.put(a.toByte())
+                } else {
+                    // RGBA_8888
+                    buf.put(r.toByte())
+                    buf.put(g.toByte())
+                    buf.put(b.toByte())
+                    buf.put(a.toByte())
+                }
+            }
+        }
+        return buf.array()
+    }
+
+    @Test
+    fun parseRawScreencapToLumaGrid_handlesRgbaAndBgra() {
+        val rgba = buildRawScreencap(32, 32, format = 1) { _, y ->
+            if (y < 16) 0xFF626262.toInt() else 0xFFF4F6FA.toInt()
+        }
+        val rgbaGrid = BackdropContrastResolver.parseRawScreencapToLumaGrid(ByteArrayInputStream(rgba), step = 16)
+        assertNotNull(rgbaGrid)
+        rgbaGrid!!
+        assertEquals(2, rgbaGrid.width)
+        assertEquals(2, rgbaGrid.height)
+        assertEquals(32, rgbaGrid.screenWidth)
+        assertEquals(32, rgbaGrid.screenHeight)
+        assertEquals(0x62, rgbaGrid.luma[0].toInt() and 0xFF)
+        assertTrue((rgbaGrid.luma[2].toInt() and 0xFF) > 240)
+
+        val bgra = buildRawScreencap(32, 32, format = 5) { _, y ->
+            if (y < 16) 0xFFFF0000.toInt() else 0xFF0000FF.toInt()
+        }
+        val bgraGrid = BackdropContrastResolver.parseRawScreencapToLumaGrid(ByteArrayInputStream(bgra), step = 16)
+        assertNotNull(bgraGrid)
+        bgraGrid!!
+        // Pure red luma ~54, pure blue luma ~18
+        assertEquals(54, bgraGrid.luma[0].toInt() and 0xFF)
+        assertEquals(18, bgraGrid.luma[2].toInt() and 0xFF)
+    }
+
+    @Test
+    fun sampleRegionLuma_returnsMedianIgnoringOutliers() {
+        val luma = ByteArray(16) { 98.toByte() } // ~0.384 (CoolApk dimmed scrim)
+        luma[0] = 255.toByte() // bright outlier
+        luma[1] = 255.toByte()
+        val grid = BackdropContrastResolver.LumaGrid(
+            width = 4,
+            height = 4,
+            screenWidth = 400,
+            screenHeight = 400,
+            luma = luma
+        )
+        val sampled = BackdropContrastResolver.sampleRegionLuma(grid, 0, 0, 400, 400)
+        assertNotNull(sampled)
+        assertEquals(98f / 255f, sampled!!, 0.01f)
+    }
+
+    @Test
+    fun resolveUseLightText_adaptsToBackdropAndHysteresis() {
+        // Light theme + dimmed CoolApk scrim (0.384) -> must choose white text
+        assertTrue(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.384f,
+                isDarkTheme = false,
+                currentlyLightText = null
+            )
+        )
+        // Light theme + bright page (0.95) -> dark text
+        assertFalse(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.95f,
+                isDarkTheme = false,
+                currentlyLightText = null
+            )
+        )
+        // Dark theme + dark page (0.12) -> white text
+        assertTrue(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.12f,
+                isDarkTheme = true,
+                currentlyLightText = null
+            )
+        )
+        // Dark theme + bright white page (0.95) -> dark text
+        assertFalse(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.95f,
+                isDarkTheme = true,
+                currentlyLightText = null
+            )
+        )
+        // Hysteresis: effective ~0.55 stays true if already true, stays false if already false
+        assertTrue(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.50f,
+                isDarkTheme = false,
+                currentlyLightText = true
+            )
+        )
+        assertFalse(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.50f,
+                isDarkTheme = false,
+                currentlyLightText = false
+            )
+        )
+    }
+}

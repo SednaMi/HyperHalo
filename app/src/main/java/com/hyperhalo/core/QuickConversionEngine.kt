@@ -192,6 +192,13 @@ object QuickConversionEngine {
         return null
     }
 
+    private data class CurrencyHit(
+        val start: Int,
+        val end: Int,
+        val code: String,
+        val amount: Double
+    )
+
     private fun tryConvertCurrency(
         text: String,
         targetCurrencies: List<String>,
@@ -199,10 +206,9 @@ object QuickConversionEngine {
         ratesUpdatedAtMs: Long,
         nowMillis: Long
     ): ConversionResult? {
-        var sourceCode: String? = null
-        var amount: Double? = null
+        val candidates = mutableListOf<CurrencyHit>()
 
-        prefixCurrencyRegex.find(text)?.let { m ->
+        for (m in prefixCurrencyRegex.findAll(text)) {
             val symbol = m.groupValues[1]
             val space = m.groupValues[2]
             val numStr = m.groupValues[3]
@@ -211,37 +217,34 @@ object QuickConversionEngine {
             // Anti-false-positive guard for code/shell/regex variables like "$1", "$2", "$0"
             if (symbol == "$" && space.isEmpty() && multStr.isEmpty() && !numStr.contains('.') && !numStr.contains(',')) {
                 val n = numStr.toIntOrNull()
-                if (n != null && n < 10) {
-                    return null
-                }
+                if (n != null && n < 10) continue
             }
             val code = mapSymbolOrCode(symbol)
             val parsed = parseScaledNumber(numStr, multStr)
             if (code != null && parsed != null && parsed > 0.0) {
-                sourceCode = code
-                amount = parsed
+                candidates += CurrencyHit(m.range.first, m.range.last, code, parsed)
             }
         }
 
-        if (sourceCode == null) {
-            suffixCurrencyRegex.find(text)?.let { m ->
-                val numStr = m.groupValues[1]
-                val multStr = m.groupValues[2]
-                val unit = m.groupValues[3]
-                // Avoid triggering on ambiguous "1块" / "2元" when bare single-digit unless > 0 and clear
-                val code = mapSymbolOrCode(unit)
-                val parsed = parseScaledNumber(numStr, multStr)
-                if (code != null && parsed != null && parsed > 0.0) {
-                    sourceCode = code
-                    amount = parsed
-                }
+        for (m in suffixCurrencyRegex.findAll(text)) {
+            val numStr = m.groupValues[1]
+            val multStr = m.groupValues[2]
+            val unit = m.groupValues[3]
+            val code = mapSymbolOrCode(unit)
+            val parsed = parseScaledNumber(numStr, multStr)
+            if (code != null && parsed != null && parsed > 0.0) {
+                candidates += CurrencyHit(m.range.first, m.range.last, code, parsed)
             }
         }
 
-        val src = sourceCode ?: return null
-        val amt = amount ?: return null
-        val srcRate = ratesPerUsd[src] ?: BASELINE_RATES_PER_USD[src] ?: return null
-        if (srcRate <= 0.0) return null
+        if (candidates.isEmpty()) return null
+        candidates.sortBy { it.start }
+        val hits = mutableListOf<CurrencyHit>()
+        for (hit in candidates) {
+            if (hits.none { hit.start <= it.end && hit.end >= it.start }) {
+                hits += hit
+            }
+        }
 
         val cleanTargets = targetCurrencies
             .map { it.uppercase(Locale.US) }
@@ -249,6 +252,40 @@ object QuickConversionEngine {
             .distinct()
             .take(2)
             .ifEmpty { listOf("CNY") }
+
+        val isStale = ratesUpdatedAtMs <= 0L || (nowMillis - ratesUpdatedAtMs) > STALE_THRESHOLD_MS
+
+        if (hits.size == 2) {
+            val first = hits[0]
+            val second = hits[1]
+            val r1 = ratesPerUsd[first.code] ?: BASELINE_RATES_PER_USD[first.code]
+            val r2 = ratesPerUsd[second.code] ?: BASELINE_RATES_PER_USD[second.code]
+            if (r1 != null && r1 > 0.0 && r2 != null && r2 > 0.0) {
+                val dst = cleanTargets.firstOrNull { it != first.code && it != second.code }
+                    ?: cleanTargets.firstOrNull { it != first.code }
+                    ?: if (first.code == "CNY") "USD" else "CNY"
+                val dstRate = ratesPerUsd[dst] ?: BASELINE_RATES_PER_USD[dst]
+                if (dstRate != null && dstRate > 0.0) {
+                    val v1 = formatCurrency(dst, (first.amount / r1) * dstRate)
+                    val v2 = formatCurrency(dst, (second.amount / r2) * dstRate)
+                    val rangeCopy = "$v1 ~ $v2"
+                    val body = "≈ $rangeCopy"
+                    val display = if (isStale) "$body · 较旧" else body
+                    return ConversionResult(
+                        kind = Kind.CURRENCY,
+                        displayLine = display,
+                        copyValue = rangeCopy,
+                        isStale = isStale
+                    )
+                }
+            }
+        }
+
+        val first = hits.first()
+        val src = first.code
+        val amt = first.amount
+        val srcRate = ratesPerUsd[src] ?: BASELINE_RATES_PER_USD[src] ?: return null
+        if (srcRate <= 0.0) return null
 
         val effectiveTargets = cleanTargets.filter { it != src }.ifEmpty {
             // If user selected CNY and grabbed CNY, fall back to USD so conversion is still useful
@@ -263,7 +300,6 @@ object QuickConversionEngine {
         }
         if (formattedParts.isEmpty()) return null
 
-        val isStale = ratesUpdatedAtMs <= 0L || (nowMillis - ratesUpdatedAtMs) > STALE_THRESHOLD_MS
         val primaryCopy = formattedParts.first()
         val body = "≈ " + formattedParts.joinToString(" · ")
         val display = if (isStale) "$body · 较旧" else body

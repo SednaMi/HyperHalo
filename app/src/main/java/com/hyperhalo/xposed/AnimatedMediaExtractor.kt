@@ -13,6 +13,7 @@ import android.graphics.RectF
 import android.graphics.Region
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.DrawableContainer
 import android.graphics.drawable.DrawableWrapper
@@ -354,6 +355,7 @@ object AnimatedMediaExtractor {
                         if (isBytesSetter) {
                             val bytes = chain.getArg(0) as? ByteArray ?: return@runCatching
                             if (bytes.size in 16..MAX_MEDIA_BYTES.toInt()) {
+                                wechatViewFiles.remove(view)
                                 wechatViewBytes[view] = bytes
                                 val key = chain.getArg(1) as? String
                                 recordWeChatCacheKeyBytes(key, bytes)
@@ -362,6 +364,7 @@ object AnimatedMediaExtractor {
                             val path = chain.getArg(0) as? String ?: return@runCatching
                             val f = File(path)
                             if (f.isFile && f.length() in 16L..MAX_MEDIA_BYTES) {
+                                wechatViewBytes.remove(view)
                                 wechatViewFiles[view] = f
                             }
                         }
@@ -1073,9 +1076,16 @@ object AnimatedMediaExtractor {
             }
         }
 
-        wechatViewBytes[view]?.let { bytes ->
-            tryResolveWeChatBytes(bytes, cl, "wc-view:${view.javaClass.simpleName}", drawables.firstOrNull(), diagOut)?.let {
-                return it
+        val directDrawable = (view as? ImageView)?.drawable
+        val isStaticRecycledBitmap = directDrawable is BitmapDrawable && directDrawable !is Animatable
+        if (isStaticRecycledBitmap) {
+            wechatViewBytes.remove(view)
+            wechatViewFiles.remove(view)
+        } else {
+            wechatViewBytes[view]?.let { bytes ->
+                tryResolveWeChatBytes(bytes, cl, "wc-view:${view.javaClass.simpleName}", drawables.firstOrNull(), diagOut)?.let {
+                    return it
+                }
             }
         }
 
@@ -1087,8 +1097,10 @@ object AnimatedMediaExtractor {
             }
         }
 
-        wechatViewFiles[view]?.let { file ->
-            tryResolveWeChatPath(file.path, cl, "wc-viewfile", drawables.firstOrNull(), diagOut = diagOut)?.let { return it }
+        if (!isStaticRecycledBitmap) {
+            wechatViewFiles[view]?.let { file ->
+                tryResolveWeChatPath(file.path, cl, "wc-viewfile", drawables.firstOrNull(), diagOut = diagOut)?.let { return it }
+            }
         }
 
         for (d in drawables) {

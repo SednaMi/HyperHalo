@@ -44,10 +44,11 @@ internal class SecondaryCapsule(
     private val bounds = Rect()
     private var highlightedChip: Chip? = null
 
-    private val idleTextColor = Color.parseColor(if (isDark) "#F2FFFFFF" else "#E6161920")
-    private val activeTextColor = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF1D4ED8")
-    private val activeFill = Color.parseColor(if (isDark) "#593B82F6" else "#402563EB")
-    private val activeStroke = Color.parseColor(if (isDark) "#8C60A5FA" else "#803B82F6")
+    private val idleTextColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D9111827")
+    private val activeTextColor = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF000000")
+    private val activeFill = Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF")
+    private val activeStroke = Color.parseColor(if (isDark) "#80FFFFFF" else "#FFFFFFFF")
+    private val activeShadowColor = if (!isDark) Color.parseColor("#1F000000") else Color.TRANSPARENT
 
     val isShowing: Boolean get() = dialog?.isShowing == true
     val highlighted: SubAction? get() = highlightedChip?.action
@@ -86,7 +87,7 @@ internal class SecondaryCapsule(
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = GradientDrawable().apply {
                     setColor(Color.TRANSPARENT)
-                    cornerRadius = dp(16).toFloat()
+                    cornerRadius = dp(999).toFloat()
                 }
             }
             row.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -115,13 +116,19 @@ internal class SecondaryCapsule(
         val dlg = dialogFactory()
         dlg.setContentView(row, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         dlg.window?.let { win ->
-            HyperMaterialHelper.applyWindowGlassBlur(context, win, dp(20).toFloat(), isDark)
+            HyperMaterialHelper.applyWindowGlassBlur(
+                context,
+                win,
+                dp(20).toFloat(),
+                isDark,
+                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+            )
             win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 gravity = Gravity.TOP or Gravity.START
                 this.x = x
                 this.y = y
-                alpha = 0f
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
             }
         }
         dialog = dlg
@@ -136,25 +143,29 @@ internal class SecondaryCapsule(
             chips.clear()
             return
         }
-        windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 140L
-            interpolator = DecelerateInterpolator(1.4f)
-            addUpdateListener { anim ->
-                val f = anim.animatedValue as Float
-                val scale = 0.86f + 0.14f * f
-                row.scaleX = scale
-                row.scaleY = scale
-                updateDialogAlpha(dlg, f)
+        HyperMaterialHelper.runWhenMaterialReady(dlg) {
+            if (dialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+            windowAnimator?.cancel()
+            windowAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
+                duration = 140L
+                interpolator = DecelerateInterpolator(1.4f)
+                addUpdateListener { anim ->
+                    val f = anim.animatedFraction
+                    val scale = 0.86f + 0.14f * f
+                    row.scaleX = scale
+                    row.scaleY = scale
+                    updateDialogAlpha(dlg, anim.animatedValue as Float)
+                }
+                start()
             }
-            start()
         }
     }
 
     /** Returns true while the pointer is inside the capsule, highlighting the chip under it. */
     fun updatePointer(rawX: Float, rawY: Float): Boolean {
         if (!isShowing) return false
-        val padX = dp(10)
-        val padY = dp(12)
+        val padX = dp(18)
+        val padY = dp(28)
         val inside = rawX >= bounds.left - padX && rawX <= bounds.right + padX &&
             rawY >= bounds.top - padY && rawY <= bounds.bottom + padY
         if (!inside) {
@@ -176,6 +187,11 @@ internal class SecondaryCapsule(
                 setColor(Color.TRANSPARENT)
                 setStroke(0, Color.TRANSPARENT)
             }
+            prev.view.elevation = 0f
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                prev.view.outlineAmbientShadowColor = Color.TRANSPARENT
+                prev.view.outlineSpotShadowColor = Color.TRANSPARENT
+            }
             prev.view.setTextColor(idleTextColor)
             prev.view.animate().cancel()
             prev.view.animate().scaleX(1f).scaleY(1f).setDuration(85L).start()
@@ -185,6 +201,11 @@ internal class SecondaryCapsule(
             (cur.view.background as? GradientDrawable)?.apply {
                 setColor(activeFill)
                 setStroke(dp(1).coerceAtLeast(1), activeStroke)
+            }
+            cur.view.elevation = dp(2).toFloat()
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                cur.view.outlineAmbientShadowColor = activeShadowColor
+                cur.view.outlineSpotShadowColor = activeShadowColor
             }
             cur.view.setTextColor(activeTextColor)
             cur.view.animate().cancel()

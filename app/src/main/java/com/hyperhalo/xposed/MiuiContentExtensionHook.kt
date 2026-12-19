@@ -120,6 +120,16 @@ object MiuiContentExtensionHook {
             XposedReflect.logWarn(xposed, TAG, "hook startPickTextTask failed: ${err.message}")
         }.getOrDefault(false)
 
+        runCatching {
+            XposedReflect.hookAllMethods(xposed, svcClass, "onPickImage") { chain ->
+                runCatching {
+                    val svc = chain.thisObject as? Service ?: return@runCatching
+                    clearBitmapFields(svcClass, svc, recycle = false)
+                }
+                chain.proceed()
+            }
+        }
+
         val imageHooked = runCatching {
             XposedReflect.hookAllMethods(xposed, svcClass, "startPickImageTask") { chain ->
                 try {
@@ -137,7 +147,7 @@ object MiuiContentExtensionHook {
                         return@hookAllMethods chain.proceed()
                     }
 
-                    val bmp = readCapturedBitmap(svcClass, svc) ?: return@hookAllMethods chain.proceed()
+                    val bmp = readCapturedBitmap(svcClass, svc)
 
                     if (isDuplicateTrigger()) {
                         if (shouldTakeoverPopup(prefs)) {
@@ -150,10 +160,13 @@ object MiuiContentExtensionHook {
                     val consumeStartMs = SystemClock.uptimeMillis()
                     val recentMedia = consumeRecentAnimatedMedia(xposed, svc, sourcePkg, touchX, touchY)
                     val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
+                    if (recentMedia == null && bmp == null) {
+                        return@hookAllMethods chain.proceed()
+                    }
                     val (payloadType, imagePath) = if (recentMedia != null) {
                         recentMedia
                     } else {
-                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp)
+                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp!!)
                             ?: return@hookAllMethods chain.proceed()
                         PayloadType.IMAGE to bmpPath
                     }
@@ -444,9 +457,24 @@ object MiuiContentExtensionHook {
     private fun shouldTakeoverPopup(prefs: SharedPreferences?): Boolean =
         runCatching { prefs?.getBoolean("takeover_taplus_popup", true) ?: true }.getOrDefault(true)
 
+    private fun clearBitmapFields(svcClass: Class<*>, svc: Service, recycle: Boolean) {
+        if (recycle) {
+            runCatching { XposedReflect.callMethod(svc, "recycleBitmaps") }
+        }
+        for (name in arrayOf("sBitmap", "sBackupBitmap")) {
+            runCatching { XposedReflect.setStaticObjectField(svcClass, name, null) }
+        }
+        for (name in arrayOf("mBitmap", "mBackupBitmap")) {
+            runCatching { XposedReflect.setObjectField(svc, name, null) }
+        }
+    }
+
     private fun suppressLegacyTaplus(svc: Service, svcClass: Class<*>) {
         runCatching { XposedReflect.setStaticBooleanField(svcClass, "sIsTaskFinished", true) }
         runCatching { XposedReflect.callMethod(svc, "destroySplashFloatView") }
         runCatching { XposedReflect.callMethod(svc, "destroyFloatView") }
+        clearBitmapFields(svcClass, svc, recycle = true)
+        runCatching { XposedReflect.callStaticMethod(svcClass, "clearResult") }
+            .onFailure { runCatching { XposedReflect.setStaticObjectField(svcClass, "mCatcherResult", null) } }
     }
 }

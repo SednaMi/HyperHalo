@@ -88,6 +88,10 @@ internal object XposedReflect {
     fun getStaticObjectField(clazz: Class<*>, fieldName: String): Any? =
         findField(clazz, fieldName).get(null)
 
+    fun setStaticObjectField(clazz: Class<*>, fieldName: String, value: Any?) {
+        findField(clazz, fieldName).set(null, value)
+    }
+
     fun setStaticBooleanField(clazz: Class<*>, fieldName: String, value: Boolean) {
         findField(clazz, fieldName).setBoolean(null, value)
     }

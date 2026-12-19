@@ -73,6 +73,7 @@ object ContentCaptureHook {
     )
 
     private val installedInProcess = AtomicBoolean(false)
+    private val hasSentRecentMedia = AtomicBoolean(false)
     private val mediaTokenSeq = AtomicLong(0L)
     @Volatile
     private var lastPreExtractDownTimeMs: Long = -1L
@@ -157,8 +158,16 @@ object ContentCaptureHook {
         event: MotionEvent
     ) {
         val candidates = findHitImageCandidates(decor, event.rawX, event.rawY)
-        if (candidates.isEmpty()) return
-        if (!candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }) {
+        val hasImageCandidate = candidates.isNotEmpty() &&
+            candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
+        if (!hasImageCandidate) {
+            if (hasSentRecentMedia.compareAndSet(true, false)) {
+                mediaTokenSeq.incrementAndGet()
+                val appCtx = decor.context?.applicationContext ?: decor.context ?: return
+                mediaSignalExecutor.execute {
+                    clearRecentMediaOnBridge(appCtx)
+                }
+            }
             return
         }
         lastPreExtractDownTimeMs = event.downTime
@@ -184,6 +193,7 @@ object ContentCaptureHook {
         downX: Float,
         downY: Float
     ) {
+        hasSentRecentMedia.set(true)
         val seq = mediaTokenSeq.incrementAndGet()
         val token = "$hostPkg:$seq"
         val candidateRefs = candidates.map { WeakReference(it) }
@@ -532,6 +542,17 @@ object ContentCaptureHook {
             )
         }.onFailure { err ->
             XposedReflect.logWarn(xposedRef, TAG, "abort_recent_media error in $pkgName: ${err.message}")
+        }
+    }
+
+    private fun clearRecentMediaOnBridge(context: Context) {
+        runCatching {
+            context.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_CLEAR_RECENT_MEDIA,
+                null,
+                null
+            )
         }
     }
 

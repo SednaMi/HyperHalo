@@ -7,8 +7,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.hardware.HardwareBuffer
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +24,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.widget.Toast
 import com.hyperhalo.BuildConfig
+import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
@@ -58,14 +61,15 @@ object SystemServerHook {
     const val ACTION_SYSTEM_TOAST = "com.hyperhalo.INTERNAL_SYSTEM_TOAST"
     const val ACTION_SYSTEM_CLIPBOARD = "com.hyperhalo.INTERNAL_SYSTEM_CLIPBOARD"
     const val ACTION_SYSTEM_OCR = "com.hyperhalo.INTERNAL_SYSTEM_OCR"
+    const val ACTION_SYSTEM_LUMA_MAP = "com.hyperhalo.INTERNAL_SYSTEM_LUMA_MAP"
 
     private val ocrExecutor = Executors.newSingleThreadExecutor()
+    private val lumaExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
 
-    @Volatile
-    private var activePointerMessenger: Messenger? = null
+    private val activePointerMessengerRef = AtomicReference<Messenger?>(null)
 
     @Volatile
     private var systemClassLoader: ClassLoader? = null
@@ -78,6 +82,15 @@ object SystemServerHook {
 
     @Volatile
     private var lastMoveDispatchMs: Long = 0L
+
+    @Volatile
+    private var lastMoveEventTime: Long = -1L
+
+    @Volatile
+    private var lastMiuiEventUptimeMs: Long = 0L
+
+    @Volatile
+    private var hasObservedInputEvent: Boolean = false
 
     @Volatile
     private var isFingerDown: Boolean = false
@@ -565,7 +578,8 @@ object SystemServerHook {
                     if (action != ACTION_SYSTEM_TOAST &&
                         action != ACTION_POINTER_SESSION &&
                         action != ACTION_SYSTEM_CLIPBOARD &&
-                        action != ACTION_SYSTEM_OCR
+                        action != ACTION_SYSTEM_OCR &&
+                        action != ACTION_SYSTEM_LUMA_MAP
                     ) {
                         return@hookAllMethods chain.proceed()
                     }
@@ -609,6 +623,14 @@ object SystemServerHook {
                         return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
                     }
 
+                    if (action == ACTION_SYSTEM_LUMA_MAP) {
+                        val replyMessenger = extractMessenger(intent)
+                        if (replyMessenger != null) {
+                            handleSystemLumaMap(xposed, replyMessenger)
+                        }
+                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
+                    }
+
                     val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
                     val pilfer = runCatching { intent.getBooleanExtra("pilfer", true) }.getOrDefault(true)
                     val requireFingerDown = runCatching {
@@ -617,15 +639,15 @@ object SystemServerHook {
 
                     if (active) {
                         val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
-                        if (requireFingerDown && !isFingerDown) {
-                            activePointerMessenger = null
+                        if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
+                            activePointerMessengerRef.set(null)
                             if (messenger != null) {
                                 runCatching {
                                     messenger.send(Message.obtain(null, MotionEvent.ACTION_UP, 0, 0))
                                 }
                             }
                         } else {
-                            activePointerMessenger = messenger
+                            activePointerMessengerRef.set(messenger)
                             if (BuildConfig.DEBUG) {
                                 XposedReflect.logInfo(
                                     xposed,
@@ -638,7 +660,7 @@ object SystemServerHook {
                             }
                         }
                     } else {
-                        activePointerMessenger = null
+                        activePointerMessengerRef.set(null)
                     }
                     return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
                 } catch (t: Throwable) {
@@ -672,8 +694,19 @@ object SystemServerHook {
         return ignored
     }
 
+    private fun onGlobalMotionEvent(event: MotionEvent) {
+        hasObservedInputEvent = true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> isFingerDown = true
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isFingerDown = false
+        }
+        if (activePointerMessengerRef.get() != null) {
+            dispatchGlobalPointerEvent(event)
+        }
+    }
+
     private fun hookMiuiGestureDispatcher(xposed: XposedInterface, classLoader: ClassLoader) {
-        val miuiHooked = runCatching {
+        runCatching {
             val dispatcherClass = XposedReflect.findClass(
                 "com.miui.server.input.gesture.MiuiGestureEventDispatcher",
                 classLoader
@@ -685,23 +718,21 @@ object SystemServerHook {
                     if (dispatcher != null && isDispatcherIgnored(dispatcher) { it.endsWith("-1") }) {
                         return@hookAllMethods chain.proceed()
                     }
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> isFingerDown = true
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isFingerDown = false
-                    }
-                    if (activePointerMessenger != null) {
-                        dispatchGlobalPointerEvent(event)
-                    }
+                    lastMiuiEventUptimeMs = SystemClock.uptimeMillis()
+                    onGlobalMotionEvent(event)
                 } catch (_: Throwable) {
                 }
                 chain.proceed()
             }
             XposedReflect.logInfo(xposed, TAG, "MiuiGestureEventDispatcher.onInputEvent hook installed")
-            true
-        }.getOrDefault(false)
+        }.onFailure {
+            XposedReflect.logWarn(xposed, TAG, "MiuiGestureEventDispatcher hook skipped (${it.message})")
+        }
 
-        if (miuiHooked) return
-
+        // Always hook AOSP PointerEventDispatcher as a live fallback (e.g. 3-button nav or ROMs where
+        // MiuiGestureEventDispatcher exists in bytecode but receives no touch events). When MIUI gesture
+        // dispatcher has seen an event within 2s, PointerEventDispatcher yields so pilferPointers()
+        // cannot emit a spurious ACTION_CANCEL into an active drag.
         runCatching {
             val pedClass = XposedReflect.findClass(
                 "com.android.server.wm.PointerEventDispatcher",
@@ -716,12 +747,10 @@ object SystemServerHook {
                     ) {
                         return@hookAllMethods chain.proceed()
                     }
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> isFingerDown = true
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isFingerDown = false
-                    }
-                    if (activePointerMessenger != null) {
-                        dispatchGlobalPointerEvent(event)
+                    val miuiActive = lastMiuiEventUptimeMs > 0L &&
+                        (SystemClock.uptimeMillis() - lastMiuiEventUptimeMs) < 2000L
+                    if (!miuiActive) {
+                        onGlobalMotionEvent(event)
                     }
                 } catch (_: Throwable) {
                 }
@@ -734,6 +763,9 @@ object SystemServerHook {
     }
 
     private fun pilferActiveGesture(xposed: XposedInterface) {
+        val miuiActive = lastMiuiEventUptimeMs > 0L &&
+            (SystemClock.uptimeMillis() - lastMiuiEventUptimeMs) < 2000L
+        if (!miuiActive) return
         val cl = systemClassLoader ?: return
         val identity = Binder.clearCallingIdentity()
         try {
@@ -1163,6 +1195,138 @@ object SystemServerHook {
         runCatching { messenger.send(msg) }
     }
 
+    private fun handleSystemLumaMap(xposed: XposedInterface, replyMessenger: Messenger) {
+        lumaExecutor.execute {
+            val identity = Binder.clearCallingIdentity()
+            var hwBuf: HardwareBuffer? = null
+            var rawBmp: Bitmap? = null
+            var swBmp: Bitmap? = null
+            try {
+                val cl = systemClassLoader ?: javaClass.classLoader
+                val token = resolvePrimaryDisplayToken(cl)
+                if (token == null) {
+                    sendLumaReply(replyMessenger, ok = false)
+                    return@execute
+                }
+                val dm = wmsContext?.resources?.displayMetrics
+                val screenW = (dm?.widthPixels ?: 1080).coerceAtLeast(1)
+                val screenH = (dm?.heightPixels ?: 2400).coerceAtLeast(1)
+                val targetW = 64
+                val targetH = (64f * screenH / screenW).roundToInt().coerceIn(64, 160)
+
+                val captureResult = captureDisplayViaSystem(cl, token, targetW, targetH)
+                if (captureResult == null) {
+                    sendLumaReply(replyMessenger, ok = false)
+                    return@execute
+                }
+                val (capturedBmp, capturedHwBuf) = captureResult
+                rawBmp = capturedBmp
+                hwBuf = capturedHwBuf
+
+                val readableBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    capturedBmp.config == Bitmap.Config.HARDWARE
+                ) {
+                    capturedBmp.copy(Bitmap.Config.ARGB_8888, false).also { swBmp = it }
+                } else {
+                    capturedBmp
+                }
+                if (readableBmp == null) {
+                    sendLumaReply(replyMessenger, ok = false)
+                    return@execute
+                }
+
+                val grid = BackdropContrastResolver.bitmapToLumaGrid(readableBmp, screenW, screenH)
+                sendLumaReply(
+                    messenger = replyMessenger,
+                    ok = true,
+                    width = grid.width,
+                    height = grid.height,
+                    screenW = grid.screenWidth,
+                    screenH = grid.screenHeight,
+                    luma = grid.luma
+                )
+            } catch (t: Throwable) {
+                if (BuildConfig.DEBUG) {
+                    XposedReflect.logWarn(xposed, TAG, "handleSystemLumaMap failed: ${t.message}")
+                }
+                sendLumaReply(replyMessenger, ok = false)
+            } finally {
+                runCatching { swBmp?.recycle() }
+                runCatching { rawBmp?.recycle() }
+                runCatching { hwBuf?.close() }
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private fun resolvePrimaryDisplayToken(cl: ClassLoader?): IBinder? {
+        runCatching {
+            val dcClass = XposedReflect.findClass("com.android.server.display.DisplayControl", cl)
+            val ids = XposedReflect.callStaticMethod(dcClass, "getPhysicalDisplayIds") as? LongArray
+            if (ids != null && ids.isNotEmpty()) {
+                val token = XposedReflect.callStaticMethod(dcClass, "getPhysicalDisplayToken", ids[0]) as? IBinder
+                if (token != null) return token
+            }
+        }
+        return runCatching {
+            val scClass = XposedReflect.findClass("android.view.SurfaceControl", cl)
+            XposedReflect.callStaticMethod(scClass, "getInternalDisplayToken") as? IBinder
+        }.getOrNull()
+    }
+
+    private fun captureDisplayViaSystem(
+        cl: ClassLoader?,
+        displayToken: IBinder,
+        width: Int,
+        height: Int
+    ): Pair<Bitmap, HardwareBuffer?>? {
+        val classNames = listOf("android.window.ScreenCaptureInternal", "android.window.ScreenCapture")
+        for (baseName in classNames) {
+            val result = runCatching {
+                val scClass = Class.forName(baseName, false, cl)
+                val builderClass = Class.forName("$baseName\$DisplayCaptureArgs\$Builder", false, cl)
+                val argsClass = Class.forName("$baseName\$DisplayCaptureArgs", false, cl)
+                val builder = builderClass.getConstructor(IBinder::class.java).newInstance(displayToken)
+                builderClass.getMethod("setSize", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(builder, width, height)
+                val args = builderClass.getMethod("build").invoke(builder)
+                val shb = scClass.getMethod("captureDisplay", argsClass).invoke(null, args) ?: return@runCatching null
+                val bmp = shb.javaClass.getMethod("asBitmap").invoke(shb) as? Bitmap ?: return@runCatching null
+                val hwBuf = runCatching {
+                    shb.javaClass.getMethod("getHardwareBuffer").invoke(shb) as? HardwareBuffer
+                }.getOrNull()
+                bmp to hwBuf
+            }.getOrNull()
+            if (result != null) return result
+        }
+        return null
+    }
+
+    private fun sendLumaReply(
+        messenger: Messenger,
+        ok: Boolean,
+        width: Int = 0,
+        height: Int = 0,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        luma: ByteArray? = null
+    ) {
+        val msg = Message.obtain().apply {
+            what = if (ok) 1 else 0
+            data = Bundle().apply {
+                putBoolean("ok", ok)
+                if (ok && luma != null) {
+                    putInt("width", width)
+                    putInt("height", height)
+                    putInt("screen_w", screenW)
+                    putInt("screen_h", screenH)
+                    putByteArray("luma", luma)
+                }
+            }
+        }
+        runCatching { messenger.send(msg) }
+    }
+
     @Suppress("DEPRECATION")
     private fun extractMessenger(intent: Intent): Messenger? {
         return runCatching {
@@ -1175,7 +1339,6 @@ object SystemServerHook {
     }
 
     private fun dispatchGlobalPointerEvent(event: MotionEvent) {
-        val messenger = activePointerMessenger ?: return
         val action = event.actionMasked
         if (action != MotionEvent.ACTION_MOVE &&
             action != MotionEvent.ACTION_UP &&
@@ -1184,19 +1347,24 @@ object SystemServerHook {
             return
         }
 
-        if (action == MotionEvent.ACTION_MOVE) {
+        val messenger = if (action == MotionEvent.ACTION_MOVE) {
+            val active = activePointerMessengerRef.get() ?: return
+            if (event.eventTime == lastMoveEventTime) return
             val now = SystemClock.uptimeMillis()
             if (now - lastMoveDispatchMs < 6L) return
+            lastMoveEventTime = event.eventTime
             lastMoveDispatchMs = now
+            active
         } else {
-            activePointerMessenger = null
+            lastMoveEventTime = -1L
+            activePointerMessengerRef.getAndSet(null) ?: return
         }
 
         val msg = Message.obtain(null, action, event.rawX.toInt(), event.rawY.toInt())
         runCatching {
             messenger.send(msg)
         }.onFailure {
-            activePointerMessenger = null
+            activePointerMessengerRef.compareAndSet(messenger, null)
         }
     }
 
