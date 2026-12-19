@@ -6,12 +6,26 @@ import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure Java-reflection + libxposed XposedInterface helper utilities.
  * Replaces legacy de.robv.android.xposed.XposedHelpers / XposedBridge without any legacy API calls.
  */
 internal object XposedReflect {
+
+    private const val MAX_CACHE_ENTRIES = 512
+    private val MISSING_SENTINEL = Any()
+
+    private data class FieldCacheKey(val clazz: Class<*>, val fieldName: String)
+    private data class MethodCacheKey(
+        val clazz: Class<*>,
+        val methodName: String,
+        val paramTypes: List<Class<*>>
+    )
+
+    private val fieldCache = ConcurrentHashMap<FieldCacheKey, Any>()
+    private val exactMethodCache = ConcurrentHashMap<MethodCacheKey, Any>()
 
     fun findClass(name: String, classLoader: ClassLoader?): Class<*> =
         Class.forName(name, false, classLoader)
@@ -46,28 +60,52 @@ internal object XposedReflect {
     }
 
     fun findMethodExact(clazz: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method {
+        val key = MethodCacheKey(clazz, methodName, paramTypes.toList())
+        val cached = exactMethodCache[key]
+        if (cached != null) {
+            if (cached === MISSING_SENTINEL) {
+                throw NoSuchMethodException("${clazz.name}#$methodName(${paramTypes.joinToString { it.name }})")
+            }
+            return cached as Method
+        }
         var cur: Class<*>? = clazz
         while (cur != null) {
             runCatching {
                 val m = cur.getDeclaredMethod(methodName, *paramTypes)
                 m.isAccessible = true
+                if (exactMethodCache.size >= MAX_CACHE_ENTRIES) exactMethodCache.clear()
+                exactMethodCache[key] = m
                 return m
             }
             cur = cur.superclass
         }
+        if (exactMethodCache.size >= MAX_CACHE_ENTRIES) exactMethodCache.clear()
+        exactMethodCache[key] = MISSING_SENTINEL
         throw NoSuchMethodException("${clazz.name}#$methodName(${paramTypes.joinToString { it.name }})")
     }
 
     private fun findField(clazz: Class<*>, fieldName: String): Field {
+        val key = FieldCacheKey(clazz, fieldName)
+        val cached = fieldCache[key]
+        if (cached != null) {
+            if (cached === MISSING_SENTINEL) {
+                throw NoSuchFieldException("${clazz.name}#$fieldName")
+            }
+            return cached as Field
+        }
         var cur: Class<*>? = clazz
         while (cur != null) {
             runCatching {
                 val f = cur.getDeclaredField(fieldName)
                 f.isAccessible = true
+                if (fieldCache.size >= MAX_CACHE_ENTRIES) fieldCache.clear()
+                fieldCache[key] = f
                 return f
             }
             cur = cur.superclass
         }
+        if (fieldCache.size >= MAX_CACHE_ENTRIES) fieldCache.clear()
+        fieldCache[key] = MISSING_SENTINEL
         throw NoSuchFieldException("${clazz.name}#$fieldName")
     }
 

@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import androidx.core.content.FileProvider
+import com.hyperhalo.BuildConfig
 import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
@@ -348,9 +349,20 @@ object HyperFreeformLauncher {
                     targetPkg = targetPkg,
                     payloadType = payload.type
                 )
+                val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
                 val uri = runCatching {
-                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", prepared.file)
-                }.getOrNull()
+                    FileProvider.getUriForFile(context, authority, prepared.file)
+                }.getOrElse { err ->
+                    runCatching {
+                        val dir = PortalBridgeProvider.captureDir(context)
+                        val ext = prepared.file.extension.ifBlank { format.ext.ifBlank { "jpg" } }
+                        val staged = File(dir, "share_${System.currentTimeMillis()}.$ext")
+                        prepared.file.copyTo(staged, overwrite = true)
+                        FileProvider.getUriForFile(context, authority, staged)
+                    }.onFailure { fallbackErr ->
+                        Log.w(TAG, "FileProvider URI failed for ${prepared.file.absolutePath}: ${err.message}; fallback failed: ${fallbackErr.message}")
+                    }.getOrNull()
+                }
                 if (uri != null) {
                     if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
                         runCatching {
@@ -568,7 +580,7 @@ object HyperFreeformLauncher {
         val srcFile = File(path)
         if (!srcFile.exists() || srcFile.length() <= 0L) return null
 
-        val authority = "${context.packageName}.fileprovider"
+        val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
         val uri = runCatching {
             FileProvider.getUriForFile(context, authority, srcFile)
         }.getOrElse {

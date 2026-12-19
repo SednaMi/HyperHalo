@@ -258,7 +258,7 @@ object HyperMaterialHelper {
             } else if (isDark) {
                 (0.30f + alphaSlot * 0.65f).coerceIn(0.22f, 0.54f)
             } else if (!sfgActive) {
-                (0.48f + alphaSlot * 0.55f).coerceIn(0.40f, 0.64f)
+                (0.34f + alphaSlot * 0.45f).coerceIn(0.26f, 0.46f)
             } else {
                 (0.38f + alphaSlot * 0.55f).coerceIn(0.30f, 0.58f)
             }
@@ -382,9 +382,9 @@ object HyperMaterialHelper {
             val isReadable = surfaceStyle == GlassSurfaceStyle.READABLE_PANEL
             // Light & airy frosted tint: crisp legibility while preserving soft translucent depth
             bodyPaint.color = if (isDark) {
-                Color.parseColor(if (isReadable) "#BD181C24" else "#8A1F242E")
+                Color.parseColor(if (isReadable) "#9E181C24" else "#661F242E")
             } else {
-                Color.parseColor(if (isReadable) "#CCF7F9FC" else "#9CF7F9FC")
+                Color.parseColor(if (isReadable) "#A8F7F9FC" else "#6EF7F9FC")
             }
             topTintAlpha = if (isDark) 0x16 else 0x38
             bottomTintAlpha = if (isDark) 0x0A else 0x1A
@@ -1027,16 +1027,16 @@ object HyperMaterialHelper {
         // Verified HyperOS 4 Advanced Material dual-layer light-frosted blend colors & modes
         return if (isDark) {
             val colors = if (isReadable) {
-                intArrayOf(0x4C8A8A8A, 0xB01A1C22.toInt())
+                intArrayOf(0x4C8A8A8A, 0x961A1C22.toInt())
             } else {
-                intArrayOf(0x388A8A8A, 0x781E2026.toInt())
+                intArrayOf(0x388A8A8A, 0x581E2026.toInt())
             }
             colors to intArrayOf(19, 100)
         } else {
             val colors = if (isReadable) {
-                intArrayOf(0x70FFFFFF, 0xA8F7F7F7.toInt())
+                intArrayOf(0x70FFFFFF, 0x8AF7F7F7.toInt())
             } else {
-                intArrayOf(0x4DFFFFFF, 0x6EF7F7F7.toInt())
+                intArrayOf(0x4DFFFFFF, 0x4DF7F7F7.toInt())
             }
             colors to intArrayOf(18, 100)
         }
@@ -1119,11 +1119,11 @@ object HyperMaterialHelper {
         configureRoundedClip(targetView, cornerRadiusPx, smoothCorner)
         targetView.background = when {
             surfaceStyle == GlassSurfaceStyle.READABLE_PANEL -> GradientDrawable().apply {
-                setColor(Color.parseColor(if (isDark) "#5C141822" else "#6BF6F8FC"))
+                setColor(Color.parseColor(if (isDark) "#45141822" else "#4AF6F8FC"))
                 cornerRadius = cornerRadiusPx
             }
             !useHyperLightSfg && !isDark -> GradientDrawable().apply {
-                setColor(Color.parseColor("#38FFFFFF"))
+                setColor(Color.parseColor("#16FFFFFF"))
                 cornerRadius = cornerRadiusPx
             }
             else -> null
@@ -1196,9 +1196,9 @@ object HyperMaterialHelper {
             out[11] = out[11].coerceAtLeast(0.94f)
             out[12] = out[12].coerceAtLeast(0.95f)
             out[13] = out[13].coerceAtLeast(0.98f)
-            out[14] = out[14].coerceIn(0.16f, 0.36f)
-            out[16] = out[16].coerceAtLeast(0.55f)
-            out[34] = out[34].coerceAtLeast(0.45f)
+            out[14] = out[14].coerceIn(0.10f, 0.24f)
+            out[16] = out[16].coerceAtLeast(0.36f)
+            out[34] = out[34].coerceAtLeast(0.28f)
         } else {
             out[34] = out[34].coerceAtMost(0.10f)
         }

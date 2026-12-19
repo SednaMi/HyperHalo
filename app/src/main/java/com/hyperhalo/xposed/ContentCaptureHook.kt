@@ -10,6 +10,8 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -24,13 +26,11 @@ import com.hyperhalo.core.PortalSide
 import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
-import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -43,6 +43,8 @@ object ContentCaptureHook {
 
     private const val TAG = "HyperHalo.Capture"
     private const val DEFAULT_HOLD_THRESHOLD_MS = 680
+    internal const val PRE_EXTRACT_DELAY_MS = 190L
+    private const val PREFS_REFRESH_TTL_MS = 5000L
     private const val MOVE_SLOP_DP = 16f
     private const val DRAG_THRESHOLD_DP = 28f
     private const val MAX_IMAGE_SIDE = 2048
@@ -51,13 +53,31 @@ object ContentCaptureHook {
         val downX: Float,
         val downY: Float,
         val downTime: Long,
-        var triggered: Boolean = false,
-        var cancelled: Boolean = false
+        val eventDownTime: Long,
+        val holdThresholdMs: Long,
+        val moveSlopSqPx: Float,
+        val dragThresholdPx: Float,
+        var triggered: Boolean = false
     )
 
-    private val touchStates: MutableMap<View, TouchState> =
-        Collections.synchronizedMap(WeakHashMap())
+    private val touchStatesLock = Any()
+    private val overflowTouchStates: MutableMap<View, TouchState> = WeakHashMap()
+    @Volatile
+    private var activeViewRef: WeakReference<View>? = null
+    @Volatile
+    private var activeTouchState: TouchState? = null
+    @Volatile
+    private var activeTrackedCount: Int = 0
+
     private var injectingCancel = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingPreExtractRunnable: Runnable? = null
+    private var pendingDownX: Float = 0f
+    private var pendingDownY: Float = 0f
+    @Volatile
+    private var pendingDownTimeMs: Long = -1L
+    private var pendingMoveSlopSqPx: Float = 0f
+
     private val mediaSignalExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "HyperHalo-MediaSignal").apply { isDaemon = true }
     }
@@ -65,21 +85,79 @@ object ContentCaptureHook {
         Thread(runnable, "HyperHalo-MediaRelay").apply { isDaemon = true }
     }
 
-    private val GIF_TARGET_PACKAGES = setOf(
-        "com.ss.android.ugc.aweme",
-        "com.tencent.mobileqq",
-        "com.tencent.tim",
-        "com.tencent.mm"
-    )
+    @Volatile
+    private var cachedHoldThresholdMs: Long = DEFAULT_HOLD_THRESHOLD_MS.toLong()
+    @Volatile
+    private var cachedDockSide: String = "RIGHT"
+    @Volatile
+    private var lastPrefsRefreshUptimeMs: Long = 0L
 
     private val installedInProcess = AtomicBoolean(false)
     private val hasSentRecentMedia = AtomicBoolean(false)
     private val mediaTokenSeq = AtomicLong(0L)
-    @Volatile
-    private var lastPreExtractDownTimeMs: Long = -1L
 
     @Volatile
     private var xposedRef: XposedInterface? = null
+
+    private fun refreshPrefsIfStale(prefs: SharedPreferences?, force: Boolean = false) {
+        if (prefs == null) return
+        val now = SystemClock.uptimeMillis()
+        if (!force && lastPrefsRefreshUptimeMs != 0L && now - lastPrefsRefreshUptimeMs < PREFS_REFRESH_TTL_MS) {
+            return
+        }
+        lastPrefsRefreshUptimeMs = now
+        cachedHoldThresholdMs = runCatching {
+            prefs.getInt("long_press_delay_ms", DEFAULT_HOLD_THRESHOLD_MS)
+        }.getOrDefault(DEFAULT_HOLD_THRESHOLD_MS)
+            .toLong()
+            .coerceIn(400L, 1500L)
+        cachedDockSide = runCatching {
+            prefs.getString("default_dock_side", "RIGHT")
+        }.getOrNull() ?: "RIGHT"
+    }
+
+    private fun putTouchState(view: View, state: TouchState) {
+        synchronized(touchStatesLock) {
+            val currentView = activeViewRef?.get()
+            if (currentView == null || currentView === view) {
+                activeViewRef = WeakReference(view)
+                activeTouchState = state
+            } else {
+                overflowTouchStates[view] = state
+            }
+            activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
+        }
+    }
+
+    private fun getTouchState(view: View): TouchState? {
+        val active = activeTouchState
+        if (active != null && activeViewRef?.get() === view) return active
+        return synchronized(touchStatesLock) {
+            if (activeViewRef?.get() === view) {
+                activeTouchState
+            } else {
+                overflowTouchStates[view]
+            }
+        }
+    }
+
+    private fun removeTouchState(view: View) {
+        synchronized(touchStatesLock) {
+            if (activeViewRef?.get() === view) {
+                activeViewRef = null
+                activeTouchState = null
+            } else {
+                overflowTouchStates.remove(view)
+            }
+            activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
+        }
+    }
+
+    private fun cancelPendingPreExtract() {
+        val runnable = pendingPreExtractRunnable ?: return
+        mainHandler.removeCallbacks(runnable)
+        pendingPreExtractRunnable = null
+    }
 
     fun install(
         xposed: XposedInterface,
@@ -94,6 +172,7 @@ object ContentCaptureHook {
             return
         }
 
+        refreshPrefsIfStale(prefs, force = true)
         runCatching {
             runCatching {
                 AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, classLoader)
@@ -123,8 +202,8 @@ object ContentCaptureHook {
             ) { chain ->
                 val event = chain.getArg(0) as? MotionEvent
                 val decor = chain.thisObject as? View
-                if (event != null && event.actionMasked == MotionEvent.ACTION_DOWN && decor != null) {
-                    handleDownPreExtract(xposed, pkgName, decor, event)
+                if (event != null && decor != null) {
+                    onWindowTouchEvent(xposed, pkgName, decor, event)
                 }
                 chain.proceed()
             }
@@ -140,24 +219,123 @@ object ContentCaptureHook {
             MotionEvent::class.java
         ) { chain ->
             val event = chain.getArg(0) as? MotionEvent
-            if (event != null && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (event != null) {
                 val activity = chain.thisObject as? Activity
                 val decor = activity?.window?.decorView
                 if (decor != null) {
-                    handleDownPreExtract(xposed, pkgName, decor, event)
+                    onWindowTouchEvent(xposed, pkgName, decor, event)
                 }
             }
             chain.proceed()
         }
     }
 
-    private fun handleDownPreExtract(
+    private fun onWindowTouchEvent(
         xposed: XposedInterface,
         pkgName: String,
         decor: View,
         event: MotionEvent
     ) {
-        val candidates = findHitImageCandidates(decor, event.rawX, event.rawY)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cancelPendingPreExtract()
+                if (event.pointerCount > 1) return
+                val downX = event.rawX
+                val downY = event.rawY
+                val downTime = event.downTime
+                val slopPx = MOVE_SLOP_DP * decor.resources.displayMetrics.density
+                pendingDownX = downX
+                pendingDownY = downY
+                pendingDownTimeMs = downTime
+                pendingMoveSlopSqPx = slopPx * slopPx
+
+                val decorRef = WeakReference(decor)
+                var selfRunnable: Runnable? = null
+                val runnable = Runnable {
+                    if (pendingPreExtractRunnable !== selfRunnable || pendingDownTimeMs != downTime) {
+                        return@Runnable
+                    }
+                    pendingPreExtractRunnable = null
+                    val d = decorRef.get() ?: return@Runnable
+                    if (!d.isAttachedToWindow) return@Runnable
+                    runDelayedDecorPreExtract(xposed, pkgName, d, downX, downY)
+                }
+                selfRunnable = runnable
+                pendingPreExtractRunnable = runnable
+                mainHandler.postDelayed(runnable, PRE_EXTRACT_DELAY_MS)
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (pendingPreExtractRunnable == null) return
+                if (event.pointerCount > 1) {
+                    cancelPendingPreExtract()
+                    return
+                }
+                val dx = event.rawX - pendingDownX
+                val dy = event.rawY - pendingDownY
+                if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
+                    cancelPendingPreExtract()
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (pendingPreExtractRunnable != null) {
+                    cancelPendingPreExtract()
+                }
+            }
+        }
+    }
+
+    private fun scheduleDelayedSingleViewPreExtract(
+        xposed: XposedInterface,
+        pkgName: String,
+        view: View,
+        event: MotionEvent
+    ) {
+        cancelPendingPreExtract()
+        if (event.pointerCount > 1) return
+        val downX = event.rawX
+        val downY = event.rawY
+        val downTime = event.downTime
+        val slopPx = MOVE_SLOP_DP * view.resources.displayMetrics.density
+        pendingDownX = downX
+        pendingDownY = downY
+        pendingDownTimeMs = downTime
+        pendingMoveSlopSqPx = slopPx * slopPx
+
+        val viewRef = WeakReference(view)
+        var selfRunnable: Runnable? = null
+        val runnable = Runnable {
+            if (pendingPreExtractRunnable !== selfRunnable || pendingDownTimeMs != downTime) {
+                return@Runnable
+            }
+            pendingPreExtractRunnable = null
+            val v = viewRef.get() ?: return@Runnable
+            if (!v.isAttachedToWindow) return@Runnable
+            val appCtx = v.context?.applicationContext ?: v.context ?: return@Runnable
+            val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+            dispatchAsyncPreExtract(
+                xposed = xposed,
+                appCtx = appCtx,
+                hostPkg = hostPkg,
+                candidates = listOf(v),
+                downX = downX,
+                downY = downY
+            )
+        }
+        selfRunnable = runnable
+        pendingPreExtractRunnable = runnable
+        mainHandler.postDelayed(runnable, PRE_EXTRACT_DELAY_MS)
+    }
+
+    private fun runDelayedDecorPreExtract(
+        xposed: XposedInterface,
+        pkgName: String,
+        decor: View,
+        downX: Float,
+        downY: Float
+    ) {
+        val candidates = findHitImageCandidates(decor, downX, downY)
         val hasImageCandidate = candidates.isNotEmpty() &&
             candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
         if (!hasImageCandidate) {
@@ -170,18 +348,16 @@ object ContentCaptureHook {
             }
             return
         }
-        lastPreExtractDownTimeMs = event.downTime
 
         val appCtx = decor.context?.applicationContext ?: decor.context ?: return
         val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
-        AnimatedMediaExtractor.ensureFileInputStreamHookInstalled(xposed, hostPkg)
         dispatchAsyncPreExtract(
             xposed = xposed,
             appCtx = appCtx,
             hostPkg = hostPkg,
             candidates = candidates,
-            downX = event.rawX,
-            downY = event.rawY
+            downX = downX,
+            downY = downY
         )
     }
 
@@ -300,75 +476,39 @@ object ContentCaptureHook {
             MotionEvent::class.java
         ) { chain ->
             if (injectingCancel) return@hookMethod chain.proceed()
-            val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
-            val isAnimatedCustomView = view !is TextView &&
-                view !is ImageView &&
-                AnimatedMediaExtractor.isLikelyAnimatedView(view)
-            if (view !is TextView && view !is ImageView && !isAnimatedCustomView) {
-                return@hookMethod chain.proceed()
-            }
             val event = chain.getArg(0) as? MotionEvent ?: return@hookMethod chain.proceed()
 
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    touchStates[view] = TouchState(
-                        downX = event.rawX,
-                        downY = event.rawY,
-                        downTime = SystemClock.uptimeMillis()
-                    )
-                    if (event.downTime != lastPreExtractDownTimeMs &&
-                        (view is ImageView || isAnimatedCustomView) &&
-                        AnimatedMediaExtractor.isLikelyAnimatedView(view)
-                    ) {
-                        val appCtx = view.context?.applicationContext ?: view.context
-                        if (appCtx != null) {
-                            val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
-                            lastPreExtractDownTimeMs = event.downTime
-                            dispatchAsyncPreExtract(
-                                xposed = xposed,
-                                appCtx = appCtx,
-                                hostPkg = hostPkg,
-                                candidates = listOf(view),
-                                downX = event.rawX,
-                                downY = event.rawY
-                            )
-                        }
-                    }
-                }
-
                 MotionEvent.ACTION_MOVE -> {
-                    val state = touchStates[view] ?: return@hookMethod chain.proceed()
-                    if (state.cancelled) return@hookMethod chain.proceed()
+                    if (activeTrackedCount == 0) return@hookMethod chain.proceed()
+                    val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
+                    val state = getTouchState(view) ?: return@hookMethod chain.proceed()
                     if (state.triggered) {
                         return@hookMethod true
                     }
 
-                    val density = view.resources.displayMetrics.density
                     val dx = event.rawX - state.downX
                     val dy = event.rawY - state.downY
                     val heldMs = SystemClock.uptimeMillis() - state.downTime
 
-                    val holdThresholdMs = (prefs?.getInt("long_press_delay_ms", DEFAULT_HOLD_THRESHOLD_MS)
-                        ?: DEFAULT_HOLD_THRESHOLD_MS)
-                        .toLong()
-                        .coerceIn(400L, 1500L)
-
                     // Cancel if user moved finger before reaching holdThresholdMs (normal scroll/swipe)
-                    if (heldMs < holdThresholdMs) {
-                        if (hypot(dx, dy) > MOVE_SLOP_DP * density) {
-                            state.cancelled = true
+                    if (heldMs < state.holdThresholdMs) {
+                        if (dx * dx + dy * dy > state.moveSlopSqPx) {
+                            removeTouchState(view)
+                            if (pendingPreExtractRunnable != null && pendingDownTimeMs == state.eventDownTime) {
+                                cancelPendingPreExtract()
+                            }
                         }
                         return@hookMethod chain.proceed()
                     }
 
-                    val thresholdPx = DRAG_THRESHOLD_DP * density
-                    if (abs(dx) > thresholdPx && abs(dx) > abs(dy) * 1.3f) {
+                    if (abs(dx) > state.dragThresholdPx && abs(dx) > abs(dy) * 1.3f) {
                         state.triggered = true
                         val screenW = view.resources.displayMetrics.widthPixels
                         val appCtx = view.context?.applicationContext ?: view.context
                         val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
                         if (!PortalContentFilter.isVideoEdgeSpeedZone(hostPkg, state.downX, screenW)) {
-                            val side = when (prefs?.getString("default_dock_side", "RIGHT")) {
+                            val side = when (cachedDockSide) {
                                 "LEFT" -> PortalSide.LEFT
                                 "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
                                 else -> PortalSide.RIGHT
@@ -386,8 +526,50 @@ object ContentCaptureHook {
                     }
                 }
 
+                MotionEvent.ACTION_DOWN -> {
+                    val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
+                    if (view is ViewGroup) return@hookMethod chain.proceed()
+                    val isText = view is TextView
+                    val isImage = !isText && view is ImageView
+                    val isAnimatedCustom = !isText && !isImage &&
+                        AnimatedMediaExtractor.isLikelyAnimatedViewClass(view.javaClass)
+                    if (!isText && !isImage && !isAnimatedCustom) {
+                        return@hookMethod chain.proceed()
+                    }
+
+                    refreshPrefsIfStale(prefs)
+                    val density = view.resources.displayMetrics.density
+                    val slopPx = MOVE_SLOP_DP * density
+                    val dragPx = DRAG_THRESHOLD_DP * density
+                    putTouchState(
+                        view,
+                        TouchState(
+                            downX = event.rawX,
+                            downY = event.rawY,
+                            downTime = SystemClock.uptimeMillis(),
+                            eventDownTime = event.downTime,
+                            holdThresholdMs = cachedHoldThresholdMs,
+                            moveSlopSqPx = slopPx * slopPx,
+                            dragThresholdPx = dragPx
+                        )
+                    )
+                    // Fallback for PopupWindows where DecorView did not observe ACTION_DOWN
+                    if (pendingDownTimeMs != event.downTime && (isImage || isAnimatedCustom)) {
+                        scheduleDelayedSingleViewPreExtract(xposed, pkgName, view, event)
+                    }
+                }
+
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    touchStates.remove(view)
+                    if (activeTrackedCount == 0 && pendingPreExtractRunnable == null) {
+                        return@hookMethod chain.proceed()
+                    }
+                    val view = chain.thisObject as? View
+                    if (view != null) {
+                        removeTouchState(view)
+                    }
+                    if (pendingPreExtractRunnable != null && pendingDownTimeMs == event.downTime) {
+                        cancelPendingPreExtract()
+                    }
                 }
             }
             chain.proceed()

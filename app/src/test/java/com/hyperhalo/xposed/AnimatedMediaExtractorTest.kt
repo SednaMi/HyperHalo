@@ -139,4 +139,15 @@ class AnimatedMediaExtractorTest {
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
     }
+
+    @Test
+    fun `isLikelyAnimatedViewClass caches and classifies view classes accurately`() {
+        class FakeEmojiView
+        class FakePlainWidget
+
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakeEmojiView::class.java))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakeEmojiView::class.java))
+        assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakePlainWidget::class.java))
+        assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakePlainWidget::class.java))
+    }
 }

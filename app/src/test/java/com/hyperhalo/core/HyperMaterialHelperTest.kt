@@ -167,9 +167,9 @@ class HyperMaterialHelperTest {
         assertTrue(light[11] >= 0.94f)
         assertTrue(light[12] >= 0.95f)
         assertTrue(light[13] >= 0.98f)
-        assertTrue(light[14] in 0.16f..0.36f)
-        assertTrue(light[16] >= 0.55f)
-        assertTrue(light[34] >= 0.45f)
+        assertTrue(light[14] in 0.10f..0.24f)
+        assertTrue(light[16] >= 0.36f)
+        assertTrue(light[34] >= 0.28f)
 
         val brightDarkInput = HyperMaterialHelper.DEFAULT_UNIFIED_BASE_PARAMS.clone().apply {
             this[34] = 0.6f

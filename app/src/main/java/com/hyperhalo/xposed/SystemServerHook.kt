@@ -27,11 +27,13 @@ import com.hyperhalo.BuildConfig
 import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -90,10 +92,41 @@ object SystemServerHook {
     private var lastMiuiEventUptimeMs: Long = 0L
 
     @Volatile
+    private var lastMiuiMoveEventTimeMs: Long = 0L
+
+    @Volatile
     private var hasObservedInputEvent: Boolean = false
 
     @Volatile
     private var isFingerDown: Boolean = false
+
+    @Volatile
+    private var cachedHyperHaloUid: Int = -1
+
+    @Volatile
+    private var lastHyperHaloUidLookupMs: Long = 0L
+
+    @Volatile
+    private var allowedMiuiDispatcher: Any? = null
+
+    @Volatile
+    private var ignoredMiuiDispatcher: Any? = null
+
+    @Volatile
+    private var allowedPedDispatcher: Any? = null
+
+    @Volatile
+    private var ignoredPedDispatcher: Any? = null
+
+    private sealed interface PkgExtractor {
+        data class GetPackageName(val method: Method) : PkgExtractor
+        data class NameField(val field: Field) : PkgExtractor
+        data class PkgField(val field: Field, val getter: Method) : PkgExtractor
+        data object None : PkgExtractor
+    }
+
+    private const val PKG_EXTRACTOR_CACHE_MAX = 256
+    private val pkgExtractorCache = ConcurrentHashMap<Class<*>, PkgExtractor>()
 
     private val ignoredDispatchers: MutableMap<Any, Boolean> =
         Collections.synchronizedMap(WeakHashMap())
@@ -176,6 +209,15 @@ object SystemServerHook {
             XposedReflect.hookAllMethods(xposed, starterClass, "executeRequest") { chain ->
                 try {
                     val request = chain.args.firstOrNull() ?: return@hookAllMethods chain.proceed()
+                    val callingPkg = runCatching {
+                        XposedReflect.getObjectField(request, "callingPackage") as? String
+                    }.getOrNull()
+                    val nowUptime = SystemClock.uptimeMillis()
+                    val relayWindowActive = nowUptime <= pendingGeminiFreeformUntilMs
+                    if (!relayWindowActive && callingPkg != null && callingPkg != HYPER_HALO_PKG) {
+                        return@hookAllMethods chain.proceed()
+                    }
+
                     val intent = runCatching {
                         XposedReflect.getObjectField(request, "intent") as? Intent
                     }.getOrNull() ?: runCatching {
@@ -184,25 +226,24 @@ object SystemServerHook {
 
                     val targetPkg = intent.`package` ?: intent.component?.packageName
 
-                    val isDirectFreeform = runCatching {
-                        intent.getBooleanExtra(HyperFreeformLauncher.EXTRA_HYPER_HALO_FREEFORM, false)
-                    }.getOrDefault(false)
+                    val isDirectFreeform = if (callingPkg == HYPER_HALO_PKG || callingPkg == null) {
+                        runCatching {
+                            intent.getBooleanExtra(HyperFreeformLauncher.EXTRA_HYPER_HALO_FREEFORM, false)
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
                     if (isDirectFreeform) {
                         runCatching { intent.removeExtra(HyperFreeformLauncher.EXTRA_HYPER_HALO_FREEFORM) }
                         if (targetPkg == BARD_PKG || targetPkg == GOOGLE_APP_PKG) {
-                            pendingGeminiFreeformUntilMs = SystemClock.uptimeMillis() + 5000L
+                            pendingGeminiFreeformUntilMs = nowUptime + 5000L
                         }
                     }
 
-                    val callingPkg = runCatching {
-                        XposedReflect.getObjectField(request, "callingPackage") as? String
-                    }.getOrNull()
-
-                    val relayWindowActive = !isDirectFreeform &&
-                        SystemClock.uptimeMillis() <= pendingGeminiFreeformUntilMs &&
-                        targetPkg == GOOGLE_APP_PKG
-                    val isGeminiHop1 = relayWindowActive && callingPkg == BARD_PKG
-                    val isGeminiHop2 = relayWindowActive && callingPkg == GOOGLE_APP_PKG
+                    val isGeminiHop1 = !isDirectFreeform && relayWindowActive &&
+                        targetPkg == GOOGLE_APP_PKG && callingPkg == BARD_PKG
+                    val isGeminiHop2 = !isDirectFreeform && relayWindowActive &&
+                        targetPkg == GOOGLE_APP_PKG && callingPkg == GOOGLE_APP_PKG
 
                     if (isGeminiHop1) {
                         runCatching {
@@ -570,103 +611,113 @@ object SystemServerHook {
                 "com.android.server.am.ActivityManagerService",
                 classLoader
             )
-            XposedReflect.hookAllMethods(xposed, amsClass, "broadcastIntentWithFeature") { chain ->
-                try {
-                    val intent = chain.args.firstOrNull { it is Intent } as? Intent
-                        ?: return@hookAllMethods chain.proceed()
-                    val action = intent.action
-                    if (action != ACTION_SYSTEM_TOAST &&
-                        action != ACTION_POINTER_SESSION &&
-                        action != ACTION_SYSTEM_CLIPBOARD &&
-                        action != ACTION_SYSTEM_OCR &&
-                        action != ACTION_SYSTEM_LUMA_MAP
-                    ) {
-                        return@hookAllMethods chain.proceed()
-                    }
-
-                    val callerAllowed = intent.`package` == HYPER_HALO_PKG ||
-                        isCallingUidHyperHalo() ||
-                        chain.args.any { it is String && it == HYPER_HALO_PKG }
-                    if (!callerAllowed) {
-                        return@hookAllMethods chain.proceed()
-                    }
-
-                    if (action == ACTION_SYSTEM_TOAST) {
-                        val message = runCatching {
-                            intent.getStringExtra("message")?.takeIf { it.isNotBlank() }
-                        }.getOrNull()
-                        val duration = runCatching {
-                            intent.getIntExtra("duration", Toast.LENGTH_SHORT)
-                        }.getOrDefault(Toast.LENGTH_SHORT)
-                        if (message != null) {
-                            showSystemToast(xposed, message, duration)
+            var hookedAnyBroadcast = false
+            for (method in amsClass.declaredMethods) {
+                if (method.name != "broadcastIntentWithFeature" || Modifier.isAbstract(method.modifiers)) continue
+                val intentArgIdx = method.parameterTypes.indexOfFirst { it == Intent::class.java }
+                if (intentArgIdx < 0) continue
+                xposed.hook(method).intercept { chain ->
+                    try {
+                        val intent = chain.getArg(intentArgIdx) as? Intent
+                            ?: return@intercept chain.proceed()
+                        val action = intent.action
+                        if (action != ACTION_SYSTEM_TOAST &&
+                            action != ACTION_POINTER_SESSION &&
+                            action != ACTION_SYSTEM_CLIPBOARD &&
+                            action != ACTION_SYSTEM_OCR &&
+                            action != ACTION_SYSTEM_LUMA_MAP
+                        ) {
+                            return@intercept chain.proceed()
                         }
-                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
-                    }
 
-                    if (action == ACTION_SYSTEM_CLIPBOARD) {
-                        val text = runCatching {
-                            intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
-                        }.getOrNull()
-                        if (text != null) {
-                            writeSystemClipboard(xposed, text)
+                        val callerAllowed = intent.`package` == HYPER_HALO_PKG ||
+                            isCallingUidHyperHalo() ||
+                            chain.args.any { it is String && it == HYPER_HALO_PKG }
+                        if (!callerAllowed) {
+                            return@intercept chain.proceed()
                         }
-                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
-                    }
 
-                    if (action == ACTION_SYSTEM_OCR) {
-                        val replyMessenger = extractMessenger(intent)
-                        val imageBytes = runCatching { intent.getByteArrayExtra("image_bytes") }.getOrNull()
-                        if (replyMessenger != null && imageBytes != null && imageBytes.isNotEmpty()) {
-                            handleSystemAicrOcr(xposed, imageBytes, replyMessenger)
+                        if (action == ACTION_SYSTEM_TOAST) {
+                            val message = runCatching {
+                                intent.getStringExtra("message")?.takeIf { it.isNotBlank() }
+                            }.getOrNull()
+                            val duration = runCatching {
+                                intent.getIntExtra("duration", Toast.LENGTH_SHORT)
+                            }.getOrDefault(Toast.LENGTH_SHORT)
+                            if (message != null) {
+                                showSystemToast(xposed, message, duration)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
-                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
-                    }
 
-                    if (action == ACTION_SYSTEM_LUMA_MAP) {
-                        val replyMessenger = extractMessenger(intent)
-                        if (replyMessenger != null) {
-                            handleSystemLumaMap(xposed, replyMessenger)
+                        if (action == ACTION_SYSTEM_CLIPBOARD) {
+                            val text = runCatching {
+                                intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
+                            }.getOrNull()
+                            if (text != null) {
+                                writeSystemClipboard(xposed, text)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
-                        return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
-                    }
 
-                    val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
-                    val pilfer = runCatching { intent.getBooleanExtra("pilfer", true) }.getOrDefault(true)
-                    val requireFingerDown = runCatching {
-                        intent.getBooleanExtra("require_finger_down", false)
-                    }.getOrDefault(false)
+                        if (action == ACTION_SYSTEM_OCR) {
+                            val replyMessenger = extractMessenger(intent)
+                            val imageBytes = runCatching { intent.getByteArrayExtra("image_bytes") }.getOrNull()
+                            if (replyMessenger != null && imageBytes != null && imageBytes.isNotEmpty()) {
+                                handleSystemAicrOcr(xposed, imageBytes, replyMessenger)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
 
-                    if (active) {
-                        val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
-                        if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
-                            activePointerMessengerRef.set(null)
-                            if (messenger != null) {
-                                runCatching {
-                                    messenger.send(Message.obtain(null, MotionEvent.ACTION_UP, 0, 0))
+                        if (action == ACTION_SYSTEM_LUMA_MAP) {
+                            val replyMessenger = extractMessenger(intent)
+                            if (replyMessenger != null) {
+                                handleSystemLumaMap(xposed, replyMessenger)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
+                        val pilfer = runCatching { intent.getBooleanExtra("pilfer", true) }.getOrDefault(true)
+                        val requireFingerDown = runCatching {
+                            intent.getBooleanExtra("require_finger_down", false)
+                        }.getOrDefault(false)
+
+                        if (active) {
+                            val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
+                            if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
+                                activePointerMessengerRef.set(null)
+                                if (messenger != null) {
+                                    runCatching {
+                                        messenger.send(Message.obtain(null, MotionEvent.ACTION_UP, 0, 0))
+                                    }
+                                }
+                            } else {
+                                activePointerMessengerRef.set(messenger)
+                                if (BuildConfig.DEBUG) {
+                                    XposedReflect.logInfo(
+                                        xposed,
+                                        TAG,
+                                        "pointer session started (messenger=${messenger != null}, pilfer=$pilfer)"
+                                    )
+                                }
+                                if (pilfer) {
+                                    pilferActiveGesture(xposed)
                                 }
                             }
                         } else {
-                            activePointerMessengerRef.set(messenger)
-                            if (BuildConfig.DEBUG) {
-                                XposedReflect.logInfo(
-                                    xposed,
-                                    TAG,
-                                    "pointer session started (messenger=${messenger != null}, pilfer=$pilfer)"
-                                )
-                            }
-                            if (pilfer) {
-                                pilferActiveGesture(xposed)
-                            }
+                            activePointerMessengerRef.set(null)
                         }
-                    } else {
-                        activePointerMessengerRef.set(null)
+                        return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                    } catch (t: Throwable) {
+                        XposedReflect.logWarn(xposed, TAG, "broadcastIntentWithFeature error: ${t.message}")
                     }
-                    return@hookAllMethods defaultBroadcastReturn(chain.executable as? Method)
-                } catch (t: Throwable) {
-                    XposedReflect.logWarn(xposed, TAG, "broadcastIntentWithFeature error: ${t.message}")
+                    chain.proceed()
                 }
-                chain.proceed()
+                hookedAnyBroadcast = true
+            }
+            if (!hookedAnyBroadcast) {
+                throw NoSuchMethodException("${amsClass.name}#broadcastIntentWithFeature")
             }
             XposedReflect.logInfo(xposed, TAG, "AMS pointer session hook installed")
         }.onFailure {
@@ -713,12 +764,29 @@ object SystemServerHook {
             )
             XposedReflect.hookAllMethods(xposed, dispatcherClass, "onInputEvent") { chain ->
                 try {
-                    val event = chain.args.firstOrNull() as? MotionEvent ?: return@hookAllMethods chain.proceed()
+                    val event = chain.getArg(0) as? MotionEvent ?: return@hookAllMethods chain.proceed()
                     val dispatcher = chain.thisObject
-                    if (dispatcher != null && isDispatcherIgnored(dispatcher) { it.endsWith("-1") }) {
+                    if (dispatcher != null) {
+                        if (dispatcher === ignoredMiuiDispatcher) {
+                            return@hookAllMethods chain.proceed()
+                        }
+                        if (dispatcher !== allowedMiuiDispatcher) {
+                            if (isDispatcherIgnored(dispatcher) { it.endsWith("-1") }) {
+                                ignoredMiuiDispatcher = dispatcher
+                                return@hookAllMethods chain.proceed()
+                            }
+                            allowedMiuiDispatcher = dispatcher
+                        }
+                    }
+                    if (activePointerMessengerRef.get() == null && event.actionMasked == MotionEvent.ACTION_MOVE) {
+                        if (event.eventTime - lastMiuiMoveEventTimeMs >= 800L) {
+                            lastMiuiMoveEventTimeMs = event.eventTime
+                            lastMiuiEventUptimeMs = SystemClock.uptimeMillis()
+                        }
                         return@hookAllMethods chain.proceed()
                     }
                     lastMiuiEventUptimeMs = SystemClock.uptimeMillis()
+                    lastMiuiMoveEventTimeMs = event.eventTime
                     onGlobalMotionEvent(event)
                 } catch (_: Throwable) {
                 }
@@ -740,12 +808,22 @@ object SystemServerHook {
             )
             XposedReflect.hookAllMethods(xposed, pedClass, "onInputEvent") { chain ->
                 try {
-                    val event = chain.args.firstOrNull() as? MotionEvent ?: return@hookAllMethods chain.proceed()
-                    val dispatcher = chain.thisObject
-                    if (dispatcher != null &&
-                        isDispatcherIgnored(dispatcher) { it.endsWith("1") || it.endsWith("Overlay1") }
-                    ) {
+                    val event = chain.getArg(0) as? MotionEvent ?: return@hookAllMethods chain.proceed()
+                    if (activePointerMessengerRef.get() == null && event.actionMasked == MotionEvent.ACTION_MOVE) {
                         return@hookAllMethods chain.proceed()
+                    }
+                    val dispatcher = chain.thisObject
+                    if (dispatcher != null) {
+                        if (dispatcher === ignoredPedDispatcher) {
+                            return@hookAllMethods chain.proceed()
+                        }
+                        if (dispatcher !== allowedPedDispatcher) {
+                            if (isDispatcherIgnored(dispatcher) { it.endsWith("1") || it.endsWith("Overlay1") }) {
+                                ignoredPedDispatcher = dispatcher
+                                return@hookAllMethods chain.proceed()
+                            }
+                            allowedPedDispatcher = dispatcher
+                        }
                     }
                     val miuiActive = lastMiuiEventUptimeMs > 0L &&
                         (SystemClock.uptimeMillis() - lastMiuiEventUptimeMs) < 2000L
@@ -1368,49 +1446,137 @@ object SystemServerHook {
         }
     }
 
+    private fun getHyperHaloUidCached(): Int {
+        val cached = cachedHyperHaloUid
+        if (cached > 0) return cached
+        val now = SystemClock.uptimeMillis()
+        if (lastHyperHaloUidLookupMs != 0L && now - lastHyperHaloUidLookupMs < 30_000L) {
+            return -1
+        }
+        val pm = wmsContext?.packageManager ?: return -1
+        lastHyperHaloUidLookupMs = now
+        val uid = runCatching { pm.getPackageUid(HYPER_HALO_PKG, 0) }.getOrDefault(-1)
+        if (uid > 0) cachedHyperHaloUid = uid
+        return uid
+    }
+
     private fun argsMentionHyperHaloOrGeminiRelay(args: List<Any?>): Boolean {
         val relayActive = SystemClock.uptimeMillis() <= pendingGeminiFreeformUntilMs
-        return args.any { arg ->
-            when (arg) {
-                is String -> arg == HYPER_HALO_PKG || (relayActive && arg == BARD_PKG)
-                is Intent -> {
-                    val pkgMatch = arg.`package` == HYPER_HALO_PKG ||
-                        arg.component?.packageName == HYPER_HALO_PKG ||
-                        (relayActive && (arg.`package` == GOOGLE_APP_PKG || arg.component?.packageName == GOOGLE_APP_PKG))
-                    pkgMatch || runCatching {
+        var hasOtherCallingPkg = false
+        for (arg in args) {
+            if (arg is String) {
+                if (arg == HYPER_HALO_PKG || (relayActive && arg == BARD_PKG)) return true
+                if (arg.contains('.')) hasOtherCallingPkg = true
+            }
+        }
+        for (arg in args) {
+            if (arg is Intent) {
+                val pkg = arg.`package`
+                val compPkg = arg.component?.packageName
+                if (pkg == HYPER_HALO_PKG || compPkg == HYPER_HALO_PKG) return true
+                if (relayActive && (pkg == GOOGLE_APP_PKG || compPkg == GOOGLE_APP_PKG)) return true
+                if (!hasOtherCallingPkg && runCatching {
                         arg.getBooleanExtra(HyperFreeformLauncher.EXTRA_HYPER_HALO_FREEFORM, false)
                     }.getOrDefault(false)
+                ) {
+                    return true
                 }
-                else -> false
             }
+        }
+        return false
+    }
+
+    private fun resolvePkgExtractor(clazz: Class<*>): PkgExtractor {
+        pkgExtractorCache[clazz]?.let { return it }
+        val clsName = clazz.name
+        val extractor: PkgExtractor = if (clsName.contains("Computer") || clsName.contains("Snapshot")) {
+            PkgExtractor.None
+        } else {
+            val getter = runCatching { XposedReflect.findMethodExact(clazz, "getPackageName") }
+                .getOrNull()?.takeIf { it.returnType == String::class.java }
+            if (getter != null) {
+                PkgExtractor.GetPackageName(getter)
+            } else {
+                val nameField = runCatching {
+                    var cur: Class<*>? = clazz
+                    var found: Field? = null
+                    while (cur != null && cur != Any::class.java) {
+                        try {
+                            found = cur.getDeclaredField("mName")
+                            found.isAccessible = true
+                            break
+                        } catch (_: NoSuchFieldException) {
+                            cur = cur.superclass
+                        }
+                    }
+                    found
+                }.getOrNull()?.takeIf { it.type == String::class.java }
+                if (nameField != null) {
+                    PkgExtractor.NameField(nameField)
+                } else {
+                    val pkgField = runCatching {
+                        var cur: Class<*>? = clazz
+                        var found: Field? = null
+                        while (cur != null && cur != Any::class.java) {
+                            try {
+                                found = cur.getDeclaredField("pkg")
+                                found.isAccessible = true
+                                break
+                            } catch (_: NoSuchFieldException) {
+                                cur = cur.superclass
+                            }
+                        }
+                        found
+                    }.getOrNull()
+                    val pkgGetter = pkgField?.type?.let { pkgType ->
+                        runCatching { XposedReflect.findMethodExact(pkgType, "getPackageName") }
+                            .getOrNull()?.takeIf { it.returnType == String::class.java }
+                    }
+                    if (pkgField != null && pkgGetter != null) {
+                        PkgExtractor.PkgField(pkgField, pkgGetter)
+                    } else {
+                        PkgExtractor.None
+                    }
+                }
+            }
+        }
+        if (pkgExtractorCache.size >= PKG_EXTRACTOR_CACHE_MAX) pkgExtractorCache.clear()
+        pkgExtractorCache[clazz] = extractor
+        return extractor
+    }
+
+    internal fun extractPackageNameFromArg(arg: Any?): String? {
+        if (arg == null || arg is Number || arg is Boolean || arg is Map<*, *> || arg is Collection<*>) {
+            return null
+        }
+        if (arg is String) return arg
+        return when (val extractor = resolvePkgExtractor(arg.javaClass)) {
+            is PkgExtractor.GetPackageName -> runCatching { extractor.method.invoke(arg) as? String }.getOrNull()
+            is PkgExtractor.NameField -> runCatching { extractor.field.get(arg) as? String }.getOrNull()
+            is PkgExtractor.PkgField -> runCatching {
+                val pkgObj = extractor.field.get(arg) ?: return@runCatching null
+                extractor.getter.invoke(pkgObj) as? String
+            }.getOrNull()
+            PkgExtractor.None -> null
         }
     }
 
     private fun argsTargetHyperHaloPackage(args: List<Any?>): Boolean {
-        return args.any { arg ->
-            if (arg == null || arg is Number || arg is Boolean) return@any false
-            if (arg is String) return@any arg == HYPER_HALO_PKG
-
-            val pkgByGetter = runCatching {
-                XposedReflect.callMethod(arg, "getPackageName") as? String
-            }.getOrNull()
-            if (pkgByGetter == HYPER_HALO_PKG) return@any true
-
-            val nameField = runCatching {
-                XposedReflect.getObjectField(arg, "mName") as? String
-            }.getOrNull()
-            if (nameField == HYPER_HALO_PKG) return@any true
-
-            val pkgFieldName = runCatching {
-                val pkgObj = XposedReflect.getObjectField(arg, "pkg") ?: return@runCatching null
-                XposedReflect.callMethod(pkgObj, "getPackageName") as? String
-            }.getOrNull()
-            if (pkgFieldName == HYPER_HALO_PKG) return@any true
-
-            if (arg is Map<*, *> || arg is Collection<*>) return@any false
-            val text = runCatching { arg.toString() }.getOrNull() ?: return@any false
-            matchesHyperHaloBoundary(text)
+        val targetUid = getHyperHaloUidCached()
+        for (arg in args) {
+            if (arg == null || arg is Boolean) continue
+            if (arg is Int) {
+                if (targetUid > 0 && arg == targetUid) return true
+                continue
+            }
+            if (arg is Number) continue
+            if (arg is String) {
+                if (arg == HYPER_HALO_PKG) return true
+                continue
+            }
+            if (extractPackageNameFromArg(arg) == HYPER_HALO_PKG) return true
         }
+        return false
     }
 
     private fun matchesHyperHaloBoundary(text: String): Boolean {

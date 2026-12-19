@@ -24,9 +24,9 @@ import android.os.Build
 import android.util.SparseArray
 import android.view.View
 import android.widget.ImageView
+import com.hyperhalo.BuildConfig
 import io.github.libxposed.api.XposedInterface
 import java.io.File
-import java.io.FileInputStream
 import java.lang.ref.Reference
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
@@ -69,13 +69,6 @@ object AnimatedMediaExtractor {
         val roots: List<File>
     )
 
-    private data class RecentFileEntry(
-        val file: File,
-        val path: String,
-        val resourceId: String?,
-        val timestampMs: Long
-    )
-
     private data class DiskContainerHit(
         val format: String,
         val file: File?,
@@ -93,9 +86,8 @@ object AnimatedMediaExtractor {
         pkgName == PKG_QQ || pkgName == PKG_TIM
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
     private const val MAX_CACHED_BYTES = 8 * 1024 * 1024
-    private const val CACHE_ROOT_TTL_MS = 30_000L
-    private const val RECENT_FILES_MAX = 64
-    private const val RECENT_FILES_TTL_MS = 120_000L
+    private const val CACHE_ROOT_TTL_MS = 120_000L
+    private const val CLASS_CACHE_MAX = 512
     private const val SCAN_VISITED_LIMIT = 450
     private const val MAX_ENCODE_FRAMES = 28
     private const val MAX_ENCODE_SIDE = 300
@@ -104,9 +96,9 @@ object AnimatedMediaExtractor {
 
     private val frescoRootsCache = ConcurrentHashMap<String, CachedRoots>()
     private val runtimeHooksInstalled = AtomicBoolean(false)
-    private val fisHookInstalled = AtomicBoolean(false)
-    private val recentFilesLock = Any()
-    private val recentOpenedFiles = ArrayDeque<RecentFileEntry>(RECENT_FILES_MAX)
+    private val animatedViewClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+    private val animatedDrawableClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+    private val loadingOrPlaceholderClassCache = ConcurrentHashMap<Class<*>, Boolean>()
     private val drawableSourceFiles: MutableMap<Any, File> =
         Collections.synchronizedMap(WeakHashMap<Any, File>())
     private val encodedDrawableGifCache: MutableMap<Drawable, ByteArray> =
@@ -173,8 +165,8 @@ object AnimatedMediaExtractor {
 
     /**
      * Installs lightweight, fail-safe runtime hooks inside QQ and WeChat during startup.
-     * FileInputStream(File) hook is intentionally deferred to [ensureFileInputStreamHookInstalled]
-     * (triggered on first image touch) so heavy apps like Douyin suffer zero cold-start slowdown.
+     * Intentionally avoids installing a global FileInputStream(File) hook to eliminate
+     * permanent I/O interception overhead and third-party risk-control exposure.
      */
     fun installRuntimeHooks(xposed: XposedInterface, pkgName: String, classLoader: ClassLoader?) {
         if (pkgName != PKG_DOUYIN && !isQqFamilyPackage(pkgName) && pkgName != PKG_WECHAT) return
@@ -238,40 +230,8 @@ object AnimatedMediaExtractor {
         XposedReflect.logInfo(
             xposed,
             TAG,
-            "runtime hooks in $pkgName (fis=deferred, libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
+            "runtime hooks in $pkgName (libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
         )
-    }
-
-    /**
-     * Lazily installs the FileInputStream(File) cache-tracker hook on first image interaction
-     * so cold-start file I/O (especially in Douyin) is completely unimpacted.
-     */
-    fun ensureFileInputStreamHookInstalled(xposed: XposedInterface, pkgName: String) {
-        if (pkgName != PKG_DOUYIN && !isQqFamilyPackage(pkgName) && pkgName != PKG_WECHAT) return
-        if (!fisHookInstalled.compareAndSet(false, true)) return
-        xposedRef = xposed
-
-        val fisHooked = runCatching {
-            val ctor = FileInputStream::class.java.getDeclaredConstructor(File::class.java)
-            xposed.hook(ctor).intercept { chain ->
-                val result = chain.proceed()
-                runCatching {
-                    val file = chain.getArg(0) as? File ?: return@runCatching
-                    val path = file.path
-                    if (path.length >= 12 && isTrackedCachePath(path) && file.length() >= 16L) {
-                        recordRecentOpenedFile(file, path)
-                    }
-                }
-                result
-            }
-            true
-        }.getOrDefault(false)
-
-        if (!fisHooked) {
-            fisHookInstalled.set(false)
-        } else {
-            XposedReflect.logInfo(xposed, TAG, "lazy FileInputStream hook activated in $pkgName")
-        }
     }
 
     private fun recordWeChatCacheKeyBytes(key: String?, bytes: ByteArray) {
@@ -565,38 +525,6 @@ object AnimatedMediaExtractor {
             path.contains("/diskcache/")
     }
 
-    private fun recordRecentOpenedFile(file: File, path: String) {
-        val name = file.name
-        val resId = if (name.endsWith(".cnt") && name.length > 4) {
-            name.substring(0, name.length - 4)
-        } else {
-            null
-        }
-        val entry = RecentFileEntry(
-            file = file,
-            path = path,
-            resourceId = resId,
-            timestampMs = System.currentTimeMillis()
-        )
-        synchronized(recentFilesLock) {
-            recentOpenedFiles.removeAll { it.path == path }
-            while (recentOpenedFiles.size >= RECENT_FILES_MAX) {
-                recentOpenedFiles.removeFirst()
-            }
-            recentOpenedFiles.addLast(entry)
-        }
-    }
-
-    private fun snapshotRecentOpenedFiles(): List<RecentFileEntry> {
-        val cutoff = System.currentTimeMillis() - RECENT_FILES_TTL_MS
-        synchronized(recentFilesLock) {
-            while (recentOpenedFiles.isNotEmpty() && recentOpenedFiles.first().timestampMs < cutoff) {
-                recentOpenedFiles.removeFirst()
-            }
-            return recentOpenedFiles.toList().asReversed()
-        }
-    }
-
     /**
      * Detects the animated container format from file/buffer header bytes:
      * - `"gif"` for `GIF87a` / `GIF89a`
@@ -764,11 +692,35 @@ object AnimatedMediaExtractor {
             clsName.contains("WXGF", ignoreCase = true)
     }
 
+    internal fun isLikelyAnimatedViewClass(clazz: Class<*>): Boolean {
+        animatedViewClassCache[clazz]?.let { return it }
+        val result = isLikelyAnimatedViewClassName(clazz.name)
+        if (animatedViewClassCache.size >= CLASS_CACHE_MAX) animatedViewClassCache.clear()
+        animatedViewClassCache[clazz] = result
+        return result
+    }
+
+    private fun isLikelyAnimatedDrawableClass(clazz: Class<*>): Boolean {
+        animatedDrawableClassCache[clazz]?.let { return it }
+        val result = isLikelyAnimatedDrawableClassName(clazz.name)
+        if (animatedDrawableClassCache.size >= CLASS_CACHE_MAX) animatedDrawableClassCache.clear()
+        animatedDrawableClassCache[clazz] = result
+        return result
+    }
+
+    private fun isLikelyLoadingOrPlaceholderClass(clazz: Class<*>): Boolean {
+        loadingOrPlaceholderClassCache[clazz]?.let { return it }
+        val result = isLikelyLoadingOrPlaceholderClassName(clazz.name)
+        if (loadingOrPlaceholderClassCache.size >= CLASS_CACHE_MAX) loadingOrPlaceholderClassCache.clear()
+        loadingOrPlaceholderClassCache[clazz] = result
+        return result
+    }
+
     fun isLikelyAnimatedView(view: View): Boolean {
         if (view is android.view.ViewGroup) {
             return false
         }
-        if (isLikelyAnimatedViewClassName(view.javaClass.name)) {
+        if (isLikelyAnimatedViewClass(view.javaClass)) {
             return true
         }
         val iv = view as? ImageView ?: return false
@@ -783,7 +735,7 @@ object AnimatedMediaExtractor {
         }
         if (drawable is Animatable) return true
 
-        if (isLikelyAnimatedDrawableClassName(drawable.javaClass.name)) {
+        if (isLikelyAnimatedDrawableClass(drawable.javaClass)) {
             return true
         }
 
@@ -872,6 +824,8 @@ object AnimatedMediaExtractor {
             }
         }
 
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
+
         // Phase 1: view's own mKeyedTags (QQ Libra SingleRequest / Douyin 1GSd) and view.tag FIRST
         // with a fresh visited budget (450), before touching parent/grandparent views.
         run {
@@ -894,6 +848,8 @@ object AnimatedMediaExtractor {
             }
         }
 
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
+
         // Phase 2: unwrapped Fresco controller(s) and holder(s) (skipping Drawables so Hierarchy
         // does not exhaust the visited budget)
         if (controllers.isNotEmpty() || holders.isNotEmpty()) {
@@ -911,6 +867,8 @@ object AnimatedMediaExtractor {
                 }
             }
         }
+
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
 
         // Phase 3: view subclass fields & unwrapped drawables
         run {
@@ -941,12 +899,15 @@ object AnimatedMediaExtractor {
             }
         }
 
-        // Phase 4: match view-owned URLs & resourceIds against Fresco roots + live FileInputStream ring buffer
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
+
+        // Phase 4: match view-owned URLs & resourceIds against Fresco disk cache roots
         val frescoRoots = findFrescoCacheRoots(view.context)
-        val recentFiles = snapshotRecentOpenedFiles()
-        lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots, recentFiles)?.let { hit ->
+        lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
             handleHit(hit)?.let { return it }
         }
+
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
 
         // Phase 5: only if own scan missed, inspect parent/grandparent tags with separate URL bucket
         val parentView = view.parent as? View
@@ -970,7 +931,7 @@ object AnimatedMediaExtractor {
                     handleHit(hit)?.let { return it }
                 }
             }
-            lookupFrescoCandidates(parentUrls, parentResourceIds, frescoRoots, recentFiles)?.let { hit ->
+            lookupFrescoCandidates(parentUrls, parentResourceIds, frescoRoots)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
         }
@@ -1004,7 +965,10 @@ object AnimatedMediaExtractor {
             }
         }
 
-        // Build concise diagnostic summary on miss
+        if (!BuildConfig.DEBUG) {
+            return ExtractionResult(null, "")
+        }
+        // Build concise diagnostic summary on miss (debug only)
         val dNames = drawableList.joinToString(",") { it.javaClass.simpleName }.ifBlank { "none" }
         val ctrlName = when {
             controllers.isNotEmpty() -> controllers.joinToString(",") { it.javaClass.simpleName }
@@ -1031,7 +995,7 @@ object AnimatedMediaExtractor {
         val wcInfo = if (wcDiagBuilder.isNotEmpty()) " wc($wcDiagBuilder)" else ""
         val diag = "view=${view.javaClass.simpleName} ctrl=$ctrlName drawables=[$dNames] " +
             "urls=${ownUrls.size}/${allUrls.size}($firstUrl) resIds=${ownResourceIds.size} " +
-            "roots=${frescoRoots.size} recent=${recentFiles.size}$d0Fields$ownKtagNames$diskInfo$wcInfo"
+            "roots=${frescoRoots.size}$d0Fields$ownKtagNames$diskInfo$wcInfo"
         return ExtractionResult(null, diag)
     }
 
@@ -1505,17 +1469,20 @@ object AnimatedMediaExtractor {
         val baseDirs = listOfNotNull(
             runCatching { context.cacheDir }.getOrNull(),
             runCatching { context.externalCacheDir }.getOrNull(),
-            runCatching { context.filesDir }.getOrNull()
+            runCatching { context.filesDir }.getOrNull(),
+            runCatching { context.getExternalFilesDir(null) }.getOrNull()
         )
 
+        var scannedDirs = 0
         fun scanDir(dir: File?, depth: Int) {
-            if (dir == null || !dir.isDirectory || depth > 2) return
+            if (dir == null || !dir.isDirectory || depth > 3 || scannedDirs >= 256) return
+            scannedDirs++
             val children = dir.listFiles() ?: return
             for (child in children) {
                 if (!child.isDirectory) continue
                 if (child.name == "v2.ols100.1") {
                     roots += dir
-                } else if (depth < 2) {
+                } else if (depth < 3 && scannedDirs < 256) {
                     scanDir(child, depth + 1)
                 }
             }
@@ -1532,12 +1499,8 @@ object AnimatedMediaExtractor {
     private fun lookupFrescoCandidates(
         urls: Set<String>,
         resourceIds: Set<String>,
-        roots: List<File>,
-        recentFiles: List<RecentFileEntry>
+        roots: List<File>
     ): DiskContainerHit? {
-        val allResourceIds = LinkedHashSet<String>(resourceIds.size + urls.size * 2)
-        allResourceIds.addAll(resourceIds)
-
         var fallback: DiskContainerHit? = null
         fun consider(hit: DiskContainerHit?): DiskContainerHit? {
             if (hit == null) return null
@@ -1554,7 +1517,6 @@ object AnimatedMediaExtractor {
             }
             for (variant in variants) {
                 val resId = runCatching { frescoResourceId(variant) }.getOrNull() ?: continue
-                allResourceIds += resId
                 val subdir = abs(resId.hashCode() % 100)
                 val relPath = "v2.ols100.1/$subdir/$resId.cnt"
                 for (root in roots) {
@@ -1571,16 +1533,6 @@ object AnimatedMediaExtractor {
             for (root in roots) {
                 val candidate = File(root, relPath)
                 consider(inspectContainerFile(candidate, "fresco-resid:${resId.take(12)}"))?.let { return it }
-            }
-        }
-
-        // Match any computed/discovered resourceId against live FileInputStream ring buffer
-        if (allResourceIds.isNotEmpty() && recentFiles.isNotEmpty()) {
-            for (entry in recentFiles) {
-                val rId = entry.resourceId ?: continue
-                if (rId in allResourceIds) {
-                    consider(inspectContainerFile(entry.file, "recent-fis:${rId.take(12)}"))?.let { return it }
-                }
             }
         }
 
@@ -1638,7 +1590,7 @@ object AnimatedMediaExtractor {
 
         fun visit(d: Drawable?, depth: Int) {
             if (d == null || depth > 6 || !seen.add(d)) return
-            if (isLikelyLoadingOrPlaceholderClassName(d.javaClass.name)) return
+            if (isLikelyLoadingOrPlaceholderClass(d.javaClass)) return
             result += d
 
             if (d is DrawableWrapper) {
@@ -1925,8 +1877,9 @@ object AnimatedMediaExtractor {
     // ---- Tier 2: Live Animated Drawable Frame Rendering -> GIF89a ----
 
     private fun isAnimatedMultiFrameCandidate(drawable: Drawable): Boolean {
-        val clsName = drawable.javaClass.name
-        if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClassName(clsName)) {
+        val cls = drawable.javaClass
+        val clsName = cls.name
+        if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) {
             return false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && drawable is AnimatedImageDrawable) {
@@ -1966,8 +1919,9 @@ object AnimatedMediaExtractor {
         // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
         for (d in drawables) {
             if (isCancelled()) return null
-            val clsName = d.javaClass.name
-            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClassName(clsName)) continue
+            val cls = d.javaClass
+            val clsName = cls.name
+            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
             val backend = getAnimationBackend(d) ?: continue
             extractGifFromFrescoBackend(d, backend, isCancelled)?.let { gifBytes ->
                 encodedDrawableGifCache[d] = gifBytes
@@ -1978,8 +1932,9 @@ object AnimatedMediaExtractor {
         // Fallback: QQ Libra GifDrawable & WeChat MMGIFDrawable (fail fast on opaque encrypted wxgf)
         for (d in drawables) {
             if (isCancelled()) return null
-            val clsName = d.javaClass.name
-            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClassName(clsName)) continue
+            val cls = d.javaClass
+            val clsName = cls.name
+            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
             if (clsName.contains("GifDrawable") || clsName.contains("MMGIFDrawable")) {
                 extractGifFromSeekableGifDrawable(d, isCancelled)?.let { gifBytes ->
                     encodedDrawableGifCache[d] = gifBytes
