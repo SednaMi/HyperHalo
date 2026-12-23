@@ -545,7 +545,9 @@ object ContentCaptureHook {
                     val media = res.media
                     if (media != null) {
                         if (mediaTokenSeq.get() != seq) break
-                        relayed = relayAnimatedMediaToBridge(appCtx, media, hostPkg, downX, downY, token)
+                        relayed = runCatching {
+                            relayAnimatedMediaToBridge(appCtx, media, hostPkg, downX, downY, token)
+                        }.getOrDefault(false)
                         if (relayed && BuildConfig.DEBUG) {
                             XposedReflect.logInfo(
                                 xposed,
@@ -555,13 +557,18 @@ object ContentCaptureHook {
                         }
                         break
                     }
-                    if (idx == 0 && AnimatedMediaExtractor.isLoadedStaticImageView(view)) {
+                    val isStatic = runCatching {
+                        AnimatedMediaExtractor.isLoadedStaticImageView(view)
+                    }.getOrDefault(false)
+                    if (idx == 0 && isStatic) {
                         break
                     }
                 }
+            } catch (t: Throwable) {
+                XposedReflect.logWarn(xposed, TAG, "pre-extract failed in $hostPkg: ${t.message}")
             } finally {
                 if (!relayed) {
-                    abortRecentMediaOnBridge(appCtx, hostPkg, token)
+                    runCatching { abortRecentMediaOnBridge(appCtx, hostPkg, token) }
                 }
             }
         }
@@ -635,6 +642,7 @@ object ContentCaptureHook {
                 MotionEvent.ACTION_MOVE -> {
                     if (activeTrackedCount == 0) return@hookMethod chain.proceed()
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
+                    if (view is ViewGroup) return@hookMethod chain.proceed()
                     val state = getTouchState(view) ?: return@hookMethod chain.proceed()
                     if (state.triggered) {
                         return@hookMethod true
@@ -734,7 +742,7 @@ object ContentCaptureHook {
                         return@hookMethod chain.proceed()
                     }
                     val view = chain.thisObject as? View
-                    if (view != null) {
+                    if (view != null && view !is ViewGroup) {
                         removeTouchState(view)
                     }
                     if (pendingPreExtractRunnable != null && pendingDownTimeMs == event.downTime) {
@@ -1022,7 +1030,28 @@ object ContentCaptureHook {
     private fun captureStaticBitmapOnUiThread(view: View): Pair<Bitmap, Boolean>? {
         return runCatching {
             if (view is ImageView) {
-                unwrapBitmapDrawable(view.drawable)?.let { return@runCatching it to false }
+                unwrapBitmapDrawable(view.drawable)?.let { raw ->
+                    if (raw.isRecycled) return@let
+                    val maxSide = max(raw.width, raw.height)
+                    val ratio = if (maxSide > MAX_IMAGE_SIDE) MAX_IMAGE_SIDE.toFloat() / maxSide.toFloat() else 1f
+                    val outW = (raw.width * ratio).roundToInt().coerceAtLeast(1)
+                    val outH = (raw.height * ratio).roundToInt().coerceAtLeast(1)
+                    val safeCopy = if (raw.config == Bitmap.Config.HARDWARE) {
+                        val sw = raw.copy(Bitmap.Config.ARGB_8888, false) ?: return@let
+                        if (outW != sw.width || outH != sw.height) {
+                            val scaled = Bitmap.createScaledBitmap(sw, outW, outH, true)
+                            if (scaled !== sw && !sw.isRecycled) sw.recycle()
+                            scaled
+                        } else {
+                            sw
+                        }
+                    } else if (outW != raw.width || outH != raw.height) {
+                        Bitmap.createScaledBitmap(raw, outW, outH, true)
+                    } else {
+                        raw.copy(raw.config ?: Bitmap.Config.ARGB_8888, false) ?: return@let
+                    }
+                    return@runCatching safeCopy to true
+                }
             }
             val vw = view.width
             val vh = view.height
@@ -1086,6 +1115,7 @@ object ContentCaptureHook {
     }
 
     internal fun writeRawBitmapViaBridge(context: Context, rawBitmap: Bitmap): String? {
+        if (rawBitmap.isRecycled) return null
         return runCatching {
             val maxSide = max(rawBitmap.width, rawBitmap.height)
             val finalBitmap = if (maxSide > MAX_IMAGE_SIDE) {
@@ -1099,36 +1129,38 @@ object ContentCaptureHook {
             } else {
                 rawBitmap
             }
+            try {
+                val hasAlpha = bitmapHasTransparency(finalBitmap)
+                val ext = if (hasAlpha) "png" else "jpg"
+                val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                val quality = if (hasAlpha) 100 else 92
 
-            val hasAlpha = bitmapHasTransparency(finalBitmap)
-            val ext = if (hasAlpha) "png" else "jpg"
-            val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-            val quality = if (hasAlpha) 100 else 92
+                val alloc = context.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
+                    ext,
+                    null
+                ) ?: return@runCatching null
 
-            val alloc = context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
-                ext,
-                null
-            ) ?: return null
+                val writeUri = alloc.getString(PortalBridgeProvider.KEY_WRITE_URI)?.let(Uri::parse) ?: return@runCatching null
+                val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return@runCatching null
 
-            val writeUri = alloc.getString(PortalBridgeProvider.KEY_WRITE_URI)?.let(Uri::parse) ?: return null
-            val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return null
-
-            context.contentResolver.openOutputStream(writeUri, "wt")?.use { out ->
-                finalBitmap.compress(compressFormat, quality, out)
-            } ?: return null
-
-            if (finalBitmap !== rawBitmap) {
-                finalBitmap.recycle()
+                val wrote = context.contentResolver.openOutputStream(writeUri, "wt")?.use { out ->
+                    finalBitmap.compress(compressFormat, quality, out)
+                } ?: false
+                if (!wrote) null else imagePath
+            } finally {
+                if (finalBitmap !== rawBitmap && !finalBitmap.isRecycled) {
+                    finalBitmap.recycle()
+                }
             }
-            imagePath
         }.onFailure {
             XposedReflect.logWarn(xposedRef, TAG, "writeRawBitmapViaBridge failed: ${it.message}")
         }.getOrNull()
     }
 
     internal fun bitmapHasTransparency(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.config == Bitmap.Config.HARDWARE) return false
         if (!bitmap.hasAlpha()) return false
         val w = bitmap.width
         val h = bitmap.height
@@ -1291,7 +1323,8 @@ object ContentCaptureHook {
     ) {
         val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
         val now = SystemClock.uptimeMillis()
-        if (!force && !isResumed && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null && now - lastHostMessengerPingMs < 60_000L) {
+        val cooldownMs = if (isResumed) 15_000L else 60_000L
+        if (!force && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null && now - lastHostMessengerPingMs < cooldownMs) {
             return
         }
         hostMessengerAppCtx = appCtx
@@ -1375,6 +1408,12 @@ object ContentCaptureHook {
         }
     }
 
+    @Volatile
+    private var wmgLookupInitialized = false
+    private var cachedWmgInstance: Any? = null
+    private var cachedWmgLockField: java.lang.reflect.Field? = null
+    private var cachedWmgViewsField: java.lang.reflect.Field? = null
+
     private fun ensureTapCaptureReceiver(appCtx: Context, pkgName: String) {
         if (!tapCaptureReceiverRegistered.compareAndSet(false, true)) return
         val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
@@ -1384,19 +1423,6 @@ object ContentCaptureHook {
                 val targetPkg = intent.getStringExtra("target_pkg").orEmpty()
                 if (targetPkg.isNotBlank() && targetPkg != hostPkg) return
                 when (action) {
-                    ACTION_TAP_CAPTURE_AT_POINT -> {
-                        val tapX = intent.getFloatExtra("tap_x", -1f)
-                        val tapY = intent.getFloatExtra("tap_y", -1f)
-                        if (tapX < 0f || tapY < 0f) return
-                        mainHandler.post {
-                            handleTapCaptureAtPoint(appCtx, hostPkg, tapX, tapY)
-                        }
-                    }
-                    ACTION_DISMISS_RECENT_POPUP -> {
-                        mainHandler.post {
-                            handleDismissRecentPopup()
-                        }
-                    }
                     ACTION_PING_HOST_MESSENGER -> {
                         mainHandler.post {
                             registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = true)
@@ -1406,8 +1432,6 @@ object ContentCaptureHook {
             }
         }
         val filter = IntentFilter().apply {
-            addAction(ACTION_TAP_CAPTURE_AT_POINT)
-            addAction(ACTION_DISMISS_RECENT_POPUP)
             addAction(ACTION_PING_HOST_MESSENGER)
         }
         runCatching {
@@ -1421,6 +1445,22 @@ object ContentCaptureHook {
         }
     }
 
+    private fun initWmgCacheIfNeeded() {
+        if (wmgLookupInitialized) return
+        synchronized(this) {
+            if (wmgLookupInitialized) return
+            runCatching {
+                val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+                cachedWmgInstance = wmgClass.getMethod("getInstance").invoke(null)
+                cachedWmgLockField = runCatching {
+                    wmgClass.getDeclaredField("mLock").apply { isAccessible = true }
+                }.getOrNull()
+                cachedWmgViewsField = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
+            }
+            wmgLookupInitialized = true
+        }
+    }
+
     private fun collectVisibleWindowRoots(): List<View> {
         val roots = ArrayList<View>()
         val seen = HashSet<View>()
@@ -1429,14 +1469,21 @@ object ContentCaptureHook {
                 roots += v
             }
         }
-        runCatching {
-            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
-            val wmg = wmgClass.getMethod("getInstance").invoke(null)
-            val mViewsField = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
-            val views = mViewsField.get(wmg) as? List<*>
-            if (views != null) {
-                for (i in views.size - 1 downTo 0) {
-                    addUnique(views[i] as? View)
+        initWmgCacheIfNeeded()
+        val wmg = cachedWmgInstance
+        val viewsField = cachedWmgViewsField
+        if (wmg != null && viewsField != null) {
+            runCatching {
+                val lock = cachedWmgLockField?.get(wmg)
+                val snapshot: List<Any?> = if (lock != null) {
+                    synchronized(lock) {
+                        (viewsField.get(wmg) as? List<*>)?.toList().orEmpty()
+                    }
+                } else {
+                    (viewsField.get(wmg) as? List<*>)?.toList().orEmpty()
+                }
+                for (i in snapshot.size - 1 downTo 0) {
+                    addUnique(snapshot[i] as? View)
                 }
             }
         }
@@ -1634,16 +1681,23 @@ object ContentCaptureHook {
                     }.getOrNull() ?: continue
                     val media = res.media
                     if (media != null) {
-                        relayed = relayAnimatedMediaToBridge(appCtx, media, hostPkg, touchX, touchY, token)
+                        relayed = runCatching {
+                            relayAnimatedMediaToBridge(appCtx, media, hostPkg, touchX, touchY, token)
+                        }.getOrDefault(false)
                         break
                     }
-                    if (idx == 0 && AnimatedMediaExtractor.isLoadedStaticImageView(view)) {
+                    val isStatic = runCatching {
+                        AnimatedMediaExtractor.isLoadedStaticImageView(view)
+                    }.getOrDefault(false)
+                    if (idx == 0 && isStatic) {
                         break
                     }
                 }
+            } catch (t: Throwable) {
+                XposedReflect.logWarn(xposedRef, TAG, "onDemandAnimatedExtract failed: ${t.message}")
             } finally {
                 if (!relayed) {
-                    abortRecentMediaOnBridge(appCtx, hostPkg, token)
+                    runCatching { abortRecentMediaOnBridge(appCtx, hostPkg, token) }
                 }
             }
         }
@@ -1841,7 +1895,7 @@ object ContentCaptureHook {
             try {
                 val v = viewRef.get()
                 if (v != null) {
-                    val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v)
+                    val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v) }.getOrNull()
                     if (gifPath != null) {
                         sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", gifPath, hostPkg, tapX, tapY, capturedRect)
                         return@execute
@@ -1855,6 +1909,8 @@ object ContentCaptureHook {
                 if (imgPath != null) {
                     sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", imgPath, hostPkg, tapX, tapY, capturedRect)
                 }
+            } catch (t: Throwable) {
+                XposedReflect.logWarn(xposedRef, TAG, "captureContentAtPoint async failed: ${t.message}")
             } finally {
                 if (uiSnapshot != null && uiSnapshot.second && !uiSnapshot.first.isRecycled) {
                     uiSnapshot.first.recycle()

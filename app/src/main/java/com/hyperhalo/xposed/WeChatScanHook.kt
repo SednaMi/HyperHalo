@@ -18,6 +18,7 @@ import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -38,10 +39,15 @@ object WeChatScanHook {
     private const val CAPTION_TTL_MS = 25_000L
     private const val DISPATCH_DELAY_MS = 350L
     private const val BREADCRUMB_FILE = "hyperhalo_pending_qr.txt"
+    private const val QR_DIR_NAME = "hyperhalo_qr"
     private const val QR_FILE_PREFIX = "hyperhalo_qr_"
+    private const val MAX_QR_BYTES = 16 * 1024 * 1024
 
     private val installed = AtomicBoolean(false)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hyperhalo-wechat-qr").apply { isDaemon = true }
+    }
 
     @Volatile
     private var pendingScanPath: String? = null
@@ -146,36 +152,49 @@ object WeChatScanHook {
         runCatching { intent.removeExtra(HyperFreeformLauncher.EXTRA_WECHAT_SCAN_IMAGE_URI) }
 
         val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return
-        val rawBytes = runCatching {
-            activity.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull()
-        if (rawBytes == null || rawBytes.isEmpty()) {
-            XposedReflect.logWarn(xposed, TAG, "failed to read QR image from $uriStr")
-            return
-        }
-
-        val (finalBytes, ext) = normalizeForWeChatDecoder(rawBytes) ?: run {
-            XposedReflect.logWarn(xposed, TAG, "failed to decode QR image bytes (${rawBytes.size}B)")
-            return
-        }
-
         val cacheDir = activity.cacheDir ?: return
-        pruneOldQrFiles(cacheDir)
-        val outFile = File(cacheDir, "$QR_FILE_PREFIX${System.currentTimeMillis()}.$ext")
-        runCatching {
-            outFile.writeBytes(finalBytes)
-        }.onFailure { err ->
-            XposedReflect.logWarn(xposed, TAG, "failed to write staged QR file: ${err.message}")
-            return
-        }
+        val appCtx = activity.applicationContext ?: activity
+        ioExecutor.execute {
+            runCatching {
+                val rawBytes = appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_QR_BYTES) return@use null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                if (rawBytes == null || rawBytes.isEmpty()) {
+                    XposedReflect.logWarn(xposed, TAG, "failed to read QR image from $uriStr")
+                    return@runCatching
+                }
 
-        val nowUptime = SystemClock.uptimeMillis()
-        pendingScanPath = outFile.absolutePath
-        pendingScanUptimeMs = nowUptime
-        runCatching {
-            File(cacheDir, BREADCRUMB_FILE).writeText("${System.currentTimeMillis()}\n${outFile.absolutePath}")
+                val (finalBytes, ext) = normalizeForWeChatDecoder(rawBytes) ?: run {
+                    XposedReflect.logWarn(xposed, TAG, "failed to decode QR image bytes (${rawBytes.size}B)")
+                    return@runCatching
+                }
+
+                val qrDir = File(cacheDir, QR_DIR_NAME).apply { mkdirs() }
+                pruneOldQrFiles(qrDir)
+                val outFile = File(qrDir, "$QR_FILE_PREFIX${System.currentTimeMillis()}.$ext")
+                outFile.writeBytes(finalBytes)
+
+                val nowUptime = SystemClock.uptimeMillis()
+                pendingScanPath = outFile.absolutePath
+                pendingScanUptimeMs = nowUptime
+                runCatching {
+                    File(cacheDir, BREADCRUMB_FILE).writeText("${System.currentTimeMillis()}\n${outFile.absolutePath}")
+                }
+                XposedReflect.logInfo(xposed, TAG, "staged QR scan image -> ${outFile.absolutePath} (${finalBytes.size}B)")
+            }.onFailure { err ->
+                XposedReflect.logWarn(xposed, TAG, "stageImageFromIntent async failed: ${err.message}")
+            }
         }
-        XposedReflect.logInfo(xposed, TAG, "staged QR scan image -> ${outFile.absolutePath} (${finalBytes.size}B)")
     }
 
     private fun maybeFillPendingShareCaption(xposed: XposedInterface, dialog: Dialog) {
@@ -225,19 +244,28 @@ object WeChatScanHook {
                 val hint = edit.hint?.toString()?.lowercase().orEmpty()
                 val hintMatches = hint.contains("留言") || hint.contains("message") || hint.contains("说点什么")
                 if (!hintMatches && !hasSendButton) return@runCatching
-                edit.setText(activeCaption)
-                edit.setSelection(activeCaption.length)
-                pendingShareCaption = null
-                pendingShareCaptionUptimeMs = 0L
-                XposedReflect.logInfo(xposed, TAG, "auto-filled WeChat share dialog caption (${activeCaption.length} chars)")
+                try {
+                    edit.setText(activeCaption)
+                    edit.setSelection(edit.text?.length ?: 0)
+                    XposedReflect.logInfo(xposed, TAG, "auto-filled WeChat share dialog caption (${activeCaption.length} chars)")
+                } finally {
+                    pendingShareCaption = null
+                    pendingShareCaptionUptimeMs = 0L
+                }
             }
         }, 60L)
     }
 
     private fun maybeDispatchPendingScan(xposed: XposedInterface, activity: Activity) {
-        val file = consumePendingScanFile(activity) ?: return
+        if (pendingScanPath == null) {
+            val breadcrumb = activity.cacheDir?.let { File(it, BREADCRUMB_FILE) }
+            if (breadcrumb == null || !breadcrumb.exists()) {
+                // Async stageImageFromIntent may still be running on ioExecutor; check again after delay.
+            }
+        }
         mainHandler.postDelayed({
             if (activity.isFinishing || activity.isDestroyed) return@postDelayed
+            val file = consumePendingScanFile(activity) ?: return@postDelayed
             runCatching {
                 val resultIntent = Intent().apply {
                     data = Uri.fromFile(file)
@@ -355,10 +383,10 @@ object WeChatScanHook {
         return null
     }
 
-    private fun pruneOldQrFiles(cacheDir: File) {
+    private fun pruneOldQrFiles(qrDir: File) {
         val cutoff = System.currentTimeMillis() - 60_000L
         runCatching {
-            cacheDir.listFiles { f -> f.name.startsWith(QR_FILE_PREFIX) && f.lastModified() < cutoff }
+            qrDir.listFiles { f -> f.name.startsWith(QR_FILE_PREFIX) && f.lastModified() < cutoff }
                 ?.forEach { it.delete() }
         }
     }

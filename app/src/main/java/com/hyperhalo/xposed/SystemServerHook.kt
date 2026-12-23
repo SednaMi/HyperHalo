@@ -2,6 +2,7 @@ package com.hyperhalo.xposed
 
 import android.app.ActivityOptions
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -45,8 +46,10 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import org.json.JSONArray
@@ -103,16 +106,46 @@ object SystemServerHook {
     private data class LumaWatchEntry(
         val watchId: Int,
         val sampler: SystemLumaSampler,
-        val messenger: Messenger
+        val messenger: Messenger,
+        val deathRecipient: IBinder.DeathRecipient?
     )
+
+    private const val MAX_LUMA_WATCHES = 16
+    private const val MAX_OCR_IMAGE_BYTES = 8 * 1024 * 1024
 
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     private val lumaExecutor = Executors.newSingleThreadExecutor()
     private val lumaWatchExecutor = Executors.newSingleThreadExecutor()
+    private val bridgeIpcExecutor = Executors.newSingleThreadExecutor()
     private val diagnosticExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-    private val activeLumaWatches = ConcurrentHashMap<Int, LumaWatchEntry>()
+    private val activeLumaWatches = HashMap<Int, LumaWatchEntry>()
     private val lumaWatchSeq = ConcurrentHashMap<Int, Int>()
+    private val logcatInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var lumaSamplerUnavailable: Boolean = false
+
+    @Volatile
+    private var cachedInputManager: Any? = null
+    @Volatile
+    private var cachedInjectInputMethod: Method? = null
+    @Volatile
+    private var inputMgrLookupDone: Boolean = false
+
+    private fun executeSafe(executor: Executor, label: String, block: () -> Unit) {
+        executor.execute {
+            try {
+                block()
+            } catch (t: Throwable) {
+                runCatching {
+                    xposedRef?.let {
+                        XposedReflect.logWarn(it, TAG, "$label failed: ${t.javaClass.simpleName}: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
@@ -169,13 +202,25 @@ object SystemServerHook {
     private var triggerDownMs: Long = 0L
 
     private val sidebarRescanRunnable = Runnable {
-        lumaWatchExecutor.execute {
+        executeSafe(bridgeIpcExecutor, "sidebarRescan") {
+            scanCurrentNativeSidebar(wmsInstanceRef?.get())
+        }
+    }
+
+    private val sidebarLateRescanRunnable = Runnable {
+        executeSafe(bridgeIpcExecutor, "sidebarLateRescan") {
+            scanCurrentNativeSidebar(wmsInstanceRef?.get())
+        }
+    }
+
+    private val sidebarCheckRunnable = Runnable {
+        executeSafe(bridgeIpcExecutor, "sidebarStateCheck") {
             scanCurrentNativeSidebar(wmsInstanceRef?.get())
         }
     }
 
     @Volatile
-    private var activeSystemToast: Toast? = null
+    private var activeSystemToastRef: WeakReference<Toast>? = null
 
     @Volatile
     private var systemClassLoader: ClassLoader? = null
@@ -782,9 +827,7 @@ object SystemServerHook {
                             return@intercept chain.proceed()
                         }
 
-                        val callerAllowed = intent.`package` == HYPER_HALO_PKG ||
-                            isCallingUidHyperHalo() ||
-                            chain.args.any { it is String && it == HYPER_HALO_PKG }
+                        val callerAllowed = isCallingUidHyperHalo()
                         if (!callerAllowed) {
                             return@intercept chain.proceed()
                         }
@@ -826,7 +869,7 @@ object SystemServerHook {
                                 if (messenger != null) {
                                     activeStashMessengerRef.set(messenger)
                                 }
-                                lumaWatchExecutor.execute {
+                                executeSafe(bridgeIpcExecutor, "stashObserverRescan") {
                                     scanCurrentNativeSidebar(wmsInstanceRef?.get())
                                 }
                             } else {
@@ -854,7 +897,9 @@ object SystemServerHook {
                         }
 
                         if (action == ACTION_DISMISS_NATIVE_SIDEBAR) {
-                            dismissFocusedNativeSidebar(xposed)
+                            executeSafe(bridgeIpcExecutor, "dismissNativeSidebar") {
+                                dismissFocusedNativeSidebar(xposed)
+                            }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
 
@@ -864,7 +909,7 @@ object SystemServerHook {
                         }
 
                         if (action == ACTION_INJECT_BACK) {
-                            lumaWatchExecutor.execute {
+                            executeSafe(lumaWatchExecutor, "injectBack") {
                                 injectSystemBackPress(xposed)
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
@@ -876,7 +921,7 @@ object SystemServerHook {
                             val vscroll = runCatching { intent.getFloatExtra("vscroll", 0f) }.getOrDefault(0f)
                             val hscroll = runCatching { intent.getFloatExtra("hscroll", 0f) }.getOrDefault(0f)
                             if (sx >= 0f && sy >= 0f && (vscroll != 0f || hscroll != 0f)) {
-                                lumaWatchExecutor.execute {
+                                executeSafe(lumaWatchExecutor, "injectScroll") {
                                     injectSystemMouseScroll(xposed, sx, sy, vscroll, hscroll)
                                 }
                             }
@@ -884,11 +929,9 @@ object SystemServerHook {
                         }
 
                         if (action == ACTION_READ_HYPERHALO_LOGCAT) {
-                            if (isCallingUidHyperHalo()) {
-                                val replyMessenger = extractMessenger(intent)
-                                if (replyMessenger != null) {
-                                    handleReadHyperHaloLogcat(replyMessenger)
-                                }
+                            val replyMessenger = extractMessenger(intent)
+                            if (replyMessenger != null) {
+                                handleReadHyperHaloLogcat(replyMessenger)
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -897,7 +940,11 @@ object SystemServerHook {
                             val replyMessenger = extractMessenger(intent)
                             val imageBytes = runCatching { intent.getByteArrayExtra("image_bytes") }.getOrNull()
                             if (replyMessenger != null && imageBytes != null && imageBytes.isNotEmpty()) {
-                                handleSystemAicrOcr(xposed, imageBytes, replyMessenger)
+                                if (imageBytes.size > MAX_OCR_IMAGE_BYTES) {
+                                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "image too large")
+                                } else {
+                                    handleSystemAicrOcr(xposed, imageBytes, replyMessenger)
+                                }
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -1205,11 +1252,11 @@ object SystemServerHook {
                 val atClass = XposedReflect.findClass("android.app.ActivityThread", systemClassLoader)
                 XposedReflect.callStaticMethod(atClass, "currentApplication") as? Context
             }.getOrNull() ?: return
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 runCatching {
-                    activeSystemToast?.cancel()
+                    activeSystemToastRef?.get()?.cancel()
                     val toast = Toast.makeText(ctx, message, duration)
-                    activeSystemToast = toast
+                    activeSystemToastRef = WeakReference(toast)
                     toast.show()
                     if (BuildConfig.DEBUG) {
                         XposedReflect.logInfo(xposed, TAG, "shown system toast")
@@ -1238,7 +1285,7 @@ object SystemServerHook {
         val identity = Binder.clearCallingIdentity()
         try {
             val ctx = resolveSystemContext() ?: return
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 val innerIdentity = Binder.clearCallingIdentity()
                 try {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -1259,11 +1306,15 @@ object SystemServerHook {
         try {
             val ctx = resolveSystemContext() ?: return
             val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 val innerIdentity = Binder.clearCallingIdentity()
                 try {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "HyperHaloImage", uri))
+                    val clip = ClipData(
+                        ClipDescription("HyperHalo Image", arrayOf("image/*")),
+                        ClipData.Item(uri)
+                    )
+                    cm?.setPrimaryClip(clip)
                 } catch (t: Throwable) {
                     XposedReflect.logWarn(xposed, TAG, "system clipboard URI write failed: ${t.message}")
                 } finally {
@@ -1310,10 +1361,8 @@ object SystemServerHook {
                     wmsInstanceRef = WeakReference(wms)
                     runCatching {
                         val winState = findWindowStateFromArgs(wms, chain.args) ?: return@runCatching
-                        val id = readWindowIdentity(winState)
-                        if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) return@runCatching
-                        val vis = readWindowVisibility(winState, chain.args)
-                        handleNativeSidebarState(winState, id, vis)
+                        if (!isSecurityCenterWindowFast(winState)) return@runCatching
+                        scheduleSidebarStateCheck()
                     }
                     result
                 }
@@ -1329,11 +1378,8 @@ object SystemServerHook {
                         if (wms != null) {
                             runCatching {
                                 val winState = findWindowStateFromArgs(wms, chain.args) ?: return@runCatching
-                                val id = readWindowIdentity(winState)
-                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
-                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
-                                        notifySidebarHidden()
-                                    }
+                                if (isSecurityCenterWindowFast(winState)) {
+                                    scheduleSidebarStateCheck()
                                 }
                             }
                         }
@@ -1352,16 +1398,9 @@ object SystemServerHook {
                     val res = chain.proceed()
                     if (!isStashObservationActive()) return@hookAllMethods res
                     val winState = chain.thisObject ?: return@hookAllMethods res
-                    val shown = chain.args.firstOrNull() as? Boolean ?: return@hookAllMethods res
                     runCatching {
-                        val id = readWindowIdentity(winState)
-                        if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) return@runCatching
-                        if (!shown) {
-                            if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
-                                notifySidebarHidden()
-                            }
-                        } else {
-                            handleNativeSidebarState(winState, id, vis = 0)
+                        if (isSecurityCenterWindowFast(winState)) {
+                            scheduleSidebarStateCheck()
                         }
                     }
                     res
@@ -1377,11 +1416,8 @@ object SystemServerHook {
                         val winState = chain.thisObject
                         if (winState != null) {
                             runCatching {
-                                val id = readWindowIdentity(winState)
-                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
-                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
-                                        notifySidebarHidden()
-                                    }
+                                if (isSecurityCenterWindowFast(winState)) {
+                                    scheduleSidebarStateCheck()
                                 }
                             }
                         }
@@ -1397,11 +1433,8 @@ object SystemServerHook {
                         val winState = chain.thisObject
                         if (winState != null) {
                             runCatching {
-                                val id = readWindowIdentity(winState)
-                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
-                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
-                                        notifySidebarHidden()
-                                    }
+                                if (isSecurityCenterWindowFast(winState)) {
+                                    scheduleSidebarStateCheck()
                                 }
                             }
                         }
@@ -1451,7 +1484,7 @@ object SystemServerHook {
         var bestWidthDelta = Int.MAX_VALUE
         val targetPillW = (66f * density).toInt()
         for (winState in windows) {
-            val id = readWindowIdentity(winState)
+            val id = readWindowIdentity(winState, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
             if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) continue
             val vis = readWindowVisibility(winState, emptyList())
             if (vis != 0) continue
@@ -1624,32 +1657,61 @@ object SystemServerHook {
                 return arg
             }
         }
-        val windowMap = runCatching {
-            XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
-        }.getOrNull() ?: return null
-        for (arg in args) {
-            if (arg == null) continue
-            if (arg is IBinder) {
-                val hit = runCatching { windowMap[arg] }.getOrNull()
-                if (hit != null) return hit
+        val lock = runCatching { XposedReflect.getObjectField(wms, "mGlobalLock") }.getOrNull()
+        val lookup: () -> Any? = {
+            val windowMap = runCatching {
+                XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+            }.getOrNull()
+            var found: Any? = null
+            if (windowMap != null) {
+                for (arg in args) {
+                    if (arg == null) continue
+                    if (arg is IBinder) {
+                        val hit = runCatching { windowMap[arg] }.getOrNull()
+                        if (hit != null) {
+                            found = hit
+                            break
+                        }
+                    }
+                    val binder = runCatching {
+                        val m = XposedReflect.findMethodExact(arg.javaClass, "asBinder")
+                        m.invoke(arg) as? IBinder
+                    }.getOrNull() ?: continue
+                    val hit = runCatching { windowMap[binder] }.getOrNull()
+                    if (hit != null) {
+                        found = hit
+                        break
+                    }
+                }
             }
-            val binder = runCatching {
-                val m = arg.javaClass.methods.firstOrNull { it.name == "asBinder" && it.parameterTypes.isEmpty() }
-                m?.invoke(arg) as? IBinder
-            }.getOrNull() ?: continue
-            val hit = runCatching { windowMap[binder] }.getOrNull()
-            if (hit != null) return hit
+            found
         }
-        return null
+        return runCatching {
+            if (lock != null) synchronized(lock) { lookup() } else lookup()
+        }.getOrNull()
     }
 
-    private fun readWindowIdentity(winState: Any): WindowIdentity {
+    private fun isSecurityCenterWindowFast(winState: Any): Boolean {
+        val attrs = runCatching { XposedReflect.getObjectField(winState, "mAttrs") }.getOrNull() ?: return false
+        val pkg = runCatching { XposedReflect.getObjectField(attrs, "packageName") as? String }.getOrNull()
+        return pkg == NativeSidebarGeometry.SECURITY_CENTER_PKG
+    }
+
+    private fun scheduleSidebarStateCheck() {
+        mainHandler.removeCallbacks(sidebarCheckRunnable)
+        mainHandler.postDelayed(sidebarCheckRunnable, 16L)
+    }
+
+    private fun readWindowIdentity(winState: Any, onlyPkg: String? = null): WindowIdentity {
         val attrs = runCatching { XposedReflect.getObjectField(winState, "mAttrs") }.getOrNull()
         val pkg = runCatching {
-            XposedReflect.callMethod(winState, "getOwningPackage") as? String
-        }.getOrNull() ?: runCatching {
             attrs?.let { XposedReflect.getObjectField(it, "packageName") as? String }
+        }.getOrNull() ?: runCatching {
+            XposedReflect.callMethod(winState, "getOwningPackage") as? String
         }.getOrNull()
+        if (onlyPkg != null && pkg != onlyPkg) {
+            return WindowIdentity(pkg, null, -1, 0)
+        }
         val rawTitle = runCatching {
             attrs?.let { XposedReflect.callMethod(it, "getTitle")?.toString() }
         }.getOrNull()
@@ -1756,7 +1818,7 @@ object SystemServerHook {
                 var bestWidthDelta = Int.MAX_VALUE
                 for (ws in windows) {
                     if (ws === winState) continue
-                    val candId = readWindowIdentity(ws)
+                    val candId = readWindowIdentity(ws, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
                     if (!NativeSidebarGeometry.isNativeSidebarWindow(candId.pkg, candId.title, candId.windowType)) continue
                     if (readWindowVisibility(ws, emptyList()) != 0) continue
                     val candFrame = readWindowFrame(ws)
@@ -1849,12 +1911,9 @@ object SystemServerHook {
         }
         if (!wasVisible) {
             mainHandler.removeCallbacks(sidebarRescanRunnable)
+            mainHandler.removeCallbacks(sidebarLateRescanRunnable)
             mainHandler.postDelayed(sidebarRescanRunnable, 130L)
-            mainHandler.postDelayed({
-                lumaWatchExecutor.execute {
-                    scanCurrentNativeSidebar(wmsInstanceRef?.get())
-                }
-            }, 280L)
+            mainHandler.postDelayed(sidebarLateRescanRunnable, 280L)
         }
 
         val extras = Bundle().apply {
@@ -1866,7 +1925,7 @@ object SystemServerHook {
             putString("top_app_pkg", topAppPkg)
             putBoolean("exact", isExactNarrow)
         }
-        lumaWatchExecutor.execute {
+        executeSafe(bridgeIpcExecutor, "nativeSidebarShown") {
             val identity = Binder.clearCallingIdentity()
             val bridgeReply = try {
                 runCatching {
@@ -1887,9 +1946,9 @@ object SystemServerHook {
                     lastSidebarRect = null
                     activeNativeSidebarRef = null
                 }
-                return@execute
+                return@executeSafe
             }
-            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@executeSafe
             val msg = Message.obtain(null, MSG_SIDEBAR_SHOWN).apply { data = extras }
             runCatching { fallbackMessenger.send(msg) }.onFailure {
                 activeStashMessengerRef.compareAndSet(fallbackMessenger, null)
@@ -1899,7 +1958,7 @@ object SystemServerHook {
 
     private fun triggerOpenTransferStationFromHook() {
         val ctx = wmsContext ?: resolveSystemContext()
-        lumaWatchExecutor.execute {
+        executeSafe(bridgeIpcExecutor, "openTransferStation") {
             val bridgeOk = if (ctx != null) {
                 val identity = Binder.clearCallingIdentity()
                 try {
@@ -1917,8 +1976,8 @@ object SystemServerHook {
             } else {
                 false
             }
-            if (bridgeOk) return@execute
-            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            if (bridgeOk) return@executeSafe
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@executeSafe
             runCatching {
                 fallbackMessenger.send(Message.obtain(null, MSG_OPEN_TRANSFER_STATION))
             }.onFailure {
@@ -1928,13 +1987,15 @@ object SystemServerHook {
     }
 
     private fun notifySidebarHidden() {
+        mainHandler.removeCallbacks(sidebarRescanRunnable)
+        mainHandler.removeCallbacks(sidebarLateRescanRunnable)
         if (!lastSidebarVisible) return
         lastSidebarVisible = false
         lastSidebarRect = null
         activeNativeSidebarRef = null
         lastSidebarNotifyMs = SystemClock.uptimeMillis()
         val ctx = wmsContext ?: resolveSystemContext()
-        lumaWatchExecutor.execute {
+        executeSafe(bridgeIpcExecutor, "nativeSidebarHidden") {
             val bridgeOk = if (ctx != null) {
                 val identity = Binder.clearCallingIdentity()
                 try {
@@ -1952,8 +2013,8 @@ object SystemServerHook {
             } else {
                 false
             }
-            if (bridgeOk) return@execute
-            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            if (bridgeOk) return@executeSafe
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@executeSafe
             runCatching {
                 fallbackMessenger.send(Message.obtain(null, MSG_SIDEBAR_HIDDEN))
             }.onFailure {
@@ -2014,16 +2075,35 @@ object SystemServerHook {
     }
 
     private fun injectSystemInputEvent(xposed: XposedInterface, event: InputEvent): Boolean {
-        val inputMgr = runCatching {
-            val cls = XposedReflect.findClass("android.hardware.input.InputManagerGlobal", systemClassLoader)
-            XposedReflect.callStaticMethod(cls, "getInstance")
-        }.getOrNull() ?: runCatching {
-            val cls = XposedReflect.findClass("android.hardware.input.InputManager", systemClassLoader)
-            XposedReflect.callStaticMethod(cls, "getInstance")
-        }.getOrNull() ?: return false
-        val injectMethod = inputMgr.javaClass.methods.firstOrNull {
-            it.name == "injectInputEvent" && it.parameterTypes.size == 2
-        } ?: return false
+        if (!inputMgrLookupDone) {
+            synchronized(this) {
+                if (!inputMgrLookupDone) {
+                    val mgr = runCatching {
+                        val cls = XposedReflect.findClass("android.hardware.input.InputManagerGlobal", systemClassLoader)
+                        XposedReflect.callStaticMethod(cls, "getInstance")
+                    }.getOrNull() ?: runCatching {
+                        val cls = XposedReflect.findClass("android.hardware.input.InputManager", systemClassLoader)
+                        XposedReflect.callStaticMethod(cls, "getInstance")
+                    }.getOrNull()
+                    if (mgr != null) {
+                        cachedInputManager = mgr
+                        cachedInjectInputMethod = runCatching {
+                            XposedReflect.findMethodExact(
+                                mgr.javaClass,
+                                "injectInputEvent",
+                                InputEvent::class.java,
+                                Int::class.javaPrimitiveType!!
+                            )
+                        }.getOrNull() ?: mgr.javaClass.methods.firstOrNull {
+                            it.name == "injectInputEvent" && it.parameterTypes.size == 2
+                        }
+                    }
+                    inputMgrLookupDone = true
+                }
+            }
+        }
+        val inputMgr = cachedInputManager ?: return false
+        val injectMethod = cachedInjectInputMethod ?: return false
         return runCatching {
             injectMethod.invoke(inputMgr, event, 0)
             true
@@ -2094,59 +2174,99 @@ object SystemServerHook {
     }
 
     private fun handleReadHyperHaloLogcat(replyMessenger: Messenger) {
-        diagnosticExecutor.execute {
-            val identity = Binder.clearCallingIdentity()
-            var exitCode = -1
-            val logText = try {
-                val proc = ProcessBuilder(
-                    "logcat",
-                    "-d",
-                    "-b",
-                    "main",
-                    "-v",
-                    "time",
-                    "-s",
-                    "HyperHalo.Entry:V",
-                    "HyperHalo.Capture:V",
-                    "HyperHalo.ContentExt:V",
-                    "HyperHalo.SystemServer:V",
-                    "HyperHalo.Extractor:V",
-                    "HyperHalo.AICR:V",
-                    "HyperFreeformLauncher:V",
-                    "HyperMaterialHelper:V",
-                    "PortalOverlayController:V",
-                    "PortalBridgeProvider:V",
-                    "TransferStation:V",
-                    "BigBangPanel:V"
-                ).redirectErrorStream(true).start()
-                val rawOut = proc.inputStream.bufferedReader().use { it.readText() }
-                val finished = proc.waitFor(1500L, TimeUnit.MILLISECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                    exitCode = -2
-                } else {
-                    exitCode = proc.exitValue()
-                }
-                val filteredLines = rawOut.lineSequence()
-                    .map { it.trimEnd() }
-                    .filter { it.isNotBlank() && !it.startsWith("--------- beginning of ") }
-                    .toList()
-                    .takeLast(180)
-                val joined = filteredLines.joinToString("\n")
-                if (joined.length > 24_000) joined.takeLast(24_000) else joined
-            } catch (err: Throwable) {
-                "logcat error: ${err.javaClass.simpleName}: ${err.message}"
-            } finally {
-                Binder.restoreCallingIdentity(identity)
-            }
-            val reply = Message.obtain(null, MSG_LOGCAT_RESULT).apply {
+        if (!logcatInFlight.compareAndSet(false, true)) {
+            val busyReply = Message.obtain(null, MSG_LOGCAT_RESULT).apply {
                 data = Bundle().apply {
-                    putString("logcat", logText)
-                    putInt("exit_code", exitCode)
+                    putString("logcat", "logcat busy")
+                    putInt("exit_code", -3)
                 }
             }
-            runCatching { replyMessenger.send(reply) }
+            runCatching { replyMessenger.send(busyReply) }
+            return
         }
+        executeSafe(diagnosticExecutor, "readHyperHaloLogcat") {
+            try {
+                val identity = Binder.clearCallingIdentity()
+                var exitCode = -1
+                val logText = try {
+                    val proc = ProcessBuilder(
+                        "logcat",
+                        "-d",
+                        "-t",
+                        "200",
+                        "-b",
+                        "main",
+                        "-v",
+                        "time",
+                        "-s",
+                        "HyperHalo.Entry:V",
+                        "HyperHalo.Capture:V",
+                        "HyperHalo.ContentExt:V",
+                        "HyperHalo.SystemServer:V",
+                        "HyperHalo.Extractor:V",
+                        "HyperHalo.AICR:V",
+                        "HyperFreeformLauncher:V",
+                        "HyperMaterialHelper:V",
+                        "PortalOverlayController:V",
+                        "PortalBridgeProvider:V",
+                        "TransferStation:V",
+                        "BigBangPanel:V"
+                    ).redirectErrorStream(true).start()
+                    val timedOut = AtomicBoolean(false)
+                    val killWatchdog = Runnable {
+                        timedOut.set(true)
+                        runCatching { proc.destroyForcibly() }
+                    }
+                    mainHandler.postDelayed(killWatchdog, 1500L)
+                    val ring = ArrayDeque<String>(180)
+                    var totalChars = 0
+                    try {
+                        proc.inputStream.bufferedReader().use { reader ->
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                val trimmed = line.trimEnd()
+                                if (trimmed.isBlank() || trimmed.startsWith("--------- beginning of ")) continue
+                                if (ring.size >= 180) {
+                                    totalChars -= ring.removeFirst().length + 1
+                                }
+                                ring.addLast(trimmed)
+                                totalChars += trimmed.length + 1
+                                while (totalChars > 24_000 && ring.size > 1) {
+                                    totalChars -= ring.removeFirst().length + 1
+                                }
+                            }
+                        }
+                        val finished = proc.waitFor(300L, TimeUnit.MILLISECONDS)
+                        exitCode = if (timedOut.get() || !finished) -2 else proc.exitValue()
+                    } finally {
+                        mainHandler.removeCallbacks(killWatchdog)
+                        runCatching { proc.destroyForcibly() }
+                    }
+                    val joined = ring.joinToString("\n")
+                    if (joined.length > 24_000) joined.takeLast(24_000) else joined
+                } catch (err: Throwable) {
+                    "logcat error: ${err.javaClass.simpleName}: ${err.message}"
+                } finally {
+                    Binder.restoreCallingIdentity(identity)
+                }
+                val reply = Message.obtain(null, MSG_LOGCAT_RESULT).apply {
+                    data = Bundle().apply {
+                        putString("logcat", logText)
+                        putInt("exit_code", exitCode)
+                    }
+                }
+                runCatching { replyMessenger.send(reply) }
+            } finally {
+                logcatInFlight.set(false)
+            }
+        }
+    }
+
+    private fun destroyLumaWatchEntry(entry: LumaWatchEntry) {
+        entry.deathRecipient?.let { recipient ->
+            runCatching { entry.messenger.binder?.unlinkToDeath(recipient, 0) }
+        }
+        runCatching { entry.sampler.destroy() }
     }
 
     private fun handleLumaWatchBroadcast(xposed: XposedInterface, intent: Intent) {
@@ -2156,8 +2276,9 @@ object SystemServerHook {
                 val watchId = runCatching { intent.getIntExtra("watch_id", -1) }.getOrDefault(-1)
                 if (watchId > 0) {
                     lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 }
-                    activeLumaWatches.remove(watchId)?.let { entry ->
-                        lumaWatchExecutor.execute { entry.sampler.destroy() }
+                    executeSafe(lumaWatchExecutor, "lumaWatchRemove") {
+                        activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+                        lumaWatchSeq.remove(watchId)
                     }
                 }
             }
@@ -2165,15 +2286,15 @@ object SystemServerHook {
                 lumaWatchSeq.keys.toList().forEach { key ->
                     lumaWatchSeq.compute(key) { _, v -> (v ?: 0) + 1 }
                 }
-                val entries = activeLumaWatches.values.toList()
-                activeLumaWatches.clear()
-                if (entries.isNotEmpty()) {
-                    lumaWatchExecutor.execute {
-                        entries.forEach { it.sampler.destroy() }
-                    }
+                executeSafe(lumaWatchExecutor, "lumaWatchClearAll") {
+                    val entries = activeLumaWatches.values.toList()
+                    activeLumaWatches.clear()
+                    lumaWatchSeq.clear()
+                    entries.forEach { destroyLumaWatchEntry(it) }
                 }
             }
             "upsert" -> {
+                if (lumaSamplerUnavailable) return
                 val watchId = runCatching { intent.getIntExtra("watch_id", -1) }.getOrDefault(-1)
                 val left = runCatching { intent.getIntExtra("left", 0) }.getOrDefault(0)
                 val top = runCatching { intent.getIntExtra("top", 0) }.getOrDefault(0)
@@ -2184,7 +2305,7 @@ object SystemServerHook {
                 if (watchId <= 0 || right <= left || bottom <= top || messenger == null) return
                 val rect = Rect(left, top, right, bottom)
                 val seq = lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 } ?: 1
-                lumaWatchExecutor.execute {
+                executeSafe(lumaWatchExecutor, "lumaWatchUpsert") {
                     upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt = 0)
                 }
             }
@@ -2200,9 +2321,10 @@ object SystemServerHook {
         seq: Int,
         attempt: Int
     ) {
+        if (lumaSamplerUnavailable) return
         if (lumaWatchSeq[watchId] != seq) return
         if (messenger.binder?.isBinderAlive != true) {
-            activeLumaWatches.remove(watchId)?.sampler?.destroy()
+            activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
             return
         }
         val wms = wmsInstanceRef?.get()
@@ -2210,36 +2332,66 @@ object SystemServerHook {
         if (stopLayer == null) {
             if (attempt < 4) {
                 mainHandler.postDelayed({
-                    lumaWatchExecutor.execute {
+                    executeSafe(lumaWatchExecutor, "lumaWatchRetry") {
                         upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt + 1)
                     }
                 }, 25L)
             }
             return
         }
+        if (lumaWatchSeq[watchId] != seq) return
         val existing = activeLumaWatches[watchId]
         val entry = if (existing != null && existing.messenger.binder === messenger.binder) {
             existing
         } else {
-            existing?.sampler?.destroy()
-            val sampler = SystemLumaSampler(lumaWatchExecutor) { medianLuma ->
-                val cur = activeLumaWatches[watchId] ?: return@SystemLumaSampler
-                if (cur.messenger.binder?.isBinderAlive != true) {
-                    activeLumaWatches.remove(watchId)?.sampler?.destroy()
-                    return@SystemLumaSampler
-                }
-                val scaled = (medianLuma.coerceIn(0f, 1f) * 10000f).roundToInt()
-                runCatching {
-                    cur.messenger.send(Message.obtain(null, MSG_LUMA_SAMPLE, watchId, scaled))
-                }.onFailure {
-                    activeLumaWatches.remove(watchId)?.sampler?.destroy()
+            if (existing == null && activeLumaWatches.size >= MAX_LUMA_WATCHES) {
+                val oldestKey = activeLumaWatches.keys.firstOrNull()
+                if (oldestKey != null) {
+                    activeLumaWatches.remove(oldestKey)?.let { destroyLumaWatchEntry(it) }
                 }
             }
-            LumaWatchEntry(watchId, sampler, messenger).also {
+            existing?.let { destroyLumaWatchEntry(it) }
+            val sampler = try {
+                SystemLumaSampler(lumaWatchExecutor) { medianLuma ->
+                    val cur = activeLumaWatches[watchId] ?: return@SystemLumaSampler
+                    if (cur.messenger.binder?.isBinderAlive != true) {
+                        activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+                        return@SystemLumaSampler
+                    }
+                    val scaled = (medianLuma.coerceIn(0f, 1f) * 10000f).roundToInt()
+                    runCatching {
+                        cur.messenger.send(Message.obtain(null, MSG_LUMA_SAMPLE, watchId, scaled))
+                    }.onFailure {
+                        activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+                    }
+                }
+            } catch (err: LinkageError) {
+                lumaSamplerUnavailable = true
+                XposedReflect.logWarn(xposed, TAG, "SystemLumaSampler unavailable: ${err.message}")
+                return
+            }
+            val deathRecipient = IBinder.DeathRecipient {
+                executeSafe(lumaWatchExecutor, "lumaWatchBinderDied") {
+                    val cur = activeLumaWatches[watchId]
+                    if (cur != null && cur.messenger.binder === messenger.binder) {
+                        activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+                        lumaWatchSeq.remove(watchId)
+                    }
+                }
+            }
+            val linked = runCatching {
+                messenger.binder?.linkToDeath(deathRecipient, 0)
+                true
+            }.getOrDefault(false)
+            LumaWatchEntry(watchId, sampler, messenger, if (linked) deathRecipient else null).also {
                 activeLumaWatches[watchId] = it
             }
         }
-        val ok = entry.sampler.update(stopLayer, rect)
+        if (lumaWatchSeq[watchId] != seq) {
+            activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+            return
+        }
+        val ok = runCatching { entry.sampler.update(stopLayer, rect) }.getOrDefault(false)
         if (!ok && BuildConfig.DEBUG) {
             XposedReflect.logWarn(xposed, TAG, "lumaWatch($watchId) register failed for stop=$stopTitle rect=$rect")
         }
@@ -2251,7 +2403,7 @@ object SystemServerHook {
         var backdropMatch: Any? = null
         var fallbackMatch: Any? = null
         for (winState in windows) {
-            val id = readWindowIdentity(winState)
+            val id = readWindowIdentity(winState, onlyPkg = HYPER_HALO_PKG)
             if (id.pkg != HYPER_HALO_PKG) continue
             val vis = readWindowVisibility(winState, emptyList())
             if (vis != 0) continue
@@ -2639,6 +2791,10 @@ object SystemServerHook {
                 }
 
                 val grid = BackdropContrastResolver.bitmapToLumaGrid(readableBmp, screenW, screenH)
+                if (grid == null) {
+                    sendLumaReply(replyMessenger, ok = false)
+                    return@execute
+                }
                 sendLumaReply(
                     messenger = replyMessenger,
                     ok = true,

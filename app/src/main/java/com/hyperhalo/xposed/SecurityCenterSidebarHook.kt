@@ -16,6 +16,7 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Optional precision booster inside `com.miui.securitycenter`.
@@ -46,13 +47,15 @@ object SecurityCenterSidebarHook {
     @Volatile
     private var lastReportedVisible: Boolean = false
 
-    @Volatile
-    private var pendingReportRunnable: Runnable? = null
+    private val installed = AtomicBoolean(false)
+    private val pendingReportRunnables: MutableMap<View, Runnable> =
+        Collections.synchronizedMap(WeakHashMap())
 
     @Volatile
     private var activeRootRef: WeakReference<View>? = null
 
     fun install(xposed: XposedInterface, classLoader: ClassLoader) {
+        if (!installed.compareAndSet(false, true)) return
         val wmgClass = runCatching {
             XposedReflect.findClass("android.view.WindowManagerGlobal", classLoader)
         }.onFailure { err ->
@@ -84,19 +87,20 @@ object SecurityCenterSidebarHook {
         }.getOrDefault(false)
 
         val removeHooked = runCatching {
-            XposedReflect.hookAllMethods(xposed, wmgClass, "removeViewLocked") { chain ->
+            val handler: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
                 runCatching {
-                    val args = chain.args
-                    val view = args.firstOrNull { it is View } as? View
+                    val view = chain.args.firstOrNull() as? View
                     if (view != null) {
                         untrackSidebarRoot(view)
                     }
                 }
                 chain.proceed()
             }
+            XposedReflect.hookAllMethods(xposed, wmgClass, "removeView", handler)
+            XposedReflect.hookAllMethods(xposed, wmgClass, "removeViewImmediate", handler)
             true
         }.onFailure { err ->
-            XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.removeViewLocked hook failed: ${err.message}")
+            XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.removeView hook failed: ${err.message}")
         }.getOrDefault(false)
 
         XposedReflect.logInfo(xposed, TAG, "SecurityCenterSidebarHook installed (add=$addHooked, remove=$removeHooked)")
@@ -128,20 +132,21 @@ object SecurityCenterSidebarHook {
         val tracked = trackedRoots.remove(root) ?: return
         runCatching { root.removeOnLayoutChangeListener(tracked.layoutListener) }
         runCatching { root.removeOnAttachStateChangeListener(tracked.attachListener) }
+        pendingReportRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
         if (activeRootRef?.get() === root) {
-            pendingReportRunnable?.let { mainHandler.removeCallbacks(it) }
-            pendingReportRunnable = null
             reportHidden(root.context)
         }
     }
 
     private fun scheduleReport(root: View) {
-        pendingReportRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReportRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
+        val rootRef = WeakReference(root)
         val r = Runnable {
-            pendingReportRunnable = null
-            inspectAndReport(root)
+            val v = rootRef.get() ?: return@Runnable
+            pendingReportRunnables.remove(v)
+            inspectAndReport(v)
         }
-        pendingReportRunnable = r
+        pendingReportRunnables[root] = r
         mainHandler.postDelayed(r, DEBOUNCE_MS)
     }
 
@@ -151,12 +156,6 @@ object SecurityCenterSidebarHook {
 
     private fun inspectAndReport(root: View) {
         val ctx = root.context?.applicationContext ?: root.context ?: return
-        if (!isNativeToolBoxShowing(ctx)) {
-            if (activeRootRef?.get() === root || lastReportedVisible) {
-                reportHidden(ctx)
-            }
-            return
-        }
         if (!root.isAttachedToWindow || root.visibility != View.VISIBLE || !root.isShown) {
             if (activeRootRef?.get() === root) {
                 reportHidden(ctx)
@@ -180,12 +179,24 @@ object SecurityCenterSidebarHook {
         }
         activeRootRef = WeakReference(root)
         if (lastReportedVisible && lastReportedRect == pillRect) return
-        lastReportedVisible = true
-        lastReportedRect = pillRect
-
         val trackedTitle = trackedRoots[root]?.title.orEmpty()
         ipcExecutor.execute {
             runCatching {
+                if (!isNativeToolBoxShowing(ctx)) {
+                    if (lastReportedVisible) {
+                        lastReportedVisible = false
+                        lastReportedRect = null
+                        ctx.contentResolver.call(
+                            PortalBridgeProvider.CONTENT_URI,
+                            PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,
+                            null,
+                            null
+                        )
+                    }
+                    return@runCatching
+                }
+                lastReportedVisible = true
+                lastReportedRect = pillRect
                 val extras = Bundle().apply {
                     putInt("left", pillRect.left)
                     putInt("top", pillRect.top)

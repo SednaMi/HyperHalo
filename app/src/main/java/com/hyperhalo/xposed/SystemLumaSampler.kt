@@ -19,7 +19,7 @@ internal class SystemLumaSampler(
 
     private val listener = object : CompositionSamplingListener(executor) {
         override fun onSampleCollected(medianLuma: Float) {
-            onSample(medianLuma)
+            runCatching { onSample(medianLuma) }
         }
     }
 
@@ -31,7 +31,7 @@ internal class SystemLumaSampler(
                 runCatching { CompositionSamplingListener.unregister(listener) }
                 registered = false
             }
-            if (stopLayer != null && !stopLayer.isValid) {
+            if (stopLayer != null && !runCatching { stopLayer.isValid }.getOrDefault(false)) {
                 return false
             }
             val ok = runCatching {
