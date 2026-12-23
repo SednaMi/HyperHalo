@@ -2,6 +2,7 @@ package com.hyperhalo
 
 import android.app.Application
 import android.app.NotificationManager
+import com.hyperhalo.core.FxRateCache
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.TransferStationStore
@@ -21,6 +22,10 @@ class HyperHaloApp : Application() {
             PortalOverlayController.getInstance(this)
         }
         HyperMaterialHelper.init(this)
+        Thread({ FxRateCache.init(this) }, "HyperHalo-FxWarmup").apply {
+            isDaemon = true
+            start()
+        }
         XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
             override fun onServiceBind(service: XposedService) {
                 _xposedService.value = service
@@ -30,6 +35,7 @@ class HyperHaloApp : Application() {
             override fun onServiceDied(service: XposedService) {
                 if (_xposedService.value === service) {
                     _xposedService.value = null
+                    PortalPrefs.detachXposedService()
                 }
             }
         })

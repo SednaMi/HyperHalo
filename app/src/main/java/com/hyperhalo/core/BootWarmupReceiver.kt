@@ -17,7 +17,21 @@ class BootWarmupReceiver : BroadcastReceiver() {
             return
         }
         val appCtx = context.applicationContext ?: context
-        PortalPrefs.init(appCtx)
-        HyperMaterialHelper.init(appCtx)
+        val pendingResult = goAsync()
+        Thread({
+            try {
+                PortalPrefs.init(appCtx)
+                TransferStationStore.init(appCtx)
+                HyperMaterialHelper.init(appCtx)
+                if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                    HyperMaterialHelper.refreshSfgSnapshot(appCtx)
+                }
+            } finally {
+                runCatching { pendingResult.finish() }
+            }
+        }, "HyperHalo-BootWarmup").apply {
+            isDaemon = true
+            start()
+        }
     }
 }

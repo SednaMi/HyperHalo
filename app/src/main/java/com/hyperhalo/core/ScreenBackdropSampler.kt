@@ -6,11 +6,14 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Message
 import android.os.Messenger
+import android.os.SystemClock
 import com.hyperhalo.xposed.SystemServerHook
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -21,10 +24,18 @@ import java.util.concurrent.TimeUnit
 object ScreenBackdropSampler {
 
     private const val SYSTEM_BRIDGE_TIMEOUT_MS = 140L
-    private const val SCREENCAP_TIMEOUT_SEC = 2500L
+    private const val SYSTEM_BRIDGE_COOLDOWN_MS = 30_000L
+    private const val SCREENCAP_TIMEOUT_MS = 2500L
 
     @Volatile
-    private var systemBridgeSupported: Boolean? = null
+    private var systemBridgeCooldownUntilMs: Long = 0L
+
+    private val errDrainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HyperHalo-ScreencapErr").apply { isDaemon = true }
+    }
+    private val watchdogExecutor = ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "HyperHalo-ScreencapWatchdog").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
 
     private val replyThread: HandlerThread by lazy {
         HandlerThread("HyperHalo-LumaReply").apply {
@@ -34,15 +45,14 @@ object ScreenBackdropSampler {
     }
 
     suspend fun captureLumaGrid(context: Context): BackdropContrastResolver.LumaGrid? {
-        if (systemBridgeSupported != false) {
+        val now = SystemClock.uptimeMillis()
+        if (now >= systemBridgeCooldownUntilMs) {
             val fromSystem = captureViaSystemBridge(context)
             if (fromSystem != null) {
-                systemBridgeSupported = true
+                systemBridgeCooldownUntilMs = 0L
                 return fromSystem
             }
-            if (systemBridgeSupported == null) {
-                systemBridgeSupported = false
-            }
+            systemBridgeCooldownUntilMs = now + SYSTEM_BRIDGE_COOLDOWN_MS
         }
         return captureViaRootScreencap()
     }
@@ -88,28 +98,39 @@ object ScreenBackdropSampler {
     private suspend fun captureViaRootScreencap(): BackdropContrastResolver.LumaGrid? =
         withContext(Dispatchers.IO) {
             var process: Process? = null
+            var killTask: java.util.concurrent.ScheduledFuture<*>? = null
             try {
-                process = ProcessBuilder("su", "-c", "screencap")
+                val proc = ProcessBuilder("su", "-c", "screencap")
                     .redirectErrorStream(false)
                     .start()
-                val errStream = process.errorStream
-                Thread({
-                    runCatching { errStream.use { it.readBytes() } }
-                }, "HyperHalo-ScreencapErr").apply {
-                    isDaemon = true
-                    start()
+                process = proc
+                killTask = watchdogExecutor.schedule({
+                    runCatching { proc.destroyForcibly() }
+                }, SCREENCAP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                val errStream = proc.errorStream
+                errDrainExecutor.execute {
+                    runCatching {
+                        errStream.use { input ->
+                            val buf = ByteArray(1024)
+                            while (input.read(buf) > 0) {
+                                // discard
+                            }
+                        }
+                    }
                 }
-                val grid = process.inputStream.use { input ->
+                val grid = proc.inputStream.use { input ->
                     BackdropContrastResolver.parseRawScreencapToLumaGrid(input, step = 16)
                 }
-                val finished = process.waitFor(SCREENCAP_TIMEOUT_SEC, TimeUnit.MILLISECONDS)
+                val finished = proc.waitFor(400L, TimeUnit.MILLISECONDS)
                 if (!finished) {
-                    process.destroyForcibly()
+                    proc.destroyForcibly()
                 }
                 grid
             } catch (_: Throwable) {
-                process?.destroyForcibly()
                 null
+            } finally {
+                killTask?.cancel(false)
+                runCatching { process?.destroyForcibly() }
             }
         }
 }

@@ -189,7 +189,7 @@ public final class HyperLightSoftGlassClient {
 
         private static TintSpec readTint(Bundle b) {
             if (b == null) {
-                return new TintSpec(false, 0xFFFFFFFF, 0f);
+                return EMPTY_TINT;
             }
             return new TintSpec(
                     b.getBoolean("enabled", false),
@@ -251,13 +251,16 @@ public final class HyperLightSoftGlassClient {
         }
     }
 
-    private final Context appContext;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+    private static final ExecutorService SHARED_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "HLSoftGlassClient");
         t.setDaemon(true);
         return t;
     });
+    private static final TintSpec EMPTY_TINT = new TintSpec(false, 0xFFFFFFFF, 0f);
+    private static volatile boolean sMethodsResolved = false;
+
+    private final Context appContext;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final OnSnapshotChangedListener listener;
     private final String clientProcess;
     private volatile String clientPackage = "";
@@ -480,7 +483,7 @@ public final class HyperLightSoftGlassClient {
         invoke(sSetPassWindowBlurEnabled, view, false);
     }
 
-    public void start() {
+    public synchronized void start() {
         if (started) {
             return;
         }
@@ -499,8 +502,9 @@ public final class HyperLightSoftGlassClient {
         refreshAsync();
     }
 
-    public void stop() {
+    public synchronized void stop() {
         started = false;
+        mainHandler.removeCallbacksAndMessages(null);
         if (observer != null) {
             try {
                 appContext.getContentResolver().unregisterContentObserver(observer);
@@ -508,7 +512,7 @@ public final class HyperLightSoftGlassClient {
             }
             observer = null;
         }
-        executor.execute(() -> {
+        SHARED_EXECUTOR.execute(() -> {
             try {
                 appContext.getContentResolver().call(
                         CALL_URI, METHOD_UNREGISTER_CLIENT, null, buildCallExtras());
@@ -522,7 +526,7 @@ public final class HyperLightSoftGlassClient {
     }
 
     public void refreshAsync() {
-        executor.execute(this::refreshNow);
+        SHARED_EXECUTOR.execute(this::refreshNow);
     }
 
     public Snapshot refreshNow() {
@@ -531,7 +535,8 @@ public final class HyperLightSoftGlassClient {
                     CALL_URI, METHOD_GET_SNAPSHOT, null, buildCallExtras());
             if (res != null) {
                 Snapshot next = Snapshot.fromBundle(res);
-                boolean changed = next.revision != snapshot.revision || !snapshot.available;
+                Snapshot prev = snapshot;
+                boolean changed = next.revision != prev.revision || !prev.available;
                 snapshot = next;
                 if (changed && listener != null) {
                     mainHandler.post(() -> listener.onSnapshotChanged(next));
@@ -605,16 +610,18 @@ public final class HyperLightSoftGlassClient {
     }
 
     public int[] tuneGlassBlurRadius(int smallRadius, int bigRadius) {
-        int pct = snapshot.glassBlurPercent;
-        if (!snapshot.available || pct == 100) {
+        Snapshot s = snapshot;
+        int pct = s.glassBlurPercent;
+        if (!s.available || pct == 100) {
             return new int[]{smallRadius, bigRadius};
         }
         return new int[]{scaleGlassRadius(smallRadius, pct), scaleGlassRadius(bigRadius, pct)};
     }
 
     public int tuneBackgroundBlurRadius(int radius) {
-        int pct = snapshot.backgroundBlurPercent;
-        if (!snapshot.available || pct == 100) {
+        Snapshot s = snapshot;
+        int pct = s.backgroundBlurPercent;
+        if (!s.available || pct == 100) {
             return radius;
         }
         return (int) (radius * (pct / 100f));
@@ -624,8 +631,9 @@ public final class HyperLightSoftGlassClient {
         if (colors == null) {
             return null;
         }
-        TintSpec spec = resolveTint(snapshot, tint);
-        if (!snapshot.available || !spec.active) {
+        Snapshot s = snapshot;
+        TintSpec spec = resolveTint(s, tint);
+        if (!s.available || !spec.active) {
             return colors;
         }
         int[] out = colors.clone();
@@ -648,14 +656,16 @@ public final class HyperLightSoftGlassClient {
         for (float v : params) {
             hash = 31L * hash + Float.floatToIntBits(v);
         }
-        long[] prev = sAppliedHash.get(view);
-        if (prev != null && prev[0] == hash) {
-            return false;
-        }
-        if (prev == null) {
-            sAppliedHash.put(view, new long[]{hash});
-        } else {
-            prev[0] = hash;
+        synchronized (sAppliedHash) {
+            long[] prev = sAppliedHash.get(view);
+            if (prev != null && prev[0] == hash) {
+                return false;
+            }
+            if (prev == null) {
+                sAppliedHash.put(view, new long[]{hash});
+            } else {
+                prev[0] = hash;
+            }
         }
         return true;
     }
@@ -756,7 +766,7 @@ public final class HyperLightSoftGlassClient {
         if (tint == Tint.CONTROL_CENTER_OFF) {
             return s.controlCenterOffTint;
         }
-        return new TintSpec(false, 0xFFFFFFFF, 0f);
+        return EMPTY_TINT;
     }
 
     private static float applyParam(float original, float slider) {
@@ -782,19 +792,25 @@ public final class HyperLightSoftGlassClient {
     }
 
     private static void resolveMethods() {
-        if (sSetMiGlass != null) {
+        if (sMethodsResolved) {
             return;
         }
+        sSetMiGlass = findViewMethod("setMiGlass", float[].class);
+        sSetMiGlassBlurRadius = findViewMethod("setMiGlassBlurRadius", int.class, int.class);
+        sSetMiViewMaterialType = findViewMethod("setMiViewMaterialType", int.class);
+        sSetMiGlassSdfMaxSize = findViewMethod("setMiGlassSdfMaxSize", float.class, float.class);
+        sSetMiBackgroundBlurRadius = findViewMethod("setMiBackgroundBlurRadius", int.class);
+        sSetMiBackgroundBlurMode = findViewMethod("setMiBackgroundBlurMode", int.class);
+        sSetMiViewBlurMode = findViewMethod("setMiViewBlurMode", int.class);
+        sSetPassWindowBlurEnabled = findViewMethod("setPassWindowBlurEnabled", boolean.class);
+        sMethodsResolved = true;
+    }
+
+    private static Method findViewMethod(String name, Class<?>... params) {
         try {
-            sSetMiGlass = View.class.getMethod("setMiGlass", float[].class);
-            sSetMiGlassBlurRadius = View.class.getMethod("setMiGlassBlurRadius", int.class, int.class);
-            sSetMiViewMaterialType = View.class.getMethod("setMiViewMaterialType", int.class);
-            sSetMiGlassSdfMaxSize = View.class.getMethod("setMiGlassSdfMaxSize", float.class, float.class);
-            sSetMiBackgroundBlurRadius = View.class.getMethod("setMiBackgroundBlurRadius", int.class);
-            sSetMiBackgroundBlurMode = View.class.getMethod("setMiBackgroundBlurMode", int.class);
-            sSetMiViewBlurMode = View.class.getMethod("setMiViewBlurMode", int.class);
-            sSetPassWindowBlurEnabled = View.class.getMethod("setPassWindowBlurEnabled", boolean.class);
+            return View.class.getMethod(name, params);
         } catch (Throwable ignored) {
+            return null;
         }
     }
 

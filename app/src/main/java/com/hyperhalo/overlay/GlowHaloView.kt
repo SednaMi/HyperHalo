@@ -81,6 +81,9 @@ class GlowHaloView(context: Context) : View(context) {
         style = Paint.Style.STROKE
     }
 
+    private val dp0_5: Float = dp(0.5f)
+    private val dp6: Float = dp(6f)
+
     private var ambientPeakOnAttach = -1f
     private var rotateAnimator: ValueAnimator? = null
     private var fadeAnimator: ValueAnimator? = null
@@ -158,7 +161,27 @@ class GlowHaloView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (ambientPeakOnAttach >= 0f) startAmbient(ambientPeakOnAttach)
+        if (ambientPeakOnAttach >= 0f && isShown) startAmbient(ambientPeakOnAttach)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (ambientPeakOnAttach < 0f) return
+        if (visibility == VISIBLE && isAttachedToWindow && windowVisibility == VISIBLE) {
+            if (rotateAnimator == null) startAmbient(ambientPeakOnAttach)
+        } else {
+            stopAmbient()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (ambientPeakOnAttach < 0f) return
+        if (visibility == VISIBLE && isAttachedToWindow && isShown) {
+            if (rotateAnimator == null) startAmbient(ambientPeakOnAttach)
+        } else {
+            stopAmbient()
+        }
     }
 
     fun stopAmbient() {
@@ -182,15 +205,20 @@ class GlowHaloView(context: Context) : View(context) {
         if (shader == null || shaderW != width || shaderH != height) {
             shaderW = width
             shaderH = height
-            shader = SweepGradient(cx, cy, haloColors, haloPositions)
+            val nextShader = SweepGradient(cx, cy, haloColors, haloPositions)
+            shader = nextShader
+            outerBloomPaint.shader = nextShader
+            softHaloPaint.shader = nextShader
+            midGlowPaint.shader = nextShader
+            crispRimPaint.shader = nextShader
         }
 
         val activeShader = shader ?: return
         shaderMatrix.setRotate(sweepAngle, cx, cy)
         activeShader.setLocalMatrix(shaderMatrix)
 
-        val breathe = if (hardwareGlow) 0f else dp(6f) * (1f - progress)
-        val minInset = if (compact) dp(0.5f) else dp(6f)
+        val breathe = if (hardwareGlow) 0f else dp6 * (1f - progress)
+        val minInset = if (compact) dp0_5 else dp6
         val inset = (haloInsetPx - breathe).coerceAtLeast(minInset)
         drawRect.set(inset, inset, width - inset, height - inset)
         if (drawRect.width() <= 0f || drawRect.height() <= 0f) return
@@ -198,31 +226,24 @@ class GlowHaloView(context: Context) : View(context) {
         val drawRadius = (if (compact) cornerRadiusPx - inset else cornerRadiusPx).coerceIn(0f, maxR)
 
         if (hardwareGlow) {
-            outerBloomPaint.shader = activeShader
             outerBloomPaint.alpha = (progress * 44f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
 
-            softHaloPaint.shader = activeShader
             softHaloPaint.alpha = (progress * 88f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, softHaloPaint)
 
-            midGlowPaint.shader = activeShader
             midGlowPaint.alpha = (progress * 155f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
 
-            crispRimPaint.shader = activeShader
             crispRimPaint.alpha = (progress * 235f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
         } else {
-            outerBloomPaint.shader = activeShader
             outerBloomPaint.alpha = (progress * 215f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
 
-            midGlowPaint.shader = activeShader
             midGlowPaint.alpha = (progress * 240f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
 
-            crispRimPaint.shader = activeShader
             crispRimPaint.alpha = (progress * 255f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
         }

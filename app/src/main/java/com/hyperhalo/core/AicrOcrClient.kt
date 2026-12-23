@@ -120,13 +120,19 @@ object AicrOcrClient {
             }
         }
 
+    private val sharedReplyThread: HandlerThread by lazy {
+        HandlerThread("HyperHaloOcrReply").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun recognizeViaSystemServer(context: Context, bitmap: Bitmap): OcrResult? {
         val jpegBytes = encodeJpegForBinder(bitmap) ?: return null
-        val thread = HandlerThread("HyperHaloOcrReply").apply { start() }
         val latch = CountDownLatch(1)
         val replyRef = AtomicReference<OcrResult?>(null)
         try {
-            val handler = object : Handler(thread.looper) {
+            val handler = object : Handler(sharedReplyThread.looper) {
                 override fun handleMessage(msg: Message) {
                     val data = msg.data
                     val ok = data.getBoolean("ok", msg.what == 1)
@@ -157,22 +163,36 @@ object AicrOcrClient {
         } catch (t: Throwable) {
             DiagnosticLogger.w(TAG, "system_server OCR proxy error: ${t.message}")
             return null
-        } finally {
-            thread.quitSafely()
         }
     }
 
     private fun encodeJpegForBinder(bitmap: Bitmap): ByteArray? {
+        val maxBinderBytes = 350 * 1024
         return runCatching {
-            var quality = 88
-            var bytes: ByteArray
-            do {
-                val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                bytes = out.toByteArray()
-                quality -= 12
-            } while (bytes.size > 380 * 1024 && quality >= 40)
-            bytes
+            var current = bitmap
+            var owned: Bitmap? = null
+            try {
+                var bytes = ByteArray(0)
+                for (step in 0..3) {
+                    var quality = 88
+                    do {
+                        val out = ByteArrayOutputStream()
+                        current.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                        bytes = out.toByteArray()
+                        quality -= 12
+                    } while (bytes.size > maxBinderBytes && quality >= 40)
+                    if (bytes.size <= maxBinderBytes || step == 3) break
+                    val nextW = (current.width * 0.75f).roundToInt().coerceAtLeast(1)
+                    val nextH = (current.height * 0.75f).roundToInt().coerceAtLeast(1)
+                    val next = Bitmap.createScaledBitmap(current, nextW, nextH, true)
+                    owned?.let { if (it !== next && !it.isRecycled) it.recycle() }
+                    owned = if (next !== bitmap) next else null
+                    current = next
+                }
+                bytes
+            } finally {
+                owned?.let { if (!it.isRecycled) it.recycle() }
+            }
         }.getOrNull()
     }
 
@@ -220,6 +240,7 @@ object AicrOcrClient {
         }
 
         if (!bound) {
+            runCatching { context.unbindService(conn) }
             DiagnosticLogger.w(TAG, "bindService returned false for $AICR_SERVICE_CLASS")
             return OcrResult(
                 Status.BIND_FAILED,
@@ -554,7 +575,7 @@ object AicrOcrClient {
             val maxDim = max(bounds.outWidth, bounds.outHeight)
             if (maxDim <= 0) return null
             var sample = 1
-            while (maxDim / sample > MAX_OCR_SIDE * 2) {
+            while (maxDim / (sample * 2) >= MAX_OCR_SIDE) {
                 sample *= 2
             }
             val raw = BitmapFactory.decodeFile(
@@ -563,15 +584,20 @@ object AicrOcrClient {
             ) ?: return null
             val curMax = max(raw.width, raw.height)
             if (curMax > MAX_OCR_SIDE) {
-                val ratio = MAX_OCR_SIDE.toFloat() / curMax.toFloat()
-                val scaled = Bitmap.createScaledBitmap(
-                    raw,
-                    (raw.width * ratio).roundToInt().coerceAtLeast(1),
-                    (raw.height * ratio).roundToInt().coerceAtLeast(1),
-                    true
-                )
-                if (scaled !== raw) raw.recycle()
-                scaled
+                try {
+                    val ratio = MAX_OCR_SIDE.toFloat() / curMax.toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width * ratio).roundToInt().coerceAtLeast(1),
+                        (raw.height * ratio).roundToInt().coerceAtLeast(1),
+                        true
+                    )
+                    if (scaled !== raw && !raw.isRecycled) raw.recycle()
+                    scaled
+                } catch (t: Throwable) {
+                    if (!raw.isRecycled) raw.recycle()
+                    throw t
+                }
             } else {
                 raw
             }

@@ -16,6 +16,7 @@ internal object XposedReflect {
 
     private const val MAX_CACHE_ENTRIES = 512
     private val MISSING_SENTINEL = Any()
+    private val NULL_ARG_CLASS: Class<*> = Void::class.java
 
     private data class FieldCacheKey(val clazz: Class<*>, val fieldName: String)
     private data class MethodCacheKey(
@@ -23,9 +24,21 @@ internal object XposedReflect {
         val methodName: String,
         val paramTypes: List<Class<*>>
     )
+    private data class BestMethodCacheKey(
+        val clazz: Class<*>,
+        val methodName: String,
+        val staticOnly: Boolean,
+        val argTypes: List<Class<*>>
+    )
+    private data class CtorCacheKey(
+        val clazz: Class<*>,
+        val argTypes: List<Class<*>>
+    )
 
     private val fieldCache = ConcurrentHashMap<FieldCacheKey, Any>()
     private val exactMethodCache = ConcurrentHashMap<MethodCacheKey, Any>()
+    private val bestMethodCache = ConcurrentHashMap<BestMethodCacheKey, Any>()
+    private val bestCtorCache = ConcurrentHashMap<CtorCacheKey, Any>()
 
     fun findClass(name: String, classLoader: ClassLoader?): Class<*> =
         Class.forName(name, false, classLoader)
@@ -155,6 +168,13 @@ internal object XposedReflect {
         args: Array<out Any?>,
         staticOnly: Boolean
     ): Method {
+        val argTypes = if (args.isEmpty()) emptyList() else args.map { it?.javaClass ?: NULL_ARG_CLASS }
+        val key = BestMethodCacheKey(clazz, methodName, staticOnly, argTypes)
+        val cached = bestMethodCache[key]
+        if (cached != null) {
+            if (cached === MISSING_SENTINEL) throw NoSuchMethodException("${clazz.name}#$methodName")
+            return cached as Method
+        }
         var cur: Class<*>? = clazz
         while (cur != null) {
             for (m in cur.declaredMethods) {
@@ -162,21 +182,36 @@ internal object XposedReflect {
                 if (staticOnly && !Modifier.isStatic(m.modifiers)) continue
                 if (parametersMatch(m.parameterTypes, args)) {
                     m.isAccessible = true
+                    if (bestMethodCache.size >= MAX_CACHE_ENTRIES) bestMethodCache.clear()
+                    bestMethodCache[key] = m
                     return m
                 }
             }
             cur = cur.superclass
         }
+        if (bestMethodCache.size >= MAX_CACHE_ENTRIES) bestMethodCache.clear()
+        bestMethodCache[key] = MISSING_SENTINEL
         throw NoSuchMethodException("${clazz.name}#$methodName")
     }
 
     private fun findBestConstructor(clazz: Class<*>, args: Array<out Any?>): Constructor<*> {
+        val argTypes = if (args.isEmpty()) emptyList() else args.map { it?.javaClass ?: NULL_ARG_CLASS }
+        val key = CtorCacheKey(clazz, argTypes)
+        val cached = bestCtorCache[key]
+        if (cached != null) {
+            if (cached === MISSING_SENTINEL) throw NoSuchMethodException("${clazz.name}.<init>")
+            return cached as Constructor<*>
+        }
         for (c in clazz.declaredConstructors) {
             if (parametersMatch(c.parameterTypes, args)) {
                 c.isAccessible = true
+                if (bestCtorCache.size >= MAX_CACHE_ENTRIES) bestCtorCache.clear()
+                bestCtorCache[key] = c
                 return c
             }
         }
+        if (bestCtorCache.size >= MAX_CACHE_ENTRIES) bestCtorCache.clear()
+        bestCtorCache[key] = MISSING_SENTINEL
         throw NoSuchMethodException("${clazz.name}.<init>")
     }
 

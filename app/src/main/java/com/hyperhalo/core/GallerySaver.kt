@@ -11,6 +11,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Detects true image/animation formats from magic bytes and saves directly to MediaStore Gallery.
@@ -27,6 +29,10 @@ object GallerySaver {
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
     )
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val saveSeq = AtomicInteger(0)
+    private val saveExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HyperHalo-GallerySave").apply { isDaemon = true }
+    }
 
     fun detectImageFormat(header: ByteArray, fallbackExt: String = "jpg"): ImageFormat {
         if (header.size >= 6) {
@@ -98,24 +104,26 @@ object GallerySaver {
     }
 
     fun saveToGallery(context: Context, imagePath: String?): Boolean {
+        val appCtx = context.applicationContext ?: context
         if (imagePath.isNullOrBlank()) {
-            showToast(context, "未找到可保存的图片")
+            showToast(appCtx, "未找到可保存的图片")
+            return false
+        }
+        if (!PortalBridgeProvider.isAllowedImagePath(appCtx, imagePath)) {
+            showToast(appCtx, "图片路径受限，无法保存")
             return false
         }
         val sourceFile = File(imagePath)
-        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
-            showToast(context, "图片文件已失效，请重新抓取")
-            return false
-        }
-
-        val appCtx = context.applicationContext ?: context
-        val format = detectImageFormat(readFileHeader(sourceFile), sourceFile.extension)
-
-        Thread({
+        saveExecutor.execute {
+            if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+                showToast(appCtx, "图片文件已失效，请重新抓取")
+                return@execute
+            }
+            val format = detectImageFormat(readFileHeader(sourceFile), sourceFile.extension)
             runCatching {
                 val resolver = appCtx.contentResolver
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                val displayName = "HyperHalo_$stamp.${format.ext}"
+                val displayName = "HyperHalo_${stamp}_${saveSeq.incrementAndGet()}.${format.ext}"
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
                     put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
@@ -146,9 +154,6 @@ object GallerySaver {
             }.onFailure { err ->
                 showToast(appCtx, "保存相册失败：${err.message ?: "未知错误"}")
             }
-        }, "HyperHalo-GallerySave").apply {
-            isDaemon = true
-            start()
         }
 
         return true

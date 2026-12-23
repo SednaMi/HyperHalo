@@ -101,8 +101,9 @@ object Gif89Encoder {
         val palette = buildPalette(histogram)
 
         // 3. Emit GIF89a stream.
-        val estimatedSize = (1024 + validFrames.size * (maxFramePixels / 4).coerceAtLeast(256))
-            .coerceAtMost(4 * 1024 * 1024)
+        val estimatedSize = (1024L + validFrames.size.toLong() * (maxFramePixels.toLong() / 4L).coerceAtLeast(256L))
+            .coerceIn(1024L, 4L * 1024L * 1024L)
+            .toInt()
         val out = ByteArrayOutputStream(estimatedSize)
 
         // Header: "GIF89a"
@@ -221,28 +222,30 @@ object Gif89Encoder {
             var scaled: Bitmap? = null
             var softwareCopy: Bitmap? = null
             try {
-                val sized = if (bmp.width != targetW || bmp.height != targetH) {
-                    Bitmap.createScaledBitmap(bmp, targetW, targetH, true).also {
-                        if (it !== bmp) scaled = it
-                    }
+                // Copy HARDWARE bitmaps to software ARGB_8888 BEFORE createScaledBitmap to avoid
+                // "Software rendering doesn't support hardware bitmaps" crashes.
+                val srcReadable = if (bmp.config == Bitmap.Config.HARDWARE) {
+                    bmp.copy(Bitmap.Config.ARGB_8888, false)?.also {
+                        softwareCopy = it
+                    } ?: continue
                 } else {
                     bmp
                 }
 
-                val readable = if (sized.config == Bitmap.Config.HARDWARE) {
-                    sized.copy(Bitmap.Config.ARGB_8888, false)?.also {
-                        softwareCopy = it
-                    } ?: continue
+                val sized = if (srcReadable.width != targetW || srcReadable.height != targetH) {
+                    Bitmap.createScaledBitmap(srcReadable, targetW, targetH, true).also {
+                        if (it !== srcReadable) scaled = it
+                    }
                 } else {
-                    sized
+                    srcReadable
                 }
 
                 val pixels = IntArray(pixelCount)
-                readable.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+                sized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
                 encodedFrames.add(Frame(pixels, targetW, targetH, delayMs))
             } finally {
-                softwareCopy?.let { if (!it.isRecycled) it.recycle() }
                 scaled?.let { if (!it.isRecycled) it.recycle() }
+                softwareCopy?.let { if (!it.isRecycled) it.recycle() }
             }
         }
 

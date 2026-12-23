@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.hyperhalo.xposed.Gif89Encoder
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -27,6 +28,7 @@ object AnimatedMediaConverter {
     private const val MAX_TRANSCODE_FRAMES = 36
     private const val DEFAULT_FRAME_DELAY_MS = 80
     private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
+    private val fileSeq = AtomicLong(0L)
 
     data class PreparedMedia(
         val file: File,
@@ -83,7 +85,7 @@ object AnimatedMediaConverter {
         return runCatching {
             val dir = PortalBridgeProvider.captureDir(context)
             PortalBridgeProvider.pruneOldCaptures(dir)
-            val dst = File(dir, "cap_${System.currentTimeMillis()}.gif")
+            val dst = File(dir, "cap_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.gif")
             sourceFile.inputStream().use { input ->
                 dst.outputStream().use { output ->
                     input.copyTo(output)
@@ -99,7 +101,7 @@ object AnimatedMediaConverter {
         return runCatching {
             val dir = PortalBridgeProvider.captureDir(context)
             PortalBridgeProvider.pruneOldCaptures(dir)
-            val dst = File(dir, "cap_${System.currentTimeMillis()}.gif")
+            val dst = File(dir, "cap_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.gif")
             dst.writeBytes(gifBytes)
             dst.takeIf { it.exists() && it.length() >= 32L }
         }.onFailure { err ->
@@ -132,27 +134,29 @@ object AnimatedMediaConverter {
         val scaleX = outW.toFloat() / srcW.toFloat()
         val scaleY = outH.toFloat() / srcH.toFloat()
 
-        val bitmaps = ArrayList<Pair<Bitmap, Int>>(sampleCount)
+        val frames = ArrayList<Gif89Encoder.Frame>(sampleCount)
+        val scratch = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(scratch)
+        val pixelCount = outW * outH
+        val frameDelay = stepMs.roundToInt().coerceIn(20, 2000)
         try {
             for (i in 0 until sampleCount) {
                 val timeMs = (i * stepMs).roundToInt().coerceIn(0, max(0, durationMs - 1))
                 movie.setTime(timeMs)
-                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(Color.TRANSPARENT)
-                val canvas = Canvas(bmp)
+                scratch.eraseColor(Color.TRANSPARENT)
                 canvas.save()
                 canvas.scale(scaleX, scaleY)
                 movie.draw(canvas, 0f, 0f)
                 canvas.restore()
-                bitmaps += bmp to stepMs.roundToInt().coerceIn(20, 2000)
+                val pixels = IntArray(pixelCount)
+                scratch.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                frames += Gif89Encoder.Frame(pixels, outW, outH, frameDelay)
             }
-            if (bitmaps.size < 2) return null
-            val encoded = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_TRANSCODE_SIDE)
+            if (frames.size < 2) return null
+            val encoded = Gif89Encoder.encode(frames, loopCount = 0)
             return encoded.takeIf { it.size >= 32 }
         } finally {
-            for ((bmp, _) in bitmaps) {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
+            if (!scratch.isRecycled) scratch.recycle()
         }
     }
 
@@ -176,7 +180,10 @@ object AnimatedMediaConverter {
         val maxSampleFrames = min(MAX_TRANSCODE_FRAMES, 20)
         val stepDelayMs = 60L
         val deadlineMs = SystemClock.uptimeMillis() + 1200L
-        val bitmaps = ArrayList<Pair<Bitmap, Int>>(maxSampleFrames)
+        val frames = ArrayList<Gif89Encoder.Frame>(maxSampleFrames)
+        val scratch = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(scratch)
+        val pixelCount = outW * outH
         var firstHash = 0
         var lastHash = 0
 
@@ -187,37 +194,36 @@ object AnimatedMediaConverter {
                     if (SystemClock.uptimeMillis() >= deadlineMs) break
                     SystemClock.sleep(stepDelayMs)
                 }
-                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(Color.TRANSPARENT)
-                val canvas = Canvas(bmp)
+                scratch.eraseColor(Color.TRANSPARENT)
                 drawable.draw(canvas)
 
-                val hash = quickSampleHash(bmp)
+                val hash = quickSampleHash(scratch)
                 if (i == 0) {
                     firstHash = hash
                     lastHash = hash
-                    bitmaps += bmp to stepDelayMs.toInt()
+                    val pixels = IntArray(pixelCount)
+                    scratch.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                    frames += Gif89Encoder.Frame(pixels, outW, outH, stepDelayMs.toInt())
                 } else if (hash == lastHash) {
-                    bmp.recycle()
-                    // Merge elapsed time into previous frame's delay
-                    val prev = bitmaps.last()
-                    bitmaps[bitmaps.lastIndex] = prev.first to (prev.second + stepDelayMs.toInt()).coerceAtMost(2000)
-                } else if (bitmaps.size >= 3 && hash == firstHash) {
-                    bmp.recycle()
+                    val prev = frames.last()
+                    frames[frames.lastIndex] = prev.copy(
+                        delayMs = (prev.delayMs + stepDelayMs.toInt()).coerceAtMost(2000)
+                    )
+                } else if (frames.size >= 3 && hash == firstHash) {
                     break
                 } else {
                     lastHash = hash
-                    bitmaps += bmp to stepDelayMs.toInt()
+                    val pixels = IntArray(pixelCount)
+                    scratch.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                    frames += Gif89Encoder.Frame(pixels, outW, outH, stepDelayMs.toInt())
                 }
             }
-            if (bitmaps.size < 2) return null
-            val encoded = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_TRANSCODE_SIDE)
+            if (frames.size < 2) return null
+            val encoded = Gif89Encoder.encode(frames, loopCount = 0)
             return encoded.takeIf { it.size >= 32 }
         } finally {
             runCatching { drawable.stop() }
-            for ((bmp, _) in bitmaps) {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
+            if (!scratch.isRecycled) scratch.recycle()
         }
     }
 

@@ -149,7 +149,7 @@ object MiuiContentExtensionHook {
 
                     val bmp = readCapturedBitmap(svcClass, svc)
 
-                    if (isDuplicateTrigger()) {
+                    if (isWithinDebounceWindow()) {
                         if (shouldTakeoverPopup(prefs)) {
                             suppressLegacyTaplus(svc, svcClass)
                             return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
@@ -160,16 +160,18 @@ object MiuiContentExtensionHook {
                     val consumeStartMs = SystemClock.uptimeMillis()
                     val recentMedia = consumeRecentAnimatedMedia(xposed, svc, sourcePkg, touchX, touchY)
                     val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
-                    if (recentMedia == null && bmp == null) {
+                    val validBmp = bmp?.takeIf { !it.isRecycled }
+                    if (recentMedia == null && validBmp == null) {
                         return@hookAllMethods chain.proceed()
                     }
                     val (payloadType, imagePath) = if (recentMedia != null) {
                         recentMedia
                     } else {
-                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, bmp!!)
+                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(svc, validBmp!!)
                             ?: return@hookAllMethods chain.proceed()
                         PayloadType.IMAGE to bmpPath
                     }
+                    markTriggered()
                     val side = resolvePreferredSide(svc, touchX, prefs)
                     val contentRect = readContentRect(svcClass, svc)
 
@@ -262,11 +264,11 @@ object MiuiContentExtensionHook {
                 val name = method.name
                 val rt = method.returnType
                 val handler: ((io.github.libxposed.api.XposedInterface.Chain) -> Any?)? = when {
-                    name in exactListMethods && List::class.java.isAssignableFrom(rt) -> { chain ->
-                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else emptyList<String>()
+                    name in exactListMethods && rt.isAssignableFrom(ArrayList::class.java) -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else ArrayList<String>()
                     }
-                    name in exactMapMethods && Map::class.java.isAssignableFrom(rt) -> { chain ->
-                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else emptyMap<Any, Any>()
+                    name in exactMapMethods && rt.isAssignableFrom(HashMap::class.java) -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else HashMap<Any, Any>()
                     }
                     name == "getCurrentSettingBlacklist" && rt == String::class.java -> { chain ->
                         if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else ""
@@ -293,6 +295,10 @@ object MiuiContentExtensionHook {
             "com.miui.contentextension.cloud.CloudDataManager",
             "com.miui.contentextension.cloud.CloudControlManager"
         )
+        val boolQueryPrefixes = listOf(
+            "is", "in", "check", "should", "contain", "match", "hit", "need", "allow", "block", "forbid", "deny", "filter", "has"
+        )
+        val boolMutatorPrefixes = listOf("update", "set", "save", "sync", "load", "refresh", "clear", "reset", "init")
         val boolBlacklistMethodHints = listOf(
             "blacklist", "blocklist", "notsupport", "unsupport", "filteredapp", "disabledapp"
         )
@@ -307,6 +313,8 @@ object MiuiContentExtensionHook {
                 val lower = method.name.lowercase()
                 val rt = method.returnType
                 val isBoolCheck = (rt == Boolean::class.javaPrimitiveType || rt == Boolean::class.javaObjectType) &&
+                    boolQueryPrefixes.any { lower.startsWith(it) } &&
+                    boolMutatorPrefixes.none { lower.startsWith(it) } &&
                     boolBlacklistMethodHints.any { lower.contains(it) }
                 val isCollectionGetter = (Collection::class.java.isAssignableFrom(rt) || rt == Array<String>::class.java) &&
                     collectionBlacklistMethodHints.any { lower.contains(it) }
@@ -326,8 +334,8 @@ object MiuiContentExtensionHook {
                             return@intercept false
                         }
                         when {
-                            Set::class.java.isAssignableFrom(rt) -> emptySet<String>()
-                            List::class.java.isAssignableFrom(rt) -> emptyList<String>()
+                            rt.isAssignableFrom(HashSet::class.java) -> HashSet<String>()
+                            rt.isAssignableFrom(ArrayList::class.java) -> ArrayList<String>()
                             rt == Array<String>::class.java -> emptyArray<String>()
                             else -> chain.proceed()
                         }
@@ -385,6 +393,15 @@ object MiuiContentExtensionHook {
             prefs?.getStringSet("blacklisted_packages", PortalContentFilter.DEFAULT_BLACKLIST)
         }.getOrNull() ?: PortalContentFilter.DEFAULT_BLACKLIST
         return sourcePkg in blacklist
+    }
+
+    @Synchronized
+    private fun isWithinDebounceWindow(): Boolean =
+        SystemClock.uptimeMillis() - lastTriggerTimeMs < DEBOUNCE_WINDOW_MS
+
+    @Synchronized
+    private fun markTriggered() {
+        lastTriggerTimeMs = SystemClock.uptimeMillis()
     }
 
     @Synchronized

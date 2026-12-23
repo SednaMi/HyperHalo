@@ -58,12 +58,23 @@ object PortalPrefs {
     private const val KEY_URL_CLEAN_RULES_JSON = "url_clean_rules_json"
     private const val KEY_RULE_ORDER_IDS_JSON = "rule_order_ids_json"
 
+    private const val MAX_IMPORT_JSON_CHARS = 512 * 1024
+    private const val MAX_IMPORT_RULES = 200
+
+    private val prefsLock = Any()
+
+    @Volatile
     private lateinit var prefs: SharedPreferences
 
     @Volatile
     private var remotePrefs: SharedPreferences? = null
 
     private val json = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = false
+    }
+
+    private val exportJson = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
     }
@@ -107,17 +118,21 @@ object PortalPrefs {
         if ((service.frameworkProperties and XposedService.PROP_CAP_REMOTE) == 0L) return
         val remote = runCatching { service.getRemotePreferences(PREFS_NAME) }.getOrNull() ?: return
         remotePrefs = remote
-        if (remote.all.isEmpty()) {
+        val remoteEmpty = runCatching { remote.all.isEmpty() }.getOrDefault(true)
+        if (remoteEmpty) {
             writeSettingsTo(remote, _settings.value)
-            remote.edit()
-                .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value))
-                .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(_urlCleanRules.value))
-                .apply()
+            runCatching {
+                remote.edit()
+                    .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value))
+                    .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(_urlCleanRules.value))
+                    .apply()
+            }
         } else {
-            val loaded = readSettingsFrom(remote)
+            val loaded = runCatching { readSettingsFrom(remote) }.getOrDefault(_settings.value)
+            val hasOrder = runCatching { remote.contains(KEY_RULE_ORDER_IDS_JSON) }.getOrDefault(true)
             val mergedLoaded = if (
                 loaded.ruleOrderIds.isEmpty() &&
-                !remote.contains(KEY_RULE_ORDER_IDS_JSON) &&
+                !hasOrder &&
                 _settings.value.ruleOrderIds.isNotEmpty()
             ) {
                 loaded.copy(ruleOrderIds = _settings.value.ruleOrderIds).also {
@@ -126,26 +141,35 @@ object PortalPrefs {
             } else {
                 loaded
             }
-            val loadedRules = readCustomRulesFrom(remote)
-            val loadedCleanRules = readUrlCleanRulesFrom(remote)
+            val loadedRules = runCatching { readCustomRulesFrom(remote) }.getOrDefault(_customRules.value)
+            val loadedCleanRules = runCatching { readUrlCleanRulesFrom(remote) }.getOrDefault(_urlCleanRules.value)
             _settings.value = mergedLoaded
             _customRules.value = loadedRules
             _urlCleanRules.value = loadedCleanRules
             if (::prefs.isInitialized) {
                 writeSettingsTo(prefs, mergedLoaded)
-                prefs.edit()
-                    .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules))
-                    .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(loadedCleanRules))
-                    .apply()
+                runCatching {
+                    prefs.edit()
+                        .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules))
+                        .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(loadedCleanRules))
+                        .apply()
+                }
             }
         }
     }
 
+    @Synchronized
+    fun detachXposedService() {
+        remotePrefs = null
+    }
+
     fun reload() {
-        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return
-        _settings.value = readSettingsFrom(source)
-        _customRules.value = readCustomRulesFrom(source)
-        _urlCleanRules.value = readUrlCleanRulesFrom(source)
+        synchronized(prefsLock) {
+            val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return
+            _settings.value = runCatching { readSettingsFrom(source) }.getOrDefault(_settings.value)
+            _customRules.value = runCatching { readCustomRulesFrom(source) }.getOrDefault(_customRules.value)
+            _urlCleanRules.value = runCatching { readUrlCleanRulesFrom(source) }.getOrDefault(_urlCleanRules.value)
+        }
     }
 
     private fun readSettingsFrom(source: SharedPreferences): PortalSettings {
@@ -225,12 +249,14 @@ object PortalPrefs {
     }
 
     fun update(transform: (PortalSettings) -> PortalSettings) {
-        val next = transform(_settings.value)
-        _settings.value = next
-        if (::prefs.isInitialized) {
-            writeSettingsTo(prefs, next)
+        synchronized(prefsLock) {
+            val next = transform(_settings.value)
+            _settings.value = next
+            if (::prefs.isInitialized) {
+                writeSettingsTo(prefs, next)
+            }
+            remotePrefs?.let { writeSettingsTo(it, next) }
         }
-        remotePrefs?.let { writeSettingsTo(it, next) }
     }
 
     fun toggleRule(ruleId: String, enabled: Boolean) {
@@ -285,12 +311,16 @@ object PortalPrefs {
     }
 
     fun saveCustomRules(rules: List<RouteRule>) {
-        _customRules.value = rules
-        val encoded = json.encodeToString(rules)
-        if (::prefs.isInitialized) {
-            prefs.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply()
+        synchronized(prefsLock) {
+            _customRules.value = rules
+            val encoded = json.encodeToString(rules)
+            if (::prefs.isInitialized) {
+                runCatching { prefs.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply() }
+            }
+            remotePrefs?.let { rp ->
+                runCatching { rp.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply() }
+            }
         }
-        remotePrefs?.edit()?.putString(KEY_CUSTOM_RULES_JSON, encoded)?.apply()
     }
 
     fun getUrlCleanRules(): List<UrlCleanRule> {
@@ -299,17 +329,21 @@ object PortalPrefs {
     }
 
     private fun readUrlCleanRulesFrom(source: SharedPreferences): List<UrlCleanRule> {
-        val raw = source.getString(KEY_URL_CLEAN_RULES_JSON, null) ?: return emptyList()
+        val raw = runCatching { source.getString(KEY_URL_CLEAN_RULES_JSON, null) }.getOrNull() ?: return emptyList()
         return runCatching { json.decodeFromString<List<UrlCleanRule>>(raw) }.getOrDefault(emptyList())
     }
 
     fun saveUrlCleanRules(rules: List<UrlCleanRule>) {
-        _urlCleanRules.value = rules
-        val encoded = json.encodeToString(rules)
-        if (::prefs.isInitialized) {
-            prefs.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply()
+        synchronized(prefsLock) {
+            _urlCleanRules.value = rules
+            val encoded = json.encodeToString(rules)
+            if (::prefs.isInitialized) {
+                runCatching { prefs.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply() }
+            }
+            remotePrefs?.let { rp ->
+                runCatching { rp.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply() }
+            }
         }
-        remotePrefs?.edit()?.putString(KEY_URL_CLEAN_RULES_JSON, encoded)?.apply()
     }
 
     fun addCustomRule(rule: RouteRule) {
@@ -323,24 +357,29 @@ object PortalPrefs {
             matchRegex = rule.matchRegex?.trim()?.takeIf { it.isNotEmpty() },
             activityName = rule.activityName?.trim()?.takeIf { it.isNotEmpty() }
         )
-        val merged = _customRules.value.filterNot { it.id == cleanId } + normalized
-        saveCustomRules(merged)
+        synchronized(prefsLock) {
+            val merged = _customRules.value.filterNot { it.id == cleanId } + normalized
+            saveCustomRules(merged)
+        }
     }
 
     fun removeCustomRule(ruleId: String) {
-        saveCustomRules(_customRules.value.filterNot { it.id == ruleId })
+        synchronized(prefsLock) {
+            saveCustomRules(_customRules.value.filterNot { it.id == ruleId })
+        }
     }
 
     fun exportCustomRulesJson(): String {
         val cleanRules = _urlCleanRules.value
         return if (cleanRules.isEmpty()) {
-            json.encodeToString(_customRules.value)
+            exportJson.encodeToString(_customRules.value)
         } else {
-            json.encodeToString(RulesExportBundle(rules = _customRules.value, urlCleanRules = cleanRules))
+            exportJson.encodeToString(RulesExportBundle(rules = _customRules.value, urlCleanRules = cleanRules))
         }
     }
 
     fun importCustomRulesJson(rawJson: String): Result<Int> = runCatching {
+        require(rawJson.length <= MAX_IMPORT_JSON_CHARS) { "导入内容过大（上限 512 KB）" }
         val trimmed = stripMarkdownJsonFence(rawJson.trim())
         val (parsedRules, parsedCleanRules) = if (trimmed.startsWith("{")) {
             val bundle = json.decodeFromString<RulesExportBundle>(trimmed)
@@ -349,33 +388,39 @@ object PortalPrefs {
             json.decodeFromString<List<RouteRule>>(trimmed) to emptyList()
         }
 
-        val valid = parsedRules.filter {
+        val valid = parsedRules.take(MAX_IMPORT_RULES).filter {
             it.id.isNotBlank() && it.name.isNotBlank() && it.schemeTemplate.isNotBlank()
-        }.map {
+        }.mapNotNull {
+            val pat = it.matchRegex?.trim()?.takeIf { r -> r.isNotEmpty() }
+            if (pat != null && runCatching { Regex(pat) }.isFailure) {
+                return@mapNotNull null
+            }
             it.copy(
                 id = it.id.trim(),
                 name = it.name.trim(),
                 packageName = it.packageName.trim(),
                 schemeTemplate = it.schemeTemplate.trim(),
-                matchRegex = it.matchRegex?.trim()?.takeIf { r -> r.isNotEmpty() },
+                matchRegex = pat,
                 activityName = it.activityName?.trim()?.takeIf { a -> a.isNotEmpty() }
             )
         }
-        val validClean = parsedCleanRules.filter {
-            it.id.isNotBlank() && it.pattern.isNotBlank()
+        val validClean = parsedCleanRules.take(MAX_IMPORT_RULES).filter {
+            it.id.isNotBlank() && it.pattern.isNotBlank() && runCatching { Regex(it.pattern) }.isSuccess
         }
         require(valid.isNotEmpty() || validClean.isNotEmpty()) {
             "未解析到有效的自定义规则（需包含 id、name、schemeTemplate）"
         }
-        if (valid.isNotEmpty()) {
-            val byId = _customRules.value.associateBy { it.id }.toMutableMap()
-            valid.forEach { byId[it.id] = it }
-            saveCustomRules(byId.values.toList())
-        }
-        if (validClean.isNotEmpty()) {
-            val cleanById = _urlCleanRules.value.associateBy { it.id }.toMutableMap()
-            validClean.forEach { cleanById[it.id] = it }
-            saveUrlCleanRules(cleanById.values.toList())
+        synchronized(prefsLock) {
+            if (valid.isNotEmpty()) {
+                val byId = _customRules.value.associateBy { it.id }.toMutableMap()
+                valid.forEach { byId[it.id] = it }
+                saveCustomRules(byId.values.toList())
+            }
+            if (validClean.isNotEmpty()) {
+                val cleanById = _urlCleanRules.value.associateBy { it.id }.toMutableMap()
+                validClean.forEach { cleanById[it.id] = it }
+                saveUrlCleanRules(cleanById.values.toList())
+            }
         }
         valid.size + validClean.size
     }

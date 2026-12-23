@@ -1,5 +1,6 @@
 package com.hyperhalo.core
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -38,14 +39,27 @@ object QrCodeDecoder {
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
     private fun decodeWithSample(path: String, sampleSize: Int): String? {
-        val bitmap = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sampleSize })
-            ?: return null
+        val rawBitmap = BitmapFactory.decodeFile(
+            path,
+            BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+        ) ?: return null
+        var scaled: Bitmap? = null
         try {
-            val w = bitmap.width
-            val h = bitmap.height
-            val pixels = IntArray(w * h)
-            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-            val source = RGBLuminanceSource(w, h, pixels)
+            val maxDim = maxOf(rawBitmap.width, rawBitmap.height)
+            val working = if (maxDim > MAX_SIDE_PX) {
+                val ratio = MAX_SIDE_PX.toFloat() / maxDim.toFloat()
+                val tw = (rawBitmap.width * ratio).toInt().coerceAtLeast(1)
+                val th = (rawBitmap.height * ratio).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(rawBitmap, tw, th, true).also {
+                    if (it !== rawBitmap) scaled = it
+                }
+            } else {
+                rawBitmap
+            }
+            val source = buildLuminanceSource(working)
             val reader = MultiFormatReader().apply {
                 setHints(
                     mapOf(
@@ -58,9 +72,7 @@ object QrCodeDecoder {
             }
             val attempts = listOf(
                 { BinaryBitmap(HybridBinarizer(source)) },
-                { BinaryBitmap(GlobalHistogramBinarizer(source)) },
-                { BinaryBitmap(HybridBinarizer(source.invert())) },
-                { BinaryBitmap(GlobalHistogramBinarizer(source.invert())) }
+                { BinaryBitmap(GlobalHistogramBinarizer(source)) }
             )
             for (makeBitmap in attempts) {
                 try {
@@ -68,12 +80,21 @@ object QrCodeDecoder {
                     val decoded = reader.decodeWithState(makeBitmap()).text
                     if (!decoded.isNullOrBlank()) return decoded
                 } catch (_: NotFoundException) {
-                    // Try next binarizer / polarity.
+                    // Try next binarizer.
                 }
             }
             return null
         } finally {
-            bitmap.recycle()
+            scaled?.let { if (!it.isRecycled) it.recycle() }
+            if (!rawBitmap.isRecycled) rawBitmap.recycle()
         }
+    }
+
+    private fun buildLuminanceSource(bitmap: Bitmap): RGBLuminanceSource {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        return RGBLuminanceSource(w, h, pixels)
     }
 }

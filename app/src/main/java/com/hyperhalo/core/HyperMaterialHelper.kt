@@ -585,6 +585,11 @@ object HyperMaterialHelper {
         return if (style == 1) SystemMaterialMode.SOFT_GLASS else SystemMaterialMode.LIGHT_FROSTED
     }
 
+    fun refreshSfgSnapshot(context: Context) {
+        init(context)
+        sfgClient?.refreshAsync()
+    }
+
     fun getSfgSnapshot(context: Context, forceRefresh: Boolean = false): SfgSnapshot {
         init(context)
         val client = sfgClient ?: return SfgSnapshot()
