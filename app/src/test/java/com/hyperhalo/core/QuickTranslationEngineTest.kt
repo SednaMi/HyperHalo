@@ -1,0 +1,58 @@
+package com.hyperhalo.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QuickTranslationEngineTest {
+
+    @Test
+    fun shouldTranslate_acceptsForeignSnippetsAndRejectsChineseOrCode() {
+        assertTrue(QuickTranslationEngine.shouldTranslate("Hello world, good morning"))
+        assertTrue(QuickTranslationEngine.shouldTranslate("おはようございます"))
+        assertTrue(QuickTranslationEngine.shouldTranslate("안녕하세요 반갑습니다"))
+        assertTrue(QuickTranslationEngine.shouldTranslate("Привет мир"))
+
+        // Reject Chinese, URLs, emails, paths, package names, identifiers, acronyms
+        assertFalse(QuickTranslationEngine.shouldTranslate("今天天气非常好"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("使用 Kotlin 写一个函数"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("https://example.com/hello"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("user@example.com"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("com.hyperhalo.core"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("v0.6.0"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("snake_case_name"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("camelCaseMethod"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("BV1xx411c7mD"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("API"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("0xFF00AA"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("123456"))
+        assertFalse(QuickTranslationEngine.shouldTranslate("/data/local/tmp/a.txt"))
+    }
+
+    @Test
+    fun parsers_extractCleanTranslationsFromAllProviders() {
+        val googleJson = """[[["你好","Hello ",null,null,10],["世界","world",null,null,10]],null,"en"]"""
+        assertEquals("你好世界", QuickTranslationEngine.parseGoogleAtResponse(googleJson))
+        assertNull(QuickTranslationEngine.parseGoogleAtResponse("not json"))
+
+        val youdaoHtml = """
+            <html><body>
+            <ul id="translateResult">
+                <li>世界你好 &amp; 早上好</li>
+            </ul>
+            </body></html>
+        """.trimIndent()
+        assertEquals("世界你好 & 早上好", QuickTranslationEngine.parseYoudaoMobileHtml(youdaoHtml))
+        assertNull(QuickTranslationEngine.parseYoudaoMobileHtml("<div>empty</div>"))
+
+        val myMemoryJson = """{"responseStatus":200,"responseData":{"translatedText":"大家好&#39;早上好"}}"""
+        assertEquals("大家好'早上好", QuickTranslationEngine.parseMyMemoryResponse(myMemoryJson))
+        assertNull(
+            QuickTranslationEngine.parseMyMemoryResponse(
+                """{"responseStatus":403,"responseData":{"translatedText":"blocked"}}"""
+            )
+        )
+    }
+}

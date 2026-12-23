@@ -101,7 +101,7 @@ object IntentRouter {
             category = IntentCategory.SOCIAL,
             schemeTemplate = "action://copy_text",
             supportsText = true,
-            supportsImage = false
+            supportsImage = true
         ),
         RouteRule(
             id = "gallery",
@@ -530,7 +530,7 @@ object IntentRouter {
     }
 
     /**
-     * Fixed bottom utility slots for both text ("bigbang", "copy") and image ("bigbang" -> AICR OCR).
+     * Fixed bottom utility slots for both text and image ("bigbang", "copy").
      */
     fun pinnedUtilityMatches(payload: PortalPayload): List<RouteMatch> {
         if (payload.type == PayloadType.TEXT) return pinnedTextMatches(payload)
@@ -541,16 +541,25 @@ object IntentRouter {
             PayloadType.LIVE_PHOTO
         )
         if (!isImage) return emptyList()
-        val bigBang = allRules().firstOrNull { it.id == "bigbang" && it.enabled && it.supportsImage }
-            ?: return emptyList()
-        return listOf(
-            RouteMatch(
-                rule = bigBang,
+        val byId = allRules().filter { it.enabled }.associateBy { it.id }
+        val results = mutableListOf<RouteMatch>()
+        byId["bigbang"]?.takeIf { it.supportsImage }?.let { rule ->
+            results += RouteMatch(
+                rule = rule,
                 queryText = "",
                 confidence = 1.0f,
                 reason = "图片识字 / 大爆炸"
             )
-        )
+        }
+        byId["copy"]?.let { rule ->
+            results += RouteMatch(
+                rule = rule,
+                queryText = "",
+                confidence = 1.0f,
+                reason = "存入中转站"
+            )
+        }
+        return results
     }
 
     /**
@@ -598,6 +607,11 @@ object IntentRouter {
         } else {
             null
         }
+        val matchedPhone = if (!isImage) {
+            SmartEntityExtractor.extractPhoneNumber(text, customCleanRules)
+        } else {
+            null
+        }
         val installedExpressSpec = if (matchedExpressNo != null && installedPackages != null) {
             expressAppSpecs.firstOrNull { spec ->
                 (spec.prefixFilter == null || matchedExpressNo.startsWith(spec.prefixFilter, ignoreCase = true)) &&
@@ -621,6 +635,43 @@ object IntentRouter {
 
         val candidates = mutableListOf<RankedCandidate>()
         val activeRuleIds = activeRules.map { it.id }.toSet()
+
+        if (matchedPhone != null) {
+            if ("dial" !in activeRuleIds) {
+                candidates += RankedCandidate(
+                    rule = RouteRule(
+                        id = "dial",
+                        name = "拨号",
+                        packageName = "",
+                        category = IntentCategory.SOCIAL,
+                        schemeTemplate = "action://dial_phone",
+                        supportsText = true,
+                        supportsImage = false
+                    ),
+                    pinPriority = 112,
+                    baseIndex = -4,
+                    reason = "拨打电话",
+                    queryOverride = matchedPhone
+                )
+            }
+            if ("save_contact" !in activeRuleIds) {
+                candidates += RankedCandidate(
+                    rule = RouteRule(
+                        id = "save_contact",
+                        name = "存联系人",
+                        packageName = "",
+                        category = IntentCategory.SOCIAL,
+                        schemeTemplate = "action://save_contact",
+                        supportsText = true,
+                        supportsImage = false
+                    ),
+                    pinPriority = 111,
+                    baseIndex = -3,
+                    reason = "存入通讯录",
+                    queryOverride = matchedPhone
+                )
+            }
+        }
 
         if (installedCloudSpec != null && cleanedUrl != null && installedCloudSpec.id !in activeRuleIds) {
             candidates += RankedCandidate(

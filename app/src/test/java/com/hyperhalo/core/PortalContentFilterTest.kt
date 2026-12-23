@@ -36,4 +36,44 @@ class PortalContentFilterTest {
     fun defaultBlacklist_containsMtManager() {
         assertTrue("bin.mt.plus" in PortalContentFilter.DEFAULT_BLACKLIST)
     }
+
+    @Test
+    fun isVoiceHoldButtonText_filtersWeChatVoiceButtonsAndKeepsChatMessages() {
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("按住 说话"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("按住说话"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("松开 结束"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("松开 取消"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("上滑取消"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("按住 说话，按钮"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("Hold to Talk"))
+        assertTrue(PortalContentFilter.isVoiceHoldButtonText("Release to send"))
+        assertTrue(PortalContentFilter.isNoisePlayerText("按住 说话"))
+        assertTrue(PortalContentFilter.isNoisePlayerText("松开 结束"))
+        assertFalse(PortalContentFilter.isVoiceHoldButtonText("请按住说话发一段语音给我"))
+        assertFalse(PortalContentFilter.isNoisePlayerText("请按住说话发一段语音给我"))
+    }
+
+    @Test
+    fun isNavigationActionDescription_matchesShortNavLabelsAndKeepsContent() {
+        assertTrue(PortalContentFilter.isNavigationActionDescription("返回"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("关闭，按钮"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("搜索"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("更多"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("Navigate up"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("Back"))
+        assertTrue(PortalContentFilter.isNavigationActionDescription("Share button".take(5)))
+        assertFalse(PortalContentFilter.isNavigationActionDescription("返回的时候看到一只很可爱的猫"))
+        assertFalse(PortalContentFilter.isNavigationActionDescription("今天去上海出差"))
+        assertFalse(PortalContentFilter.isNavigationActionDescription(null))
+        assertFalse(PortalContentFilter.isNavigationActionDescription(""))
+    }
+
+    @Test
+    fun isInTopOrBottomChromeBar_detectsHeaderAndFooterOnly() {
+        val screenH = 2400
+        val density = 3f
+        assertTrue(PortalContentFilter.isInTopOrBottomChromeBar(topPx = 120, bottomPx = 280, screenHeightPx = screenH, density = density))
+        assertTrue(PortalContentFilter.isInTopOrBottomChromeBar(topPx = 2200, bottomPx = 2360, screenHeightPx = screenH, density = density))
+        assertFalse(PortalContentFilter.isInTopOrBottomChromeBar(topPx = 600, bottomPx = 1200, screenHeightPx = screenH, density = density))
+    }
 }

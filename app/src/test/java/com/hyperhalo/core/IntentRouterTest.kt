@@ -235,10 +235,10 @@ class IntentRouterTest {
     }
 
     @Test
-    fun pinnedUtilityMatches_includesBigBangForImageOcrEntry() {
+    fun pinnedUtilityMatches_includesBigBangAndCopyForImagePayload() {
         val imagePayload = PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.png")
         val pinned = IntentRouter.pinnedUtilityMatches(imagePayload)
-        assertEquals(listOf("bigbang"), pinned.map { it.rule.id })
+        assertEquals(listOf("bigbang", "copy"), pinned.map { it.rule.id })
     }
 
     @Test
@@ -345,5 +345,22 @@ class IntentRouterTest {
         assertEquals(null, IntentRouter.extractExpressNumber("https://example.com/PHK0011541300526"))
         assertEquals(null, IntentRouter.extractExpressNumber("快递员电话 13800138000"))
         assertEquals(null, IntentRouter.extractExpressNumber("ID1234567890"))
+    }
+
+    @Test
+    fun matchLocal_injectsDialAndSaveContactOnlyWhenPhoneDetected() {
+        val phoneMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "请联系 +86 138-0013-8000 确认收货"),
+            onlyInstalled = true
+        )
+        assertEquals("dial", phoneMatches[0].rule.id)
+        assertEquals("13800138000", phoneMatches[0].queryText)
+        assertEquals("save_contact", phoneMatches[1].rule.id)
+        assertEquals("13800138000", phoneMatches[1].queryText)
+
+        val plainMatches = IntentRouter.matchLocal(
+            PortalPayload(type = PayloadType.TEXT, text = "今天下午开会讨论产品规划")
+        )
+        assertTrue(plainMatches.none { it.rule.id == "dial" || it.rule.id == "save_contact" })
     }
 }

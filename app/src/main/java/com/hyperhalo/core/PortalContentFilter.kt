@@ -36,9 +36,94 @@ object PortalContentFilter {
         "清屏"
     )
 
+    private val VOICE_BUTTON_ZH_EXACT = setOf(
+        "按住说话",
+        "松开发送",
+        "松开结束",
+        "松开取消",
+        "上滑取消",
+        "滑到这里取消",
+        "松开转文字",
+        "转文字",
+        "取消发送"
+    )
+
+    private val VOICE_BUTTON_EN_EXACT = setOf(
+        "hold to talk",
+        "release to send",
+        "release to cancel",
+        "slide up to cancel"
+    )
+
+    private val NAV_ACTION_TOKENS = listOf(
+        "返回",
+        "关闭",
+        "搜索",
+        "更多",
+        "分享",
+        "点赞",
+        "赞",
+        "收藏",
+        "评论",
+        "菜单",
+        "设置",
+        "主页",
+        "首页",
+        "back",
+        "close",
+        "navigate up",
+        "search",
+        "more",
+        "share",
+        "menu",
+        "settings"
+    )
+
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+
+    fun isNavigationActionDescription(desc: String?): Boolean {
+        val clean = desc?.trim().orEmpty()
+        if (clean.isEmpty() || clean.length > 16) return false
+        val normalized = clean.replace(WHITESPACE_REGEX, " ").lowercase()
+        val strippedZh = normalized
+            .removeSuffix("，按钮")
+            .removeSuffix(",按钮")
+            .removeSuffix("按钮")
+            .trim()
+        return NAV_ACTION_TOKENS.any { token ->
+            strippedZh == token || strippedZh.startsWith("$token ") || strippedZh.startsWith("$token，") || strippedZh.startsWith("$token,")
+        }
+    }
+
+    fun isInTopOrBottomChromeBar(
+        topPx: Int,
+        bottomPx: Int,
+        screenHeightPx: Int,
+        density: Float
+    ): Boolean {
+        if (screenHeightPx <= 0 || density <= 0f) return false
+        val topLimitPx = 108f * density
+        val bottomLimitPx = screenHeightPx - (76f * density)
+        return bottomPx <= topLimitPx || topPx >= bottomLimitPx
+    }
+
+    fun isVoiceHoldButtonText(rawText: String): Boolean {
+        val text = rawText.trim()
+        if (text.isBlank()) return false
+        val zhNormalized = text
+            .replace(WHITESPACE_REGEX, "")
+            .removeSuffix("，按钮")
+            .removeSuffix(",按钮")
+            .removeSuffix("按钮")
+        if (zhNormalized in VOICE_BUTTON_ZH_EXACT) return true
+        val enNormalized = text.replace(WHITESPACE_REGEX, " ").lowercase()
+        return enNormalized in VOICE_BUTTON_EN_EXACT
+    }
+
     fun isNoisePlayerText(rawText: String): Boolean {
         val text = rawText.trim()
         if (text.isBlank()) return true
+        if (isVoiceHoldButtonText(text)) return true
         if (text in EXACT_NOISE_TEXTS) return true
         if (PLAYER_NOISE_REGEX.matches(text)) return true
         if (text.length <= 12 && (text.endsWith("，按钮") || text.endsWith(",按钮"))) {
