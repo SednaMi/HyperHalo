@@ -76,7 +76,8 @@ object ProcessTextScanner {
             val act = actInfo.name.orEmpty()
             if (pkg.isBlank() || act.isBlank()) continue
             if (pkg == context.packageName) continue
-            if (!actInfo.exported) continue
+            if (!actInfo.exported || !actInfo.enabled || !actInfo.applicationInfo.enabled) continue
+            if (!actInfo.permission.isNullOrBlank()) continue
 
             val compKey = "$pkg/$act"
             if (!seenComponents.add(compKey)) continue
@@ -118,10 +119,15 @@ object ProcessTextScanner {
         return false
     }
 
+    private val nonIdCharRegex = Regex("[^A-Za-z0-9_]")
+
     internal fun buildServiceRuleId(packageName: String, activityName: String): String {
         val shortAct = activityName.substringAfterLast('.').ifBlank { "act" }
-        val sanitizedPkg = packageName.replace(Regex("[^A-Za-z0-9_]"), "_")
-        val sanitizedAct = shortAct.replace(Regex("[^A-Za-z0-9_]"), "_")
-        return "pt_${sanitizedPkg}_$sanitizedAct".take(64)
+        val sanitizedPkg = packageName.replace(nonIdCharRegex, "_")
+        val sanitizedAct = shortAct.replace(nonIdCharRegex, "_")
+        val full = "pt_${sanitizedPkg}_$sanitizedAct"
+        if (full.length <= 64) return full
+        val hash = ((packageName + "/" + activityName).hashCode() and Int.MAX_VALUE).toString(16)
+        return full.take(64 - hash.length - 1) + "_" + hash
     }
 }

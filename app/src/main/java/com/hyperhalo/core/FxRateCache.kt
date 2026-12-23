@@ -1,12 +1,21 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * Silent, idle/settings-triggered FX rate cache.
@@ -19,6 +28,9 @@ object FxRateCache {
     private const val KEY_UPDATED_AT = "updated_at_ms"
     private const val REFRESH_MIN_INTERVAL_MS = 12L * 60L * 60L * 1000L
     private const val FX_ENDPOINT = "https://open.er-api.com/v6/latest/USD"
+    private const val MAX_RESPONSE_BYTES = 256L * 1024L
+
+    private val refreshMutex = Mutex()
 
     @Volatile
     private var cachedRates: Map<String, Double> = QuickConversionEngine.BASELINE_RATES_PER_USD
@@ -32,7 +44,9 @@ object FxRateCache {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -55,7 +69,9 @@ object FxRateCache {
     }
 
     fun getRatesSnapshot(context: Context): Pair<Map<String, Double>, Long> {
-        init(context)
+        if (!initialized) {
+            init(context)
+        }
         return cachedRates to updatedAtMs
     }
 
@@ -68,19 +84,18 @@ object FxRateCache {
      */
     suspend fun refreshIfNeeded(context: Context, force: Boolean = false): Result<Long> =
         withContext(Dispatchers.IO) {
-            init(context)
-            val now = System.currentTimeMillis()
-            if (!force && updatedAtMs > 0L && (now - updatedAtMs) < REFRESH_MIN_INTERVAL_MS) {
-                return@withContext Result.success(updatedAtMs)
-            }
-            runCatching {
-                val request = Request.Builder()
-                    .url(FX_ENDPOINT)
-                    .header("User-Agent", "HyperHalo")
-                    .build()
-                client.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val body = resp.body?.string().orEmpty()
+            refreshMutex.withLock {
+                init(context)
+                val now = System.currentTimeMillis()
+                if (!force && updatedAtMs > 0L && (now - updatedAtMs) < REFRESH_MIN_INTERVAL_MS) {
+                    return@withLock Result.success(updatedAtMs)
+                }
+                try {
+                    val request = Request.Builder()
+                        .url(FX_ENDPOINT)
+                        .header("User-Agent", "HyperHalo")
+                        .build()
+                    val body = executeCancellable(request)
                     val root = JSONObject(body)
                     val ratesObj = root.optJSONObject("rates") ?: error("missing rates")
                     val nextMap = LinkedHashMap<String, Double>()
@@ -103,9 +118,37 @@ object FxRateCache {
                         .apply()
                     cachedRates = merged
                     updatedAtMs = now
-                    now
+                    Result.success(now)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
             }
+        }
+
+    private suspend fun executeCancellable(request: Request): String =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                            val source = resp.body?.source() ?: error("empty response")
+                            source.request(MAX_RESPONSE_BYTES)
+                            val readLen = minOf(source.buffer.size, MAX_RESPONSE_BYTES)
+                            source.buffer.readUtf8(readLen)
+                        }
+                    }
+                    if (cont.isActive) cont.resumeWith(result)
+                }
+            })
         }
 
     internal fun parseRatesJson(raw: String): Map<String, Double> {

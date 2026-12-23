@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,7 +49,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -156,10 +160,13 @@ fun RoutesScreen(contentPadding: PaddingValues) {
     val settings by PortalPrefs.settings.collectAsState()
     val customRules by PortalPrefs.customRules.collectAsState()
 
-    val installedPackages = remember(context) {
-        runCatching {
-            context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
-        }.getOrDefault(emptySet())
+    var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(context) {
+        installedPackages = withContext(Dispatchers.IO) {
+            runCatching {
+                context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
+            }.getOrDefault(emptySet())
+        }
     }
 
     var activeTab by remember { mutableStateOf(RoutesTab.SIDEBAR_ORDER) }
@@ -182,22 +189,29 @@ fun RoutesScreen(contentPadding: PaddingValues) {
     var jsonText by remember { mutableStateOf("") }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
-    val allRules = IntentRouter.builtInRules + customRules
-    val customIds = customRules.map { it.id }.toSet()
-    val discoveredProcessTextServices = remember(showProcessTextPanel, processTextScanTick, customRules) {
-        if (showProcessTextPanel) {
-            ProcessTextScanner.scanAvailableServices(context, allRules)
+    val allRules = remember(customRules) { IntentRouter.builtInRules + customRules }
+    val customIds = remember(customRules) { customRules.map { it.id }.toSet() }
+    var discoveredProcessTextServices by remember {
+        mutableStateOf<List<ProcessTextScanner.ProcessTextServiceInfo>>(emptyList())
+    }
+    LaunchedEffect(showProcessTextPanel, processTextScanTick, allRules) {
+        discoveredProcessTextServices = if (showProcessTextPanel) {
+            withContext(Dispatchers.IO) {
+                ProcessTextScanner.scanAvailableServices(context, allRules)
+            }
         } else {
             emptyList()
         }
     }
-    val grouped = IntentCategory.entries.mapNotNull { cat ->
-        val list = allRules.filter { it.category == cat }
-            .sortedByDescending { it.packageName.isBlank() || it.packageName in installedPackages }
-        if (list.isEmpty()) null else cat to list
+    val grouped = remember(allRules, installedPackages) {
+        IntentCategory.entries.mapNotNull { cat ->
+            val list = allRules.filter { it.category == cat }
+                .sortedByDescending { it.packageName.isBlank() || it.packageName in installedPackages }
+            if (list.isEmpty()) null else cat to list
+        }
     }
 
-    val orderedAllRules = remember(settings.ruleOrderIds, customRules, settings.disabledRuleIds) {
+    val orderedAllRules = remember(settings.ruleOrderIds, customRules) {
         IntentRouter.orderedRules(settings.ruleOrderIds)
     }
     val visibleOrderedRules = remember(orderedAllRules, settings.disabledRuleIds, installedPackages) {
@@ -211,9 +225,38 @@ fun RoutesScreen(contentPadding: PaddingValues) {
     }
 
     val localOrder = remember { mutableStateListOf<RouteRule>() }
-    val rowHeights = remember { mutableStateMapOf<String, Float>() }
+    val rowHeights = remember { HashMap<String, Float>() }
     var draggingRuleId by remember { mutableStateOf<String?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(activeTab) {
+        draggingRuleId = null
+        dragOffsetY = 0f
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            draggingRuleId = null
+            dragOffsetY = 0f
+        }
+    }
+
+    val iconBitmaps = remember { mutableStateMapOf<String, ImageBitmap>() }
+    val iconSizePx = with(density) { 36.dp.roundToPx() }
+    LaunchedEffect(visibleOrderedRules, iconSizePx) {
+        val loaded = withContext(Dispatchers.IO) {
+            val out = LinkedHashMap<String, ImageBitmap>(visibleOrderedRules.size)
+            for (rule in visibleOrderedRules) {
+                val k = BuiltInRuleIcons.cacheKey(context, rule)
+                if (k !in iconBitmaps) {
+                    out[k] = BuiltInRuleIcons.loadRoundedIcon(context, rule, iconSizePx).asImageBitmap()
+                }
+            }
+            out
+        }
+        if (loaded.isNotEmpty()) {
+            iconBitmaps.putAll(loaded)
+        }
+    }
 
     LaunchedEffect(visibleOrderedRules) {
         if (draggingRuleId == null) {
@@ -223,7 +266,6 @@ fun RoutesScreen(contentPadding: PaddingValues) {
     }
 
     val latestAllRuleIds = rememberUpdatedState(orderedAllRules.map { it.id })
-    val iconSizePx = with(density) { 36.dp.roundToPx() }
     val defaultRowHeightPx = with(density) { 60.dp.toPx() }
 
     LazyColumn(
@@ -344,10 +386,11 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                         animationSpec = tween(130),
                                         label = "drag_bg"
                                     )
-                                    val iconCacheKey = BuiltInRuleIcons.cacheKey(context, rule)
-                                    val iconBitmap = remember(iconCacheKey, iconSizePx) {
-                                        BuiltInRuleIcons.loadRoundedIcon(context, rule, iconSizePx)
-                                            .asImageBitmap()
+                                    val iconCacheKey = remember(rule.id, rule.packageName) {
+                                        BuiltInRuleIcons.cacheKey(context, rule)
+                                    }
+                                    val iconBitmap = iconBitmaps[iconCacheKey] ?: remember(iconCacheKey, iconSizePx) {
+                                        BuiltInRuleIcons.loadRoundedIcon(context, rule, iconSizePx).asImageBitmap()
                                     }
                                     val caps = buildList {
                                         if (rule.supportsText) add("文本")
@@ -477,7 +520,7 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                                             var currentIndex = localOrder.indexOfFirst { it.id == rule.id }
                                                             while (currentIndex in 0 until localOrder.lastIndex) {
                                                                 val nextId = localOrder[currentIndex + 1].id
-                                                                val nextHeight = rowHeights[nextId] ?: defaultRowHeightPx
+                                                                val nextHeight = rowHeights[nextId]?.takeIf { it > 1f } ?: defaultRowHeightPx
                                                                 if (dragOffsetY > nextHeight * 0.5f) {
                                                                     val item = localOrder.removeAt(currentIndex)
                                                                     localOrder.add(currentIndex + 1, item)
@@ -492,7 +535,7 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                                             }
                                                             while (currentIndex > 0) {
                                                                 val prevId = localOrder[currentIndex - 1].id
-                                                                val prevHeight = rowHeights[prevId] ?: defaultRowHeightPx
+                                                                val prevHeight = rowHeights[prevId]?.takeIf { it > 1f } ?: defaultRowHeightPx
                                                                 if (dragOffsetY < -prevHeight * 0.5f) {
                                                                     val item = localOrder.removeAt(currentIndex)
                                                                     localOrder.add(currentIndex - 1, item)
@@ -782,11 +825,18 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                             )
                             Button(
                                 onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(
-                                        ClipData.newPlainText("HyperHaloAiRegexGuide", HYPERHALO_AI_REGEX_RULE_GUIDE)
-                                    )
-                                    statusMessage = "已复制 AI 规则生成说明，直接发给 AI 即可生成批量导入 JSON"
+                                    val ok = runCatching {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(
+                                            ClipData.newPlainText("HyperHaloAiRegexGuide", HYPERHALO_AI_REGEX_RULE_GUIDE)
+                                        )
+                                        true
+                                    }.getOrDefault(false)
+                                    statusMessage = if (ok) {
+                                        "已复制 AI 规则生成说明，直接发给 AI 即可生成批量导入 JSON"
+                                    } else {
+                                        "复制失败，请稍后重试"
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -806,9 +856,16 @@ fun RoutesScreen(contentPadding: PaddingValues) {
                                     onClick = {
                                         val exported = PortalPrefs.exportCustomRulesJson()
                                         jsonText = exported
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("HyperHaloRules", exported))
-                                        statusMessage = "已导出并复制到剪贴板"
+                                        val ok = runCatching {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("HyperHaloRules", exported))
+                                            true
+                                        }.getOrDefault(false)
+                                        statusMessage = if (ok) {
+                                            "已导出并复制到剪贴板"
+                                        } else {
+                                            "已导出到文本框，但复制到剪贴板失败（内容可能过大）"
+                                        }
                                     },
                                     modifier = Modifier.weight(1f)
                                 ) {

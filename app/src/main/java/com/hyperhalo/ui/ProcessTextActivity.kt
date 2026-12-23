@@ -19,25 +19,33 @@ class ProcessTextActivity : Activity() {
         super.onCreate(savedInstanceState)
         PortalPrefs.init(applicationContext)
 
-        val selectedText = intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
-            ?.toString()
-            ?.trim()
-            .orEmpty()
+        if (intent?.action == Intent.ACTION_PROCESS_TEXT) {
+            val selectedText = runCatching {
+                intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+                    ?.toString()
+                    ?.trim()
+                    ?.take(8192)
+                    .orEmpty()
+            }.getOrDefault("")
 
-        if (selectedText.isNotBlank()) {
-            val side = when (PortalPrefs.settings.value.defaultDockSide) {
-                "LEFT" -> PortalSide.LEFT
-                else -> PortalSide.RIGHT
-            }
-            PortalOverlayService.openFromBridge(
-                applicationContext,
-                PortalPayload(
-                    type = PayloadType.TEXT,
-                    text = selectedText,
-                    sourcePackage = callingPackage ?: packageName,
-                    preferredSide = side
+            if (selectedText.isNotBlank()) {
+                val side = when (PortalPrefs.settings.value.defaultDockSide) {
+                    "LEFT" -> PortalSide.LEFT
+                    else -> PortalSide.RIGHT
+                }
+                val callerPkg = callingPackage
+                    ?: runCatching { referrer?.takeIf { it.scheme == "android-app" }?.host }.getOrNull()
+                    ?: ""
+                PortalOverlayService.openFromBridge(
+                    applicationContext,
+                    PortalPayload(
+                        type = PayloadType.TEXT,
+                        text = selectedText,
+                        sourcePackage = callerPkg,
+                        preferredSide = side
+                    )
                 )
-            )
+            }
         }
 
         finish()

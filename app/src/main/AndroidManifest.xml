@@ -41,6 +41,8 @@
         <activity
             android:name=".ui.ProcessTextActivity"
             android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
             android:label="任意门"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>

@@ -79,6 +79,7 @@ object CalendarEventExtractor {
     private val leadingFillerRegex = Regex(
         """^(?:提醒我|记得|别忘了|不要忘了|安排|预定|预约|定个日程|新建日程|日程|活动|会议|在|于|去|到|的|[:：,，、\-\s])+"""
     )
+    private val multiWhitespaceRegex = Regex("""\s+""")
     private val trailingFillerRegex = Regex(
         """(?:[:：,，、\-\s]|的|一下|哦|哈|吧|呀|啊)+$"""
     )
@@ -186,11 +187,11 @@ object CalendarEventExtractor {
             .ifBlank { "新建日程" }
         return ExtractedEvent(
             title = title,
-            description = text,
+            description = text.take(2000),
             beginTimeMillis = cal.timeInMillis,
             endTimeMillis = cal.timeInMillis + DEFAULT_DURATION_MS,
             allDay = false,
-            location = locationRegex.find(text)?.groupValues?.getOrNull(1)?.trim()
+            location = locationRegex.find(text.take(500))?.groupValues?.getOrNull(1)?.trim()
         )
     }
 
@@ -347,7 +348,7 @@ object CalendarEventExtractor {
             candidate = candidate.replace(locationRegex, " ")
         }
         candidate = candidate
-            .replace(Regex("""\s+"""), " ")
+            .replace(multiWhitespaceRegex, " ")
             .trim()
             .replace(leadingFillerRegex, "")
             .replace(trailingFillerRegex, "")

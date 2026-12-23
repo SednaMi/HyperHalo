@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,6 +27,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
@@ -35,6 +39,7 @@ import com.hyperhalo.core.UpdateInfo
 import com.hyperhalo.overlay.PortalOverlayService
 import com.hyperhalo.ui.components.SegmentedOptionRow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
@@ -50,14 +55,42 @@ fun OverviewScreen(contentPadding: PaddingValues) {
     val settings by PortalPrefs.settings.collectAsState()
     val xposedService by HyperHaloApp.xposedService.collectAsState()
     val activated = xposedService != null
-    val canDrawOverlays = Settings.canDrawOverlays(context)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canDrawOverlays = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var rootAvailable by remember { mutableStateOf<Boolean?>(null) }
     var sfgSnapshot by remember { mutableStateOf<HyperMaterialHelper.SfgSnapshot?>(null) }
+    var systemMaterialName by remember { mutableStateOf<String?>(null) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
 
+    LaunchedEffect(settings.useHyperLightSfg) {
+        if (!settings.useHyperLightSfg) {
+            systemMaterialName = withContext(Dispatchers.IO) {
+                HyperMaterialHelper.resolveSystemMaterialMode(context).displayName
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
-        sfgSnapshot = withContext(Dispatchers.IO) {
-            HyperMaterialHelper.getSfgSnapshot(context, forceRefresh = true)
+        launch {
+            UpdateChecker.checkLatestRelease().onSuccess { info ->
+                if (info.hasUpdate) {
+                    updateInfo = info
+                }
+            }
+        }
+        launch {
+            sfgSnapshot = withContext(Dispatchers.IO) {
+                HyperMaterialHelper.getSfgSnapshot(context, forceRefresh = true)
+            }
         }
         val hasRoot = RootScreenCapture.checkRootAvailable()
         rootAvailable = hasRoot
@@ -65,11 +98,6 @@ fun OverviewScreen(contentPadding: PaddingValues) {
             RootScreenCapture.ensureMiuiAutoStartAllowed(context.packageName)
             RootScreenCapture.ensureMiuiAutoStartAllowed("com.kiminonawa.HyperLight")
             RootScreenCapture.ensureUsageStatsAllowed(context.packageName)
-        }
-        UpdateChecker.checkLatestRelease().onSuccess { info ->
-            if (info.hasUpdate) {
-                updateInfo = info
-            }
         }
     }
 
@@ -111,7 +139,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     }
                     val sfgLabel = when {
                         !settings.useHyperLightSfg -> {
-                            "  ·  材质：${HyperMaterialHelper.resolveSystemMaterialMode(context).displayName}"
+                            systemMaterialName?.let { "  ·  材质：$it" }.orEmpty()
                         }
                         sfgSnapshot?.active == true -> "  ·  SFG：已联动"
                         sfgSnapshot?.connected == true -> "  ·  SFG：已接入(未开启)"
@@ -184,11 +212,17 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         title = "授予悬浮窗权限",
                         summary = "侧边拖拽图标栏需要悬浮窗权限",
                         onClick = {
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:${context.packageName}")
-                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(intent)
+                            val ok = runCatching {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) {
+                                Toast.makeText(context, "无法打开悬浮窗授权页", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     )
                 }

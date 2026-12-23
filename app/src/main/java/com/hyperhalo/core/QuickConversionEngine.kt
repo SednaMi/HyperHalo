@@ -9,7 +9,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Zero-network, sub-millisecond offline converter for Stage-1 / Stage-2 subtle bottom annotations.
@@ -165,13 +165,31 @@ object QuickConversionEngine {
         nowMillis: Long = System.currentTimeMillis(),
         localZoneId: ZoneId = ZoneId.systemDefault()
     ): ConversionResult? {
+        // Fast zero-allocation pre-check: reject long or multi-line text before allocating.
+        var nonEmptyLines = 0
+        var lineHasContent = false
+        var nonWsCount = 0
+        for (ch in rawText) {
+            if (ch == '\n' || ch == '\r') {
+                if (lineHasContent) {
+                    nonEmptyLines++
+                    if (nonEmptyLines > 3) return null
+                    lineHasContent = false
+                }
+            } else if (!ch.isWhitespace() && ch != '\u00A0' && ch != '\u202F' && ch != '\u3000' && ch != '\uFEFF') {
+                lineHasContent = true
+                nonWsCount++
+                if (nonWsCount > MAX_TRIGGER_NON_WS_CHARS) return null
+            }
+        }
+        if (lineHasContent) {
+            nonEmptyLines++
+            if (nonEmptyLines > 3) return null
+        }
+        if (nonWsCount < 2) return null
+
         val trimmedRaw = rawText.trim()
-        if (trimmedRaw.isEmpty()) return null
-        val nonEmptyLines = trimmedRaw.lines().count { it.isNotBlank() }
-        if (nonEmptyLines > 3) return null
         val text = normalizeInput(trimmedRaw)
-        val nonWsLen = text.count { !it.isWhitespace() }
-        if (nonWsLen < 2 || nonWsLen > MAX_TRIGGER_NON_WS_CHARS) return null
         // Never trigger on URLs or hex literals
         if (text.startsWith("http://", ignoreCase = true) ||
             text.startsWith("https://", ignoreCase = true) ||
@@ -346,7 +364,8 @@ object QuickConversionEngine {
     private fun formatCurrency(code: String, value: Double): String {
         val sym = currencySymbols[code] ?: "$code "
         val rounded = when {
-            code == "JPY" || code == "KRW" -> String.format(Locale.US, "%,d", value.roundToInt())
+            !value.isFinite() -> return ""
+            code == "JPY" || code == "KRW" -> String.format(Locale.US, "%,d", value.roundToLong())
             else -> trimTrailingDecimalZeros(String.format(Locale.US, "%,.2f", value))
         }
         val suffix = if (code == "CNY" || code == "HKD" || code == "USD" || code == "EUR" || code == "GBP") {
@@ -361,6 +380,10 @@ object QuickConversionEngine {
         if (!formatted.contains('.')) return formatted
         return formatted.trimEnd('0').trimEnd('.')
     }
+
+    private val multiSpaceRegex = Regex(""" {2,}""")
+    private val anyWhitespaceRegex = Regex("""\s+""")
+    private val hhmmFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
     private fun normalizeInput(raw: String): String {
         val sb = StringBuilder(raw.length)
@@ -378,7 +401,7 @@ object QuickConversionEngine {
                 else -> sb.append(ch)
             }
         }
-        return sb.toString().replace(Regex(""" {2,}"""), " ").trim()
+        return sb.toString().replace(multiSpaceRegex, " ").trim()
     }
 
     private fun tryConvertUnit(text: String): ConversionResult? {
@@ -394,7 +417,7 @@ object QuickConversionEngine {
 
         val m = unitRegex.find(text) ?: return null
         val value = m.groupValues[1].toDoubleOrNull() ?: return null
-        val rawUnit = m.groupValues[2].replace("\\s+".toRegex(), "").lowercase(Locale.US)
+        val rawUnit = m.groupValues[2].replace(anyWhitespaceRegex, "").lowercase(Locale.US)
 
         val pair: Pair<String, String> = when (rawUnit) {
             "°f", "℉", "华氏度" -> {
@@ -545,7 +568,7 @@ object QuickConversionEngine {
             -1L -> "昨日 "
             else -> ""
         }
-        val hhmm = localZdt.format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+        val hhmm = localZdt.format(hhmmFormatter)
         val copyVal = "${dayPrefix}$hhmm"
         return ConversionResult(
             kind = Kind.TIMEZONE,

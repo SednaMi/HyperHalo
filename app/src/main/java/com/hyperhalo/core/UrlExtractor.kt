@@ -27,8 +27,12 @@ object UrlExtractor {
 
     private val TRAILING_ASCII_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '}')
 
+    private const val MAX_SCAN_CHARS = 16_384
+    private const val MAX_CLEAN_REGEX_CACHE = 64
+    private val cleanRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
     private val SHARE_CODE_REGEX = Regex(
-        """(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|分享码|(?<![A-Za-z])(?:pwd|passcode|code))\s*[:：=]?\s*[\[\(（【「『]?([0-9A-Za-z]{4,8})(?![0-9A-Za-z])""",
+        """(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|分享码|(?<![A-Za-z])(?:pwd|passcode|code))(?:[ \t]*[:：=][ \t]*|[ \t]+)?[\[\(（【「『]?([0-9A-Za-z]{4,8})(?![0-9A-Za-z])""",
         RegexOption.IGNORE_CASE
     )
     private val BAIDU_PAN_PATH_REGEX = Regex("""(?i)pan\.baidu\.com/s/""")
@@ -73,10 +77,11 @@ object UrlExtractor {
     )
 
     fun findUrlSpans(
-        text: String,
+        rawText: String,
         customCleanRules: List<UrlCleanRule> = emptyList()
     ): List<UrlSpan> {
-        if (text.isBlank()) return emptyList()
+        if (rawText.isBlank()) return emptyList()
+        val text = if (rawText.length > MAX_SCAN_CHARS) rawText.substring(0, MAX_SCAN_CHARS) else rawText
 
         // If the user explicitly configured custom clean rules and they modify the text,
         // extract from the cleaned text first so custom rules can strip even ASCII noise chars.
@@ -236,7 +241,11 @@ object UrlExtractor {
         for (rule in rules) {
             if (!rule.enabled || rule.pattern.isBlank()) continue
             current = runCatching {
-                Regex(rule.pattern).replace(current, rule.replacement)
+                val regex = cleanRegexCache[rule.pattern] ?: Regex(rule.pattern).also { compiled ->
+                    if (cleanRegexCache.size >= MAX_CLEAN_REGEX_CACHE) cleanRegexCache.clear()
+                    cleanRegexCache[rule.pattern] = compiled
+                }
+                regex.replace(current, rule.replacement)
             }.getOrDefault(current)
         }
         return current
@@ -303,22 +312,37 @@ object UrlExtractor {
     }
 
     private fun trimTrailingDelimiters(raw: String): String {
-        var current = raw
-        while (current.isNotEmpty()) {
-            val last = current.last()
-            val shouldStrip = when {
-                last in TRAILING_ASCII_PUNCTUATION -> true
-                last == ')' -> current.count { it == ')' } > current.count { it == '(' }
-                last == ']' -> current.count { it == ']' } > current.count { it == '[' }
-                else -> false
-            }
-            if (shouldStrip) {
-                current = current.dropLast(1)
-            } else {
-                break
+        var end = raw.length
+        if (end == 0) return raw
+        var openParen = 0
+        var closeParen = 0
+        var openBracket = 0
+        var closeBracket = 0
+        for (ch in raw) {
+            when (ch) {
+                '(' -> openParen++
+                ')' -> closeParen++
+                '[' -> openBracket++
+                ']' -> closeBracket++
             }
         }
-        return current
+        while (end > 0) {
+            val last = raw[end - 1]
+            val shouldStrip = when {
+                last in TRAILING_ASCII_PUNCTUATION -> true
+                last == ')' && closeParen > openParen -> {
+                    closeParen--
+                    true
+                }
+                last == ']' && closeBracket > openBracket -> {
+                    closeBracket--
+                    true
+                }
+                else -> false
+            }
+            if (shouldStrip) end-- else break
+        }
+        return if (end == raw.length) raw else raw.substring(0, end)
     }
 
     /**

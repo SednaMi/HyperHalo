@@ -11,6 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.TransferStationStore
 import com.hyperhalo.ui.screens.OverviewScreen
 import com.hyperhalo.ui.screens.RoutesScreen
 import com.hyperhalo.ui.screens.SettingsScreen
@@ -24,6 +26,8 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PortalPrefs.init(applicationContext)
+        TransferStationStore.init(applicationContext)
         enableEdgeToEdge()
         setContent {
             HyperHaloTheme {
