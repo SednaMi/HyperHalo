@@ -22,6 +22,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "HyperHalo"
 include(":app")
+include(":hidden-api-stub")
 if (file("demo").exists()) {
     include(":demo")
 }

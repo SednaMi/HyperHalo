@@ -14,6 +14,8 @@ object BackdropContrastResolver {
     const val LIGHT_TEXT_SHADOW = 0x80000000.toInt()
     const val DARK_TEXT_COLOR = 0xF014171F.toInt()
     const val DARK_TEXT_SHADOW = 0x73FFFFFF.toInt()
+    const val LIGHT_ICON_COLOR = 0xFAFFFFFF.toInt()
+    const val DARK_ICON_COLOR = 0xEB141820.toInt()
 
     private const val HEADER_SIZE_BYTES = 16
     private const val MAX_DIMENSION_PX = 8192
@@ -186,15 +188,28 @@ object BackdropContrastResolver {
 
     fun resolveUseLightText(
         backdropLuma: Float,
-        isDarkTheme: Boolean,
+        @Suppress("UNUSED_PARAMETER") isDarkTheme: Boolean,
         currentlyLightText: Boolean?
     ): Boolean {
-        val effectiveLuma = (backdropLuma + if (isDarkTheme) -0.08f else 0.05f).coerceIn(0f, 1f)
+        val luma = backdropLuma.coerceIn(0f, 1f)
         return when (currentlyLightText) {
-            null -> effectiveLuma < 0.54f
-            true -> effectiveLuma <= 0.59f
-            false -> effectiveLuma < 0.49f
+            null -> luma < 0.55f
+            true -> luma <= 0.60f
+            false -> luma < 0.50f
         }
+    }
+
+    fun resolveGroupUseLight(
+        slotLumas: Collection<Float>,
+        isDarkTheme: Boolean,
+        currentlyLight: Boolean?
+    ): Boolean {
+        val minLuma = slotLumas.minOrNull() ?: return currentlyLight ?: isDarkTheme
+        return resolveUseLightText(
+            backdropLuma = minLuma,
+            isDarkTheme = isDarkTheme,
+            currentlyLightText = currentlyLight
+        )
     }
 
     private fun readFully(input: InputStream, buf: ByteArray, len: Int): Boolean {

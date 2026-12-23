@@ -1,5 +1,6 @@
 # Keep libxposed API 102 entry point & annotations
 -dontwarn io.github.libxposed.annotation.**
+-dontwarn android.view.CompositionSamplingListener
 -adaptresourcefilecontents META-INF/xposed/java_init.list
 -keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
     public <init>();

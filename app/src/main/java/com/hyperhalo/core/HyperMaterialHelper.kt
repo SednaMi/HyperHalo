@@ -627,6 +627,16 @@ object HyperMaterialHelper {
         return applyGlassToWindow(context, window, cornerRadiusPx, isDark, sfg, surfaceStyle, smoothCorner)
     }
 
+    private val windowUsesNativeContentGlass = Collections.synchronizedMap(WeakHashMap<Window, Boolean>())
+
+    fun resolveScaleTargetView(window: Window): View {
+        return if (windowUsesNativeContentGlass[window] == true) {
+            window.findViewById<View>(android.R.id.content) ?: window.decorView
+        } else {
+            window.decorView
+        }
+    }
+
     private fun resolveGlassTargetView(window: Window): View {
         return window.findViewById<View>(android.R.id.content) ?: window.decorView
     }
@@ -669,6 +679,25 @@ object HyperMaterialHelper {
     internal fun computeSystemFrostedBlurRadiusPx(surfaceStyle: GlassSurfaceStyle): Int =
         if (surfaceStyle == GlassSurfaceStyle.READABLE_PANEL) 104 else 88
 
+    private fun syncScaleTargetAfterModeSwitch(decor: View, targetView: View, usesContentGlass: Boolean) {
+        if (decor === targetView) return
+        if (usesContentGlass) {
+            if (decor.scaleX != 1f || decor.scaleY != 1f) {
+                if (targetView.scaleX == 1f && targetView.scaleY == 1f) {
+                    targetView.scaleX = decor.scaleX
+                    targetView.scaleY = decor.scaleY
+                }
+                decor.scaleX = 1f
+                decor.scaleY = 1f
+            }
+        } else {
+            if (targetView.scaleX != 1f || targetView.scaleY != 1f) {
+                targetView.scaleX = 1f
+                targetView.scaleY = 1f
+            }
+        }
+    }
+
     private fun applySystemFrostedBlur(
         context: Context,
         window: Window,
@@ -683,6 +712,8 @@ object HyperMaterialHelper {
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
         }
+        windowUsesNativeContentGlass[window] = false
+        syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = false)
         val blurRadius = computeSystemFrostedBlurRadiusPx(surfaceStyle)
         configureRoundedClip(decor, cornerRadiusPx, smoothCorner)
         targetView.background = null
@@ -718,6 +749,8 @@ object HyperMaterialHelper {
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
         }
+        windowUsesNativeContentGlass[window] = false
+        syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { window.setBackgroundBlurRadius(0) }
         }
@@ -843,6 +876,8 @@ object HyperMaterialHelper {
         // installing Window blur before attach only to tear it down on frame 1 (which causes
         // a 1-2 frame dark unblurred flash during SurfaceFlinger pipeline handoff).
         val blurRadius = if (shouldDeferPreAttachFallback(miGlassSupported, passBlurAllowedInProcess, targetView.isAttachedToWindow)) {
+            windowUsesNativeContentGlass[window] = true
+            syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = true)
             if (decor !== targetView) {
                 HyperLightSoftGlassClient.clearSystemGlass(decor)
                 decor.clipToOutline = false
@@ -977,6 +1012,8 @@ object HyperMaterialHelper {
         targetView.setWillNotDraw(false)
 
         // Explicitly select HyperOS Advanced Material (MaterialType = 0, PassBlur + MiBackgroundBlur + BlendColor)
+        windowUsesNativeContentGlass[window] = true
+        syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = true)
         HyperLightSoftGlassClient.markExternalManaged(targetView)
         runCatching { methodSetMiViewMaterialType?.invoke(targetView, 0) }
         runCatching { methodSetPassWindowBlurEnabled?.invoke(targetView, true) }
@@ -1106,6 +1143,8 @@ object HyperMaterialHelper {
 
         // Keep DecorView fully transparent & unclipped so MiGlass renders strictly inside
         // targetView's rounded outline/path without leaking black corners on the root surface.
+        windowUsesNativeContentGlass[window] = true
+        syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = true)
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
             decor.clipToOutline = false
@@ -1157,6 +1196,8 @@ object HyperMaterialHelper {
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
         }
+        windowUsesNativeContentGlass[window] = false
+        syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = false)
         val params42 = buildMiGlassParams(sfg)
         val blurRadius = computeWindowBlurRadiusPx(sfg).let {
             if (surfaceStyle == GlassSurfaceStyle.READABLE_PANEL) it.coerceAtLeast(84) else it

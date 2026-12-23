@@ -124,19 +124,77 @@ class BackdropContrastResolverTest {
                 currentlyLightText = null
             )
         )
-        // Hysteresis: effective ~0.55 stays true if already true, stays false if already false
+        // Light theme + medium-dark backdrop (0.45..0.54) matches HyperOS 4's 0.55 threshold -> white text
         assertTrue(
             BackdropContrastResolver.resolveUseLightText(
-                backdropLuma = 0.50f,
+                backdropLuma = 0.45f,
+                isDarkTheme = false,
+                currentlyLightText = null
+            )
+        )
+        assertTrue(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.54f,
+                isDarkTheme = false,
+                currentlyLightText = null
+            )
+        )
+        // Hysteresis: luma 0.55 stays true if already true, stays false if already false
+        assertTrue(
+            BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = 0.55f,
                 isDarkTheme = false,
                 currentlyLightText = true
             )
         )
         assertFalse(
             BackdropContrastResolver.resolveUseLightText(
-                backdropLuma = 0.50f,
+                backdropLuma = 0.55f,
                 isDarkTheme = false,
                 currentlyLightText = false
+            )
+        )
+    }
+
+    @Test
+    fun resolveGroupUseLight_prioritizesWhiteWhenAnySlotIsDark() {
+        // Mixed dark + bright slots -> entire pinned footer uses white
+        assertTrue(
+            BackdropContrastResolver.resolveGroupUseLight(
+                slotLumas = listOf(0.38f, 0.85f),
+                isDarkTheme = false,
+                currentlyLight = null
+            )
+        )
+        // Both bright -> dark
+        assertFalse(
+            BackdropContrastResolver.resolveGroupUseLight(
+                slotLumas = listOf(0.85f, 0.90f),
+                isDarkTheme = false,
+                currentlyLight = null
+            )
+        )
+        // Both dark -> white
+        assertTrue(
+            BackdropContrastResolver.resolveGroupUseLight(
+                slotLumas = listOf(0.15f, 0.20f),
+                isDarkTheme = false,
+                currentlyLight = null
+            )
+        )
+        // Hysteresis on min luma (0.55 stays true if already true, false if already false)
+        assertTrue(
+            BackdropContrastResolver.resolveGroupUseLight(
+                slotLumas = listOf(0.55f, 0.92f),
+                isDarkTheme = false,
+                currentlyLight = true
+            )
+        )
+        assertFalse(
+            BackdropContrastResolver.resolveGroupUseLight(
+                slotLumas = listOf(0.55f, 0.92f),
+                isDarkTheme = false,
+                currentlyLight = false
             )
         )
     }

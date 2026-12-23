@@ -25,8 +25,8 @@ android {
         applicationId = "io.github.sednami.hyperhalo"
         minSdk = 31
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.5.1"
+        versionCode = 8
+        versionName = "0.6.0"
     }
 
     signingConfigs {
@@ -95,6 +95,7 @@ dependencies {
 
     // libxposed Modern Xposed API 102
     compileOnly(libs.libxposed.api)
+    compileOnly(project(":hidden-api-stub"))
     implementation(libs.libxposed.service)
 
     // Network & JSON
