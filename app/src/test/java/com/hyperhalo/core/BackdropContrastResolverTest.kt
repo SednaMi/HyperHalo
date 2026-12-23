@@ -198,4 +198,80 @@ class BackdropContrastResolverTest {
             )
         )
     }
+
+    @Test
+    fun resolveSurfaceUseLightText_compositesOpacityAndRespectsThemeLock() {
+        val lockedDark = BackdropContrastResolver.SurfaceContrastMetrics(
+            surfaceAlpha = 0.95f,
+            surfaceLuma = 0.12f,
+            lockToTheme = true
+        )
+        assertTrue(
+            BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = 0.98f,
+                isDarkTheme = true,
+                currentlyLightText = null,
+                surface = lockedDark
+            )
+        )
+        val lockedLight = BackdropContrastResolver.SurfaceContrastMetrics(
+            surfaceAlpha = 0.95f,
+            surfaceLuma = 0.98f,
+            lockToTheme = true
+        )
+        assertFalse(
+            BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = 0.05f,
+                isDarkTheme = false,
+                currentlyLightText = null,
+                surface = lockedLight
+            )
+        )
+
+        // LIGHT_FROSTED READABLE_PANEL dark over pure white app: effective = 0.98*0.38 + 0.11*0.62 = 0.44 < 0.55 -> light text
+        val darkReadableFrosted = BackdropContrastResolver.SurfaceContrastMetrics(
+            surfaceAlpha = 0.62f,
+            surfaceLuma = 0.11f
+        )
+        assertTrue(
+            BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = 0.98f,
+                isDarkTheme = true,
+                currentlyLightText = null,
+                surface = darkReadableFrosted
+            )
+        )
+
+        // SOFT_GLASS DEFAULT over bright white app adapts to dark text
+        val softGlassDefault = BackdropContrastResolver.SurfaceContrastMetrics(
+            surfaceAlpha = 0.08f,
+            surfaceLuma = 0.12f
+        )
+        assertFalse(
+            BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = 0.95f,
+                isDarkTheme = true,
+                currentlyLightText = null,
+                surface = softGlassDefault
+            )
+        )
+
+        // Group helper respects lock and composited luma
+        assertTrue(
+            BackdropContrastResolver.resolveGroupSurfaceUseLight(
+                slotLumas = listOf(0.95f, 0.98f),
+                isDarkTheme = true,
+                currentlyLight = null,
+                surface = lockedDark
+            )
+        )
+        assertFalse(
+            BackdropContrastResolver.resolveGroupSurfaceUseLight(
+                slotLumas = listOf(0.95f, 0.98f),
+                isDarkTheme = true,
+                currentlyLight = null,
+                surface = softGlassDefault
+            )
+        )
+    }
 }

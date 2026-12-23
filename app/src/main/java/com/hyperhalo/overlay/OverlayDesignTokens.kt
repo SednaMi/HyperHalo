@@ -1,0 +1,79 @@
+package com.hyperhalo.overlay
+
+import android.content.res.Resources
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
+import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
+import kotlin.math.roundToInt
+
+/**
+ * Shared motion curves, timing, corner geometry, ink tokens, and safe-area helpers
+ * across Portal, Transfer Station, BigBang, and Secondary Capsule overlays.
+ */
+object OverlayDesignTokens {
+
+    fun enterInterpolator(): Interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    fun exitInterpolator(): Interpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+    fun hoverInterpolator(): Interpolator = DecelerateInterpolator(1.5f)
+    fun springOvershoot(tension: Float = 1.2f): Interpolator = OvershootInterpolator(tension)
+
+    const val PANEL_ENTER_MS = 220L
+    const val PANEL_EXIT_MS = 160L
+    const val CARD_ENTER_MS = 160L
+    const val CARD_EXIT_MS = 120L
+    const val CAPSULE_ENTER_MS = 140L
+    const val CAPSULE_EXIT_MS = 115L
+    const val HOVER_MS = 110L
+    const val CONTRAST_FADE_MS = 130L
+
+    const val PANEL_RADIUS_DP = 20
+    const val CARD_RADIUS_DP = 18
+    const val ROW_RADIUS_DP = 16
+    const val THUMB_RADIUS_DP = 8
+    const val PINNED_SLOT_RADIUS_DP = 11
+    const val PILL_RADIUS_DP = 999
+
+    const val DARK_PRIMARY_INK = 0xF5FFFFFF.toInt()
+    const val LIGHT_PRIMARY_INK = 0xF014171F.toInt()
+    const val DARK_SECONDARY_INK = 0xB8FFFFFF.toInt()
+    const val LIGHT_SECONDARY_INK = 0x9914171F.toInt()
+    const val DARK_DIVIDER = 0x33FFFFFF.toInt()
+    const val LIGHT_DIVIDER = 0x24000000.toInt()
+
+    data class SafeScreenMetrics(
+        val width: Int,
+        val height: Int,
+        val topInset: Int,
+        val bottomInset: Int
+    )
+
+    fun getSafeScreenMetrics(windowManager: WindowManager?, resources: Resources): SafeScreenMetrics {
+        val density = resources.displayMetrics.density
+        val minTop = (36f * density).roundToInt()
+        val minBottom = (28f * density).roundToInt()
+        val bounds = runCatching { windowManager?.maximumWindowMetrics?.bounds }.getOrNull()
+        val width = bounds?.width()?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val height = bounds?.height()?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val insets = runCatching {
+            windowManager?.currentWindowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+        }.getOrNull()
+        val topInset = (insets?.top ?: minTop).coerceAtLeast(minTop)
+        val bottomInset = (insets?.bottom ?: minBottom).coerceAtLeast(minBottom)
+        return SafeScreenMetrics(
+            width = width,
+            height = height,
+            topInset = topInset,
+            bottomInset = bottomInset
+        )
+    }
+
+    fun configureEdgeToEdgeWindow(lp: WindowManager.LayoutParams) {
+        lp.fitInsetsTypes = 0
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+    }
+}

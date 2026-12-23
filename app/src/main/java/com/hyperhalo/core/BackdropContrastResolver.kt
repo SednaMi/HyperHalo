@@ -200,6 +200,12 @@ object BackdropContrastResolver {
         return 1f
     }
 
+    data class SurfaceContrastMetrics(
+        val surfaceAlpha: Float,
+        val surfaceLuma: Float,
+        val lockToTheme: Boolean = false
+    )
+
     fun resolveUseLightText(
         backdropLuma: Float,
         @Suppress("UNUSED_PARAMETER") isDarkTheme: Boolean,
@@ -213,6 +219,19 @@ object BackdropContrastResolver {
         }
     }
 
+    fun resolveSurfaceUseLightText(
+        backdropLuma: Float,
+        isDarkTheme: Boolean,
+        currentlyLightText: Boolean?,
+        surface: SurfaceContrastMetrics
+    ): Boolean {
+        if (surface.lockToTheme) return isDarkTheme
+        val alpha = surface.surfaceAlpha.coerceIn(0f, 1f)
+        val effectiveLuma = backdropLuma.coerceIn(0f, 1f) * (1f - alpha) +
+            surface.surfaceLuma.coerceIn(0f, 1f) * alpha
+        return resolveUseLightText(effectiveLuma, isDarkTheme, currentlyLightText)
+    }
+
     fun resolveGroupUseLight(
         slotLumas: Collection<Float>,
         isDarkTheme: Boolean,
@@ -224,6 +243,17 @@ object BackdropContrastResolver {
             isDarkTheme = isDarkTheme,
             currentlyLightText = currentlyLight
         )
+    }
+
+    fun resolveGroupSurfaceUseLight(
+        slotLumas: Collection<Float>,
+        isDarkTheme: Boolean,
+        currentlyLight: Boolean?,
+        surface: SurfaceContrastMetrics
+    ): Boolean {
+        if (surface.lockToTheme) return isDarkTheme
+        val minLuma = slotLumas.minOrNull() ?: return currentlyLight ?: isDarkTheme
+        return resolveSurfaceUseLightText(minLuma, isDarkTheme, currentlyLight, surface)
     }
 
     private fun readFully(input: InputStream, buf: ByteArray, len: Int): Boolean {

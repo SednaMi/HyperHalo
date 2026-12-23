@@ -9,17 +9,19 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.SubAction
+import java.util.WeakHashMap
+import kotlin.math.roundToInt
 
 /**
  * Secondary bubble capsule shown next to a dock slot after hovering it for ~0.5s.
@@ -41,12 +43,14 @@ internal class SecondaryCapsule(
     private var closingDialog: Dialog? = null
     private var windowAnimator: ValueAnimator? = null
     private val chips = mutableListOf<Chip>()
+    private val chipColorAnimators = WeakHashMap<TextView, ValueAnimator>()
     private val bounds = Rect()
     private var highlightedChip: Chip? = null
     private var keepDefaultSelected: Boolean = false
+    private var lastHapticMs: Long = 0L
 
-    private val idleTextColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D9111827")
-    private val activeTextColor = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF000000")
+    private val idleTextColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D914171F")
+    private val activeTextColor = if (isDark) Color.WHITE else OverlayDesignTokens.LIGHT_PRIMARY_INK
     private val activeFill = Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF")
     private val activeStroke = Color.parseColor(if (isDark) "#80FFFFFF" else "#FFFFFFFF")
     private val activeShadowColor = if (!isDark) Color.parseColor("#1F000000") else Color.TRANSPARENT
@@ -54,7 +58,7 @@ internal class SecondaryCapsule(
     val isShowing: Boolean get() = dialog?.isShowing == true
     val highlighted: SubAction? get() = highlightedChip?.action
 
-    private fun dp(v: Int): Int = (v * density).toInt()
+    private fun dp(v: Int): Int = (v * density).roundToInt()
 
     /**
      * @param dockLeft / dockRight screen X edges of the dock card.
@@ -66,7 +70,8 @@ internal class SecondaryCapsule(
         dockLeft: Int,
         dockRight: Int,
         capsuleOnLeft: Boolean,
-        defaultSelectFirst: Boolean = false
+        defaultSelectFirst: Boolean = false,
+        onRevealed: (() -> Unit)? = null
     ) {
         dismiss(animate = false)
         if (actions.isEmpty()) return
@@ -89,10 +94,16 @@ internal class SecondaryCapsule(
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = GradientDrawable().apply {
                     setColor(Color.TRANSPARENT)
-                    cornerRadius = dp(999).toFloat()
+                    cornerRadius = dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
                 }
             }
-            row.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            row.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
             Chip(action, tv, Rect())
         }
 
@@ -102,11 +113,13 @@ internal class SecondaryCapsule(
         val h = row.measuredHeight
         row.layout(0, 0, w, h)
 
-        val dm = context.resources.displayMetrics
+        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, context.resources)
         val gap = dp(8)
         val rawX = if (capsuleOnLeft) dockLeft - gap - w else dockRight + gap
-        val x = rawX.coerceIn(dp(8), (dm.widthPixels - dp(8) - w).coerceAtLeast(dp(8)))
-        val y = (slotCenterY - h / 2).coerceIn(dp(44), (dm.heightPixels - dp(44) - h).coerceAtLeast(dp(44)))
+        val x = rawX.coerceIn(dp(8), (metrics.width - dp(8) - w).coerceAtLeast(dp(8)))
+        val minY = metrics.topInset + dp(4)
+        val maxY = (metrics.height - metrics.bottomInset - dp(4) - h).coerceAtLeast(minY)
+        val y = (slotCenterY - h / 2).coerceIn(minY, maxY)
 
         newChips.forEach { chip ->
             val v = chip.view
@@ -116,17 +129,20 @@ internal class SecondaryCapsule(
         bounds.set(x, y, x + w, y + h)
         keepDefaultSelected = defaultSelectFirst && newChips.size == 1
         if (keepDefaultSelected) {
-            setHighlight(newChips[0], playHaptic = false)
+            setHighlight(newChips[0], playHaptic = false, animateColor = false)
         }
 
         val dlg = dialogFactory()
-        dlg.setContentView(row, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        dlg.setContentView(
+            row,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         dlg.window?.let { win ->
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
                     context,
                     win,
-                    dp(20).toFloat(),
+                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
                     isDark,
                     HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
                 )
@@ -134,6 +150,7 @@ internal class SecondaryCapsule(
             win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 title = "HyperHaloSecondaryCapsule"
+                OverlayDesignTokens.configureEdgeToEdgeWindow(this)
                 gravity = Gravity.TOP or Gravity.START
                 this.x = x
                 this.y = y
@@ -142,10 +159,6 @@ internal class SecondaryCapsule(
         }
         dialog = dlg
         contentRow = row
-        row.scaleX = 0.86f
-        row.scaleY = 0.86f
-        row.pivotX = if (capsuleOnLeft) w.toFloat() else 0f
-        row.pivotY = h / 2f
         runCatching { dlg.show() }.onFailure {
             dialog = null
             contentRow = null
@@ -154,15 +167,30 @@ internal class SecondaryCapsule(
         }
         HyperMaterialHelper.runWhenMaterialReady(dlg) {
             if (dialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+            val win = dlg.window ?: return@runWhenMaterialReady
+            val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+            if (win.decorView !== scaleTarget) {
+                win.decorView.scaleX = 1f
+                win.decorView.scaleY = 1f
+            }
+            val tw = scaleTarget.width.takeIf { it > 0 } ?: w
+            val th = scaleTarget.height.takeIf { it > 0 } ?: h
+            scaleTarget.pivotX = if (capsuleOnLeft) tw.toFloat() else 0f
+            scaleTarget.pivotY = th / 2f
+            scaleTarget.scaleX = 0.86f
+            scaleTarget.scaleY = 0.86f
+            onRevealed?.invoke()
+
             windowAnimator?.cancel()
+            val enterInterp = OverlayDesignTokens.enterInterpolator()
             windowAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
-                duration = 140L
-                interpolator = DecelerateInterpolator(1.4f)
+                duration = OverlayDesignTokens.CAPSULE_ENTER_MS
+                interpolator = enterInterp
                 addUpdateListener { anim ->
                     val f = anim.animatedFraction
                     val scale = 0.86f + 0.14f * f
-                    row.scaleX = scale
-                    row.scaleY = scale
+                    scaleTarget.scaleX = scale
+                    scaleTarget.scaleY = scale
                     updateDialogAlpha(dlg, anim.animatedValue as Float)
                 }
                 start()
@@ -193,8 +221,27 @@ internal class SecondaryCapsule(
         return true
     }
 
-    private fun setHighlight(chip: Chip?, playHaptic: Boolean = true) {
+    private fun animateChipTextColor(tv: TextView, targetColor: Int, animate: Boolean) {
+        chipColorAnimators.remove(tv)?.cancel()
+        if (!animate || tv.currentTextColor == targetColor) {
+            tv.setTextColor(targetColor)
+            return
+        }
+        val anim = ValueAnimator.ofArgb(tv.currentTextColor, targetColor).apply {
+            duration = 90L
+            addUpdateListener { a -> tv.setTextColor(a.animatedValue as Int) }
+            start()
+        }
+        chipColorAnimators[tv] = anim
+    }
+
+    private fun setHighlight(
+        chip: Chip?,
+        playHaptic: Boolean = true,
+        animateColor: Boolean = true
+    ) {
         if (chip === highlightedChip) return
+        val hoverInterp = OverlayDesignTokens.hoverInterpolator()
         highlightedChip?.let { prev ->
             (prev.view.background as? GradientDrawable)?.apply {
                 setColor(Color.TRANSPARENT)
@@ -205,9 +252,15 @@ internal class SecondaryCapsule(
                 prev.view.outlineAmbientShadowColor = Color.TRANSPARENT
                 prev.view.outlineSpotShadowColor = Color.TRANSPARENT
             }
-            prev.view.setTextColor(idleTextColor)
+            animateChipTextColor(prev.view, idleTextColor, animateColor)
             prev.view.animate().cancel()
-            prev.view.animate().scaleX(1f).scaleY(1f).setDuration(85L).start()
+            prev.view.animate()
+                .setStartDelay(0L)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(85L)
+                .setInterpolator(hoverInterp)
+                .start()
         }
         highlightedChip = chip
         chip?.let { cur ->
@@ -220,11 +273,21 @@ internal class SecondaryCapsule(
                 cur.view.outlineAmbientShadowColor = activeShadowColor
                 cur.view.outlineSpotShadowColor = activeShadowColor
             }
-            cur.view.setTextColor(activeTextColor)
+            animateChipTextColor(cur.view, activeTextColor, animateColor)
             cur.view.animate().cancel()
-            cur.view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(90L).start()
+            cur.view.animate()
+                .setStartDelay(0L)
+                .scaleX(1.06f)
+                .scaleY(1.06f)
+                .setDuration(90L)
+                .setInterpolator(hoverInterp)
+                .start()
             if (playHaptic) {
-                cur.view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastHapticMs >= 55L) {
+                    lastHapticMs = nowMs
+                    cur.view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
             }
         }
     }
@@ -232,7 +295,10 @@ internal class SecondaryCapsule(
     fun dismiss(animate: Boolean = false) {
         highlightedChip = null
         keepDefaultSelected = false
-        chips.forEach { runCatching { it.view.animate().cancel() } }
+        chips.forEach {
+            chipColorAnimators.remove(it.view)?.cancel()
+            runCatching { it.view.animate().cancel() }
+        }
         chips.clear()
         windowAnimator?.cancel()
         windowAnimator = null
@@ -240,7 +306,6 @@ internal class SecondaryCapsule(
         closingDialog = null
 
         val dlg = dialog ?: return
-        val row = contentRow
         dialog = null
         contentRow = null
 
@@ -250,18 +315,20 @@ internal class SecondaryCapsule(
         }
 
         closingDialog = dlg
-        val startAlpha = dlg.window?.attributes?.alpha ?: 1f
-        val startScale = row?.scaleX ?: 1f
+        val win = dlg.window
+        val scaleTarget = win?.let { HyperMaterialHelper.resolveScaleTargetView(it) }
+        val startAlpha = win?.attributes?.alpha ?: 1f
+        val startScale = scaleTarget?.scaleX ?: 1f
         windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 90L
-            interpolator = AccelerateInterpolator()
+            duration = OverlayDesignTokens.CAPSULE_EXIT_MS
+            interpolator = OverlayDesignTokens.exitInterpolator()
             var cancelled = false
             addUpdateListener { anim ->
                 val f = anim.animatedFraction
-                if (row != null) {
+                if (scaleTarget != null) {
                     val s = startScale + (0.88f - startScale) * f
-                    row.scaleX = s
-                    row.scaleY = s
+                    scaleTarget.scaleX = s
+                    scaleTarget.scaleY = s
                 }
                 updateDialogAlpha(dlg, startAlpha * (1f - f))
             }

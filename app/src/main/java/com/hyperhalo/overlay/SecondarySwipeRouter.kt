@@ -213,6 +213,7 @@ class SecondarySwipeRouter(
     private val screenWidthPx: Int = 0,
     private val screenHeightPx: Int = 0,
     private val onEdgeBackArmed: (() -> Unit)? = null,
+    private val onEdgeBackDisarmed: (() -> Unit)? = null,
     private val onEdgeBackTriggered: (() -> Unit)? = null
 ) {
     private val inwardPadPx = 32f * density
@@ -234,6 +235,25 @@ class SecondarySwipeRouter(
     private var edgeStartX: Float = 0f
     private var edgeStartY: Float = 0f
     private var lastEdgeBackTriggerMs: Long = 0L
+    private var pendingScrollDy: Int = 0
+    private var scrollFrameScheduled: Boolean = false
+    private val scrollFrameCallback = android.view.Choreographer.FrameCallback {
+        scrollFrameScheduled = false
+        val dy = pendingScrollDy
+        pendingScrollDy = 0
+        if (dy != 0 && dockScrollView.isAttachedToWindow) {
+            dockScrollView.scrollBy(0, dy)
+            onDockScrolled()
+        }
+    }
+
+    private fun cancelScheduledScroll() {
+        pendingScrollDy = 0
+        if (scrollFrameScheduled) {
+            scrollFrameScheduled = false
+            android.view.Choreographer.getInstance().removeFrameCallback(scrollFrameCallback)
+        }
+    }
 
     fun onStart(rawX: Float, rawY: Float) {
         if (activeTarget != SecondarySwipeLogic.Target.NONE) {
@@ -290,14 +310,18 @@ class SecondarySwipeRouter(
         when (activeTarget) {
             SecondarySwipeLogic.Target.DOCK_SCROLL -> {
                 if (!dockScrollView.isAttachedToWindow) {
+                    cancelScheduledScroll()
                     tracker.clear()
                     activeTarget = SecondarySwipeLogic.Target.NONE
                     return
                 }
                 val dy = tracker.onMove(rawY, SystemClock.uptimeMillis())
                 if (dy != 0) {
-                    dockScrollView.scrollBy(0, dy)
-                    onDockScrolled()
+                    pendingScrollDy += dy
+                    if (!scrollFrameScheduled) {
+                        scrollFrameScheduled = true
+                        android.view.Choreographer.getInstance().postFrameCallback(scrollFrameCallback)
+                    }
                 }
             }
             SecondarySwipeLogic.Target.EDGE_BACK -> {
@@ -315,7 +339,9 @@ class SecondarySwipeRouter(
                             activeTarget = SecondarySwipeLogic.Target.NONE
                         }
                     }
-                    SecondarySwipeLogic.EdgeBackMoveResult.DISARMED,
+                    SecondarySwipeLogic.EdgeBackMoveResult.DISARMED -> {
+                        onEdgeBackDisarmed?.invoke()
+                    }
                     SecondarySwipeLogic.EdgeBackMoveResult.UNCHANGED -> Unit
                 }
             }
@@ -329,6 +355,14 @@ class SecondarySwipeRouter(
     fun onEnd(rawX: Float, rawY: Float) {
         when (activeTarget) {
             SecondarySwipeLogic.Target.DOCK_SCROLL -> {
+                if (pendingScrollDy != 0 && dockScrollView.isAttachedToWindow) {
+                    val dy = pendingScrollDy
+                    cancelScheduledScroll()
+                    dockScrollView.scrollBy(0, dy)
+                    onDockScrolled()
+                } else {
+                    cancelScheduledScroll()
+                }
                 val flingVy = tracker.finishFlingVelocityY(SystemClock.uptimeMillis())
                 if (flingVy != 0 && dockScrollView.isAttachedToWindow) {
                     dockScrollView.fling(flingVy)
@@ -353,6 +387,7 @@ class SecondarySwipeRouter(
     fun onCancel(rawX: Float, rawY: Float) {
         when (activeTarget) {
             SecondarySwipeLogic.Target.DOCK_SCROLL -> {
+                cancelScheduledScroll()
                 tracker.clear()
             }
             SecondarySwipeLogic.Target.EDGE_BACK -> {
@@ -367,6 +402,7 @@ class SecondarySwipeRouter(
     }
 
     fun reset() {
+        cancelScheduledScroll()
         tracker.clear()
         edgeBackTracker.clear()
         activeTarget = SecondarySwipeLogic.Target.NONE

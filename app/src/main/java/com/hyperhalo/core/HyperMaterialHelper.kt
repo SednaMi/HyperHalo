@@ -217,6 +217,8 @@ object HyperMaterialHelper {
         private val rimTopAlpha: Int
         private val rimBottomAlpha: Int
         private val rimMidAlpha: Int
+        private val bodyBaseAlpha: Int
+        private val contourBaseAlpha: Int
 
         init {
             val alphaSlot = params42[14].coerceIn(0f, 0.6f)
@@ -277,6 +279,8 @@ object HyperMaterialHelper {
             rimPaint.strokeWidth = (0.75f * density).coerceAtLeast(1.2f)
             contourPaint.strokeWidth = (0.5f * density).coerceAtLeast(1f)
             contourPaint.color = Color.parseColor(if (isDark) "#1A000000" else "#0D000000")
+            bodyBaseAlpha = Color.alpha(bodyColor)
+            contourBaseAlpha = Color.alpha(contourPaint.color)
         }
 
         override fun onBoundsChange(bounds: android.graphics.Rect) {
@@ -342,11 +346,21 @@ object HyperMaterialHelper {
         }
 
         override fun setAlpha(alpha: Int) {
-            bodyPaint.alpha = alpha
+            val clamped = alpha.coerceIn(0, 255)
+            val scale = clamped / 255f
+            bodyPaint.alpha = (bodyBaseAlpha * scale).roundToInt()
+            sheenPaint.alpha = clamped
+            rimPaint.alpha = clamped
+            contourPaint.alpha = (contourBaseAlpha * scale).roundToInt()
+            invalidateSelf()
         }
 
         override fun setColorFilter(colorFilter: ColorFilter?) {
             bodyPaint.colorFilter = colorFilter
+            sheenPaint.colorFilter = colorFilter
+            rimPaint.colorFilter = colorFilter
+            contourPaint.colorFilter = colorFilter
+            invalidateSelf()
         }
 
         @Deprecated("Deprecated in Java")
@@ -377,6 +391,8 @@ object HyperMaterialHelper {
         private val rimTopAlpha: Int
         private val rimMidAlpha: Int
         private val rimBottomAlpha: Int
+        private val bodyBaseAlpha: Int
+        private val contourBaseAlpha: Int
 
         init {
             val isReadable = surfaceStyle == GlassSurfaceStyle.READABLE_PANEL
@@ -395,6 +411,8 @@ object HyperMaterialHelper {
             rimPaint.strokeWidth = (0.75f * density).coerceAtLeast(1.2f)
             contourPaint.strokeWidth = (0.5f * density).coerceAtLeast(1f)
             contourPaint.color = Color.parseColor(if (isDark) "#26000000" else "#12000000")
+            bodyBaseAlpha = Color.alpha(bodyPaint.color)
+            contourBaseAlpha = Color.alpha(contourPaint.color)
         }
 
         override fun onBoundsChange(bounds: android.graphics.Rect) {
@@ -458,11 +476,21 @@ object HyperMaterialHelper {
         }
 
         override fun setAlpha(alpha: Int) {
-            bodyPaint.alpha = alpha
+            val clamped = alpha.coerceIn(0, 255)
+            val scale = clamped / 255f
+            bodyPaint.alpha = (bodyBaseAlpha * scale).roundToInt()
+            frostSheenPaint.alpha = clamped
+            rimPaint.alpha = clamped
+            contourPaint.alpha = (contourBaseAlpha * scale).roundToInt()
+            invalidateSelf()
         }
 
         override fun setColorFilter(colorFilter: ColorFilter?) {
             bodyPaint.colorFilter = colorFilter
+            frostSheenPaint.colorFilter = colorFilter
+            rimPaint.colorFilter = colorFilter
+            contourPaint.colorFilter = colorFilter
+            invalidateSelf()
         }
 
         @Deprecated("Deprecated in Java")
@@ -565,6 +593,38 @@ object HyperMaterialHelper {
             cr.registerContentObserver(Settings.Secure.getUriFor("material_style"), false, observer)
             cr.registerContentObserver(Settings.Secure.getUriFor("material_style_selected"), false, observer)
             cr.registerContentObserver(Settings.Secure.getUriFor("background_blur_enable"), false, observer)
+        }
+    }
+
+    fun resolveSurfaceContrastMetrics(
+        context: Context,
+        isDark: Boolean,
+        surfaceStyle: GlassSurfaceStyle
+    ): BackdropContrastResolver.SurfaceContrastMetrics {
+        val useSfg = PortalPrefs.settings.value.useHyperLightSfg
+        val sysMode = if (useSfg) null else resolveSystemMaterialMode(context)
+        return when (sysMode) {
+            SystemMaterialMode.BLUR_DISABLED -> BackdropContrastResolver.SurfaceContrastMetrics(
+                surfaceAlpha = 0.95f,
+                surfaceLuma = if (isDark) 0.12f else 0.98f,
+                lockToTheme = true
+            )
+            SystemMaterialMode.LIGHT_FROSTED -> BackdropContrastResolver.SurfaceContrastMetrics(
+                surfaceAlpha = if (surfaceStyle == GlassSurfaceStyle.READABLE_PANEL) {
+                    if (isDark) 0.62f else 0.66f
+                } else {
+                    if (isDark) 0.40f else 0.43f
+                },
+                surfaceLuma = if (isDark) 0.11f else 0.96f
+            )
+            else -> BackdropContrastResolver.SurfaceContrastMetrics(
+                surfaceAlpha = if (surfaceStyle == GlassSurfaceStyle.READABLE_PANEL) {
+                    if (isDark) 0.34f else 0.36f
+                } else {
+                    if (isDark) 0.08f else 0.10f
+                },
+                surfaceLuma = if (isDark) 0.12f else 0.96f
+            )
         }
     }
 
@@ -766,10 +826,11 @@ object HyperMaterialHelper {
         } else {
             Color.parseColor(if (isReadable) "#F5FFFFFF" else "#EEF7F8FA")
         }
-        val strokeColor = Color.parseColor(if (isDark) "#29FFFFFF" else "#1A000000")
+        val strokeColor = Color.parseColor(if (isDark) "#2EFFFFFF" else "#26000000")
         configureRoundedClip(decor, cornerRadiusPx, smoothCorner)
         targetView.background = null
         decor.background = null
+        decor.elevation = 6f * density
         window.setBackgroundDrawable(
             GradientDrawable().apply {
                 setColor(fillColor)
@@ -873,7 +934,35 @@ object HyperMaterialHelper {
         }
 
         val miGlassSupported = HyperLightSoftGlassClient.isSystemGlassSupported()
+        val appCtx = context.applicationContext ?: context
+        val windowRef = WeakReference(window)
+        val decorRef = WeakReference(decor)
+        val nativeRefreshCallback: (View) -> Unit = { attachedTarget ->
+            val w = windowRef.get()
+            val d = decorRef.get()
+            if (w != null && d != null) {
+                val latestUseSfg = PortalPrefs.settings.value.useHyperLightSfg
+                val latestSysMode = if (latestUseSfg) null else resolveSystemMaterialMode(appCtx)
+                val latestRawSfg = getSfgSnapshot(appCtx)
+                val latestEffectiveSfg = if (latestUseSfg) latestRawSfg else SfgSnapshot()
+                when {
+                    latestSysMode == SystemMaterialMode.BLUR_DISABLED -> {
+                        applySolidSurface(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
+                    }
+                    probeOrCheckPassBlurAllowed(attachedTarget) -> {
+                        commitNativeMaterial(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)
+                    }
+                    latestUseSfg || latestSysMode == SystemMaterialMode.SOFT_GLASS -> {
+                        applyWindowBlurFallback(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, latestEffectiveSfg, surfaceStyle, smoothCorner)
+                    }
+                    else -> {
+                        applySystemFrostedBlur(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
+                    }
+                }
+            }
+        }
         if (miGlassSupported && passBlurAllowedInProcess == true && targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
+            ensureLifecycleAttached(targetView, nativeRefreshCallback)
             return commitNativeMaterial(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)
         }
 
@@ -905,31 +994,7 @@ object HyperMaterialHelper {
         }
 
         if (miGlassSupported && passBlurAllowedInProcess != false) {
-            val appCtx = context.applicationContext ?: context
-            val windowRef = WeakReference(window)
-            val decorRef = WeakReference(decor)
-            ensureLifecycleAttached(targetView) { attachedTarget ->
-                val w = windowRef.get() ?: return@ensureLifecycleAttached
-                val d = decorRef.get() ?: return@ensureLifecycleAttached
-                val latestUseSfg = PortalPrefs.settings.value.useHyperLightSfg
-                val latestSysMode = if (latestUseSfg) null else resolveSystemMaterialMode(appCtx)
-                val latestRawSfg = getSfgSnapshot(appCtx)
-                val latestEffectiveSfg = if (latestUseSfg) latestRawSfg else SfgSnapshot()
-                when {
-                    latestSysMode == SystemMaterialMode.BLUR_DISABLED -> {
-                        applySolidSurface(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
-                    }
-                    probeOrCheckPassBlurAllowed(attachedTarget) -> {
-                        commitNativeMaterial(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)
-                    }
-                    latestUseSfg || latestSysMode == SystemMaterialMode.SOFT_GLASS -> {
-                        applyWindowBlurFallback(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, latestEffectiveSfg, surfaceStyle, smoothCorner)
-                    }
-                    else -> {
-                        applySystemFrostedBlur(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
-                    }
-                }
-            }
+            ensureLifecycleAttached(targetView, nativeRefreshCallback)
             if (targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
                 if (probeOrCheckPassBlurAllowed(targetView)) {
                     return commitNativeMaterial(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)

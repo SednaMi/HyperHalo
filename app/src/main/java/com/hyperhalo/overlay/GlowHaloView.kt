@@ -2,7 +2,6 @@ package com.hyperhalo.overlay
 
 import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -16,10 +15,9 @@ import android.view.animation.LinearInterpolator
 /**
  * Super-XiaoAi Focus Notification inspired iridescent rotating neon halo.
  *
- * - Charging mode (default): uses software layer + BlurMaskFilter for a wide bloom while charging.
- * - Ambient / card mode ([enableAmbient] / [startAmbient]): switches to pure GPU hardware-accelerated
- *   multi-pass translucent strokes so dragging & sidebar scrolling stay locked at 120 FPS with zero
- *   software-bitmap CPU overhead.
+ * Uses pure GPU hardware-accelerated multi-pass strokes with Gaussian-like alpha falloff
+ * for both charging and ambient/card modes so rendering stays locked at 120Hz with zero
+ * CPU software-layer stalls or hard edge clipping.
  */
 class GlowHaloView(context: Context) : View(context) {
 
@@ -47,7 +45,7 @@ class GlowHaloView(context: Context) : View(context) {
             invalidate()
         }
 
-    private var hardwareGlow: Boolean = false
+    private var ambientMode: Boolean = false
 
     private val haloColors = intArrayOf(
         0xFFFF9A44.toInt(),
@@ -64,6 +62,10 @@ class GlowHaloView(context: Context) : View(context) {
     private var shaderH = -1
     private val shaderMatrix = Matrix()
     private val drawRect = RectF()
+
+    private val wideBloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
 
     private val outerBloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -82,64 +84,47 @@ class GlowHaloView(context: Context) : View(context) {
     }
 
     private val dp0_5: Float = dp(0.5f)
-    private val dp6: Float = dp(6f)
+    private val dp4: Float = dp(4f)
 
     private var ambientPeakOnAttach = -1f
     private var rotateAnimator: ValueAnimator? = null
     private var fadeAnimator: ValueAnimator? = null
 
     init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        setLayerType(LAYER_TYPE_NONE, null)
         applyStyle()
     }
 
     private fun applyStyle() {
-        if (hardwareGlow) {
-            outerBloomPaint.maskFilter = null
-            softHaloPaint.maskFilter = null
-            midGlowPaint.maskFilter = null
-            if (compact) {
-                outerBloomPaint.strokeWidth = dp(6.0f)
-                softHaloPaint.strokeWidth = dp(3.8f)
-                midGlowPaint.strokeWidth = dp(2.2f)
-                crispRimPaint.strokeWidth = dp(1.3f)
-            } else {
-                outerBloomPaint.strokeWidth = dp(11f)
-                softHaloPaint.strokeWidth = dp(6.8f)
-                midGlowPaint.strokeWidth = dp(3.8f)
-                crispRimPaint.strokeWidth = dp(1.8f)
-            }
-        } else if (compact) {
-            outerBloomPaint.strokeWidth = dp(4f)
-            outerBloomPaint.maskFilter = BlurMaskFilter(dp(5f), BlurMaskFilter.Blur.NORMAL)
-            midGlowPaint.strokeWidth = dp(2.4f)
-            midGlowPaint.maskFilter = BlurMaskFilter(dp(2.5f), BlurMaskFilter.Blur.NORMAL)
-            crispRimPaint.strokeWidth = dp(1.4f)
+        if (compact) {
+            wideBloomPaint.strokeWidth = dp(5.4f)
+            outerBloomPaint.strokeWidth = dp(3.8f)
+            softHaloPaint.strokeWidth = dp(2.6f)
+            midGlowPaint.strokeWidth = dp(1.7f)
+            crispRimPaint.strokeWidth = dp(1.1f)
         } else {
+            wideBloomPaint.strokeWidth = dp(16f)
             outerBloomPaint.strokeWidth = dp(11f)
-            outerBloomPaint.maskFilter = BlurMaskFilter(dp(14f), BlurMaskFilter.Blur.NORMAL)
-            midGlowPaint.strokeWidth = dp(5f)
-            midGlowPaint.maskFilter = BlurMaskFilter(dp(5f), BlurMaskFilter.Blur.NORMAL)
-            crispRimPaint.strokeWidth = dp(2.4f)
+            softHaloPaint.strokeWidth = dp(7.2f)
+            midGlowPaint.strokeWidth = dp(4.2f)
+            crispRimPaint.strokeWidth = dp(2.1f)
         }
     }
 
-    /** Fades the halo in to [peak] and keeps the gradient rotating on GPU until [stopAmbient] / detach. */
+    /** Fades the halo smoothly from its current state to [peak] while continuing rotation seamlessly. */
     fun startAmbient(peak: Float = 0.6f, periodMs: Long = 5200L, fadeInMs: Long = 320L) {
+        val fromProgress = progress
+        val startAngle = ((sweepAngle % 360f) + 360f) % 360f
         stopAmbient()
-        if (!hardwareGlow) {
-            hardwareGlow = true
-            setLayerType(LAYER_TYPE_NONE, null)
-            applyStyle()
-        }
+        ambientMode = true
         val target = peak.coerceIn(0f, 1f)
-        fadeAnimator = ValueAnimator.ofFloat(0f, target).apply {
+        fadeAnimator = ValueAnimator.ofFloat(fromProgress, target).apply {
             duration = fadeInMs
             interpolator = DecelerateInterpolator(1.4f)
             addUpdateListener { progress = it.animatedValue as Float }
             start()
         }
-        rotateAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
+        rotateAnimator = ValueAnimator.ofFloat(startAngle, startAngle + 360f).apply {
             duration = periodMs
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
@@ -150,11 +135,7 @@ class GlowHaloView(context: Context) : View(context) {
 
     /** Starts the ambient halo as soon as the view is attached (and stops it on detach). */
     fun enableAmbient(peak: Float = 0.6f) {
-        if (!hardwareGlow) {
-            hardwareGlow = true
-            setLayerType(LAYER_TYPE_NONE, null)
-            applyStyle()
-        }
+        ambientMode = true
         ambientPeakOnAttach = peak
         if (isAttachedToWindow) startAmbient(peak)
     }
@@ -207,6 +188,7 @@ class GlowHaloView(context: Context) : View(context) {
             shaderH = height
             val nextShader = SweepGradient(cx, cy, haloColors, haloPositions)
             shader = nextShader
+            wideBloomPaint.shader = nextShader
             outerBloomPaint.shader = nextShader
             softHaloPaint.shader = nextShader
             midGlowPaint.shader = nextShader
@@ -217,36 +199,32 @@ class GlowHaloView(context: Context) : View(context) {
         shaderMatrix.setRotate(sweepAngle, cx, cy)
         activeShader.setLocalMatrix(shaderMatrix)
 
-        val breathe = if (hardwareGlow) 0f else dp6 * (1f - progress)
-        val minInset = if (compact) dp0_5 else dp6
-        val inset = (haloInsetPx - breathe).coerceAtLeast(minInset)
+        val halfMaxStroke = wideBloomPaint.strokeWidth * 0.5f + dp0_5
+        val breathe = if (ambientMode) 0f else dp4 * (1f - progress)
+        val inset = (haloInsetPx - breathe).coerceAtLeast(halfMaxStroke)
         drawRect.set(inset, inset, width - inset, height - inset)
         if (drawRect.width() <= 0f || drawRect.height() <= 0f) return
         val maxR = minOf(drawRect.width(), drawRect.height()) / 2f
         val drawRadius = (if (compact) cornerRadiusPx - inset else cornerRadiusPx).coerceIn(0f, maxR)
 
-        if (hardwareGlow) {
-            outerBloomPaint.alpha = (progress * 44f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
-
-            softHaloPaint.alpha = (progress * 88f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, softHaloPaint)
-
-            midGlowPaint.alpha = (progress * 155f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
-
-            crispRimPaint.alpha = (progress * 235f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
+        if (compact) {
+            wideBloomPaint.alpha = (progress * 22f).toInt().coerceIn(0, 255)
+            outerBloomPaint.alpha = (progress * 52f).toInt().coerceIn(0, 255)
+            softHaloPaint.alpha = (progress * 98f).toInt().coerceIn(0, 255)
+            midGlowPaint.alpha = (progress * 165f).toInt().coerceIn(0, 255)
+            crispRimPaint.alpha = (progress * 240f).toInt().coerceIn(0, 255)
         } else {
-            outerBloomPaint.alpha = (progress * 215f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
-
-            midGlowPaint.alpha = (progress * 240f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
-
+            wideBloomPaint.alpha = (progress * 20f).toInt().coerceIn(0, 255)
+            outerBloomPaint.alpha = (progress * 48f).toInt().coerceIn(0, 255)
+            softHaloPaint.alpha = (progress * 96f).toInt().coerceIn(0, 255)
+            midGlowPaint.alpha = (progress * 175f).toInt().coerceIn(0, 255)
             crispRimPaint.alpha = (progress * 255f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
         }
+        canvas.drawRoundRect(drawRect, drawRadius, drawRadius, wideBloomPaint)
+        canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
+        canvas.drawRoundRect(drawRect, drawRadius, drawRadius, softHaloPaint)
+        canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
+        canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
     }
 
     private fun dp(value: Float): Float = TypedValue.applyDimension(

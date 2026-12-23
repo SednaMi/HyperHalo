@@ -7,6 +7,7 @@ import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.Layout
@@ -32,6 +33,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.BigBangMode
 import com.hyperhalo.core.BigBangToken
 import com.hyperhalo.core.BigBangTokenizer
@@ -40,6 +42,7 @@ import com.hyperhalo.core.CardTopHintResolver
 import com.hyperhalo.core.DiagnosticLogger
 import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
+import com.hyperhalo.core.LiveBackdropLumaClient
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
 import com.hyperhalo.core.SystemToastHelper
@@ -188,13 +191,20 @@ internal class BigBangPanelController(
         tempDragFrameScheduled = false
         hasPendingTempDragFrame = false
     }
+    private var tempDragTextView: TextView? = null
+    private var tempDragTextUseLight: Boolean? = null
+    private var tempDragTextShadowColor: Int = BackdropContrastResolver.DARK_TEXT_SHADOW
+    private var tempDragTextColorAnim: ValueAnimator? = null
+    private var tempDragHoveringDock: Boolean = false
+    private val argbEvaluator = android.animation.ArgbEvaluator()
+    private val chipColorAnimators = java.util.WeakHashMap<TextView, ValueAnimator>()
     private var focusGlowAnimator: ValueAnimator? = null
     private var pendingFocusGlowRunnable: Runnable? = null
     private val focusGlowTargets = mutableListOf<BigBangToken>()
     private var dismissed = false
 
-    private val enterInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
-    private val exitInterpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+    private val enterInterpolator = OverlayDesignTokens.enterInterpolator()
+    private val exitInterpolator = OverlayDesignTokens.exitInterpolator()
 
     val currentSelectedText: String
         get() = BigBangTokenizer.joinSelectedTokens(tokens, selectedIndices)
@@ -206,9 +216,9 @@ internal class BigBangPanelController(
     fun show() {
         if (dismissed || tokens.isEmpty()) return
 
-        val dm = appContext.resources.displayMetrics
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
+        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
+        screenW = metrics.width
+        screenH = metrics.height
 
         dockRefH = if (dockCard.height > 0) dockCard.height else (screenH * 0.54f).toInt()
         val dockLoc = IntArray(2)
@@ -219,11 +229,26 @@ internal class BigBangPanelController(
             screenH / 2
         }
 
-        cardMaxW = (screenW - dp(77) - dp(10) - dp(14)).coerceAtLeast(dp(180))
-        baseTopCardX = if (activeSide == PortalSide.RIGHT) dp(14) else dp(87)
+        cardMaxW = if (dockCard.width > 0) {
+            val avail = if (activeSide == PortalSide.RIGHT) {
+                dockLoc[0] - dp(10) - dp(14)
+            } else {
+                screenW - (dockLoc[0] + dockCard.width) - dp(10) - dp(14)
+            }
+            avail.coerceAtLeast(dp(180))
+        } else {
+            (screenW - dp(77) - dp(10) - dp(14)).coerceAtLeast(dp(180))
+        }
+        baseTopCardX = if (activeSide == PortalSide.RIGHT) {
+            dp(14)
+        } else if (dockCard.width > 0) {
+            (dockLoc[0] + dockCard.width + dp(10)).coerceAtLeast(dp(14))
+        } else {
+            dp(87)
+        }
 
         // --- Top Card Dialog (mode segmented header + wrap_content chips/sentences up to ~65% of sidebar height) ---
-        val tDialog = createPanelDialog()
+        val tDialog = createPanelDialog(windowTitle = "HyperHaloBigBangTop")
         modeHeaderHeightPx = dp(38)
         val headerRow = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -312,15 +337,13 @@ internal class BigBangPanelController(
         currentTopY = computeTopY(topCardH, includeBottom = false, bottomH = 0)
 
         val startX = topCardX + if (activeSide == PortalSide.RIGHT) dp(24) else -dp(24)
-        rootContainer.scaleX = 0.94f
-        rootContainer.scaleY = 0.94f
         tDialog.setContentView(rootContainer, ViewGroup.LayoutParams(topCardW, topCardH))
         tDialog.window?.let { win ->
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
                     appContext,
                     win,
-                    dp(20).toFloat(),
+                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
                     isDark,
                     HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
                 )
@@ -345,12 +368,24 @@ internal class BigBangPanelController(
         HyperMaterialHelper.runWhenMaterialReady(tDialog) {
             if (dismissed || topDialog !== tDialog || !tDialog.isShowing) return@runWhenMaterialReady
             scrollToFocusedParagraph()
-            rootContainer.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(320L)
-                .setInterpolator(enterInterpolator)
-                .start()
+            tDialog.window?.let { win ->
+                val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+                if (win.decorView !== scaleTarget) {
+                    win.decorView.scaleX = 1f
+                    win.decorView.scaleY = 1f
+                }
+                scaleTarget.resetPivot()
+                scaleTarget.scaleX = 0.94f
+                scaleTarget.scaleY = 0.94f
+                scaleTarget.animate().cancel()
+                scaleTarget.animate()
+                    .setStartDelay(0L)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(OverlayDesignTokens.PANEL_ENTER_MS)
+                    .setInterpolator(enterInterpolator)
+                    .start()
+            }
             animateDialogWindow(
                 dialog = tDialog,
                 fromX = startX,
@@ -359,7 +394,7 @@ internal class BigBangPanelController(
                 toY = null,
                 fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
                 toAlpha = 1f,
-                durationMs = 320L,
+                durationMs = OverlayDesignTokens.PANEL_ENTER_MS,
                 interpolator = enterInterpolator
             )
         }
@@ -375,6 +410,31 @@ internal class BigBangPanelController(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.animate().cancel()
+                        v.animate()
+                            .setStartDelay(0L)
+                            .scaleX(0.94f)
+                            .scaleY(0.94f)
+                            .setDuration(75L)
+                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .start()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.animate().cancel()
+                        v.animate()
+                            .setStartDelay(0L)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(110L)
+                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .start()
+                    }
+                }
+                false
+            }
             setOnClickListener { v ->
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 onClick()
@@ -463,6 +523,10 @@ internal class BigBangPanelController(
         topDialog?.let { dlg ->
             dlg.window?.let { win ->
                 dialogAnimators.remove(dlg)?.cancel()
+                val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+                scaleTarget.animate().cancel()
+                scaleTarget.scaleX = 1f
+                scaleTarget.scaleY = 1f
                 val lp = win.attributes
                 val startY = lp.y
                 val startAlpha = lp.alpha
@@ -482,7 +546,7 @@ internal class BigBangPanelController(
                             HyperMaterialHelper.applyWindowGlassBlur(
                                 appContext,
                                 win,
-                                dp(20).toFloat(),
+                                dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
                                 isDark,
                                 HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
                             )
@@ -527,7 +591,7 @@ internal class BigBangPanelController(
         onSelectionChanged("", baseText)
     }
 
-    fun animateOut(durationMs: Long = 220L, onEnd: (() -> Unit)? = null) {
+    fun animateOut(durationMs: Long = OverlayDesignTokens.PANEL_EXIT_MS, onEnd: (() -> Unit)? = null) {
         if (dismissed) {
             onEnd?.invoke()
             return
@@ -538,6 +602,8 @@ internal class BigBangPanelController(
         bottomHintJob = null
         chipLayout?.cancelSentenceAssist()
         cancelFocusGlow(restoreStyle = false)
+        chipColorAnimators.values.forEach { it.cancel() }
+        chipColorAnimators.clear()
         topRootLayout?.animate()?.cancel()
         bottomContainerView?.animate()?.cancel()
         dismissTempDragCardImmediate()
@@ -548,8 +614,21 @@ internal class BigBangPanelController(
 
         val primaryOut = bDlg ?: tDlg
         if (tDlg != null) {
-            val curX = tDlg.window?.attributes?.x ?: topCardX
-            val curA = tDlg.window?.attributes?.alpha ?: 1f
+            val win = tDlg.window
+            if (win != null) {
+                val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                st.resetPivot()
+                st.animate().cancel()
+                st.animate()
+                    .setStartDelay(0L)
+                    .scaleX(0.94f)
+                    .scaleY(0.94f)
+                    .setDuration(durationMs)
+                    .setInterpolator(exitInterpolator)
+                    .start()
+            }
+            val curX = win?.attributes?.x ?: topCardX
+            val curA = win?.attributes?.alpha ?: 1f
             animateDialogWindow(
                 dialog = tDlg,
                 fromX = curX,
@@ -559,7 +638,7 @@ internal class BigBangPanelController(
                 fromAlpha = curA,
                 toAlpha = 0f,
                 durationMs = durationMs,
-                interpolator = AccelerateInterpolator()
+                interpolator = exitInterpolator
             ) {
                 if (primaryOut === tDlg) {
                     dismissImmediate()
@@ -568,8 +647,21 @@ internal class BigBangPanelController(
             }
         }
         if (bDlg != null) {
-            val curX = bDlg.window?.attributes?.x ?: bottomCardX
-            val curA = bDlg.window?.attributes?.alpha ?: 1f
+            val win = bDlg.window
+            if (win != null) {
+                val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                st.resetPivot()
+                st.animate().cancel()
+                st.animate()
+                    .setStartDelay(0L)
+                    .scaleX(0.94f)
+                    .scaleY(0.94f)
+                    .setDuration(durationMs)
+                    .setInterpolator(exitInterpolator)
+                    .start()
+            }
+            val curX = win?.attributes?.x ?: bottomCardX
+            val curA = win?.attributes?.alpha ?: 1f
             animateDialogWindow(
                 dialog = bDlg,
                 fromX = curX,
@@ -579,7 +671,7 @@ internal class BigBangPanelController(
                 fromAlpha = curA,
                 toAlpha = 0f,
                 durationMs = durationMs,
-                interpolator = AccelerateInterpolator()
+                interpolator = exitInterpolator
             ) {
                 if (primaryOut === bDlg) {
                     dismissImmediate()
@@ -602,6 +694,8 @@ internal class BigBangPanelController(
         chipLayout?.cancelSentenceAssist()
         cancelPendingTempDragFrame()
         cancelFocusGlow(restoreStyle = false)
+        chipColorAnimators.values.forEach { it.cancel() }
+        chipColorAnimators.clear()
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
         runningAnimators.toList().forEach { it.cancel() }
@@ -1093,18 +1187,19 @@ internal class BigBangPanelController(
     }
 
     private fun computeTopY(topH: Int, includeBottom: Boolean, bottomH: Int): Int {
+        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
         val groupH = if (includeBottom) topH + pairGapH + bottomH else topH
-        val minTopY = dp(36)
-        val maxTopY = (screenH - dp(36) - groupH).coerceAtLeast(minTopY)
+        val minTopY = metrics.topInset + dp(8)
+        val maxTopY = (screenH - metrics.bottomInset - dp(8) - groupH).coerceAtLeast(minTopY)
         return (dockCenterY - groupH / 2).coerceIn(minTopY, maxTopY)
     }
 
     private fun ensureBottomDialog(): Dialog {
         bottomDialog?.let { return it }
-        val bDialog = createPanelDialog()
+        val bDialog = createPanelDialog(windowTitle = "HyperHaloBigBangBottom")
         val previewText = TextView(appContext).apply {
             text = ""
-            setTextColor(Color.parseColor(if (isDark) "#F5FFFFFF" else "#EB161920"))
+            setTextColor(if (isDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK)
             setShadowLayer(
                 dp(2).toFloat(),
                 0f,
@@ -1130,6 +1225,8 @@ internal class BigBangPanelController(
                 1f
             )
             isVerticalScrollBarEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(16))
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = true
             addView(previewText)
@@ -1142,7 +1239,7 @@ internal class BigBangPanelController(
                 leftMargin = dp(14)
                 rightMargin = dp(14)
             }
-            setBackgroundColor(Color.parseColor(if (isDark) "#2EFFFFFF" else "#1A000000"))
+            setBackgroundColor(if (isDark) OverlayDesignTokens.DARK_DIVIDER else OverlayDesignTokens.LIGHT_DIVIDER)
             visibility = View.GONE
         }
         val hintText = TextView(appContext).apply {
@@ -1165,6 +1262,31 @@ internal class BigBangPanelController(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
             visibility = View.GONE
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.animate().cancel()
+                        v.animate()
+                            .setStartDelay(0L)
+                            .scaleX(0.95f)
+                            .scaleY(0.95f)
+                            .setDuration(75L)
+                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .start()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.animate().cancel()
+                        v.animate()
+                            .setStartDelay(0L)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(110L)
+                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .start()
+                    }
+                }
+                false
+            }
             setOnClickListener { view ->
                 val hint = activeBottomHint ?: return@setOnClickListener
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -1271,6 +1393,9 @@ internal class BigBangPanelController(
         animateTopDialogY(newTopY, animate)
 
         val wasVisible = bottomVisible
+        val prevW = bottomCardW
+        val prevH = bottomCardH
+        val sizeChanged = prevW != newW || prevH != newH
         bottomVisible = true
         bottomCardW = newW
         bottomCardH = newH
@@ -1285,49 +1410,54 @@ internal class BigBangPanelController(
             }
             text = selectedText
         }
+        val hintWasVisible = bottomHintView?.visibility == View.VISIBLE
         bottomHintDivider?.visibility = if (hint != null) View.VISIBLE else View.GONE
         bottomHintView?.apply {
             if (hint != null) {
                 text = hint.displayLine
                 visibility = View.VISIBLE
+                if (!hintWasVisible) {
+                    alpha = 0f
+                    animate()
+                        .setStartDelay(0L)
+                        .alpha(1f)
+                        .setDuration(140L)
+                        .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                        .start()
+                } else {
+                    alpha = 1f
+                }
             } else {
+                animate().cancel()
                 text = ""
+                alpha = 0f
                 visibility = View.GONE
             }
         }
-        bottomScrollView?.apply {
-            scrollTo(0, 0)
-            requestLayout()
-        }
-        bottomTextView?.requestLayout()
-        bottomContainerView?.requestLayout()
+        bottomScrollView?.scrollTo(0, 0)
 
         bDlg.window?.let { win ->
             dialogAnimators.remove(bDlg)?.cancel()
-            bottomContainerView?.animate()?.cancel()
+            val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+            scaleTarget.animate().cancel()
             val lp = win.attributes
             lp.width = newW
             lp.height = newH
             if (!wasVisible || !bDlg.isShowing) {
-                val startY = newBottomY + dp(18)
+                val reusingFadingWindow = bDlg.isShowing
+                val startAlpha = if (reusingFadingWindow) {
+                    lp.alpha.coerceIn(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f)
+                } else if (animate) {
+                    HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
+                } else {
+                    1f
+                }
+                val startY = if (reusingFadingWindow) lp.y else newBottomY + dp(18)
                 lp.x = newBottomX
                 lp.y = if (animate) startY else newBottomY
-                lp.alpha = if (animate) HyperMaterialHelper.WARMUP_HIDDEN_ALPHA else 1f
+                lp.alpha = startAlpha
                 win.setLayout(newW, newH)
                 win.attributes = lp
-                if (animate) {
-                    bottomContainerView?.apply {
-                        animate().cancel()
-                        scaleX = 0.93f
-                        scaleY = 0.93f
-                    }
-                } else {
-                    bottomContainerView?.apply {
-                        animate().cancel()
-                        scaleX = 1f
-                        scaleY = 1f
-                    }
-                }
                 if (!bDlg.isShowing) {
                     runCatching { bDlg.show() }.onFailure { err ->
                         DiagnosticLogger.w("BigBangPanel", "Failed to show bottomDialog", err)
@@ -1337,38 +1467,59 @@ internal class BigBangPanelController(
                 }
                 win.decorView.invalidateOutline()
                 if (animate) {
-                    HyperMaterialHelper.runWhenMaterialReady(bDlg) {
-                        if (dismissed || !bottomVisible || bottomDialog !== bDlg || !bDlg.isShowing) {
-                            return@runWhenMaterialReady
+                    val revealBottom = {
+                        if (!dismissed && bottomVisible && bottomDialog === bDlg && bDlg.isShowing) {
+                            val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                            if (win.decorView !== st) {
+                                win.decorView.scaleX = 1f
+                                win.decorView.scaleY = 1f
+                            }
+                            st.resetPivot()
+                            if (!reusingFadingWindow) {
+                                st.scaleX = 0.93f
+                                st.scaleY = 0.93f
+                            }
+                            st.animate().cancel()
+                            st.animate()
+                                .setStartDelay(0L)
+                                .scaleX(1f)
+                                .scaleY(1f)
+                                .setDuration(240L)
+                                .setInterpolator(enterInterpolator)
+                                .start()
+                            animateDialogWindow(
+                                dialog = bDlg,
+                                fromX = null,
+                                toX = null,
+                                fromY = startY,
+                                toY = bottomCardY,
+                                fromAlpha = startAlpha,
+                                toAlpha = 1f,
+                                durationMs = 240L,
+                                interpolator = enterInterpolator
+                            )
                         }
-                        bottomContainerView?.animate()
-                            ?.scaleX(1f)
-                            ?.scaleY(1f)
-                            ?.setDuration(290L)
-                            ?.setInterpolator(enterInterpolator)
-                            ?.start()
-                        animateDialogWindow(
-                            dialog = bDlg,
-                            fromX = null,
-                            toX = null,
-                            fromY = startY,
-                            toY = bottomCardY,
-                            fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
-                            toAlpha = 1f,
-                            durationMs = 290L,
-                            interpolator = enterInterpolator
-                        )
                     }
+                    if (reusingFadingWindow) {
+                        revealBottom()
+                    } else {
+                        HyperMaterialHelper.runWhenMaterialReady(bDlg) {
+                            revealBottom()
+                        }
+                    }
+                } else {
+                    scaleTarget.scaleX = 1f
+                    scaleTarget.scaleY = 1f
                 }
             } else {
+                val curY = lp.y
                 lp.x = newBottomX
-                lp.y = newBottomY
-                lp.alpha = 1f
-                bottomContainerView?.apply {
-                    scaleX = 1f
-                    scaleY = 1f
+                if (!animate || curY == newBottomY) {
+                    lp.y = newBottomY
                 }
-                dialogAnimators.remove(bDlg)?.cancel()
+                lp.alpha = 1f
+                scaleTarget.scaleX = 1f
+                scaleTarget.scaleY = 1f
                 runCatching {
                     windowManager?.updateViewLayout(win.decorView, lp)
                     win.decorView.invalidateOutline()
@@ -1376,16 +1527,31 @@ internal class BigBangPanelController(
                 }.onFailure {
                     win.setLayout(newW, newH)
                 }
-                win.decorView.post {
-                    if (!dismissed && bottomVisible && bottomDialog === bDlg && bDlg.isShowing) {
-                        runCatching {
-                            HyperMaterialHelper.applyWindowGlassBlur(
-                                appContext,
-                                win,
-                                dp(20).toFloat(),
-                                isDark,
-                                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-                            )
+                if (animate && curY != newBottomY) {
+                    animateDialogWindow(
+                        dialog = bDlg,
+                        fromX = null,
+                        toX = null,
+                        fromY = curY,
+                        toY = newBottomY,
+                        fromAlpha = 1f,
+                        toAlpha = 1f,
+                        durationMs = 240L,
+                        interpolator = enterInterpolator
+                    )
+                }
+                if (sizeChanged) {
+                    win.decorView.post {
+                        if (!dismissed && bottomVisible && bottomDialog === bDlg && bDlg.isShowing) {
+                            runCatching {
+                                HyperMaterialHelper.applyWindowGlassBlur(
+                                    appContext,
+                                    win,
+                                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
+                                    isDark,
+                                    HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                                )
+                            }
                         }
                     }
                 }
@@ -1403,16 +1569,21 @@ internal class BigBangPanelController(
             return
         }
         if (animate) {
-            val curY = bDlg.window?.attributes?.y ?: bottomCardY
-            val curA = bDlg.window?.attributes?.alpha ?: 1f
-            bottomContainerView?.animate()?.cancel()
-            bottomContainerView?.animate()
-                ?.setStartDelay(0L)
-                ?.scaleX(0.94f)
-                ?.scaleY(0.94f)
-                ?.setDuration(210L)
-                ?.setInterpolator(exitInterpolator)
-                ?.start()
+            val win = bDlg.window
+            val curY = win?.attributes?.y ?: bottomCardY
+            val curA = win?.attributes?.alpha ?: 1f
+            win?.let {
+                val st = HyperMaterialHelper.resolveScaleTargetView(it)
+                st.resetPivot()
+                st.animate().cancel()
+                st.animate()
+                    .setStartDelay(0L)
+                    .scaleX(0.94f)
+                    .scaleY(0.94f)
+                    .setDuration(210L)
+                    .setInterpolator(exitInterpolator)
+                    .start()
+            }
             animateDialogWindow(
                 dialog = bDlg,
                 fromX = null,
@@ -1460,7 +1631,7 @@ internal class BigBangPanelController(
             toY = targetY,
             fromAlpha = curA,
             toAlpha = 1f,
-            durationMs = 260L,
+            durationMs = 240L,
             interpolator = enterInterpolator
         )
     }
@@ -1616,27 +1787,98 @@ internal class BigBangPanelController(
             chip.outlineAmbientShadowColor = shadowColor
             chip.outlineSpotShadowColor = shadowColor
         }
-        chip.setTextColor(textColor)
-        chip.background = GradientDrawable().apply {
-            setColor(bgColor)
-            cornerRadius = if (mode == BigBangMode.SENTENCE) dp(12).toFloat() else dp(999).toFloat()
-            if (strokeWidth > 0) {
-                setStroke(strokeWidth, strokeColor)
+        chipColorAnimators.remove(chip)?.cancel()
+        if (chip.isAttachedToWindow && chip.currentTextColor != textColor) {
+            val anim = ValueAnimator.ofArgb(chip.currentTextColor, textColor).apply {
+                duration = 100L
+                addUpdateListener { a -> chip.setTextColor(a.animatedValue as Int) }
+                start()
+            }
+            chipColorAnimators[chip] = anim
+        } else {
+            chip.setTextColor(textColor)
+        }
+        val bg = (chip.background as? GradientDrawable) ?: GradientDrawable().also {
+            chip.background = it
+        }
+        bg.setColor(bgColor)
+        bg.cornerRadius = if (mode == BigBangMode.SENTENCE) dp(12).toFloat() else dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
+        bg.setStroke(strokeWidth, strokeColor)
+    }
+
+    private fun startTempDragLumaWatch(x: Int, y: Int, w: Int, h: Int) {
+        val tv = tempDragTextView ?: return
+        LiveBackdropLumaClient.watch(
+            context = appContext,
+            watchId = LiveBackdropLumaClient.WATCH_DRAG_CARD,
+            rect = Rect(x, y, x + w, y + h),
+            stopWindowTitle = "HyperHaloBackdrop"
+        ) { luma ->
+            if (tempDragTextView !== tv) return@watch
+            val surface = HyperMaterialHelper.resolveSurfaceContrastMetrics(
+                appContext,
+                isDark,
+                HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+            )
+            val useLight = BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = luma,
+                isDarkTheme = isDark,
+                currentlyLightText = tempDragTextUseLight,
+                surface = surface
+            )
+            if (useLight == tempDragTextUseLight) return@watch
+            tempDragTextUseLight = useLight
+            val targetColor = if (useLight) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR
+            val targetShadow = if (useLight) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
+            val startColor = tv.currentTextColor
+            val startShadow = tempDragTextShadowColor
+            tempDragTextColorAnim?.cancel()
+            tempDragTextColorAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = OverlayDesignTokens.CONTRAST_FADE_MS
+                addUpdateListener { anim ->
+                    val f = anim.animatedFraction
+                    val c = argbEvaluator.evaluate(f, startColor, targetColor) as Int
+                    val sh = argbEvaluator.evaluate(f, startShadow, targetShadow) as Int
+                    tempDragTextShadowColor = sh
+                    tv.setTextColor(c)
+                    tv.setShadowLayer(dp(2).toFloat(), 0f, 0f, sh)
+                }
+                start()
             }
         }
     }
 
+    fun setTempDragHoveringDock(hovering: Boolean) {
+        if (tempDragHoveringDock == hovering) return
+        tempDragHoveringDock = hovering
+        val dlg = tempDragDialog ?: return
+        val win = dlg.window ?: return
+        if (!dlg.isShowing) return
+        val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+        scaleTarget.resetPivot()
+        scaleTarget.animate().cancel()
+        val targetScale = if (hovering) 0.88f else 1f
+        scaleTarget.animate()
+            .setStartDelay(0L)
+            .scaleX(targetScale)
+            .scaleY(targetScale)
+            .setDuration(OverlayDesignTokens.HOVER_MS)
+            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+            .start()
+    }
+
     private fun showTempDragCard(text: String, rawX: Float, rawY: Float) {
         dismissTempDragCardImmediate()
-        val dlg = createPanelDialog(touchable = false, noLimits = true)
+        val dlg = createPanelDialog(touchable = false, noLimits = true, windowTitle = "HyperHaloBigBangDrag")
+        val density = appContext.resources.displayMetrics.density
         val tv = TextView(appContext).apply {
             this.text = text.trim()
-            setTextColor(Color.parseColor(if (isDark) "#F5FFFFFF" else "#EB161920"))
+            setTextColor(if (isDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK)
             setShadowLayer(
                 dp(2).toFloat(),
                 0f,
                 0f,
-                Color.parseColor(if (isDark) "#66000000" else "#80FFFFFF")
+                if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
             )
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             maxLines = 3
@@ -1650,8 +1892,8 @@ internal class BigBangPanelController(
         }
         val halo = GlowHaloView(appContext).apply {
             compact = true
-            cornerRadiusPx = dp(18).toFloat()
-            haloInsetPx = dp(2).toFloat()
+            cornerRadiusPx = dp(OverlayDesignTokens.CARD_RADIUS_DP).toFloat()
+            haloInsetPx = 0.6f * density
             layoutParams = FrameLayout.LayoutParams(0, 0)
             enableAmbient(0.55f)
         }
@@ -1674,14 +1916,14 @@ internal class BigBangPanelController(
         }
         card.addView(tv)
         card.addView(halo)
-        card.scaleX = 0.90f
-        card.scaleY = 0.90f
         card.measure(
             View.MeasureSpec.makeMeasureSpec(dp(176), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
         val w = card.measuredWidth.coerceAtLeast(dp(84))
         val h = card.measuredHeight.coerceAtLeast(dp(44))
+        val initX = (rawX - w / 2f).roundToInt()
+        val initY = (rawY - h / 2f).roundToInt()
 
         dlg.setContentView(
             card,
@@ -1689,27 +1931,63 @@ internal class BigBangPanelController(
         )
         dlg.window?.let { win ->
             runCatching {
-                HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(18).toFloat(), isDark)
+                HyperMaterialHelper.applyWindowGlassBlur(
+                    appContext,
+                    win,
+                    dp(OverlayDesignTokens.CARD_RADIUS_DP).toFloat(),
+                    isDark,
+                    HyperMaterialHelper.GlassSurfaceStyle.DEFAULT,
+                    smoothCorner = false
+                )
             }
             win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 width = WindowManager.LayoutParams.WRAP_CONTENT
                 height = WindowManager.LayoutParams.WRAP_CONTENT
                 gravity = Gravity.TOP or Gravity.START
-                x = (rawX - w / 2f).roundToInt()
-                y = (rawY - h / 2f).roundToInt()
-                alpha = 0.96f
+                x = initX
+                y = initY
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
             }
         }
         tempDragRoot = card
+        tempDragTextView = tv
+        tempDragTextUseLight = isDark
+        tempDragTextShadowColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
+        tempDragHoveringDock = false
         tempDragDialog = dlg
         runCatching { dlg.show() }.onSuccess {
-            card.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(130L)
-                .setInterpolator(DecelerateInterpolator(1.5f))
-                .start()
+            HyperMaterialHelper.runWhenMaterialReady(dlg) {
+                if (tempDragDialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+                val win = dlg.window ?: return@runWhenMaterialReady
+                val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+                if (win.decorView !== scaleTarget) {
+                    win.decorView.scaleX = 1f
+                    win.decorView.scaleY = 1f
+                }
+                scaleTarget.resetPivot()
+                scaleTarget.scaleX = 0.90f
+                scaleTarget.scaleY = 0.90f
+                scaleTarget.animate()
+                    .setStartDelay(0L)
+                    .scaleX(if (tempDragHoveringDock) 0.88f else 1f)
+                    .scaleY(if (tempDragHoveringDock) 0.88f else 1f)
+                    .setDuration(130L)
+                    .setInterpolator(enterInterpolator)
+                    .start()
+                animateDialogWindow(
+                    dialog = dlg,
+                    fromX = null,
+                    toX = null,
+                    fromY = null,
+                    toY = null,
+                    fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
+                    toAlpha = 0.98f,
+                    durationMs = 130L,
+                    interpolator = enterInterpolator
+                )
+                startTempDragLumaWatch(win.attributes.x, win.attributes.y, w, h)
+            }
         }.onFailure { err ->
             DiagnosticLogger.w("BigBangPanel", "Failed to show tempDragDialog", err)
         }
@@ -1732,6 +2010,7 @@ internal class BigBangPanelController(
         }.onFailure {
             win.attributes = lp
         }
+        startTempDragLumaWatch(nextX, nextY, w, h)
     }
 
     private fun fadeOutTempDragCard() {
@@ -1771,14 +2050,16 @@ internal class BigBangPanelController(
         val dy = endY - startY
         val startAlpha = win.attributes.alpha
 
-        val scaleTarget = win.findViewById<View>(android.R.id.content) ?: root
-        scaleTarget?.animate()?.cancel()
-        scaleTarget?.animate()
-            ?.scaleX(0.18f)
-            ?.scaleY(0.18f)
-            ?.setDuration(170L)
-            ?.setInterpolator(AccelerateInterpolator(1.3f))
-            ?.start()
+        val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+        scaleTarget.resetPivot()
+        scaleTarget.animate().cancel()
+        scaleTarget.animate()
+            .setStartDelay(0L)
+            .scaleX(0.18f)
+            .scaleY(0.18f)
+            .setDuration(170L)
+            .setInterpolator(exitInterpolator)
+            .start()
 
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 170L
@@ -1811,12 +2092,18 @@ internal class BigBangPanelController(
 
     private fun dismissTempDragCardImmediate() {
         cancelPendingTempDragFrame()
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DRAG_CARD)
+        tempDragTextColorAnim?.cancel()
+        tempDragTextColorAnim = null
         tempDragDialog?.let { dlg ->
             dialogAnimators.remove(dlg)?.cancel()
             runCatching { dlg.dismiss() }
         }
         tempDragDialog = null
         tempDragRoot = null
+        tempDragTextView = null
+        tempDragTextUseLight = null
+        tempDragHoveringDock = false
     }
 
     private fun animatePanelsAlpha(targetAlpha: Float, durationMs: Long) {
@@ -1836,7 +2123,8 @@ internal class BigBangPanelController(
 
     private fun createPanelDialog(
         touchable: Boolean = true,
-        noLimits: Boolean = false
+        noLimits: Boolean = false,
+        windowTitle: String = "HyperHaloBigBang"
     ): Dialog {
         return Dialog(appContext, android.R.style.Theme_Translucent_NoTitleBar).apply {
             setCancelable(false)
@@ -1845,7 +2133,8 @@ internal class BigBangPanelController(
                 var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                    WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
                 if (!touchable) {
                     flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 }
@@ -1854,26 +2143,12 @@ internal class BigBangPanelController(
                 }
                 win.addFlags(flags)
                 win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                win.attributes = win.attributes.apply {
+                    title = windowTitle
+                    OverlayDesignTokens.configureEdgeToEdgeWindow(this)
+                }
             }
         }
-    }
-
-    private fun runWhenWindowReady(dialog: Dialog, action: () -> Unit) {
-        val decor = dialog.window?.decorView ?: return
-        if (decor.isAttachedToWindow) {
-            decor.post { action() }
-            return
-        }
-        decor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                v.removeOnAttachStateChangeListener(this)
-                v.post { action() }
-            }
-
-            override fun onViewDetachedFromWindow(v: View) {
-                v.removeOnAttachStateChangeListener(this)
-            }
-        })
     }
 
     private fun animateDialogWindow(
@@ -2418,7 +2693,7 @@ internal class BigBangPanelController(
             TypedValue.COMPLEX_UNIT_DIP,
             value.toFloat(),
             appContext.resources.displayMetrics
-        ).toInt()
+        ).roundToInt()
 
     companion object {
         private const val MAX_BIGBANG_CHARS = 4000
