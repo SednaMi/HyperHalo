@@ -27,4 +27,18 @@ class ProcessFilterTest {
         assertFalse(ProcessFilter.shouldHookProcess("io.github.sednami.hyperhalo", "io.github.sednami.hyperhalo"))
         assertFalse(ProcessFilter.shouldHookProcess("com.hyperhalo", "com.hyperhalo"))
     }
+
+    @Test
+    fun strictMainProcessPackages_failClosedForQqAndTim() {
+        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq"))
+        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:msf"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:qsec"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:tool"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", null))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", ""))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim:msf"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", null))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", ""))
+    }
 }

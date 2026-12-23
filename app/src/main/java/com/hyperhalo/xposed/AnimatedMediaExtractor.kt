@@ -684,7 +684,17 @@ object AnimatedMediaExtractor {
             clsName.contains("Spinner", ignoreCase = true) ||
             clsName.contains("Placeholder", ignoreCase = true) ||
             clsName.contains("DoubleColorBall", ignoreCase = true) ||
-            clsName.contains("CircularProgress", ignoreCase = true)
+            clsName.contains("CircularProgress", ignoreCase = true) ||
+            clsName.contains("Lottie", ignoreCase = true) ||
+            clsName.contains("AnimatedVectorDrawable", ignoreCase = true) ||
+            clsName.contains("Shimmer", ignoreCase = true) ||
+            clsName.contains("Skeleton", ignoreCase = true) ||
+            clsName.contains("Shield", ignoreCase = true) ||
+            clsName.contains("Watermark", ignoreCase = true) ||
+            clsName.contains("Guide", ignoreCase = true) ||
+            clsName.contains("Ripple", ignoreCase = true) ||
+            clsName.contains("Pulse", ignoreCase = true) ||
+            clsName.contains("Breath", ignoreCase = true)
     }
 
     internal fun isOpaqueWeChatWxgfClassName(clsName: String): Boolean {
@@ -769,13 +779,17 @@ object AnimatedMediaExtractor {
 
         // Collect controller-owned actual image drawables FIRST so Fresco's fetched sticker
         // takes strict priority over hierarchy placeholder/progress layers (e.g. Douyin comment loading).
+        val isFrescoHierarchy = controllers.isNotEmpty() || holders.isNotEmpty()
+        val controllerDrawables = ArrayList<Drawable>(4)
         val drawables = LinkedHashSet<Drawable>(12)
         for (ctrl in controllers) {
             collectControllerDrawables(ctrl).forEach { extra ->
-                drawables.addAll(collectUnwrappedDrawables(extra))
+                val unwrapped = collectUnwrappedDrawables(extra, isFrescoHierarchy = true)
+                controllerDrawables.addAll(unwrapped)
+                drawables.addAll(unwrapped)
             }
         }
-        drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable))
+        drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFrescoHierarchy))
         var fallbackContainer: DiskContainerHit? = null
         val wcDiagBuilder = StringBuilder()
 
@@ -810,6 +824,10 @@ object AnimatedMediaExtractor {
             extractFromGlideOrGifDrawable(d)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
+        }
+
+        if (isFrescoControllerHoldingStaticImage(controllers, controllerDrawables)) {
+            return ExtractionResult(null, "fresco-static-actual")
         }
 
         val ownUrls = LinkedHashSet<String>(12)
@@ -1583,7 +1601,77 @@ object AnimatedMediaExtractor {
         return isLayerOn to alphas
     }
 
-    private fun collectUnwrappedDrawables(root: Drawable?): List<Drawable> {
+    fun isLoadedStaticImageView(view: View): Boolean {
+        if (view is android.view.ViewGroup) return false
+        if (isLikelyAnimatedViewClass(view.javaClass)) return false
+        val iv = view as? ImageView ?: return false
+        val rootDrawable = iv.drawable ?: return false
+        val ownKeyedTags = collectKeyedTags(view)
+        val controllerPair = findControllerInfo(view, ownKeyedTags)
+        val isFresco = controllerPair.controllers.isNotEmpty() || controllerPair.holders.isNotEmpty()
+        val controllerDrawables = ArrayList<Drawable>(4)
+        for (ctrl in controllerPair.controllers) {
+            collectControllerDrawables(ctrl).forEach { extra ->
+                controllerDrawables.addAll(collectUnwrappedDrawables(extra, isFrescoHierarchy = true))
+            }
+        }
+        if (isFrescoControllerHoldingStaticImage(controllerPair.controllers, controllerDrawables)) {
+            return true
+        }
+        val unwrapped = collectUnwrappedDrawables(rootDrawable, isFrescoHierarchy = isFresco)
+        if (unwrapped.isEmpty()) return false
+        if (unwrapped.any { isAnimatedMultiFrameCandidate(it) || (it is Animatable && !isLikelyLoadingOrPlaceholderClass(it.javaClass)) }) {
+            return false
+        }
+        return unwrapped.any { d ->
+            d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled && d.alpha > 0 && d.isVisible
+        }
+    }
+
+    private fun isFrescoControllerHoldingStaticImage(
+        controllers: List<Any>,
+        controllerDrawables: List<Drawable>
+    ): Boolean {
+        for (ctrl in controllers) {
+            var cur: Class<*>? = ctrl.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.") && steps < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val value = runCatching {
+                        field.isAccessible = true
+                        field.get(ctrl)
+                    }.getOrNull() ?: continue
+                    val clsName = value.javaClass.name
+                    if (clsName.contains("StaticBitmap")) {
+                        return true
+                    }
+                    if (clsName.contains("CloseableReference")) {
+                        val refTarget = runCatching {
+                            XposedReflect.callMethod(value, "get")
+                        }.getOrNull()
+                        if (refTarget != null && refTarget.javaClass.name.contains("StaticBitmap")) {
+                            return true
+                        }
+                    }
+                }
+                cur = cur.superclass
+                steps++
+            }
+        }
+        if (controllerDrawables.isEmpty()) return false
+        val hasStaticBitmap = controllerDrawables.any { d ->
+            d is BitmapDrawable && d !is Animatable && d.bitmap != null && !d.bitmap.isRecycled
+        }
+        if (!hasStaticBitmap) return false
+        val hasAnimated = controllerDrawables.any { isAnimatedMultiFrameCandidate(it) }
+        return !hasAnimated
+    }
+
+    private fun collectUnwrappedDrawables(
+        root: Drawable?,
+        isFrescoHierarchy: Boolean = false
+    ): List<Drawable> {
         if (root == null) return emptyList()
         val result = ArrayList<Drawable>(8)
         val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
@@ -1612,39 +1700,51 @@ object AnimatedMediaExtractor {
                         handledMultiLayer = true
                         val capped = min(count, 8)
                         val (isLayerOn, alphas) = extractFadeLayerVisibility(d, count)
-                        // Visit Fresco ACTUAL_IMAGE_INDEX (2) first so actual stickers always beat
-                        // placeholder (1) or progress bar (3) layers.
-                        val order = ArrayList<Int>(capped)
-                        if (capped > 2) order += 2
-                        for (i in 0 until capped) {
-                            if (i != 2) order += i
-                        }
-                        for (i in order) {
-                            if (isLayerOn != null && !isLayerOn[i]) continue
-                            if (alphas != null && alphas[i] <= 0) continue
-                            // Skip Fresco placeholder (1) and progress bar (3) when actual image (2) is active
-                            if (capped >= 4 && (i == 1 || i == 3)) {
-                                val actualActive = (isLayerOn != null && isLayerOn[2]) ||
-                                    (alphas != null && alphas[2] > 0)
-                                if (actualActive) continue
-                            }
-                            runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
-                                .getOrNull()?.let { child ->
-                                    if (child.alpha > 0) {
-                                        visit(child, depth + 1)
+                        val dClsName = d.javaClass.name
+                        val isFrescoFade = isFrescoHierarchy ||
+                            dClsName.contains("fresco", ignoreCase = true) ||
+                            dClsName.contains("FadeDrawable", ignoreCase = true)
+                        if (isFrescoFade && count >= 4) {
+                            // Strictly visit ONLY Fresco ACTUAL_IMAGE_INDEX (2); never touch placeholder/progress layers.
+                            val actualIdx = 2
+                            val layerOn = isLayerOn == null || isLayerOn[actualIdx]
+                            val layerAlpha = alphas == null || alphas[actualIdx] > 0
+                            if (layerOn && layerAlpha) {
+                                runCatching { XposedReflect.callMethod(d, "getDrawable", actualIdx) as? Drawable }
+                                    .getOrNull()?.let { child ->
+                                        if (child.alpha > 0 && child.isVisible) {
+                                            visit(child, depth + 1)
+                                        }
                                     }
-                                }
+                            }
+                        } else {
+                            // Visit index 2 first when present so actual images beat lower layers.
+                            val order = ArrayList<Int>(capped)
+                            if (capped > 2) order += 2
+                            for (i in 0 until capped) {
+                                if (i != 2) order += i
+                            }
+                            for (i in order) {
+                                if (isLayerOn != null && !isLayerOn[i]) continue
+                                if (alphas != null && alphas[i] <= 0) continue
+                                runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
+                                    .getOrNull()?.let { child ->
+                                        if (child.alpha > 0) {
+                                            visit(child, depth + 1)
+                                        }
+                                    }
+                            }
                         }
                     }
                 }
-            runCatching { XposedReflect.callMethod(d, "getCurrent") as? Drawable }
-                .getOrNull()?.let { visit(it, depth + 1) }
-            runCatching { XposedReflect.callMethod(d, "getDrawable") as? Drawable }
-                .getOrNull()?.let { visit(it, depth + 1) }
-            runCatching { XposedReflect.callMethod(d, "getCurrDrawable") as? Drawable }
-                .getOrNull()?.let { visit(it, depth + 1) }
 
             if (!handledMultiLayer) {
+                runCatching { XposedReflect.callMethod(d, "getCurrent") as? Drawable }
+                    .getOrNull()?.let { visit(it, depth + 1) }
+                runCatching { XposedReflect.callMethod(d, "getDrawable") as? Drawable }
+                    .getOrNull()?.let { visit(it, depth + 1) }
+                runCatching { XposedReflect.callMethod(d, "getCurrDrawable") as? Drawable }
+                    .getOrNull()?.let { visit(it, depth + 1) }
                 var cls: Class<*>? = d.javaClass
                 var steps = 0
                 while (cls != null && !cls.name.startsWith("android.") && steps < 3) {
@@ -1909,20 +2009,19 @@ object AnimatedMediaExtractor {
         drawables: List<Drawable>,
         isCancelled: () -> Boolean = { false }
     ): Pair<ByteArray, String>? {
+        // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
         for (d in drawables) {
+            if (isCancelled()) return null
+            if (!d.isVisible || d.alpha <= 0) continue
+            val cls = d.javaClass
+            val clsName = cls.name
+            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
+            val backend = getAnimationBackend(d) ?: continue
             encodedDrawableGifCache[d]?.let { cached ->
                 if (cached.size >= 32) {
                     return cached to "live-cache:${d.javaClass.simpleName}"
                 }
             }
-        }
-        // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
-        for (d in drawables) {
-            if (isCancelled()) return null
-            val cls = d.javaClass
-            val clsName = cls.name
-            if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
-            val backend = getAnimationBackend(d) ?: continue
             extractGifFromFrescoBackend(d, backend, isCancelled)?.let { gifBytes ->
                 encodedDrawableGifCache[d] = gifBytes
                 return gifBytes to "live-backend:${d.javaClass.simpleName}"
@@ -1932,10 +2031,16 @@ object AnimatedMediaExtractor {
         // Fallback: QQ Libra GifDrawable & WeChat MMGIFDrawable (fail fast on opaque encrypted wxgf)
         for (d in drawables) {
             if (isCancelled()) return null
+            if (!d.isVisible || d.alpha <= 0) continue
             val cls = d.javaClass
             val clsName = cls.name
             if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
             if (clsName.contains("GifDrawable") || clsName.contains("MMGIFDrawable")) {
+                encodedDrawableGifCache[d]?.let { cached ->
+                    if (cached.size >= 32) {
+                        return cached to "live-cache:${d.javaClass.simpleName}"
+                    }
+                }
                 extractGifFromSeekableGifDrawable(d, isCancelled)?.let { gifBytes ->
                     encodedDrawableGifCache[d] = gifBytes
                     return gifBytes to "live-gifdrawable:${d.javaClass.simpleName}"

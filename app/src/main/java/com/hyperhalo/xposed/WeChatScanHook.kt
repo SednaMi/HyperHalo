@@ -1,6 +1,7 @@
 package com.hyperhalo.xposed
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,6 +10,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.TextView
 import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
 import java.io.ByteArrayOutputStream
@@ -27,19 +32,28 @@ object WeChatScanHook {
     private const val SHORTCUT_ACTIVITY = "com.tencent.mm.ui.ShortCutDispatchActivity"
     private const val LAUNCHER_ACTIVITY = "com.tencent.mm.ui.LauncherUI"
     private const val BASE_SCAN_UI = "com.tencent.mm.plugin.scanner.ui.BaseScanUI"
+    private const val SHARE_IMG_UI = "com.tencent.mm.ui.tools.ShareImgUI"
     private const val REQ_CODE_SCAN_GALLERY = 4660
     private const val PENDING_TTL_MS = 15_000L
+    private const val CAPTION_TTL_MS = 25_000L
     private const val DISPATCH_DELAY_MS = 350L
     private const val BREADCRUMB_FILE = "hyperhalo_pending_qr.txt"
     private const val QR_FILE_PREFIX = "hyperhalo_qr_"
 
     private val installed = AtomicBoolean(false)
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     @Volatile
     private var pendingScanPath: String? = null
 
     @Volatile
     private var pendingScanUptimeMs: Long = 0L
+
+    @Volatile
+    private var pendingShareCaption: String? = null
+
+    @Volatile
+    private var pendingShareCaptionUptimeMs: Long = 0L
 
     fun install(xposed: XposedInterface, pkgName: String) {
         if (pkgName != PKG_WECHAT) return
@@ -87,6 +101,22 @@ object WeChatScanHook {
                 res
             }
 
+            XposedReflect.hookMethod(
+                xposed,
+                Dialog::class.java,
+                "show"
+            ) { chain ->
+                if (pendingShareCaption == null) {
+                    return@hookMethod chain.proceed()
+                }
+                val res = chain.proceed()
+                val dialog = chain.thisObject as? Dialog
+                if (dialog != null) {
+                    runCatching { maybeFillPendingShareCaption(xposed, dialog) }
+                }
+                res
+            }
+
             XposedReflect.logInfo(xposed, TAG, "installed in $pkgName")
         }.onFailure { err ->
             installed.set(false)
@@ -95,9 +125,22 @@ object WeChatScanHook {
     }
 
     private fun isTargetActivity(className: String): Boolean =
-        className == SHORTCUT_ACTIVITY || className == LAUNCHER_ACTIVITY || className == BASE_SCAN_UI
+        className == SHORTCUT_ACTIVITY ||
+            className == LAUNCHER_ACTIVITY ||
+            className == BASE_SCAN_UI ||
+            className == SHARE_IMG_UI
 
     private fun stageImageFromIntent(xposed: XposedInterface, activity: Activity, intent: Intent?) {
+        val caption = intent?.getStringExtra(HyperFreeformLauncher.EXTRA_WECHAT_SHARE_CAPTION)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (caption != null) {
+            runCatching { intent.removeExtra(HyperFreeformLauncher.EXTRA_WECHAT_SHARE_CAPTION) }
+            pendingShareCaption = caption
+            pendingShareCaptionUptimeMs = SystemClock.uptimeMillis()
+            XposedReflect.logInfo(xposed, TAG, "captured pending share caption (${caption.length} chars)")
+        }
+
         val uriStr = intent?.getStringExtra(HyperFreeformLauncher.EXTRA_WECHAT_SCAN_IMAGE_URI)
             ?.takeIf { it.isNotBlank() } ?: return
         runCatching { intent.removeExtra(HyperFreeformLauncher.EXTRA_WECHAT_SCAN_IMAGE_URI) }
@@ -135,9 +178,65 @@ object WeChatScanHook {
         XposedReflect.logInfo(xposed, TAG, "staged QR scan image -> ${outFile.absolutePath} (${finalBytes.size}B)")
     }
 
+    private fun maybeFillPendingShareCaption(xposed: XposedInterface, dialog: Dialog) {
+        val caption = pendingShareCaption ?: return
+        val ageMs = SystemClock.uptimeMillis() - pendingShareCaptionUptimeMs
+        if (ageMs > CAPTION_TTL_MS) {
+            pendingShareCaption = null
+            pendingShareCaptionUptimeMs = 0L
+            return
+        }
+        mainHandler.postDelayed({
+            runCatching {
+                val activeCaption = pendingShareCaption ?: return@runCatching
+                if (SystemClock.uptimeMillis() - pendingShareCaptionUptimeMs > CAPTION_TTL_MS) {
+                    pendingShareCaption = null
+                    pendingShareCaptionUptimeMs = 0L
+                    return@runCatching
+                }
+                if (!dialog.isShowing) return@runCatching
+                val decor = dialog.window?.decorView ?: return@runCatching
+                var targetEdit: EditText? = null
+                var hasSendButton = false
+                fun visit(v: View) {
+                    if (v.visibility != View.VISIBLE) return
+                    if (v is EditText && v.isEnabled && v.text.isNullOrEmpty()) {
+                        val hint = v.hint?.toString()?.lowercase().orEmpty()
+                        if (hint.contains("留言") || hint.contains("message") || hint.contains("说点什么")) {
+                            targetEdit = v
+                        } else if (targetEdit == null) {
+                            targetEdit = v
+                        }
+                    } else if (v is TextView && !hasSendButton) {
+                        val label = v.text?.toString()?.trim().orEmpty()
+                        if (label == "发送" || label.equals("Send", ignoreCase = true)) {
+                            hasSendButton = true
+                        }
+                    }
+                    if (v is ViewGroup) {
+                        for (i in 0 until v.childCount) {
+                            val child = v.getChildAt(i) ?: continue
+                            visit(child)
+                        }
+                    }
+                }
+                visit(decor)
+                val edit = targetEdit ?: return@runCatching
+                val hint = edit.hint?.toString()?.lowercase().orEmpty()
+                val hintMatches = hint.contains("留言") || hint.contains("message") || hint.contains("说点什么")
+                if (!hintMatches && !hasSendButton) return@runCatching
+                edit.setText(activeCaption)
+                edit.setSelection(activeCaption.length)
+                pendingShareCaption = null
+                pendingShareCaptionUptimeMs = 0L
+                XposedReflect.logInfo(xposed, TAG, "auto-filled WeChat share dialog caption (${activeCaption.length} chars)")
+            }
+        }, 60L)
+    }
+
     private fun maybeDispatchPendingScan(xposed: XposedInterface, activity: Activity) {
         val file = consumePendingScanFile(activity) ?: return
-        Handler(Looper.getMainLooper()).postDelayed({
+        mainHandler.postDelayed({
             if (activity.isFinishing || activity.isDestroyed) return@postDelayed
             runCatching {
                 val resultIntent = Intent().apply {

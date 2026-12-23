@@ -13,6 +13,7 @@ object ProcessFilter {
 
     private val HYPER_HALO_PKGS = setOf("io.github.sednami.hyperhalo", "com.hyperhalo")
     private const val MIUI_CONTENT_EXT_PKG = "com.miui.contentextension"
+    private val STRICT_MAIN_PROCESS_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
 
     private val IRRELEVANT_PACKAGE_PREFIXES = listOf(
         "com.android.providers.",
@@ -64,8 +65,9 @@ object ProcessFilter {
         if (isIrrelevantPackage(pkg)) return false
 
         val proc = processName?.trim().orEmpty()
-        // If processName is unavailable (e.g. unit tests or unusual ROM), allow main-package fallback.
-        if (proc.isEmpty()) return true
+        // For strict packages (QQ/TIM), fail closed if processName cannot be resolved so child
+        // processes such as :msf / :qsec / :tool are never hooked during early startup.
+        if (proc.isEmpty()) return pkg !in STRICT_MAIN_PROCESS_PKGS
 
         // Strictly skip child processes (:push, :miniapp, :sandboxed_process, :wxa_container, etc.)
         // and isolated/unrelated process names that do not match the app's main packageName.

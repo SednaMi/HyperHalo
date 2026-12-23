@@ -1,21 +1,35 @@
 package com.hyperhalo.xposed
 
 import android.app.Activity
+import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableWrapper
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
 import com.hyperhalo.BuildConfig
@@ -27,11 +41,14 @@ import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -48,6 +65,25 @@ object ContentCaptureHook {
     private const val MOVE_SLOP_DP = 16f
     private const val DRAG_THRESHOLD_DP = 28f
     private const val MAX_IMAGE_SIDE = 2048
+    const val ACTION_TAP_CAPTURE_AT_POINT = "com.hyperhalo.action.TAP_CAPTURE_AT_POINT"
+    const val ACTION_DISMISS_RECENT_POPUP = "com.hyperhalo.ACTION_DISMISS_RECENT_POPUP"
+    const val ACTION_PING_HOST_MESSENGER = "com.hyperhalo.action.PING_HOST_MESSENGER"
+    const val MSG_HOST_TAP_CAPTURE = 2001
+    const val MSG_HOST_DISMISS_RECENT_POPUP = 2002
+    const val MSG_HOST_FORWARD_TOUCH_DOWN = 2003
+    const val MSG_HOST_FORWARD_TOUCH_MOVE = 2004
+    const val MSG_HOST_FORWARD_TOUCH_UP = 2005
+    const val MSG_HOST_FORWARD_TOUCH_CANCEL = 2006
+    const val MSG_HOST_EXTRACT_ANIMATED_AT_POINT = 2007
+    const val MSG_HOST_BACK_PRESS = 2008
+
+    private val MINIMAL_FOOTPRINT_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+
+    private enum class TapCaptureOutcome {
+        CAPTURED,
+        DISMISSED_SCRIM,
+        NOT_FOUND
+    }
 
     private data class TouchState(
         val downX: Float,
@@ -70,6 +106,25 @@ object ContentCaptureHook {
     private var activeTrackedCount: Int = 0
 
     private var injectingCancel = false
+    @Volatile
+    private var injectingForwardTouch = false
+    @Volatile
+    private var baselineWindowHashes: Set<Int> = emptySet()
+    @Volatile
+    private var baselineCapturedAtMs: Long = 0L
+    private var forwardTargetRootRef: WeakReference<View>? = null
+    private var forwardDownTimeMs: Long = 0L
+    private var forwardLastEventTimeMs: Long = 0L
+    private var latestResumedActivityRef: WeakReference<Activity>? = null
+    private var hostCommandMessenger: Messenger? = null
+    @Volatile
+    private var hostMessengerAppCtx: Context? = null
+    @Volatile
+    private var hostMessengerRegisteredPkg: String = ""
+    @Volatile
+    private var lastHostMessengerPingMs: Long = 0L
+    private var minimalLifecycleRegistered = AtomicBoolean(false)
+    private var qqBootstrapDone = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingPreExtractRunnable: Runnable? = null
     private var pendingDownX: Float = 0f
@@ -78,11 +133,23 @@ object ContentCaptureHook {
     private var pendingDownTimeMs: Long = -1L
     private var pendingMoveSlopSqPx: Float = 0f
 
-    private val mediaSignalExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "HyperHalo-MediaSignal").apply { isDaemon = true }
+    private val mediaSignalExecutor = ThreadPoolExecutor(
+        0,
+        1,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "pool-media-sig").apply { isDaemon = true }
     }
-    private val mediaRelayExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "HyperHalo-MediaRelay").apply { isDaemon = true }
+    private val mediaRelayExecutor = ThreadPoolExecutor(
+        0,
+        1,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "pool-media-rel").apply { isDaemon = true }
     }
 
     @Volatile
@@ -93,8 +160,11 @@ object ContentCaptureHook {
     private var lastPrefsRefreshUptimeMs: Long = 0L
 
     private val installedInProcess = AtomicBoolean(false)
+    private val tapCaptureReceiverRegistered = AtomicBoolean(false)
     private val hasSentRecentMedia = AtomicBoolean(false)
     private val mediaTokenSeq = AtomicLong(0L)
+    private val recentDecorLock = Any()
+    private val recentDecorRefs = ArrayDeque<WeakReference<View>>()
 
     @Volatile
     private var xposedRef: XposedInterface? = null
@@ -173,6 +243,10 @@ object ContentCaptureHook {
         }
 
         refreshPrefsIfStale(prefs, force = true)
+        if (pkgName in MINIMAL_FOOTPRINT_PKGS) {
+            installMinimalFootprintHooks(xposed, pkgName, prefs)
+            return
+        }
         runCatching {
             runCatching {
                 AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, classLoader)
@@ -180,11 +254,75 @@ object ContentCaptureHook {
                 XposedReflect.logWarn(xposed, TAG, "runtime hooks skipped in $pkgName: ${it.message}")
             }
             hookWindowTouchPreExtract(xposed, pkgName)
+            hookActivityResumeForTapCapture(xposed, pkgName)
             hookLongPressDrag(xposed, pkgName, prefs)
             XposedReflect.logInfo(xposed, TAG, "installed in $pkgName")
         }.onFailure {
             installedInProcess.set(false)
             XposedReflect.logWarn(xposed, TAG, "failed in $pkgName: ${it.message}")
+        }
+    }
+
+    /**
+     * Minimal-footprint integration for QQ/TIM:
+     * - Avoids hooking View.dispatchTouchEvent, DecorView.dispatchTouchEvent, or Activity.onResume.
+     * - Avoids registering RECEIVER_EXPORTED BroadcastReceivers inside the host process.
+     * - Waits for Application.onCreate() to finish once, then switches to standard
+     *   ActivityLifecycleCallbacks + in-memory Binder Messenger + on-demand GIF extraction.
+     */
+    private fun installMinimalFootprintHooks(
+        xposed: XposedInterface,
+        pkgName: String,
+        prefs: SharedPreferences?
+    ) {
+        val hookContentExt = runCatching {
+            prefs?.getBoolean("hook_content_extension", true) != false
+        }.getOrDefault(true)
+        if (!hookContentExt) {
+            XposedReflect.logInfo(xposed, TAG, "minimal-footprint skipped for $pkgName (Taplus disabled)")
+            return
+        }
+        runCatching {
+            var handle: XposedInterface.HookHandle? = null
+            handle = XposedReflect.hookMethod(xposed, Application::class.java, "onCreate") { chain ->
+                val res = chain.proceed()
+                if (qqBootstrapDone.compareAndSet(false, true)) {
+                    runCatching { handle?.unhook() }
+                    val app = chain.thisObject as? Application
+                    if (app != null && minimalLifecycleRegistered.compareAndSet(false, true)) {
+                        runCatching {
+                            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                                override fun onActivityStarted(activity: Activity) = Unit
+                                override fun onActivityResumed(activity: Activity) {
+                                    latestResumedActivityRef = WeakReference(activity)
+                                    activity.window?.decorView?.let { decor ->
+                                        trackDecorView(
+                                            decor = decor,
+                                            pkgName = pkgName,
+                                            isResumed = true,
+                                            registerReceiver = false
+                                        )
+                                    }
+                                }
+                                override fun onActivityPaused(activity: Activity) = Unit
+                                override fun onActivityStopped(activity: Activity) = Unit
+                                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                                override fun onActivityDestroyed(activity: Activity) = Unit
+                            })
+                        }
+                        runCatching {
+                            val appCl = app.classLoader ?: Thread.currentThread().contextClassLoader
+                            AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, appCl)
+                        }
+                    }
+                }
+                res
+            }
+            XposedReflect.logInfo(xposed, TAG, "installed minimal-footprint hook in $pkgName")
+        }.onFailure {
+            installedInProcess.set(false)
+            XposedReflect.logWarn(xposed, TAG, "minimal-footprint failed in $pkgName: ${it.message}")
         }
     }
 
@@ -236,8 +374,12 @@ object ContentCaptureHook {
         decor: View,
         event: MotionEvent
     ) {
+        if (injectingCancel || injectingForwardTouch) return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                trackDecorView(decor, pkgName)
+                baselineWindowHashes = collectVisibleWindowRoots().map { System.identityHashCode(it) }.toSet()
+                baselineCapturedAtMs = SystemClock.uptimeMillis()
                 cancelPendingPreExtract()
                 if (event.pointerCount > 1) return
                 val downX = event.rawX
@@ -386,7 +528,7 @@ object ContentCaptureHook {
             var relayed = false
             val diags = ArrayList<String>(3)
             try {
-                for (ref in candidateRefs) {
+                for ((idx, ref) in candidateRefs.withIndex()) {
                     if (mediaTokenSeq.get() != seq) break
                     val view = ref.get() ?: continue
                     val res = runCatching {
@@ -413,6 +555,9 @@ object ContentCaptureHook {
                         }
                         break
                     }
+                    if (idx == 0 && AnimatedMediaExtractor.isLoadedStaticImageView(view)) {
+                        break
+                    }
                 }
             } finally {
                 if (!relayed) {
@@ -434,7 +579,15 @@ object ContentCaptureHook {
             return cls.contains("Loading", ignoreCase = true) ||
                 cls.contains("Progress", ignoreCase = true) ||
                 cls.contains("Spinner", ignoreCase = true) ||
-                cls.contains("DoubleColorBall", ignoreCase = true)
+                cls.contains("DoubleColorBall", ignoreCase = true) ||
+                cls.contains("Lottie", ignoreCase = true) ||
+                cls.contains("Shimmer", ignoreCase = true) ||
+                cls.contains("Skeleton", ignoreCase = true) ||
+                cls.contains("Shield", ignoreCase = true) ||
+                cls.contains("Watermark", ignoreCase = true) ||
+                cls.contains("Guide", ignoreCase = true) ||
+                cls.contains("LikeView", ignoreCase = true) ||
+                cls.contains("Digg", ignoreCase = true)
         }
 
         fun visit(view: View) {
@@ -475,7 +628,7 @@ object ContentCaptureHook {
             "dispatchTouchEvent",
             MotionEvent::class.java
         ) { chain ->
-            if (injectingCancel) return@hookMethod chain.proceed()
+            if (injectingCancel || injectingForwardTouch) return@hookMethod chain.proceed()
             val event = chain.getArg(0) as? MotionEvent ?: return@hookMethod chain.proceed()
 
             when (event.actionMasked) {
@@ -503,7 +656,6 @@ object ContentCaptureHook {
                     }
 
                     if (abs(dx) > state.dragThresholdPx && abs(dx) > abs(dy) * 1.3f) {
-                        state.triggered = true
                         val screenW = view.resources.displayMetrics.widthPixels
                         val appCtx = view.context?.applicationContext ?: view.context
                         val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
@@ -513,15 +665,23 @@ object ContentCaptureHook {
                                 "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
                                 else -> PortalSide.RIGHT
                             }
-                            dispatchCapturedView(
+                            val dispatched = dispatchCapturedView(
                                 view = view,
                                 pkgName = hostPkg,
                                 side = side,
                                 touchX = event.rawX,
                                 touchY = event.rawY
                             )
-                            cancelHostGesture(view, event)
-                            return@hookMethod true
+                            if (dispatched) {
+                                state.triggered = true
+                                cancelHostGesture(view, event)
+                                return@hookMethod true
+                            } else {
+                                removeTouchState(view)
+                                return@hookMethod chain.proceed()
+                            }
+                        } else {
+                            state.triggered = true
                         }
                     }
                 }
@@ -535,6 +695,16 @@ object ContentCaptureHook {
                         AnimatedMediaExtractor.isLikelyAnimatedViewClass(view.javaClass)
                     if (!isText && !isImage && !isAnimatedCustom) {
                         return@hookMethod chain.proceed()
+                    }
+                    if (isText) {
+                        val tv = view as TextView
+                        val tvText = tv.text?.toString().orEmpty()
+                        val tvDesc = tv.contentDescription?.toString().orEmpty()
+                        if (PortalContentFilter.isNoisePlayerText(tvText) ||
+                            PortalContentFilter.isVoiceHoldButtonText(tvDesc)
+                        ) {
+                            return@hookMethod chain.proceed()
+                        }
                     }
 
                     refreshPrefsIfStale(prefs)
@@ -595,9 +765,9 @@ object ContentCaptureHook {
         side: PortalSide,
         touchX: Float,
         touchY: Float
-    ) {
-        val ctx = view.context ?: return
-        when (view) {
+    ): Boolean {
+        val ctx = view.context ?: return false
+        return when (view) {
             is TextView -> {
                 val raw = view.text?.toString().orEmpty()
                 val selStart = view.selectionStart
@@ -643,6 +813,9 @@ object ContentCaptureHook {
                         anchorCharOffset = anchorOffset,
                         anchorParagraphRatio = anchorRatio
                     )
+                    true
+                } else {
+                    false
                 }
             }
 
@@ -650,11 +823,21 @@ object ContentCaptureHook {
                 val gifPath = tryWriteAnimatedMediaViaBridge(ctx, view)
                 if (gifPath != null) {
                     sendToPortal(ctx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
-                    return
+                    return true
                 }
-                val imgPath = writeBitmapViaBridge(ctx, view) ?: writeViewSnapshotViaBridge(ctx, view)
+                val snapshot = captureStaticBitmapOnUiThread(view)
+                val imgPath = try {
+                    snapshot?.let { (bmp, _) -> writeRawBitmapViaBridge(ctx, bmp) }
+                } finally {
+                    if (snapshot != null && snapshot.second && !snapshot.first.isRecycled) {
+                        snapshot.first.recycle()
+                    }
+                }
                 if (imgPath != null) {
                     sendToPortal(ctx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
+                    true
+                } else {
+                    false
                 }
             }
 
@@ -663,12 +846,24 @@ object ContentCaptureHook {
                     val gifPath = tryWriteAnimatedMediaViaBridge(ctx, view)
                     if (gifPath != null) {
                         sendToPortal(ctx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
-                        return
+                        return true
                     }
-                    val imgPath = writeViewSnapshotViaBridge(ctx, view)
+                    val snapshot = captureStaticBitmapOnUiThread(view)
+                    val imgPath = try {
+                        snapshot?.let { (bmp, _) -> writeRawBitmapViaBridge(ctx, bmp) }
+                    } finally {
+                        if (snapshot != null && snapshot.second && !snapshot.first.isRecycled) {
+                            snapshot.first.recycle()
+                        }
+                    }
                     if (imgPath != null) {
                         sendToPortal(ctx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
             }
         }
@@ -799,25 +994,88 @@ object ContentCaptureHook {
         }.getOrNull()
     }
 
+    private fun unwrapBitmapDrawable(drawable: Drawable?): Bitmap? {
+        var cur = drawable
+        var depth = 0
+        while (cur != null && depth < 4) {
+            if (cur is BitmapDrawable) {
+                val bmp = cur.bitmap
+                if (bmp != null && !bmp.isRecycled && bmp.width > 1 && bmp.height > 1) {
+                    return bmp
+                }
+                return null
+            }
+            cur = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && cur is DrawableWrapper) {
+                cur.drawable
+            } else {
+                null
+            }
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * Captures a static bitmap strictly on the UI thread without mutating live drawable bounds.
+     * Returns (bitmap, shouldRecycle) where shouldRecycle is false for live BitmapDrawable bitmaps.
+     */
+    private fun captureStaticBitmapOnUiThread(view: View): Pair<Bitmap, Boolean>? {
+        return runCatching {
+            if (view is ImageView) {
+                unwrapBitmapDrawable(view.drawable)?.let { return@runCatching it to false }
+            }
+            val vw = view.width
+            val vh = view.height
+            if (vw <= 1 || vh <= 1) return@runCatching null
+            val scale = min(1f, MAX_IMAGE_SIDE.toFloat() / max(vw, vh).toFloat())
+            val outW = (vw * scale).roundToInt().coerceAtLeast(1)
+            val outH = (vh * scale).roundToInt().coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bmp)
+                if (scale < 1f) {
+                    canvas.scale(scale, scale)
+                }
+                view.draw(canvas)
+                bmp to true
+            } catch (err: Throwable) {
+                if (!bmp.isRecycled) bmp.recycle()
+                throw err
+            }
+        }.onFailure {
+            XposedReflect.logWarn(xposedRef, TAG, "captureStaticBitmapOnUiThread failed: ${it.message}")
+        }.getOrNull()
+    }
+
     private fun writeBitmapViaBridge(context: Context, imageView: ImageView): String? {
         return runCatching {
             val drawable = imageView.drawable ?: return null
             var tempBitmap: Bitmap? = null
+            val savedBounds = Rect(drawable.bounds)
+            var mutatedBounds = false
             try {
-                val rawBitmap = if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                    drawable.bitmap
+                val unwrapped = unwrapBitmapDrawable(drawable)
+                val rawBitmap = if (unwrapped != null) {
+                    unwrapped
                 } else {
-                    val w = drawable.intrinsicWidth.coerceAtLeast(1).coerceAtMost(MAX_IMAGE_SIDE)
-                    val h = drawable.intrinsicHeight.coerceAtLeast(1).coerceAtMost(MAX_IMAGE_SIDE)
+                    val intrinsicW = drawable.intrinsicWidth
+                    val intrinsicH = drawable.intrinsicHeight
+                    if (intrinsicW <= 1 || intrinsicH <= 1) return null
+                    val w = intrinsicW.coerceAtMost(MAX_IMAGE_SIDE)
+                    val h = intrinsicH.coerceAtMost(MAX_IMAGE_SIDE)
                     Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
                         tempBitmap = bmp
                         val canvas = Canvas(bmp)
+                        mutatedBounds = true
                         drawable.setBounds(0, 0, canvas.width, canvas.height)
                         drawable.draw(canvas)
                     }
                 }
                 writeRawBitmapViaBridge(context, rawBitmap)
             } finally {
+                if (mutatedBounds) {
+                    drawable.bounds = savedBounds
+                }
                 if (tempBitmap != null && !tempBitmap!!.isRecycled) {
                     tempBitmap!!.recycle()
                 }
@@ -956,6 +1214,11 @@ object ContentCaptureHook {
             }
         }
 
+        val ctx = context.applicationContext ?: context
+        if (sourcePkg.isNotBlank()) {
+            registerHostCommandMessenger(ctx, sourcePkg, isResumed = true, force = true)
+        }
+
         val bridged = runCatching {
             val res = context.contentResolver.call(
                 PortalBridgeProvider.CONTENT_URI,
@@ -977,6 +1240,661 @@ object ContentCaptureHook {
             context.startService(intent)
         }.onFailure {
             XposedReflect.logWarn(xposedRef, TAG, "failed to invoke PortalOverlayService: ${it.message}")
+        }
+    }
+
+    private fun hookActivityResumeForTapCapture(xposed: XposedInterface, pkgName: String) {
+        runCatching {
+            XposedReflect.hookMethod(xposed, Activity::class.java, "onResume") { chain ->
+                val res = chain.proceed()
+                val activity = chain.thisObject as? Activity
+                if (activity != null) {
+                    latestResumedActivityRef = WeakReference(activity)
+                }
+                val decor = activity?.window?.decorView
+                if (decor != null) {
+                    trackDecorView(decor, pkgName, isResumed = true, registerReceiver = true)
+                }
+                res
+            }
+        }
+    }
+
+    private fun trackDecorView(
+        decor: View,
+        pkgName: String,
+        isResumed: Boolean = false,
+        registerReceiver: Boolean = pkgName !in MINIMAL_FOOTPRINT_PKGS
+    ) {
+        val appCtx = decor.context?.applicationContext ?: decor.context
+        if (appCtx != null) {
+            if (registerReceiver) {
+                ensureTapCaptureReceiver(appCtx, pkgName)
+            }
+            registerHostCommandMessenger(appCtx, pkgName, isResumed)
+        }
+        synchronized(recentDecorLock) {
+            recentDecorRefs.removeAll { it.get() == null || it.get() === decor }
+            recentDecorRefs.addFirst(WeakReference(decor))
+            while (recentDecorRefs.size > 4) {
+                recentDecorRefs.removeLast()
+            }
+        }
+    }
+
+    private fun registerHostCommandMessenger(
+        appCtx: Context,
+        pkgName: String,
+        isResumed: Boolean,
+        force: Boolean = false,
+        allowRetry: Boolean = true
+    ) {
+        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        val now = SystemClock.uptimeMillis()
+        if (!force && !isResumed && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null && now - lastHostMessengerPingMs < 60_000L) {
+            return
+        }
+        hostMessengerAppCtx = appCtx
+        hostMessengerRegisteredPkg = hostPkg
+        lastHostMessengerPingMs = now
+        val messenger = hostCommandMessenger ?: Messenger(
+            Handler(Looper.getMainLooper()) { msg ->
+                val ctx = hostMessengerAppCtx ?: return@Handler false
+                val activePkg = hostMessengerRegisteredPkg.ifBlank { pkgName }
+                when (msg.what) {
+                    MSG_HOST_TAP_CAPTURE -> {
+                        handleTapCaptureAtPoint(ctx, activePkg, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
+                    MSG_HOST_DISMISS_RECENT_POPUP -> {
+                        handleDismissRecentPopup()
+                        true
+                    }
+                    MSG_HOST_FORWARD_TOUCH_DOWN -> {
+                        handleForwardTouch(MotionEvent.ACTION_DOWN, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
+                    MSG_HOST_FORWARD_TOUCH_MOVE -> {
+                        handleForwardTouch(MotionEvent.ACTION_MOVE, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
+                    MSG_HOST_FORWARD_TOUCH_UP -> {
+                        handleForwardTouch(MotionEvent.ACTION_UP, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
+                    MSG_HOST_FORWARD_TOUCH_CANCEL -> {
+                        handleForwardTouch(MotionEvent.ACTION_CANCEL, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
+                    MSG_HOST_EXTRACT_ANIMATED_AT_POINT -> {
+                        val token = msg.data?.getString(PortalBridgeProvider.KEY_TOKEN).orEmpty()
+                        handleOnDemandAnimatedExtract(ctx, activePkg, msg.arg1.toFloat(), msg.arg2.toFloat(), token)
+                        true
+                    }
+                    MSG_HOST_BACK_PRESS -> {
+                        handleHostBackPress()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        ).also { hostCommandMessenger = it }
+
+        mediaSignalExecutor.execute {
+            var ok = false
+            runCatching {
+                val extras = Bundle().apply {
+                    putString(PortalBridgeProvider.KEY_HOST_PKG, hostPkg)
+                    putParcelable(PortalBridgeProvider.KEY_HOST_MESSENGER, messenger)
+                    putBoolean(PortalBridgeProvider.KEY_RESUMED, isResumed)
+                }
+                val res = appCtx.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER,
+                    null,
+                    extras
+                )
+                ok = res?.getBoolean("ok", false) == true
+                if (!ok) {
+                    XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger returned ok=false in $hostPkg")
+                }
+            }.onFailure { err ->
+                XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger failed in $hostPkg: ${err.message}")
+            }
+            if (!ok && allowRetry) {
+                mainHandler.postDelayed({
+                    registerHostCommandMessenger(
+                        appCtx = appCtx,
+                        pkgName = hostPkg,
+                        isResumed = isResumed,
+                        force = true,
+                        allowRetry = false
+                    )
+                }, 300L)
+            }
+        }
+    }
+
+    private fun ensureTapCaptureReceiver(appCtx: Context, pkgName: String) {
+        if (!tapCaptureReceiverRegistered.compareAndSet(false, true)) return
+        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val targetPkg = intent.getStringExtra("target_pkg").orEmpty()
+                if (targetPkg.isNotBlank() && targetPkg != hostPkg) return
+                when (action) {
+                    ACTION_TAP_CAPTURE_AT_POINT -> {
+                        val tapX = intent.getFloatExtra("tap_x", -1f)
+                        val tapY = intent.getFloatExtra("tap_y", -1f)
+                        if (tapX < 0f || tapY < 0f) return
+                        mainHandler.post {
+                            handleTapCaptureAtPoint(appCtx, hostPkg, tapX, tapY)
+                        }
+                    }
+                    ACTION_DISMISS_RECENT_POPUP -> {
+                        mainHandler.post {
+                            handleDismissRecentPopup()
+                        }
+                    }
+                    ACTION_PING_HOST_MESSENGER -> {
+                        mainHandler.post {
+                            registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = true)
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(ACTION_TAP_CAPTURE_AT_POINT)
+            addAction(ACTION_DISMISS_RECENT_POPUP)
+            addAction(ACTION_PING_HOST_MESSENGER)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                appCtx.registerReceiver(receiver, filter)
+            }
+        }.onFailure {
+            tapCaptureReceiverRegistered.set(false)
+        }
+    }
+
+    private fun collectVisibleWindowRoots(): List<View> {
+        val roots = ArrayList<View>()
+        val seen = HashSet<View>()
+        fun addUnique(v: View?) {
+            if (v != null && v.isAttachedToWindow && v.visibility == View.VISIBLE && seen.add(v)) {
+                roots += v
+            }
+        }
+        runCatching {
+            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+            val wmg = wmgClass.getMethod("getInstance").invoke(null)
+            val mViewsField = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
+            val views = mViewsField.get(wmg) as? List<*>
+            if (views != null) {
+                for (i in views.size - 1 downTo 0) {
+                    addUnique(views[i] as? View)
+                }
+            }
+        }
+        synchronized(recentDecorLock) {
+            recentDecorRefs.forEach { addUnique(it.get()) }
+        }
+        return roots
+    }
+
+    private fun obtainFingerMotionEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        )
+        val isRelease = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = if (isRelease) 0f else 1f
+                size = 1f
+                touchMajor = 24f
+                touchMinor = 24f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        )
+    }
+
+    private fun dispatchSyntheticTap(target: View, localX: Float, localY: Float) {
+        val now = SystemClock.uptimeMillis()
+        val down = obtainFingerMotionEvent(now, now, MotionEvent.ACTION_DOWN, localX, localY)
+        val up = obtainFingerMotionEvent(now, now + 24L, MotionEvent.ACTION_UP, localX, localY)
+        injectingForwardTouch = true
+        try {
+            target.dispatchTouchEvent(down)
+            target.dispatchTouchEvent(up)
+        } finally {
+            injectingForwardTouch = false
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    private fun handleDismissRecentPopup() {
+        val roots = collectVisibleWindowRoots()
+        if (roots.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        val targets = if (baselineCapturedAtMs > 0L && (now - baselineCapturedAtMs) <= 3000L) {
+            val hasBaselineUnderneath = roots.any { System.identityHashCode(it) in baselineWindowHashes }
+            if (!hasBaselineUnderneath) return
+            roots.filter { System.identityHashCode(it) !in baselineWindowHashes }
+        } else if (roots.size >= 2) {
+            val top = roots[0]
+            val lpType = (top.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
+            val isPanelOrPopup = lpType in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW ||
+                top.javaClass.name.contains("PopupDecorView")
+            val isNonActivityDecor = top.javaClass.name.contains("DecorView") &&
+                top.context !is Activity &&
+                synchronized(recentDecorLock) { recentDecorRefs.none { it.get() === top } }
+            if (isPanelOrPopup || isNonActivityDecor) listOf(top) else emptyList()
+        } else {
+            emptyList()
+        }
+        for (popupRoot in targets) {
+            runCatching {
+                val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+                val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+                popupRoot.dispatchKeyEvent(down)
+                popupRoot.dispatchKeyEvent(up)
+            }
+        }
+    }
+
+    private fun handleHostBackPress() {
+        val roots = collectVisibleWindowRoots()
+        val targetRoot = roots.firstOrNull { root ->
+            val flags = (root.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
+            (flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+        }
+        val now = SystemClock.uptimeMillis()
+        var handled = false
+        if (targetRoot != null) {
+            handled = runCatching {
+                val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+                val up = KeyEvent(now, now + 12L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+                targetRoot.dispatchKeyEvent(down)
+                targetRoot.dispatchKeyEvent(up)
+            }.getOrDefault(false)
+        }
+        if (!handled && roots.size <= 1) {
+            latestResumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }?.let { act ->
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    act.onBackPressed()
+                }
+            }
+        }
+    }
+
+    private fun handleForwardTouch(action: Int, rawX: Float, rawY: Float) {
+        val now = SystemClock.uptimeMillis()
+        val targetRoot: View? = if (action == MotionEvent.ACTION_DOWN) {
+            val loc = IntArray(2)
+            val chosen = collectVisibleWindowRoots().firstOrNull { root ->
+                val flags = (root.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
+                if ((flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) return@firstOrNull false
+                root.getLocationOnScreen(loc)
+                rawX >= loc[0] && rawX <= loc[0] + root.width && rawY >= loc[1] && rawY <= loc[1] + root.height
+            }
+            forwardTargetRootRef = chosen?.let { WeakReference(it) }
+            forwardDownTimeMs = now
+            forwardLastEventTimeMs = now
+            chosen
+        } else {
+            forwardTargetRootRef?.get()?.takeIf { it.isAttachedToWindow }
+        }
+        val eventTime = if (action == MotionEvent.ACTION_DOWN) {
+            now
+        } else {
+            max(now, forwardLastEventTimeMs + 1L).also { forwardLastEventTimeMs = it }
+        }
+        val downTime = forwardDownTimeMs.takeIf { it > 0L } ?: now
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            forwardTargetRootRef = null
+            forwardLastEventTimeMs = 0L
+        }
+        val root = targetRoot ?: return
+        val loc = IntArray(2)
+        root.getLocationOnScreen(loc)
+        val localX = rawX - loc[0]
+        val localY = rawY - loc[1]
+        val ev = obtainFingerMotionEvent(downTime, eventTime, action, localX, localY)
+        injectingForwardTouch = true
+        try {
+            root.dispatchTouchEvent(ev)
+        } finally {
+            injectingForwardTouch = false
+            ev.recycle()
+        }
+    }
+
+    private fun handleOnDemandAnimatedExtract(
+        appCtx: Context,
+        hostPkg: String,
+        touchX: Float,
+        touchY: Float,
+        token: String
+    ) {
+        if (token.isBlank()) return
+        val loc = IntArray(2)
+        val root = collectVisibleWindowRoots().firstOrNull { r ->
+            r.getLocationOnScreen(loc)
+            touchX >= loc[0] && touchX <= loc[0] + r.width && touchY >= loc[1] && touchY <= loc[1] + r.height
+        }
+        val candidates = if (root != null) findHitImageCandidates(root, touchX, touchY) else emptyList()
+        val hasImageCandidate = candidates.isNotEmpty() &&
+            candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
+        if (!hasImageCandidate) {
+            mediaSignalExecutor.execute {
+                abortRecentMediaOnBridge(appCtx, hostPkg, token)
+            }
+            return
+        }
+        val candidateRefs = candidates.map { WeakReference(it) }
+        mediaRelayExecutor.execute {
+            var relayed = false
+            try {
+                for ((idx, ref) in candidateRefs.withIndex()) {
+                    val view = ref.get() ?: continue
+                    val res = runCatching {
+                        AnimatedMediaExtractor.extractFromViewWithDiagnostics(view) { false }
+                    }.getOrNull() ?: continue
+                    val media = res.media
+                    if (media != null) {
+                        relayed = relayAnimatedMediaToBridge(appCtx, media, hostPkg, touchX, touchY, token)
+                        break
+                    }
+                    if (idx == 0 && AnimatedMediaExtractor.isLoadedStaticImageView(view)) {
+                        break
+                    }
+                }
+            } finally {
+                if (!relayed) {
+                    abortRecentMediaOnBridge(appCtx, hostPkg, token)
+                }
+            }
+        }
+    }
+
+    private fun handleTapCaptureAtPoint(appCtx: Context, hostPkg: String, tapX: Float, tapY: Float) {
+        registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = true)
+        val roots = collectVisibleWindowRoots()
+        val loc = IntArray(2)
+        for (root in roots) {
+            root.getLocationOnScreen(loc)
+            if (tapX < loc[0] || tapX > loc[0] + root.width || tapY < loc[1] || tapY > loc[1] + root.height) {
+                continue
+            }
+            when (captureContentAtPoint(appCtx, hostPkg, root, tapX, tapY)) {
+                TapCaptureOutcome.CAPTURED, TapCaptureOutcome.DISMISSED_SCRIM -> return
+                TapCaptureOutcome.NOT_FOUND -> {
+                    val flags = (root.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
+                    if ((flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                        dispatchSyntheticTap(root, tapX - loc[0], tapY - loc[1])
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private fun captureContentAtPoint(
+        appCtx: Context,
+        hostPkg: String,
+        root: View,
+        tapX: Float,
+        tapY: Float
+    ): TapCaptureOutcome {
+        val dm = root.resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val minImgPx = (36f * dm.density).roundToInt()
+        val maxControlIconPx = (56f * dm.density).roundToInt()
+        val loc = IntArray(2)
+
+        fun isLoadingOverlayView(view: View): Boolean {
+            if (view is android.widget.ProgressBar) return true
+            val cls = view.javaClass.name
+            return cls.contains("Loading", ignoreCase = true) ||
+                cls.contains("Progress", ignoreCase = true) ||
+                cls.contains("Spinner", ignoreCase = true) ||
+                cls.contains("DoubleColorBall", ignoreCase = true) ||
+                cls.contains("Lottie", ignoreCase = true) ||
+                cls.contains("Shimmer", ignoreCase = true) ||
+                cls.contains("Skeleton", ignoreCase = true) ||
+                cls.contains("Shield", ignoreCase = true) ||
+                cls.contains("Watermark", ignoreCase = true) ||
+                cls.contains("Guide", ignoreCase = true)
+        }
+
+        fun isScrollOrContentContainer(view: View): Boolean {
+            val cls = view.javaClass.name
+            return cls.contains("ScrollView") ||
+                cls.contains("RecyclerView") ||
+                cls.contains("ListView") ||
+                cls.contains("ViewPager") ||
+                cls.contains("WebView")
+        }
+
+        fun isDarkTranslucentScrim(view: View): Boolean {
+            if (!view.isClickable) return false
+            if (isScrollOrContentContainer(view)) return false
+            if (view.width < screenW * 0.70f || view.height < screenH * 0.50f) return false
+            val bg = view.background as? ColorDrawable ?: return false
+            val color = bg.color
+            val alpha = Color.alpha(color)
+            if (alpha !in 30..235) return false
+            return Color.red(color) < 45 && Color.green(color) < 45 && Color.blue(color) < 45
+        }
+
+        fun extractViewText(view: View): String? {
+            val raw: String? = when {
+                view is TextView -> view.text?.toString()
+                view !is ViewGroup || view.javaClass.simpleName.let {
+                    it.contains("Text", ignoreCase = true) ||
+                        it.contains("Neat", ignoreCase = true) ||
+                        it.contains("Comment", ignoreCase = true) ||
+                        it.contains("Rich", ignoreCase = true) ||
+                        it.contains("Span", ignoreCase = true)
+                } -> {
+                    val reflected = runCatching {
+                        val m = view.javaClass.getMethod("getText")
+                        (m.invoke(view) as? CharSequence)?.toString()
+                    }.getOrNull()
+                    if (!reflected.isNullOrBlank()) {
+                        reflected
+                    } else if (!view.contentDescription.isNullOrBlank() && view.height < screenH * 0.55f) {
+                        view.contentDescription.toString()
+                    } else if (view.height < screenH * 0.55f && view.width < screenW * 0.98f) {
+                        runCatching {
+                            view.createAccessibilityNodeInfo()?.text?.toString()
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isBlank() || PortalContentFilter.isNoisePlayerText(trimmed)) return null
+            return trimmed
+        }
+
+        data class HitCandidate(val view: View, val isImage: Boolean, val text: String?, val rect: Rect)
+        var dismissedScrim = false
+
+        fun findTopmost(view: View): HitCandidate? {
+            if (view.visibility != View.VISIBLE || view.alpha <= 0.01f) return null
+            view.getLocationOnScreen(loc)
+            val l = loc[0]
+            val t = loc[1]
+            val r = l + view.width
+            val b = t + view.height
+            if (tapX < l || tapX > r || tapY < t || tapY > b) return null
+            if (isLoadingOverlayView(view)) return null
+
+            if (view is ViewGroup) {
+                for (i in view.childCount - 1 downTo 0) {
+                    val child = view.getChildAt(i)
+                    val hit = findTopmost(child)
+                    if (hit != null) return hit
+                    if (dismissedScrim) return null
+                    if (i > 0 && child.visibility == View.VISIBLE && child.alpha > 0.01f) {
+                        child.getLocationOnScreen(loc)
+                        val cl = loc[0]
+                        val ct = loc[1]
+                        val cr = cl + child.width
+                        val cb = ct + child.height
+                        if (tapX >= cl && tapX <= cr && tapY >= ct && tapY <= cb && isDarkTranslucentScrim(child)) {
+                            dismissedScrim = true
+                            dispatchSyntheticTap(child, tapX - cl, tapY - ct)
+                            return null
+                        }
+                    }
+                }
+            }
+
+            if (view is ImageView && view.width >= minImgPx && view.height >= minImgPx) {
+                val isChromeControl = view.width <= maxControlIconPx && view.height <= maxControlIconPx && (
+                    view is android.widget.ImageButton ||
+                        PortalContentFilter.isInTopOrBottomChromeBar(t, b, screenH, dm.density) ||
+                        PortalContentFilter.isNavigationActionDescription(view.contentDescription?.toString())
+                    )
+                if (!isChromeControl) {
+                    return HitCandidate(view, isImage = true, text = null, rect = Rect(l, t, r, b))
+                }
+            }
+            if (AnimatedMediaExtractor.isLikelyAnimatedView(view) && view.width >= minImgPx && view.height >= minImgPx) {
+                return HitCandidate(view, isImage = true, text = null, rect = Rect(l, t, r, b))
+            }
+            val text = extractViewText(view)
+            if (text != null) {
+                val isChromeTabLabel = text.length <= 4 &&
+                    view.height <= maxControlIconPx &&
+                    PortalContentFilter.isInTopOrBottomChromeBar(t, b, screenH, dm.density)
+                if (!isChromeTabLabel) {
+                    return HitCandidate(view, isImage = false, text = text, rect = Rect(l, t, r, b))
+                }
+            }
+            return null
+        }
+
+        val hit = findTopmost(root)
+        if (dismissedScrim) return TapCaptureOutcome.DISMISSED_SCRIM
+        if (hit == null) return TapCaptureOutcome.NOT_FOUND
+        if (!hit.isImage && !hit.text.isNullOrBlank()) {
+            val capturedText = hit.text
+            val capturedRect = hit.rect
+            mediaSignalExecutor.execute {
+                sendCollectedItemToBridge(
+                    context = appCtx,
+                    type = PayloadType.TEXT,
+                    text = capturedText,
+                    imagePath = null,
+                    sourcePkg = hostPkg,
+                    touchX = tapX,
+                    touchY = tapY,
+                    contentRect = capturedRect
+                )
+            }
+            return TapCaptureOutcome.CAPTURED
+        }
+
+        val targetView = hit.view
+        val capturedRect = hit.rect
+        val uiSnapshot = captureStaticBitmapOnUiThread(targetView)
+        val viewRef = WeakReference(targetView)
+        mediaRelayExecutor.execute {
+            try {
+                val v = viewRef.get()
+                if (v != null) {
+                    val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v)
+                    if (gifPath != null) {
+                        sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", gifPath, hostPkg, tapX, tapY, capturedRect)
+                        return@execute
+                    }
+                }
+                val imgPath = if (uiSnapshot != null && !uiSnapshot.first.isRecycled) {
+                    writeRawBitmapViaBridge(appCtx, uiSnapshot.first)
+                } else {
+                    null
+                }
+                if (imgPath != null) {
+                    sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", imgPath, hostPkg, tapX, tapY, capturedRect)
+                }
+            } finally {
+                if (uiSnapshot != null && uiSnapshot.second && !uiSnapshot.first.isRecycled) {
+                    uiSnapshot.first.recycle()
+                }
+            }
+        }
+        return TapCaptureOutcome.CAPTURED
+    }
+
+    private fun sendCollectedItemToBridge(
+        context: Context,
+        type: PayloadType,
+        text: String,
+        imagePath: String?,
+        sourcePkg: String,
+        touchX: Float,
+        touchY: Float,
+        contentRect: Rect?
+    ) {
+        val extras = Bundle().apply {
+            putString(PortalOverlayService.EXTRA_TYPE, type.name)
+            putString(PortalOverlayService.EXTRA_TEXT, text)
+            putString(PortalOverlayService.EXTRA_IMAGE_PATH, imagePath)
+            putString(PortalOverlayService.EXTRA_SOURCE_PKG, sourcePkg)
+            putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+            putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+            if (contentRect != null && !contentRect.isEmpty) {
+                putInt(PortalOverlayService.EXTRA_CONTENT_LEFT, contentRect.left)
+                putInt(PortalOverlayService.EXTRA_CONTENT_TOP, contentRect.top)
+                putInt(PortalOverlayService.EXTRA_CONTENT_RIGHT, contentRect.right)
+                putInt(PortalOverlayService.EXTRA_CONTENT_BOTTOM, contentRect.bottom)
+            }
+        }
+        runCatching {
+            context.contentResolver.call(
+                PortalBridgeProvider.CONTENT_URI,
+                PortalBridgeProvider.METHOD_COLLECT_ITEM,
+                null,
+                extras
+            )
         }
     }
 }

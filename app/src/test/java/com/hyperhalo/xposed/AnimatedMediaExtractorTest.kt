@@ -136,6 +136,10 @@ class AnimatedMediaExtractorTest {
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.bytedance.ies.dmt.ui.widget.DoubleColorBallAnimationView"))
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("android.graphics.drawable.CircularProgressDrawable"))
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.ss.android.ugc.aweme.LoadingDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.airbnb.lottie.LottieDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("android.graphics.drawable.AnimatedVectorDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.ss.android.ugc.aweme.ShieldAnimationDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.shimmer.ShimmerDrawable"))
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
     }
