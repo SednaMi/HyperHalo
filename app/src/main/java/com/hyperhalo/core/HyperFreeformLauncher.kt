@@ -6,6 +6,9 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
@@ -13,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -23,6 +27,9 @@ import com.hyperhalo.BuildConfig
 import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Launches target apps via DeepLink / ACTION_SEND inside HyperOS 4 Freeform (小窗).
@@ -31,10 +38,26 @@ object HyperFreeformLauncher {
     private const val TAG = "HyperFreeformLauncher"
     const val EXTRA_HYPER_HALO_FREEFORM = "com.hyperhalo.EXTRA_FREEFORM"
     const val EXTRA_WECHAT_SCAN_IMAGE_URI = "com.hyperhalo.EXTRA_WECHAT_SCAN_IMAGE_URI"
+    const val EXTRA_WECHAT_SHARE_CAPTION = "com.hyperhalo.EXTRA_WECHAT_SHARE_CAPTION"
     private const val WINDOWING_MODE_FREEFORM = 5
+    private const val PKG_GEMINI = "com.google.android.apps.bard"
+    private const val PKG_GOOGLE_APP = "com.google.android.googlequicksearchbox"
+    private const val GEMINI_SHARE_ACTIVITY = "com.google.android.apps.bard.shellapp.BardEntryPointActivity"
+    private const val GEMINI_PROCESS_TEXT_ACTIVITY =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.launcher.ProcessTextGatewayActivity"
+    private val DIRECT_TEXT_FALLBACK_PACKAGES = setOf(
+        PKG_GEMINI,
+        "com.deepseek.chat",
+        "com.larus.nova",
+        "me.rerere.rikkahub",
+        "com.miui.notes",
+        "com.google.android.keep",
+        "md.obsidian"
+    )
+    private val shareStageSeq = AtomicLong(0L)
 
     private val SAFE_DIRECT_SCHEMES = setOf(
-        "http", "https", "androidamap", "amapuri", "baidumap", "ctrip", "fliggy",
+        "http", "https", "tel", "androidamap", "amapuri", "baidumap", "ctrip", "fliggy",
         "taobao", "fleamarket", "openapp.jdmobile", "pinduoduo", "imeituan", "eleme",
         "snssdk1128", "bilibili", "iqiyi", "youku", "qqmusic", "dragonread",
         "xhsdiscover", "zhihu", "sinaweibo", "orpheus", "coolmarket", "dianping", "taptap", "alipays"
@@ -45,7 +68,20 @@ object HyperFreeformLauncher {
             return GallerySaver.saveToGallery(context, payload.imagePath)
         }
         if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
+            val isImage = payload.type in setOf(
+                PayloadType.IMAGE,
+                PayloadType.SCREENSHOT,
+                PayloadType.GIF,
+                PayloadType.LIVE_PHOTO
+            ) && !payload.imagePath.isNullOrBlank()
             val textToCopy = match.queryText.ifBlank { payload.text }.trim()
+            if (isImage && match.queryText.isBlank()) {
+                val ok = copyImageReliably(context, payload.imagePath!!, payload.type)
+                if (ok) {
+                    SystemToastHelper.show(context, "图片已复制到剪贴板")
+                }
+                return ok
+            }
             if (textToCopy.isBlank()) return false
             copyTextReliably(context, textToCopy)
             SystemToastHelper.show(context, "已复制到剪贴板")
@@ -94,27 +130,29 @@ object HyperFreeformLauncher {
 
         val intent = buildIntent(context, match, payload, resolvedPackage) ?: return false
         val shareCode = maybeApplyShareCodeToLinkIntent(intent, match, payload)
-
-        if (shareCode != null) {
-            // Write extraction code before launching target app so it is immediately available on resume.
-            copyTextReliably(context, shareCode)
-        } else if (
-            (settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) &&
-            textToCopy.isNotBlank()
-        ) {
-            copyTextReliably(context, textToCopy)
-        }
-
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (freeform) {
             intent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
         }
 
-        val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
-        if (launched && shareCode != null) {
-            SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
+        val textToWrite = when {
+            shareCode != null -> shareCode
+            (settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) &&
+                textToCopy.isNotBlank() -> textToCopy
+            else -> null
         }
-        return launched
+
+        if (textToWrite != null) {
+            copyTextReliably(context, textToWrite) {
+                val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+                if (launched && shareCode != null) {
+                    SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
+                }
+            }
+            return true
+        }
+
+        return startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
     }
 
     private fun maybeApplyShareCodeToLinkIntent(
@@ -154,9 +192,12 @@ object HyperFreeformLauncher {
      * 2. system_server uid=1000 broadcast bridge (immune to foreground focus restrictions).
      * 3. 1x1 transparent focusable overlay window probe (works even before system_server reboot).
      */
-    fun copyTextReliably(context: Context, text: String) {
+    fun copyTextReliably(context: Context, text: String, onCommitted: (() -> Unit)? = null) {
         val clean = text.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty()) {
+            onCommitted?.invoke()
+            return
+        }
         val appCtx = context.applicationContext ?: context
         val clip = ClipData.newPlainText("HyperHalo", clean)
 
@@ -171,6 +212,111 @@ object HyperFreeformLauncher {
             val intent = Intent(SystemServerHook.ACTION_SYSTEM_CLIPBOARD).apply {
                 setPackage(appCtx.packageName)
                 putExtra("text", clean)
+            }
+            appCtx.sendBroadcast(intent)
+        }
+
+        val dispatched = AtomicBoolean(false)
+        fun notifyCommitted() {
+            if (onCommitted != null && dispatched.compareAndSet(false, true)) {
+                onCommitted.invoke()
+            }
+        }
+
+        if (Settings.canDrawOverlays(appCtx)) {
+            val writeWithFocus = Runnable {
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+                    notifyCommitted()
+                    return@Runnable
+                }
+                var removed = false
+                var probeView: View? = null
+                val handler = Handler(Looper.getMainLooper())
+                val cleanup = Runnable {
+                    try {
+                        notifyCommitted()
+                    } finally {
+                        if (!removed) {
+                            removed = true
+                            probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
+                        }
+                    }
+                }
+                probeView = object : View(appCtx) {
+                    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                        super.onWindowFocusChanged(hasWindowFocus)
+                        if (hasWindowFocus && !removed) {
+                            runCatching {
+                                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(clip)
+                            }
+                            handler.removeCallbacks(cleanup)
+                            handler.post(cleanup)
+                        }
+                    }
+                }
+                val lp = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    alpha = 0.01f
+                }
+                val added = runCatching {
+                    wm.addView(probeView, lp)
+                    true
+                }.getOrDefault(false)
+                if (added) {
+                    handler.postDelayed(cleanup, if (onCommitted != null) 180L else 600L)
+                } else {
+                    notifyCommitted()
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                writeWithFocus.run()
+            } else {
+                Handler(Looper.getMainLooper()).post(writeWithFocus)
+            }
+        } else {
+            notifyCommitted()
+        }
+    }
+
+    fun copyImageReliably(
+        context: Context,
+        imagePath: String,
+        payloadType: PayloadType = PayloadType.IMAGE
+    ): Boolean {
+        val file = File(imagePath)
+        if (!file.exists() || file.length() <= 0L) return false
+        val appCtx = context.applicationContext ?: context
+        val format = GallerySaver.detectImageFormat(
+            GallerySaver.readFileHeader(file),
+            file.extension
+        )
+        val uriPair = prepareShareableUri(
+            context = appCtx,
+            file = file,
+            format = format,
+            targetPkg = "",
+            payloadType = payloadType
+        ) ?: return false
+        val uri = uriPair.first
+        val clip = ClipData.newUri(appCtx.contentResolver, "HyperHaloImage", uri)
+
+        runCatching {
+            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(clip)
+        }
+
+        runCatching {
+            val intent = Intent(SystemServerHook.ACTION_SYSTEM_CLIPBOARD).apply {
+                setPackage(appCtx.packageName)
+                putExtra("image_uri", uri.toString())
             }
             appCtx.sendBroadcast(intent)
         }
@@ -223,6 +369,586 @@ object HyperFreeformLauncher {
                 writeWithFocus.run()
             } else {
                 Handler(Looper.getMainLooper()).post(writeWithFocus)
+            }
+        }
+        return true
+    }
+
+    fun prepareShareableUri(
+        context: Context,
+        file: File,
+        format: GallerySaver.ImageFormat,
+        targetPkg: String,
+        payloadType: PayloadType,
+        forceJpegForCompatibility: Boolean = false
+    ): Pair<Uri, String>? {
+        val prepared = AnimatedMediaConverter.prepareForShare(
+            context = context,
+            sourceFile = file,
+            format = format,
+            targetPkg = targetPkg,
+            payloadType = payloadType
+        )
+        var effectiveFile = prepared.file
+        var effectiveMime = prepared.mimeType
+        val extLower = effectiveFile.extension.lowercase()
+        val isStaticCompatExt = extLower in setOf("jpg", "jpeg", "png")
+
+        if (forceJpegForCompatibility && !isStaticCompatExt) {
+            val jpegFile = transcodeToStaticJpeg(context, effectiveFile)
+            if (jpegFile != null) {
+                effectiveFile = jpegFile
+                effectiveMime = "image/jpeg"
+            }
+        }
+
+        // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
+        // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
+        if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
+            val staged = stageFileIntoPortalImages(context, effectiveFile, format.ext)
+            if (staged != null) {
+                effectiveFile = staged
+            }
+        }
+
+        val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, authority, effectiveFile)
+        }.getOrElse { err ->
+            runCatching {
+                val staged = stageFileIntoPortalImages(context, effectiveFile, format.ext)
+                    ?: throw IllegalStateException("staging failed")
+                FileProvider.getUriForFile(context, authority, staged)
+            }.onFailure { fallbackErr ->
+                Log.w(TAG, "FileProvider URI failed for ${effectiveFile.absolutePath}: ${err.message}; fallback failed: ${fallbackErr.message}")
+            }.getOrNull()
+        } ?: return null
+
+        if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+            runCatching {
+                context.grantUriPermission(targetPkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (targetPkg == PKG_GEMINI) {
+                runCatching {
+                    context.grantUriPermission(
+                        PKG_GOOGLE_APP,
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            } else if (targetPkg == PKG_GOOGLE_APP) {
+                runCatching {
+                    context.grantUriPermission(
+                        PKG_GEMINI,
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+        }
+        return uri to effectiveMime
+    }
+
+    internal fun prestageStashFile(
+        context: Context,
+        src: File,
+        fallbackExt: String
+    ): File? = stageFileIntoPortalImages(context, src, fallbackExt)
+
+    private fun stageFileIntoPortalImages(
+        context: Context,
+        src: File,
+        fallbackExt: String
+    ): File? = runCatching {
+        val dir = PortalBridgeProvider.captureDir(context)
+        PortalBridgeProvider.pruneOldCaptures(dir, 28)
+        val ext = src.extension.ifBlank { fallbackExt.ifBlank { "jpg" } }
+        val staged = File(dir, "share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$ext")
+        src.copyTo(staged, overwrite = true)
+        staged.takeIf { it.exists() && it.length() > 0L }
+    }.onFailure { err ->
+        Log.w(TAG, "stageFileIntoPortalImages failed for ${src.absolutePath}: ${err.message}")
+    }.getOrNull()
+
+    private fun transcodeToStaticJpeg(context: Context, src: File): File? = runCatching {
+        val bmp: Bitmap? = runCatching {
+            BitmapFactory.decodeFile(src.absolutePath)
+        }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, _, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (bmp == null) return@runCatching null
+        try {
+            val dir = PortalBridgeProvider.captureDir(context)
+            PortalBridgeProvider.pruneOldCaptures(dir, 28)
+            val dst = File(dir, "share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.jpg")
+            FileOutputStream(dst).use { fos ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+            }
+            dst.takeIf { it.exists() && it.length() > 0L }
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }.onFailure { err ->
+        Log.w(TAG, "transcodeToStaticJpeg failed for ${src.absolutePath}: ${err.message}")
+    }.getOrNull()
+
+    fun launchStashItems(
+        context: Context,
+        match: RouteMatch,
+        items: List<StashItem>
+    ): Boolean {
+        if (items.isEmpty()) return false
+        val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+        val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        val mergedText = TransferStationStore.mergeTexts(textItems)
+
+        if (match.rule.schemeTemplate == "action://save_gallery" || match.rule.id == "gallery") {
+            var saved = 0
+            for (img in imageItems) {
+                if (GallerySaver.saveToGallery(context, img.imagePath)) {
+                    saved++
+                }
+            }
+            return saved > 0
+        }
+
+        if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
+            return when {
+                mergedText.isNotBlank() && imageItems.isEmpty() -> {
+                    copyTextReliably(context, mergedText)
+                    val msg = if (textItems.size > 1) "已合并复制 ${textItems.size} 条文字" else "已复制到剪贴板"
+                    SystemToastHelper.show(context, msg)
+                    true
+                }
+                imageItems.isNotEmpty() && mergedText.isBlank() -> {
+                    SystemToastHelper.show(context, "图片不支持复制，请拖入目标应用或相册")
+                    false
+                }
+                else -> {
+                    copyTextReliably(context, mergedText)
+                    SystemToastHelper.show(context, "已合并复制文字内容")
+                    true
+                }
+            }
+        }
+
+        if (imageItems.isEmpty()) {
+            val payload = PortalPayload(
+                type = PayloadType.TEXT,
+                text = mergedText,
+                sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+            )
+            return launchMatch(context, match.copy(queryText = mergedText), payload)
+        }
+
+        if (imageItems.size == 1 && mergedText.isBlank()) {
+            val img = imageItems.first()
+            val payload = PortalPayload(
+                type = img.payloadType,
+                text = "",
+                imagePath = img.imagePath,
+                sourcePackage = img.sourcePackage
+            )
+            return launchMatch(context, match.copy(queryText = ""), payload)
+        }
+
+        val settings = PortalPrefs.settings.value
+        val freeform = match.rule.openInFreeform ?: settings.openInFreeform
+        val resolvedPkg = if (match.rule.id == "browser") {
+            UrlExtractor.resolveDefaultBrowserPackage(context).orEmpty()
+        } else {
+            match.rule.packageName
+        }
+
+        if (!match.rule.supportsImage && mergedText.isNotBlank()) {
+            val firstImg = imageItems.first()
+            copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+            val textPayload = PortalPayload(
+                type = PayloadType.TEXT,
+                text = mergedText,
+                sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+            )
+            val launchedText = launchMatch(context, match.copy(queryText = mergedText), textPayload)
+            if (launchedText) {
+                SystemToastHelper.show(context, "已传入文字，图片已复制到剪贴板")
+            }
+            return launchedText
+        }
+
+        val shareIntent = buildMultiImageShareIntent(
+            context = context,
+            imageItems = imageItems,
+            targetPkg = resolvedPkg,
+            extraText = mergedText
+        )
+        if (shareIntent == null) {
+            Log.w(TAG, "buildMultiImageShareIntent returned null for pkg=$resolvedPkg (images=${imageItems.size}, textLen=${mergedText.length})")
+            if (mergedText.isNotBlank()) {
+                val textPayload = PortalPayload(
+                    type = PayloadType.TEXT,
+                    text = mergedText,
+                    sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+                )
+                return launchMatch(context, match.copy(queryText = mergedText), textPayload)
+            }
+            if (resolvedPkg.isNotBlank()) {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)
+                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (launchIntent != null) {
+                    if (freeform) launchIntent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
+                    return startWithFreeform(context, launchIntent, resolvedPkg, "", freeform)
+                }
+            }
+            return false
+        }
+
+        val canResolveShare = resolvedPkg.isBlank() ||
+            resolvedPkg == context.packageName ||
+            context.packageManager.resolveActivity(shareIntent, 0) != null
+        if (!canResolveShare && mergedText.isNotBlank()) {
+            val firstImg = imageItems.first()
+            copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+            val textPayload = PortalPayload(
+                type = PayloadType.TEXT,
+                text = mergedText,
+                sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+            )
+            val launchedText = launchMatch(context, match.copy(queryText = mergedText), textPayload)
+            if (launchedText) {
+                SystemToastHelper.show(context, "该应用不支持直接发图，已传入文字并复制图片")
+            }
+            return launchedText
+        }
+        if (!canResolveShare && imageItems.isNotEmpty()) {
+            val firstImg = imageItems.first()
+            copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+            val launched = startWithFreeform(context, shareIntent, resolvedPkg, "", freeform)
+            if (launched) {
+                SystemToastHelper.show(context, "该应用不支持直接发图，已复制首张图片并打开应用")
+            }
+            return launched
+        }
+
+        shareIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (freeform) {
+            shareIntent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
+        }
+        if (mergedText.isNotBlank()) {
+            copyTextReliably(context, mergedText) {
+                val launched = startWithFreeform(context, shareIntent, resolvedPkg, mergedText, freeform)
+                if (launched) {
+                    SystemToastHelper.show(context, "已发图并同步复制文字")
+                }
+            }
+            return true
+        }
+        return startWithFreeform(context, shareIntent, resolvedPkg, mergedText, freeform)
+    }
+
+    internal fun normalizeForegroundSharePackage(
+        rawPackage: String,
+        isGeminiInstalled: Boolean
+    ): String {
+        val trimmed = rawPackage.trim()
+        if (trimmed == PKG_GOOGLE_APP && isGeminiInstalled) return PKG_GEMINI
+        return trimmed
+    }
+
+    private fun resolveForegroundTargetPackage(context: Context, rawPackage: String): String {
+        val candidate = rawPackage.takeIf {
+            it.isNotBlank() &&
+                it != context.packageName &&
+                it != NativeSidebarGeometry.SECURITY_CENTER_PKG &&
+                it != "com.android.systemui"
+        }.orEmpty()
+        if (candidate.isEmpty()) return ""
+        val isGeminiInstalled = if (candidate == PKG_GOOGLE_APP) {
+            runCatching { context.packageManager.getPackageInfo(PKG_GEMINI, 0) }.isSuccess
+        } else {
+            false
+        }
+        return normalizeForegroundSharePackage(candidate, isGeminiInstalled)
+    }
+
+    private fun buildDirectTextIntentForPackage(
+        context: Context,
+        targetPkg: String,
+        text: String
+    ): Intent? {
+        if (text.isBlank()) return null
+        fun resolvable(intent: Intent): Intent? =
+            intent.takeIf { context.packageManager.resolveActivity(it, 0) != null }
+
+        if (targetPkg == PKG_GEMINI) {
+            val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                component = ComponentName(PKG_GOOGLE_APP, GEMINI_PROCESS_TEXT_ACTIVITY)
+                putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            resolvable(ptIntent)?.let { return it }
+
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                clipData = ClipData.newPlainText("HyperHalo", text)
+                component = ComponentName(PKG_GEMINI, GEMINI_SHARE_ACTIVITY)
+                if (context.packageManager.resolveActivity(this, 0) == null) {
+                    component = null
+                    setPackage(PKG_GEMINI)
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return resolvable(sendIntent)
+        }
+
+        if (targetPkg == "com.deepseek.chat" || targetPkg == "me.rerere.rikkahub") {
+            val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                setPackage(targetPkg)
+                putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            resolvable(ptIntent)?.let { return it }
+        }
+
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            setPackage(targetPkg)
+            putExtra(Intent.EXTRA_TEXT, text)
+            clipData = ClipData.newPlainText("HyperHalo", text)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return resolvable(sendIntent)
+    }
+
+    fun deliverFallbackToForegroundApp(
+        context: Context,
+        items: List<StashItem>,
+        foregroundPackage: String
+    ): Boolean {
+        if (items.isEmpty()) return false
+        val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+        val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        val mergedText = TransferStationStore.mergeTexts(textItems)
+        val validTargetPkg = resolveForegroundTargetPackage(context, foregroundPackage)
+
+        return when {
+            imageItems.isEmpty() -> {
+                if (mergedText.isBlank()) return false
+                copyTextReliably(context, mergedText)
+                if (validTargetPkg in DIRECT_TEXT_FALLBACK_PACKAGES) {
+                    val directIntent = buildDirectTextIntentForPackage(context, validTargetPkg, mergedText)
+                    if (directIntent != null) {
+                        val launched = runCatching {
+                            context.startActivity(directIntent)
+                            true
+                        }.getOrDefault(false)
+                        if (launched) {
+                            SystemToastHelper.show(context, "已填入当前应用")
+                            return true
+                        }
+                    }
+                }
+                val msg = if (textItems.size > 1) "已合并复制 ${textItems.size} 条文字" else "已复制到剪贴板"
+                SystemToastHelper.show(context, msg)
+                true
+            }
+            else -> {
+                if (mergedText.isNotBlank()) {
+                    copyTextReliably(context, mergedText)
+                }
+                val shareIntent = if (validTargetPkg.isNotEmpty()) {
+                    buildMultiImageShareIntent(
+                        context = context,
+                        imageItems = imageItems,
+                        targetPkg = validTargetPkg,
+                        extraText = mergedText
+                    )?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                } else {
+                    null
+                }
+                val canShareToFg = shareIntent != null &&
+                    context.packageManager.resolveActivity(shareIntent, 0) != null
+                if (canShareToFg && shareIntent != null) {
+                    val sent = runCatching {
+                        context.startActivity(shareIntent)
+                        true
+                    }.getOrDefault(false)
+                    if (sent) {
+                        val msg = if (mergedText.isNotBlank()) "已发送图片，文字已复制到剪贴板" else "已发送图片到当前应用"
+                        SystemToastHelper.show(context, msg)
+                        return true
+                    }
+                }
+                val firstImg = imageItems.first()
+                val copied = copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+                if (copied) {
+                    val msg = if (mergedText.isNotBlank()) "文字与图片已准备到剪贴板" else "已复制图片到剪贴板"
+                    SystemToastHelper.show(context, msg)
+                }
+                copied || mergedText.isNotBlank()
+            }
+        }
+    }
+
+    fun deliverImagesToForegroundApp(
+        context: Context,
+        imageItems: List<StashItem>,
+        foregroundPackage: String,
+        toastMessage: String = "文字已填入，请发送图片"
+    ): Boolean {
+        if (imageItems.isEmpty()) return false
+        val validTargetPkg = resolveForegroundTargetPackage(context, foregroundPackage)
+        val shareIntent = if (validTargetPkg.isNotEmpty()) {
+            buildMultiImageShareIntent(
+                context = context,
+                imageItems = imageItems,
+                targetPkg = validTargetPkg,
+                extraText = ""
+            )?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        } else {
+            null
+        }
+        val canShareToFg = shareIntent != null &&
+            context.packageManager.resolveActivity(shareIntent, 0) != null
+        if (canShareToFg && shareIntent != null) {
+            val sent = runCatching {
+                context.startActivity(shareIntent)
+                true
+            }.getOrDefault(false)
+            if (sent) {
+                SystemToastHelper.show(context, toastMessage)
+                return true
+            }
+        }
+        val firstImg = imageItems.firstOrNull { !it.imagePath.isNullOrBlank() } ?: return false
+        val copied = copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+        if (copied) {
+            SystemToastHelper.show(context, toastMessage)
+        }
+        return copied
+    }
+
+    private fun buildMultiImageShareIntent(
+        context: Context,
+        imageItems: List<StashItem>,
+        targetPkg: String,
+        extraText: String
+    ): Intent? {
+        val needsStaticJpegMulti = imageItems.size > 1 &&
+            targetPkg in setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
+        val uris = ArrayList<Uri>(imageItems.size)
+        val mimeTypes = mutableSetOf<String>()
+        for (item in imageItems) {
+            val file = item.imagePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L } ?: continue
+            val format = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+            val pair = prepareShareableUri(
+                context = context,
+                file = file,
+                format = format,
+                targetPkg = targetPkg,
+                payloadType = item.payloadType,
+                forceJpegForCompatibility = needsStaticJpegMulti
+            ) ?: continue
+            uris += pair.first
+            mimeTypes += pair.second
+        }
+        if (uris.isEmpty()) return null
+        if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+            for (uri in uris) {
+                runCatching {
+                    context.grantUriPermission(targetPkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (targetPkg == PKG_GEMINI) {
+                    runCatching {
+                        context.grantUriPermission(PKG_GOOGLE_APP, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+        val mime = if (mimeTypes.size == 1) mimeTypes.first() else "image/*"
+        val clip = ClipData.newUri(context.contentResolver, "HyperHaloStash", uris.first()).apply {
+            for (i in 1 until uris.size) {
+                addItem(ClipData.Item(uris[i]))
+            }
+        }
+        fun buildSingleSendIntent(): Intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uris.first())
+            clipData = clip
+            if (extraText.isNotBlank()) putExtra(Intent.EXTRA_TEXT, extraText)
+            if (targetPkg == "com.tencent.mm") {
+                if (extraText.isNotBlank()) {
+                    putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                }
+                component = ComponentName("com.tencent.mm", "com.tencent.mm.ui.tools.ShareImgUI")
+                if (context.packageManager.resolveActivity(this, 0) == null) {
+                    component = null
+                    setPackage("com.tencent.mm")
+                }
+            } else if (targetPkg == PKG_GEMINI) {
+                component = ComponentName(PKG_GEMINI, GEMINI_SHARE_ACTIVITY)
+                if (context.packageManager.resolveActivity(this, 0) == null) {
+                    component = null
+                    setPackage(PKG_GEMINI)
+                }
+            } else if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+                setPackage(targetPkg)
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return if (uris.size == 1) {
+            buildSingleSendIntent()
+        } else {
+            val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                if (targetPkg == "com.tencent.mm") {
+                    // WeChat ShareImgUI rejects ACTION_SEND_MULTIPLE containing EXTRA_TEXT or non-image/* MIME.
+                    // Pass caption via our private extra so WeChatScanHook auto-fills the dialog's message box.
+                    type = "image/*"
+                    if (extraText.isNotBlank()) {
+                        putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                    }
+                    component = ComponentName("com.tencent.mm", "com.tencent.mm.ui.tools.ShareImgUI")
+                    if (context.packageManager.resolveActivity(this, 0) == null) {
+                        component = null
+                        setPackage("com.tencent.mm")
+                    }
+                } else if (targetPkg == PKG_GEMINI) {
+                    type = mime
+                    if (extraText.isNotBlank()) putExtra(Intent.EXTRA_TEXT, extraText)
+                    component = ComponentName(PKG_GEMINI, GEMINI_SHARE_ACTIVITY)
+                    if (context.packageManager.resolveActivity(this, 0) == null) {
+                        component = null
+                        setPackage(PKG_GEMINI)
+                    }
+                } else {
+                    type = mime
+                    if (extraText.isNotBlank()) putExtra(Intent.EXTRA_TEXT, extraText)
+                    if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
+                        setPackage(targetPkg)
+                    }
+                }
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (targetPkg.isNotBlank() &&
+                targetPkg != context.packageName &&
+                context.packageManager.resolveActivity(multiIntent, 0) == null
+            ) {
+                // Gracefully downgrade to single-image + text share if target app lacks ACTION_SEND_MULTIPLE.
+                buildSingleSendIntent()
+            } else {
+                multiIntent
             }
         }
     }
@@ -280,7 +1006,13 @@ object HyperFreeformLauncher {
         freeform: Boolean
     ): Boolean {
         return runCatching {
-            val options = if (freeform) createFreeformOptions(context, targetPackage) else null
+            val options = if (freeform) {
+                createFreeformOptions(context, targetPackage)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ActivityOptions.makeBasic().also { allowBackgroundStart(it) }
+            } else {
+                null
+            }
             if (options != null) {
                 context.startActivity(intent, options.toBundle())
             } else {
@@ -342,44 +1074,17 @@ object HyperFreeformLauncher {
                     GallerySaver.readFileHeader(file),
                     file.extension
                 )
-                val prepared = AnimatedMediaConverter.prepareForShare(
+                val pair = prepareShareableUri(
                     context = context,
-                    sourceFile = file,
+                    file = file,
                     format = format,
                     targetPkg = targetPkg,
                     payloadType = payload.type
                 )
-                val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
-                val uri = runCatching {
-                    FileProvider.getUriForFile(context, authority, prepared.file)
-                }.getOrElse { err ->
-                    runCatching {
-                        val dir = PortalBridgeProvider.captureDir(context)
-                        val ext = prepared.file.extension.ifBlank { format.ext.ifBlank { "jpg" } }
-                        val staged = File(dir, "share_${System.currentTimeMillis()}.$ext")
-                        prepared.file.copyTo(staged, overwrite = true)
-                        FileProvider.getUriForFile(context, authority, staged)
-                    }.onFailure { fallbackErr ->
-                        Log.w(TAG, "FileProvider URI failed for ${prepared.file.absolutePath}: ${err.message}; fallback failed: ${fallbackErr.message}")
-                    }.getOrNull()
-                }
-                if (uri != null) {
-                    if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
-                        runCatching {
-                            context.grantUriPermission(targetPkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        if (targetPkg == "com.google.android.apps.bard") {
-                            runCatching {
-                                context.grantUriPermission(
-                                    "com.google.android.googlequicksearchbox",
-                                    uri,
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                )
-                            }
-                        }
-                    }
+                if (pair != null) {
+                    val (uri, mimeType) = pair
                     return Intent(Intent.ACTION_SEND).apply {
-                        type = prepared.mimeType
+                        type = mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
                         clipData = ClipData.newUri(context.contentResolver, "HyperHalo", uri)
                         if (match.queryText.isNotBlank()) {
@@ -397,6 +1102,25 @@ object HyperFreeformLauncher {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                 }
+            }
+        }
+
+        if (match.rule.schemeTemplate == "action://dial_phone" || match.rule.id == "dial") {
+            val phone = match.queryText.trim().ifBlank {
+                SmartEntityExtractor.extractPhoneNumber(payload.text).orEmpty()
+            }
+            if (phone.isEmpty()) return null
+            return Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
+        }
+
+        if (match.rule.schemeTemplate == "action://save_contact" || match.rule.id == "save_contact") {
+            val phone = match.queryText.trim().ifBlank {
+                SmartEntityExtractor.extractPhoneNumber(payload.text).orEmpty()
+            }
+            if (phone.isEmpty()) return null
+            return Intent(ContactsContract.Intents.Insert.ACTION).apply {
+                type = ContactsContract.RawContacts.CONTENT_TYPE
+                putExtra(ContactsContract.Intents.Insert.PHONE, phone)
             }
         }
 

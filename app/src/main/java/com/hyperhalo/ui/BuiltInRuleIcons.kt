@@ -1,6 +1,7 @@
 package com.hyperhalo.ui
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
@@ -8,10 +9,13 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import com.hyperhalo.core.RouteRule
 import com.hyperhalo.core.UrlExtractor
 import kotlin.math.abs
@@ -42,6 +46,18 @@ object BuiltInRuleIcons {
         return when (rule.id) {
             "bigbang" -> drawBigBangIcon(safeSize, cornerPx)
             "copy" -> drawCopyIcon(safeSize, cornerPx)
+            "dial" -> {
+                val dialDrawable = runCatching {
+                    val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:10086"))
+                    context.packageManager.resolveActivity(intent, 0)?.loadIcon(context.packageManager)
+                }.getOrNull()
+                if (dialDrawable != null) {
+                    renderDrawableAsSquircle(dialDrawable, safeSize, cornerPx)
+                } else {
+                    drawDialFallbackIcon(safeSize, cornerPx)
+                }
+            }
+            "save_contact" -> drawSaveContactIcon(safeSize, cornerPx)
             "browser" -> {
                 val browserPkg = UrlExtractor.resolveDefaultBrowserPackage(context)
                 val drawable = browserPkg?.takeIf { it.isNotBlank() }?.let { loadAppIconDrawable(context, it) }
@@ -87,13 +103,50 @@ object BuiltInRuleIcons {
     }
 
     /**
+     * Pure white monochrome vector mask for tinting pinned utility slots cleanly with
+     * [android.graphics.PorterDuffColorFilter] (zero outline halo).
+     */
+    fun loadPinnedUtilityMask(ruleId: String, sizePx: Int): Bitmap =
+        drawPinnedUtilityGlyph(ruleId, sizePx, Color.WHITE)
+
+    /**
      * Minimalist monochrome vector glyphs on transparent background for the fixed bottom
      * capsule zone ("bigbang" magic wand + stars, "copy" overlapping rounded-square outlines).
      */
-    fun loadPinnedUtilityIcon(ruleId: String, sizePx: Int, isDark: Boolean): Bitmap {
+    fun loadPinnedUtilityIcon(ruleId: String, sizePx: Int, isDark: Boolean): Bitmap =
+        drawPinnedUtilityGlyph(
+            ruleId = ruleId,
+            sizePx = sizePx,
+            tint = if (isDark) 0xFAFFFFFF.toInt() else 0xEB141820.toInt()
+        )
+
+    /**
+     * Pure-white stacked-card Transfer Station icon with a soft translucent shadow
+     * so it remains permanently crisp and readable over both bright and dark wallpapers.
+     */
+    fun loadTriggerStashIcon(sizePx: Int): Bitmap {
         val safeSize = sizePx.coerceAtLeast(1)
-        val tint = if (isDark) 0xFAFFFFFF.toInt() else 0xF2141820.toInt()
-        val keylineColor = if (isDark) 0x7A000000 else 0x8CFFFFFF.toInt()
+        val whiteGlyph = drawPinnedUtilityGlyph("stash", safeSize, Color.WHITE)
+        val output = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val shadowOffsetY = (safeSize * 0.025f).coerceAtLeast(1f)
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = android.graphics.PorterDuffColorFilter(0x42000000, PorterDuff.Mode.SRC_IN)
+        }
+        canvas.drawBitmap(whiteGlyph, 0f, shadowOffsetY, shadowPaint)
+        canvas.drawBitmap(whiteGlyph, 0f, 0f, null)
+        whiteGlyph.recycle()
+        return output
+    }
+
+    private fun tintWithAlpha(color: Int, factor: Float): Int {
+        val baseAlpha = Color.alpha(color)
+        val nextAlpha = (baseAlpha * factor).toInt().coerceIn(0, 255)
+        return Color.argb(nextAlpha, Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    private fun drawPinnedUtilityGlyph(ruleId: String, sizePx: Int, tint: Int): Bitmap {
+        val safeSize = sizePx.coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val s = safeSize.toFloat()
@@ -101,19 +154,6 @@ object BuiltInRuleIcons {
         when (ruleId) {
             "bigbang" -> {
                 val baseStrokeW = (s * 0.068f).coerceAtLeast(1.8f)
-                val underlayStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = keylineColor
-                    style = Paint.Style.STROKE
-                    strokeWidth = baseStrokeW + 2.0f
-                    strokeCap = Paint.Cap.ROUND
-                    strokeJoin = Paint.Join.ROUND
-                }
-                val underlayFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = keylineColor
-                    style = Paint.Style.FILL_AND_STROKE
-                    strokeWidth = 2.0f
-                    strokeJoin = Paint.Join.ROUND
-                }
                 val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = tint
                     style = Paint.Style.FILL
@@ -139,13 +179,7 @@ object BuiltInRuleIcons {
                     canvas.drawPath(p, paint)
                 }
 
-                // Dual-pass contrast keyline underlay
-                canvas.drawLine(s * 0.23f, s * 0.77f, s * 0.62f, s * 0.38f, underlayStroke)
-                drawSparkle(s * 0.73f, s * 0.27f, s * 0.095f, s * 0.028f, underlayFill)
-                drawSparkle(s * 0.49f, s * 0.25f, s * 0.065f, s * 0.020f, underlayFill)
-                drawSparkle(s * 0.75f, s * 0.50f, s * 0.060f, s * 0.018f, underlayFill)
-
-                // Crisp foreground wand + 3 sparkles
+                // Crisp foreground wand + 3 sparkles (no contrast keyline halo)
                 canvas.drawLine(s * 0.23f, s * 0.77f, s * 0.62f, s * 0.38f, strokePaint)
                 val tipPaint = Paint(strokePaint).apply {
                     strokeWidth = (s * 0.075f).coerceAtLeast(2.0f)
@@ -158,13 +192,6 @@ object BuiltInRuleIcons {
 
             "copy" -> {
                 val strokeW = (s * 0.062f).coerceAtLeast(1.6f)
-                val underlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = keylineColor
-                    style = Paint.Style.STROKE
-                    strokeWidth = strokeW + 2.0f
-                    strokeCap = Paint.Cap.ROUND
-                    strokeJoin = Paint.Join.ROUND
-                }
                 val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = tint
                     style = Paint.Style.STROKE
@@ -192,12 +219,66 @@ object BuiltInRuleIcons {
                     )
                 }
                 canvas.clipOutPath(clipOut)
-                canvas.drawRoundRect(backRect, corner, corner, underlayPaint)
                 canvas.drawRoundRect(backRect, corner, corner, strokePaint)
                 canvas.restore()
 
-                canvas.drawRoundRect(frontRect, corner, corner, underlayPaint)
                 canvas.drawRoundRect(frontRect, corner, corner, strokePaint)
+            }
+
+            "stash" -> {
+                val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                }
+                // 3rd (top) peek card
+                fillPaint.color = tintWithAlpha(tint, 0.42f)
+                canvas.drawRoundRect(
+                    RectF(s * 0.31f, s * 0.16f, s * 0.69f, s * 0.25f),
+                    s * 0.045f,
+                    s * 0.045f,
+                    fillPaint
+                )
+                // 2nd (middle) peek card
+                fillPaint.color = tintWithAlpha(tint, 0.72f)
+                canvas.drawRoundRect(
+                    RectF(s * 0.22f, s * 0.28f, s * 0.78f, s * 0.38f),
+                    s * 0.065f,
+                    s * 0.065f,
+                    fillPaint
+                )
+                // 1st (front) main card with punched photo + text-line cutouts
+                val save = canvas.saveLayer(0f, 0f, s, s, null)
+                fillPaint.color = tint
+                canvas.drawRoundRect(
+                    RectF(s * 0.13f, s * 0.41f, s * 0.87f, s * 0.85f),
+                    s * 0.13f,
+                    s * 0.13f,
+                    fillPaint
+                )
+                val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                }
+                // Mini photo square on left
+                canvas.drawRoundRect(
+                    RectF(s * 0.22f, s * 0.51f, s * 0.43f, s * 0.74f),
+                    s * 0.055f,
+                    s * 0.055f,
+                    clearPaint
+                )
+                // Upper text line pill on right
+                canvas.drawRoundRect(
+                    RectF(s * 0.49f, s * 0.54f, s * 0.77f, s * 0.605f),
+                    s * 0.032f,
+                    s * 0.032f,
+                    clearPaint
+                )
+                // Lower shorter text line pill on right
+                canvas.drawRoundRect(
+                    RectF(s * 0.49f, s * 0.655f, s * 0.69f, s * 0.715f),
+                    s * 0.030f,
+                    s * 0.030f,
+                    clearPaint
+                )
+                canvas.restoreToCount(save)
             }
 
             else -> {
@@ -466,6 +547,79 @@ object BuiltInRuleIcons {
         canvas.restore()
         canvas.drawRoundRect(frameRect, frameCorner, frameCorner, frameStroke)
 
+        return bitmap
+    }
+
+    /**
+     * Fallback "dial": green gradient squircle with crisp white phone handset icon.
+     */
+    private fun drawDialFallbackIcon(sizePx: Int, cornerPx: Float): Bitmap {
+        val (bitmap, canvas) = createGradientSquircleBitmap(
+            sizePx = sizePx,
+            cornerPx = cornerPx,
+            startColor = 0xFF22C55E.toInt(),
+            endColor = 0xFF16A34A.toInt()
+        )
+        val s = sizePx.toFloat()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val handset = Path().apply {
+            moveTo(s * 0.30f, s * 0.25f)
+            lineTo(s * 0.42f, s * 0.25f)
+            lineTo(s * 0.47f, s * 0.39f)
+            lineTo(s * 0.39f, s * 0.46f)
+            quadTo(s * 0.44f, s * 0.56f, s * 0.54f, s * 0.61f)
+            lineTo(s * 0.61f, s * 0.53f)
+            lineTo(s * 0.75f, s * 0.58f)
+            lineTo(s * 0.75f, s * 0.70f)
+            quadTo(s * 0.75f, s * 0.76f, s * 0.68f, s * 0.76f)
+            quadTo(s * 0.24f, s * 0.72f, s * 0.24f, s * 0.32f)
+            quadTo(s * 0.24f, s * 0.25f, s * 0.30f, s * 0.25f)
+            close()
+        }
+        canvas.drawPath(handset, paint)
+        return bitmap
+    }
+
+    /**
+     * "save_contact": warm amber/orange gradient squircle with crisp white person-plus glyph
+     * so it stays visually distinct from the green phone dialer icon.
+     */
+    private fun drawSaveContactIcon(sizePx: Int, cornerPx: Float): Bitmap {
+        val (bitmap, canvas) = createGradientSquircleBitmap(
+            sizePx = sizePx,
+            cornerPx = cornerPx,
+            startColor = 0xFFF59E0B.toInt(),
+            endColor = 0xFFEA580C.toInt()
+        )
+        val s = sizePx.toFloat()
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = (s * 0.068f).coerceAtLeast(1.8f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        // Person head + shoulders shifted slightly left to leave room for the '+' sign
+        canvas.drawCircle(s * 0.42f, s * 0.36f, s * 0.125f, fillPaint)
+        val bodyPath = Path().apply {
+            moveTo(s * 0.20f, s * 0.73f)
+            quadTo(s * 0.20f, s * 0.54f, s * 0.42f, s * 0.54f)
+            quadTo(s * 0.64f, s * 0.54f, s * 0.64f, s * 0.73f)
+            close()
+        }
+        canvas.drawPath(bodyPath, fillPaint)
+        // Plus badge on the right
+        val px = s * 0.74f
+        val py = s * 0.42f
+        val pr = s * 0.105f
+        canvas.drawLine(px - pr, py, px + pr, py, strokePaint)
+        canvas.drawLine(px, py - pr, px, py + pr, strokePaint)
         return bitmap
     }
 

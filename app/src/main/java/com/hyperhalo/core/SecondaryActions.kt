@@ -19,12 +19,13 @@ data class SubAction(
  *  - Image containing a QR code hovering WeChat -> open/scan the decoded QR content in WeChat.
  */
 object SecondaryActions {
+    const val SCHEME_STASH_TRANSFER = "action://stash_transfer"
     private const val PKG_WECHAT = "com.tencent.mm"
 
-    private val noSecondaryRuleIds = setOf("bigbang", "gallery", "copy", "calendar")
+    private val noSecondaryRuleIds = setOf("bigbang", "stash", "gallery", "calendar")
     private val noSecondarySchemes = setOf(
         "action://big_bang",
-        "action://copy_text",
+        SCHEME_STASH_TRANSFER,
         "action://save_gallery",
         "action://create_calendar_event"
     )
@@ -36,6 +37,39 @@ object SecondaryActions {
     fun isWeChatRule(rule: RouteRule): Boolean =
         rule.packageName == PKG_WECHAT || rule.id == "wechat"
 
+    fun isDialRule(rule: RouteRule): Boolean =
+        rule.id == "dial" || rule.schemeTemplate == "action://dial_phone"
+
+    fun isCopyRule(rule: RouteRule): Boolean =
+        rule.id == "copy" || rule.schemeTemplate == "action://copy_text"
+
+    fun isStashRule(rule: RouteRule): Boolean =
+        rule.id == "stash" || rule.schemeTemplate == SCHEME_STASH_TRANSFER
+
+    fun isImagePayload(payload: PortalPayload): Boolean =
+        payload.type in imageTypes && !payload.imagePath.isNullOrBlank()
+
+    fun shouldImmediatelyStashOnCopy(
+        rule: RouteRule,
+        payload: PortalPayload,
+        inBigBangTextMode: Boolean = false
+    ): Boolean = !inBigBangTextMode && isCopyRule(rule) && isImagePayload(payload)
+
+    fun shouldDirectStashForCollectedItems(
+        items: List<StashItem>,
+        fallbackPayload: PortalPayload,
+        inBigBangTextMode: Boolean = false
+    ): Boolean {
+        if (inBigBangTextMode) return false
+        if (items.isNotEmpty()) {
+            return items.any { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        }
+        return isImagePayload(fallbackPayload)
+    }
+
+    fun supportsDwell(rule: RouteRule): Boolean =
+        isWeChatRule(rule) || isDialRule(rule)
+
     fun resolve(
         parent: RouteMatch,
         payload: PortalPayload,
@@ -45,6 +79,49 @@ object SecondaryActions {
         val rule = parent.rule
         if (rule.id in noSecondaryRuleIds || rule.schemeTemplate in noSecondarySchemes) {
             return emptyList()
+        }
+        if (isDialRule(rule)) {
+            if (payload.type != PayloadType.TEXT) return emptyList()
+            val phone = parent.queryText.trim().ifBlank {
+                SmartEntityExtractor.extractPhoneNumber(payload.text).orEmpty()
+            }
+            if (phone.isEmpty()) return emptyList()
+            return listOf(
+                SubAction(
+                    id = "phone_save_contact",
+                    label = "存联系人",
+                    match = RouteMatch(
+                        rule = RouteRule(
+                            id = "save_contact",
+                            name = "存联系人",
+                            packageName = "",
+                            category = IntentCategory.SOCIAL,
+                            schemeTemplate = "action://save_contact"
+                        ),
+                        queryText = phone,
+                        confidence = 1f,
+                        reason = "存入通讯录",
+                        manualSelection = true
+                    )
+                ),
+                SubAction(
+                    id = "phone_copy",
+                    label = "复制号码",
+                    match = RouteMatch(
+                        rule = RouteRule(
+                            id = "copy",
+                            name = "复制",
+                            packageName = "",
+                            category = IntentCategory.SOCIAL,
+                            schemeTemplate = "action://copy_text"
+                        ),
+                        queryText = phone,
+                        confidence = 1f,
+                        reason = "复制号码",
+                        manualSelection = true
+                    )
+                )
+            )
         }
         if (!isWeChatRule(rule)) {
             return emptyList()

@@ -4,6 +4,8 @@ import android.app.Application
 import android.app.NotificationManager
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
+import com.hyperhalo.core.TransferStationStore
+import com.hyperhalo.overlay.PortalOverlayController
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +16,10 @@ class HyperHaloApp : Application() {
     override fun onCreate() {
         super.onCreate()
         PortalPrefs.init(this)
+        TransferStationStore.init(this)
+        if (!TransferStationStore.isEmpty()) {
+            PortalOverlayController.getInstance(this)
+        }
         HyperMaterialHelper.init(this)
         XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
             override fun onServiceBind(service: XposedService) {

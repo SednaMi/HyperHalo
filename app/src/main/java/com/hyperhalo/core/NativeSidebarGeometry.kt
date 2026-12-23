@@ -1,0 +1,221 @@
+package com.hyperhalo.core
+
+/**
+ * Pure Kotlin geometry and identification helpers for HyperOS 4 native sidebars / toolboxes.
+ */
+object NativeSidebarGeometry {
+
+    const val SECURITY_CENTER_PKG = "com.miui.securitycenter"
+    const val TYPE_SYSTEM_ALERT = 2003
+    const val TYPE_SIDEBAR_HANDLE = 2026
+
+    val NATIVE_SIDEBAR_TITLES: Set<String> = setOf(
+        "DockAssistantView",
+        "VtbAssistantView",
+        "FloatAssistantView",
+        "ConversationAssistant",
+        "DefaultAssistantView",
+        "SecurityCenterGlobalDock"
+    )
+
+    private val jsonBoundsRegex = Regex(""""l"\s*:\s*(-?\d+)\s*,\s*"t"\s*:\s*(-?\d+)\s*,\s*"r"\s*:\s*(-?\d+)\s*,\s*"b"\s*:\s*(-?\d+)""")
+    private val rectFnRegex = Regex("""Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*-\s*(-?\d+)\s*,\s*(-?\d+)\s*\)""")
+    private val bracketRectRegex = Regex("""\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]""")
+    private val csvRectRegex = Regex("""^\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*$""")
+
+    data class ScreenRect(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    ) {
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+        val centerX: Int get() = (left + right) / 2
+        val centerY: Int get() = (top + bottom) / 2
+    }
+
+    data class TriggerPlacement(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val side: PortalSide,
+        val placedAbove: Boolean
+    )
+
+    fun isNativeSidebarWindow(
+        packageName: String?,
+        title: String?,
+        windowType: Int = -1
+    ): Boolean {
+        if (packageName != SECURITY_CENTER_PKG || windowType == TYPE_SIDEBAR_HANDLE) return false
+        if (title.isNullOrBlank()) return false
+        val cleanTitle = title.trim()
+        return cleanTitle in NATIVE_SIDEBAR_TITLES ||
+            NATIVE_SIDEBAR_TITLES.any { cleanTitle.endsWith(it) } ||
+            (windowType == TYPE_SYSTEM_ALERT && cleanTitle.contains("FloatingWindow", ignoreCase = true))
+    }
+
+    fun isExpandedSidebarRect(
+        rect: ScreenRect,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): Boolean {
+        if (screenW <= 0 || screenH <= 0 || density <= 0f) return false
+        val minW = (44f * density).toInt()
+        val maxW = (screenW * 0.65f).toInt()
+        val minH = (120f * density).toInt()
+        val maxH = (screenH * 0.90f).toInt()
+        return rect.width in minW..maxW && rect.height in minH..maxH
+    }
+
+    fun parseSidebarBounds(raw: String?): ScreenRect? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = jsonBoundsRegex.find(text)
+            ?: rectFnRegex.find(text)
+            ?: bracketRectRegex.find(text)
+            ?: csvRectRegex.find(text)
+            ?: return null
+        val l = match.groupValues[1].toIntOrNull() ?: return null
+        val t = match.groupValues[2].toIntOrNull() ?: return null
+        val r = match.groupValues[3].toIntOrNull() ?: return null
+        val b = match.groupValues[4].toIntOrNull() ?: return null
+        if (r <= l || b <= t) return null
+        return ScreenRect(l, t, r, b)
+    }
+
+    fun selectBestSidebarRect(
+        candidates: List<ScreenRect>,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): ScreenRect? {
+        if (candidates.isEmpty() || screenW <= 0 || screenH <= 0 || density <= 0f) return null
+        val targetPillW = (69f * density).toInt()
+        val expanded = candidates.filter { isExpandedSidebarRect(it, screenW, screenH, density) }
+        if (expanded.isNotEmpty()) {
+            return expanded.minByOrNull { kotlin.math.abs(it.width - targetPillW) }
+        }
+        return candidates.firstOrNull { it.width > 0 && it.height > 0 }
+    }
+
+    fun resolveVisualSidebarRect(
+        windowFrame: ScreenRect?,
+        windowType: Int,
+        windowGravity: Int,
+        handleBounds: ScreenRect?,
+        dockLineLocation: Int,
+        screenW: Int,
+        screenH: Int,
+        density: Float,
+        recentEdgeSide: PortalSide? = null,
+        touchableRect: ScreenRect? = null,
+        recentEdgeTouchY: Int? = null
+    ): ScreenRect? {
+        if (screenW <= 0 || screenH <= 0 || density <= 0f || windowType == TYPE_SIDEBAR_HANDLE) {
+            return null
+        }
+        // Landscape game/video mode: never popup to avoid disturbing the game/video toolbox.
+        if (screenW > screenH) {
+            return null
+        }
+        if (touchableRect != null && isExpandedSidebarRect(touchableRect, screenW, screenH, density)) {
+            return touchableRect
+        }
+        if (windowFrame != null && isExpandedSidebarRect(windowFrame, screenW, screenH, density)) {
+            return windowFrame
+        }
+
+        val maxNarrowW = (screenW * 0.65f).toInt()
+        val side = when {
+            touchableRect != null && touchableRect.width <= maxNarrowW ->
+                if (touchableRect.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
+            windowFrame != null && windowFrame.width <= maxNarrowW ->
+                if (windowFrame.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
+            recentEdgeSide != null -> recentEdgeSide
+            (windowGravity and 0x07) == 0x05 -> PortalSide.RIGHT
+            (windowGravity and 0x07) == 0x03 -> PortalSide.LEFT
+            handleBounds != null ->
+                if (handleBounds.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
+            else -> if (dockLineLocation == 1) PortalSide.RIGHT else PortalSide.LEFT
+        }
+
+        val pillW = (69f * density).toInt().coerceIn(1, (screenW / 3).coerceAtLeast(1))
+        val edgeMargin = (11f * density).toInt()
+        val left = if (side == PortalSide.LEFT) {
+            edgeMargin
+        } else {
+            (screenW - edgeMargin - pillW).coerceAtLeast(edgeMargin)
+        }
+        val right = (left + pillW).coerceAtMost(screenW)
+
+        val minH = (120f * density).toInt()
+        val maxH = (screenH * 0.90f).toInt()
+        val maxWideContainerH = (screenH * 0.78f).toInt()
+        val top: Int
+        val bottom: Int
+        if (touchableRect != null && touchableRect.height in minH..maxH) {
+            top = touchableRect.top
+            bottom = touchableRect.bottom
+        } else if (windowFrame != null && windowFrame.height in minH..maxWideContainerH) {
+            top = windowFrame.top
+            bottom = windowFrame.bottom
+        } else {
+            val estH = (492f * density).toInt().coerceIn(minH, (screenH * 0.64f).toInt().coerceAtLeast(minH))
+            val anchorY = recentEdgeTouchY ?: handleBounds?.centerY ?: (screenH * 0.44f).toInt()
+            val topSafe = (48f * density).toInt()
+            val bottomSafe = (28f * density).toInt()
+            top = (anchorY - estH / 2).coerceIn(topSafe, (screenH - bottomSafe - estH).coerceAtLeast(topSafe))
+            bottom = (top + estH).coerceAtMost((screenH - bottomSafe).coerceAtLeast(top + 1))
+        }
+        if (right <= left || bottom <= top) return null
+        return ScreenRect(left, top, right, bottom)
+    }
+
+    fun computeTriggerPlacement(
+        sidebarRect: ScreenRect,
+        screenW: Int,
+        screenH: Int,
+        buttonWidthPx: Int,
+        buttonHeightPx: Int,
+        gapPx: Int,
+        topSafePx: Int,
+        bottomSafePx: Int,
+        edgeMarginPx: Int,
+        aboveGapPx: Int = gapPx
+    ): TriggerPlacement {
+        val safeBtnW = buttonWidthPx.coerceAtLeast(1)
+        val safeBtnH = buttonHeightPx.coerceAtLeast(1)
+        val side = if (sidebarRect.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
+        val maxLeft = (screenW - edgeMarginPx - safeBtnW).coerceAtLeast(edgeMarginPx)
+        val x = (sidebarRect.centerX - safeBtnW / 2).coerceIn(edgeMarginPx, maxLeft)
+
+        val belowY = sidebarRect.bottom + gapPx
+        val maxBelowBottom = screenH - bottomSafePx
+        val spaceBelow = maxBelowBottom - belowY
+        val spaceAbove = sidebarRect.top - aboveGapPx - topSafePx
+        return if (belowY + safeBtnH <= maxBelowBottom || (spaceAbove < safeBtnH && spaceBelow >= spaceAbove)) {
+            TriggerPlacement(
+                x = x,
+                y = belowY.coerceIn(topSafePx, (maxBelowBottom - safeBtnH).coerceAtLeast(topSafePx)),
+                width = safeBtnW,
+                height = safeBtnH,
+                side = side,
+                placedAbove = false
+            )
+        } else {
+            val aboveY = (sidebarRect.top - aboveGapPx - safeBtnH).coerceAtLeast(topSafePx)
+            TriggerPlacement(
+                x = x,
+                y = aboveY,
+                width = safeBtnW,
+                height = safeBtnH,
+                side = side,
+                placedAbove = true
+            )
+        }
+    }
+}

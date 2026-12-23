@@ -1,0 +1,408 @@
+package com.hyperhalo.core
+
+import android.content.Context
+import android.provider.Settings
+import java.io.File
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+enum class StashItemKind {
+    TEXT,
+    IMAGE
+}
+
+data class StashItem(
+    val id: Long,
+    val kind: StashItemKind,
+    val text: String = "",
+    val imagePath: String? = null,
+    val payloadType: PayloadType = PayloadType.TEXT,
+    val mimeType: String = "text/plain",
+    val sourcePackage: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+/**
+ * Ephemeral in-memory Transfer Station store with private temporary image cache.
+ * Never writes to MediaStore/Gallery or persists history to SharedPreferences.
+ */
+object TransferStationStore {
+
+    const val MAX_ITEMS = 20
+    private const val DEDUP_WINDOW_MS = 800L
+    const val STASH_DIR_NAME = "transfer_stash"
+    private const val SESSION_INDEX_FILE = "session_index.tsv"
+    private const val SESSION_HEADER_PREFIX = "v1\t"
+
+    private val lock = Any()
+    private val seq = AtomicLong(1L)
+    private val backing = mutableListOf<StashItem>()
+    private val initialized = AtomicBoolean(false)
+    @Volatile
+    private var appContextRef: Context? = null
+    private val listeners = CopyOnWriteArrayList<(List<StashItem>) -> Unit>()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HyperHalo-StashIO").apply { isDaemon = true }
+    }
+
+    private fun runIoAsync(block: () -> Unit) {
+        runCatching { ioExecutor.execute { runCatching(block) } }
+    }
+
+    internal data class DecodedSession(
+        val bootCount: Int,
+        val nextSeq: Long,
+        val items: List<StashItem>
+    )
+
+    internal fun encodeSessionIndex(
+        bootCount: Int,
+        nextSeq: Long,
+        items: List<StashItem>
+    ): String {
+        val encoder = Base64.getEncoder().withoutPadding()
+        fun b64(value: String): String = encoder.encodeToString(value.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder()
+        sb.append("v1\t").append(bootCount).append('\t').append(nextSeq).append('\n')
+        for (item in items) {
+            sb.append(item.id).append('\t')
+                .append(item.kind.name).append('\t')
+                .append(item.payloadType.name).append('\t')
+                .append(item.createdAtMs).append('\t')
+                .append(b64(item.mimeType)).append('\t')
+                .append(b64(item.sourcePackage)).append('\t')
+                .append(b64(item.imagePath.orEmpty())).append('\t')
+                .append(b64(item.text))
+                .append('\n')
+        }
+        return sb.toString()
+    }
+
+    internal fun decodeSessionIndex(raw: String): DecodedSession? {
+        if (raw.isBlank()) return null
+        val lines = raw.lineSequence().filter { it.isNotEmpty() }.toList()
+        if (lines.isEmpty()) return null
+        val header = lines[0]
+        if (!header.startsWith(SESSION_HEADER_PREFIX)) return null
+        val headerParts = header.split('\t')
+        if (headerParts.size != 3) return null
+        val bootCount = headerParts[1].toIntOrNull() ?: return null
+        val nextSeq = headerParts[2].toLongOrNull()?.coerceAtLeast(1L) ?: return null
+        val decoder = Base64.getDecoder()
+        fun unb64(value: String): String? =
+            if (value.isEmpty()) "" else runCatching {
+                String(decoder.decode(value), Charsets.UTF_8)
+            }.getOrNull()
+
+        val items = mutableListOf<StashItem>()
+        for (i in 1 until lines.size) {
+            val cols = lines[i].split('\t')
+            if (cols.size != 8) return null
+            val id = cols[0].toLongOrNull() ?: return null
+            val kind = runCatching { StashItemKind.valueOf(cols[1]) }.getOrNull() ?: return null
+            val payloadType = runCatching { PayloadType.valueOf(cols[2]) }.getOrNull() ?: return null
+            val createdAtMs = cols[3].toLongOrNull() ?: return null
+            val mimeType = unb64(cols[4]) ?: return null
+            val sourcePkg = unb64(cols[5]) ?: return null
+            val imagePathRaw = unb64(cols[6]) ?: return null
+            val text = unb64(cols[7]) ?: return null
+            items.add(
+                StashItem(
+                    id = id,
+                    kind = kind,
+                    text = text,
+                    imagePath = imagePathRaw.ifEmpty { null },
+                    payloadType = payloadType,
+                    mimeType = mimeType,
+                    sourcePackage = sourcePkg,
+                    createdAtMs = createdAtMs
+                )
+            )
+        }
+        return DecodedSession(bootCount = bootCount, nextSeq = nextSeq, items = items)
+    }
+
+    fun init(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        if (!initialized.compareAndSet(false, true)) return
+
+        val currentBoot = readBootCount(appCtx)
+        val indexFile = sessionIndexFile(appCtx)
+        if (!indexFile.exists() || !indexFile.isFile) {
+            cleanOrphanFiles(appCtx)
+            return
+        }
+        val raw = runCatching { indexFile.readText(Charsets.UTF_8) }.getOrNull()
+        val decoded = raw?.let { decodeSessionIndex(it) }
+        if (decoded == null || decoded.bootCount != currentBoot) {
+            cleanOrphanFiles(appCtx)
+            return
+        }
+
+        val validItems = decoded.items.filter { item ->
+            when (item.kind) {
+                StashItemKind.TEXT -> item.text.isNotBlank()
+                StashItemKind.IMAGE -> {
+                    val p = item.imagePath
+                    !p.isNullOrBlank() && File(p).let { it.exists() && it.length() > 0L }
+                }
+            }
+        }
+        val trimmed = if (validItems.size > MAX_ITEMS) {
+            validItems.takeLast(MAX_ITEMS)
+        } else {
+            validItems
+        }
+        val maxId = trimmed.maxOfOrNull { it.id } ?: 0L
+        val nextSeqVal = maxOf(decoded.nextSeq, maxId + 1L, 1L)
+        var snapshot: List<StashItem> = emptyList()
+        var restoredAny = false
+        synchronized(lock) {
+            if (backing.isEmpty() && trimmed.isNotEmpty()) {
+                backing.addAll(trimmed)
+                snapshot = backing.toList()
+                restoredAny = true
+            }
+            if (seq.get() < nextSeqVal) {
+                seq.set(nextSeqVal)
+            }
+        }
+        if (trimmed.size != decoded.items.size) {
+            persistSession(appCtx, snapshot)
+        }
+        if (restoredAny) {
+            notifyListeners(snapshot)
+        }
+    }
+
+    private fun readBootCount(context: Context): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
+    }.getOrDefault(0)
+
+    private fun sessionIndexFile(context: Context): File =
+        File(File(context.cacheDir, STASH_DIR_NAME), SESSION_INDEX_FILE)
+
+    private fun persistSession(context: Context?, snapshot: List<StashItem>) {
+        val ctx = context?.applicationContext ?: context ?: appContextRef ?: return
+        runCatching {
+            val indexFile = sessionIndexFile(ctx)
+            if (snapshot.isEmpty()) {
+                if (indexFile.exists()) indexFile.delete()
+                val tmp = File(indexFile.parentFile, "$SESSION_INDEX_FILE.tmp")
+                if (tmp.exists()) tmp.delete()
+                return
+            }
+            val dir = stashDir(ctx)
+            val tmp = File(dir, "$SESSION_INDEX_FILE.tmp")
+            val content = encodeSessionIndex(
+                bootCount = readBootCount(ctx),
+                nextSeq = seq.get(),
+                items = snapshot
+            )
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(indexFile)) {
+                indexFile.writeText(content, Charsets.UTF_8)
+                runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    fun stashDir(context: Context): File =
+        File(context.cacheDir, STASH_DIR_NAME).apply { mkdirs() }
+
+    fun addListener(listener: (List<StashItem>) -> Unit) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeListener(listener: (List<StashItem>) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun items(): List<StashItem> = synchronized(lock) { backing.toList() }
+
+    fun count(): Int = synchronized(lock) { backing.size }
+
+    fun isEmpty(): Boolean = synchronized(lock) { backing.isEmpty() }
+
+    fun addFromPayload(context: Context, payload: PortalPayload): StashItem? {
+        init(context)
+        val isImage = payload.type in setOf(
+            PayloadType.IMAGE,
+            PayloadType.SCREENSHOT,
+            PayloadType.GIF,
+            PayloadType.LIVE_PHOTO
+        ) && !payload.imagePath.isNullOrBlank()
+
+        if (isImage) {
+            val src = File(payload.imagePath!!)
+            if (!src.exists() || src.length() <= 0L) return null
+            val format = GallerySaver.detectImageFormat(
+                GallerySaver.readFileHeader(src),
+                src.extension
+            )
+            val id = seq.getAndIncrement()
+            val dir = stashDir(context)
+            val dest = File(dir, "stash_${id}_${System.currentTimeMillis()}.${format.ext}")
+            val copied = runCatching {
+                src.copyTo(dest, overwrite = true)
+                dest.exists() && dest.length() > 0L
+            }.getOrDefault(false)
+            if (!copied) {
+                runCatching { dest.delete() }
+                return null
+            }
+            val effectiveType = if (format.isAnimated) PayloadType.GIF else payload.type
+            val item = StashItem(
+                id = id,
+                kind = StashItemKind.IMAGE,
+                text = payload.text.trim(),
+                imagePath = dest.absolutePath,
+                payloadType = effectiveType,
+                mimeType = format.mimeType,
+                sourcePackage = payload.sourcePackage,
+                createdAtMs = System.currentTimeMillis()
+            )
+            val snapshot: List<StashItem>
+            val evicted = mutableListOf<StashItem>()
+            synchronized(lock) {
+                backing.add(item)
+                while (backing.size > MAX_ITEMS) {
+                    evicted.add(backing.removeAt(0))
+                }
+                snapshot = backing.toList()
+            }
+            val appCtx = context.applicationContext ?: context
+            runIoAsync {
+                evicted.forEach { deleteTempFile(it) }
+                persistSession(appCtx, snapshot)
+            }
+            notifyListeners(snapshot)
+            return item
+        }
+
+        return addText(payload.text, payload.sourcePackage)
+    }
+
+    fun addText(
+        text: String,
+        sourcePackage: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): StashItem? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+
+        val added: StashItem
+        val snapshot: List<StashItem>
+        val evicted = mutableListOf<StashItem>()
+        synchronized(lock) {
+            val last = backing.lastOrNull()
+            if (last != null &&
+                last.kind == StashItemKind.TEXT &&
+                last.text == clean &&
+                (nowMs - last.createdAtMs) in 0L..DEDUP_WINDOW_MS
+            ) {
+                return null
+            }
+            added = StashItem(
+                id = seq.getAndIncrement(),
+                kind = StashItemKind.TEXT,
+                text = clean,
+                imagePath = null,
+                payloadType = PayloadType.TEXT,
+                mimeType = "text/plain",
+                sourcePackage = sourcePackage,
+                createdAtMs = nowMs
+            )
+            backing.add(added)
+            while (backing.size > MAX_ITEMS) {
+                evicted.add(backing.removeAt(0))
+            }
+            snapshot = backing.toList()
+        }
+        val appCtx = appContextRef
+        runIoAsync {
+            evicted.forEach { deleteTempFile(it) }
+            persistSession(appCtx, snapshot)
+        }
+        notifyListeners(snapshot)
+        return added
+    }
+
+    fun removeByIds(context: Context?, ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val removed = mutableListOf<StashItem>()
+        val snapshot: List<StashItem>
+        synchronized(lock) {
+            val it = backing.iterator()
+            while (it.hasNext()) {
+                val item = it.next()
+                if (item.id in ids) {
+                    removed.add(item)
+                    it.remove()
+                }
+            }
+            snapshot = backing.toList()
+        }
+        if (removed.isEmpty()) return
+        val appCtx = context?.applicationContext ?: context ?: appContextRef
+        runIoAsync {
+            removed.forEach { deleteTempFile(it) }
+            if (snapshot.isEmpty() && appCtx != null) {
+                cleanOrphanFiles(appCtx)
+            } else {
+                persistSession(appCtx, snapshot)
+            }
+        }
+        notifyListeners(snapshot)
+    }
+
+    fun clearAll(context: Context?) {
+        val removed: List<StashItem>
+        synchronized(lock) {
+            removed = backing.toList()
+            backing.clear()
+        }
+        val appCtx = context?.applicationContext ?: context ?: appContextRef
+        runIoAsync {
+            removed.forEach { deleteTempFile(it) }
+            if (appCtx != null) {
+                cleanOrphanFiles(appCtx)
+            } else {
+                persistSession(null, emptyList())
+            }
+        }
+        notifyListeners(emptyList())
+    }
+
+    fun mergeTexts(items: List<StashItem>, separator: String = "\n"): String {
+        return items
+            .filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+            .joinToString(separator) { it.text.trim() }
+    }
+
+    private fun deleteTempFile(item: StashItem) {
+        val path = item.imagePath ?: return
+        if (path.contains(STASH_DIR_NAME)) {
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private fun cleanOrphanFiles(context: Context) {
+        runCatching {
+            val dir = File(context.cacheDir, STASH_DIR_NAME)
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    private fun notifyListeners(snapshot: List<StashItem>) {
+        for (listener in listeners) {
+            runCatching { listener(snapshot) }
+        }
+    }
+}

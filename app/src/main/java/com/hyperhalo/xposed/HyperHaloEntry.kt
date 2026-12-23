@@ -47,6 +47,11 @@ class HyperHaloEntry : XposedModule() {
                 return@runCatching
             }
 
+            if (param.packageName == com.hyperhalo.core.NativeSidebarGeometry.SECURITY_CENTER_PKG) {
+                SecurityCenterSidebarHook.install(this, param.classLoader)
+                return@runCatching
+            }
+
             if (param.packageName == "com.tencent.mm") {
                 WeChatScanHook.install(this, param.packageName)
             }

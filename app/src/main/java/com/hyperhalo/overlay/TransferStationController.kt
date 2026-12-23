@@ -1,0 +1,3813 @@
+package com.hyperhalo.overlay
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.TimeInterpolator
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.Context
+import android.content.Intent
+import android.graphics.BlurMaskFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Point
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Outline
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Choreographer
+import android.view.DragEvent
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.Window
+import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.hyperhalo.core.BackdropContrastResolver
+import com.hyperhalo.core.DiagnosticLogger
+import com.hyperhalo.core.GallerySaver
+import com.hyperhalo.core.HyperFreeformLauncher
+import com.hyperhalo.core.HyperMaterialHelper
+import com.hyperhalo.core.LiveBackdropLumaClient
+import com.hyperhalo.core.NativeSidebarGeometry
+import com.hyperhalo.core.PortalSide
+import com.hyperhalo.core.StashItem
+import com.hyperhalo.core.StashItemKind
+import com.hyperhalo.core.TransferStationStore
+import com.hyperhalo.HyperHaloApp
+import com.hyperhalo.ui.BuiltInRuleIcons
+import com.hyperhalo.xposed.SystemServerHook
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/**
+ * Manages the Transfer Station (中转站) floating UI:
+ * 1. Dynamic soft-glass trigger button positioned directly below (or flipped above)
+ *    the live Xiaomi native sidebar while the stash is non-empty.
+ * 2. Secondary soft-glass mixed text/image selection panel with tap-to-select,
+ *    swipe-to-delete, select-all/clear footer, and long-press convergence into
+ *    Android native cross-app drag-and-drop (plus Dock forwarding).
+ */
+internal class TransferStationController(
+    private val appContext: Context,
+    private val windowManager: WindowManager?,
+    private val isLiveDragCardAvailable: () -> Boolean = { HyperHaloApp.isModuleActivated() },
+    private val dialogFactory: (touchable: Boolean, noLimits: Boolean) -> Dialog
+) {
+
+    data class NativeDragSession(
+        val items: List<StashItem>,
+        val itemIds: Set<Long>,
+        val startRawX: Float = -1f
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val enterInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
+    // --- Dynamic Trigger Button state ---
+    private var triggerDialog: Dialog? = null
+    private val closingTriggerDialogs = mutableSetOf<Dialog>()
+    private var triggerRoot: View? = null
+    private var triggerIconView: ImageView? = null
+    private var triggerIconUseLight: Boolean? = null
+    private var triggerCurrentTint: Int = BackdropContrastResolver.DARK_ICON_COLOR
+    private var triggerTintAnimator: ValueAnimator? = null
+    private var triggerBadgeView: TextView? = null
+    private var triggerAnimator: ValueAnimator? = null
+    private var pendingTriggerShowRunnable: Runnable? = null
+    private var currentTriggerPlacement: NativeSidebarGeometry.TriggerPlacement? = null
+    private var lastTriggerRect: NativeSidebarGeometry.ScreenRect? = null
+    private var currentTriggerSide: PortalSide = PortalSide.RIGHT
+
+    // --- Secondary Panel state ---
+    private var panelDialog: Dialog? = null
+    private val closingPanelDialogs = mutableSetOf<Dialog>()
+    private var panelRoot: LinearLayout? = null
+    private var panelCountView: TextView? = null
+    private var panelListLayout: LinearLayout? = null
+    private var panelSelectAllBtn: TextView? = null
+    private var panelScrollView: ScrollView? = null
+    private var panelAnimator: ValueAnimator? = null
+    private var panelIsDark: Boolean = false
+    private var panelSide: PortalSide = PortalSide.RIGHT
+    private var panelDockRefH: Int = 0
+    private var panelDockCenterY: Int = 0
+    private var panelTargetX: Int = 0
+    private var panelTargetY: Int = 0
+    private var panelTargetW: Int = 0
+    private var panelTargetH: Int = 0
+    private var panelOpen: Boolean = false
+    private var nativeDragInFlight: Boolean = false
+    private var dropConsumedByDock: Boolean = false
+    private var activeDragSession: NativeDragSession? = null
+    private var activeDragForegroundPkg: String = ""
+    private var onPanelDismissAll: (() -> Unit)? = null
+    private var onPrepareBeforeDrag: (() -> Unit)? = null
+    private var onNativeDragBegin: ((NativeDragSession) -> Unit)? = null
+    private var onNativeDragComplete: (() -> Unit)? = null
+    private var onResolvePendingDockDrop: ((NativeDragSession) -> Boolean)? = null
+    private var onEmptyDropRestore: (() -> Unit)? = null
+
+    // --- Live real-glass drag card (aligned with normal HyperHalo drag cards) ---
+    private var stashDragDialog: Dialog? = null
+    private var stashDragCardView: View? = null
+    private var stashDragTextView: TextView? = null
+    private var stashDragBadgeView: TextView? = null
+    private var stashDragTextUseLight: Boolean? = null
+    private var stashDragTextColorAnim: ValueAnimator? = null
+    private var stashDragIsWindowGlass: Boolean = false
+    private var stashDragW: Int = 0
+    private var stashDragH: Int = 0
+    private var lastLiveDragRawX: Float = -1f
+    private var lastLiveDragRawY: Float = -1f
+    private var stashDragHoveringDock: Boolean = false
+    private val stashDragFannedStack = FannedBackStack("HyperHaloStashDragCardBack")
+    private var stashDragRevealed: Boolean = false
+    private var pendingStashDragRevealRunnable: Runnable? = null
+    private var liveDragExitAnimator: ValueAnimator? = null
+
+    // --- Reusable fanned back-stack window for live multi-finger tap-to-collect ---
+    private val multiCollectFannedStack = FannedBackStack("HyperHaloMultiCollectBack")
+    private val choreographer = Choreographer.getInstance()
+    private var dragFrameScheduled = false
+    private var pendingDragRawX = 0f
+    private var pendingDragRawY = 0f
+    private var pendingDragHoverDock = false
+    private val dragFrameCallback = Choreographer.FrameCallback {
+        dragFrameScheduled = false
+        applyLiveDragCardPosition(pendingDragRawX, pendingDragRawY, pendingDragHoverDock)
+    }
+
+    private val selectedIds = linkedSetOf<Long>()
+    private val itemRowViews = linkedMapOf<Long, View>()
+    private val thumbCache = LinkedHashMap<String, Bitmap>()
+    private val blurredBackThumbCache = LinkedHashMap<String, Bitmap>()
+    private val stagedDragFiles = ConcurrentHashMap<String, File>()
+    private val workerExecutor = ThreadPoolExecutor(
+        0,
+        2,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "HyperHaloStashWorker").apply { isDaemon = true }
+    }
+
+    val isTriggerShowing: Boolean get() = triggerDialog?.isShowing == true
+    val isPanelOpen: Boolean get() = panelOpen
+    val isNativeDragging: Boolean get() = nativeDragInFlight
+    fun activeNativeDragSession(): NativeDragSession? = if (nativeDragInFlight) activeDragSession else null
+    fun currentTargetItems(): List<StashItem> =
+        resolveTargetItemsForClick(TransferStationStore.items(), selectedIds)
+    fun pruneThumbCache(activeItems: List<StashItem>) {
+        if (activeItems.isEmpty()) {
+            synchronized(thumbCache) { thumbCache.clear() }
+            synchronized(blurredBackThumbCache) { blurredBackThumbCache.clear() }
+            stagedDragFiles.clear()
+            return
+        }
+        val activePaths = activeItems.mapNotNull { it.imagePath }.toSet()
+        synchronized(thumbCache) {
+            thumbCache.keys.retainAll { key -> key.substringBefore('@') in activePaths }
+        }
+        synchronized(blurredBackThumbCache) {
+            blurredBackThumbCache.keys.retainAll { key -> key.substringBefore('@') in activePaths }
+        }
+        stagedDragFiles.keys.retainAll(activePaths)
+    }
+
+    private fun realScreenBounds(): Rect {
+        val wmBounds = runCatching { windowManager?.maximumWindowMetrics?.bounds }.getOrNull()
+        if (wmBounds != null && wmBounds.width() > 0 && wmBounds.height() > 0) {
+            return wmBounds
+        }
+        val dm = appContext.resources.displayMetrics
+        return Rect(0, 0, dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun configureEdgeToEdgeOverlay(lp: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            lp.fitInsetsTypes = 0
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+    }
+
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            v.toFloat(),
+            appContext.resources.displayMetrics
+        ).toInt()
+
+    // =========================================================================
+    // 1. Dynamic Trigger Button (anchored below/above Xiaomi native sidebar)
+    // =========================================================================
+
+    private fun broadcastTriggerBounds(
+        active: Boolean,
+        placement: NativeSidebarGeometry.TriggerPlacement? = null
+    ) {
+        runCatching {
+            val intent = Intent(SystemServerHook.ACTION_STASH_TRIGGER_BOUNDS).apply {
+                setPackage(appContext.packageName)
+                putExtra("active", active)
+                if (active && placement != null) {
+                    putExtra("left", placement.x)
+                    putExtra("top", placement.y)
+                    putExtra("right", placement.x + placement.width)
+                    putExtra("bottom", placement.y + placement.height)
+                }
+            }
+            appContext.sendBroadcast(intent)
+        }
+    }
+
+    fun showOrUpdateTriggerButton(
+        sidebarRect: NativeSidebarGeometry.ScreenRect,
+        count: Int,
+        isDark: Boolean,
+        onTapOpen: (PortalSide, NativeSidebarGeometry.ScreenRect) -> Unit
+    ) {
+        if (count <= 0) {
+            hideTriggerButton(animate = true)
+            return
+        }
+        val bounds = realScreenBounds()
+        val screenW = bounds.width()
+        val screenH = bounds.height()
+        // Landscape game/video mode: avoid showing the trigger button over game/video toolbox.
+        if (screenW > screenH) {
+            hideTriggerButton(animate = false)
+            return
+        }
+        val btnSize = sidebarRect.width.coerceIn(dp(56), dp(66))
+        val placement = NativeSidebarGeometry.computeTriggerPlacement(
+            sidebarRect = sidebarRect,
+            screenW = screenW,
+            screenH = screenH,
+            buttonWidthPx = btnSize,
+            buttonHeightPx = btnSize,
+            gapPx = dp(8),
+            topSafePx = dp(48),
+            bottomSafePx = dp(54),
+            edgeMarginPx = dp(8),
+            aboveGapPx = dp(10)
+        )
+        lastTriggerRect = sidebarRect
+        currentTriggerSide = placement.side
+
+        val existing = triggerDialog
+        if (existing != null && existing.isShowing && triggerBadgeView != null) {
+            val badge = triggerBadgeView
+            val nextText = count.toString()
+            if (badge != null && badge.text?.toString() != nextText) {
+                badge.text = nextText
+                badge.animate().cancel()
+                badge.scaleX = 1.24f
+                badge.scaleY = 1.24f
+                badge.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(150L)
+                    .setInterpolator(OvershootInterpolator(1.3f))
+                    .start()
+            }
+            val prev = currentTriggerPlacement
+            currentTriggerPlacement = placement
+            if (prev != placement) {
+                existing.window?.let { win ->
+                    if (prev?.width != placement.width || prev?.height != placement.height) {
+                        HyperMaterialHelper.applyWindowGlassBlur(
+                            appContext,
+                            win,
+                            placement.width / 2f,
+                            isDark,
+                            HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+                        )
+                    }
+                    val lp = win.attributes
+                    configureEdgeToEdgeOverlay(lp)
+                    lp.x = placement.x
+                    lp.y = placement.y
+                    lp.width = placement.width
+                    lp.height = placement.height
+                    runCatching {
+                        windowManager?.updateViewLayout(win.decorView, lp)
+                        win.decorView.invalidateOutline()
+                    }
+                }
+                startTriggerLumaWatch(placement)
+                broadcastTriggerBounds(true, placement)
+            }
+            return
+        }
+
+        hideTriggerButton(animate = false)
+        currentTriggerPlacement = placement
+
+        val dlg = dialogFactory(true, true)
+        val root = FrameLayout(appContext).apply {
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = ViewGroup.LayoutParams(placement.width, placement.height)
+        }
+
+        val iconView = ImageView(appContext).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setImageBitmap(BuiltInRuleIcons.loadTriggerStashIcon(dp(34)))
+            layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
+        }
+        val badgeView = TextView(appContext).apply {
+            text = count.toString()
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            minWidth = dp(16)
+            setPadding(dp(4), 0, dp(4), 0)
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#70141820"))
+                cornerRadius = dp(999).toFloat()
+                setStroke(
+                    (0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1),
+                    Color.parseColor("#66FFFFFF")
+                )
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(16),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(4)
+                marginEnd = dp(4)
+            }
+        }
+        root.addView(iconView)
+        root.addView(badgeView)
+
+        root.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(130L)
+                        .setInterpolator(DecelerateInterpolator(1.5f)).start()
+                }
+            }
+            false
+        }
+        root.setOnClickListener { v ->
+            if (triggerDialog !== dlg) {
+                runCatching { dlg.dismiss() }
+                return@setOnClickListener
+            }
+            v.isEnabled = false
+            v.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            val rectSnapshot = lastTriggerRect ?: sidebarRect
+            val sideSnapshot = currentTriggerSide
+            hideTriggerButton(animate = false)
+            onTapOpen(sideSnapshot, rectSnapshot)
+        }
+
+        dlg.setContentView(root, ViewGroup.LayoutParams(placement.width, placement.height))
+        dlg.window?.let { win ->
+            win.setTitle("HyperHaloStashTrigger")
+            HyperMaterialHelper.applyWindowGlassBlur(
+                appContext,
+                win,
+                btnSize / 2f,
+                isDark,
+                HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+            )
+            win.setLayout(placement.width, placement.height)
+            win.attributes = win.attributes.apply {
+                title = "HyperHaloStashTrigger"
+                configureEdgeToEdgeOverlay(this)
+                width = placement.width
+                height = placement.height
+                gravity = Gravity.TOP or Gravity.START
+                x = placement.x
+                y = placement.y
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
+            }
+        }
+
+        triggerDialog = dlg
+        triggerRoot = root
+        triggerIconView = iconView
+        triggerBadgeView = badgeView
+        val slideOffsetX = if (placement.side == PortalSide.RIGHT) dp(26).toFloat() else -dp(26).toFloat()
+        root.scaleX = 0.90f
+        root.scaleY = 0.90f
+        root.translationX = slideOffsetX
+        root.translationY = 0f
+
+        runCatching { dlg.show() }.onFailure { err ->
+            DiagnosticLogger.w("TransferStation", "Failed to show trigger button: ${err.message}")
+            hideTriggerButton(animate = false)
+            return
+        }
+
+        HyperMaterialHelper.runWhenMaterialReady(dlg) {
+            if (triggerDialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+            pendingTriggerShowRunnable?.let { mainHandler.removeCallbacks(it) }
+            val showRunnable = Runnable {
+                pendingTriggerShowRunnable = null
+                if (triggerDialog !== dlg || !dlg.isShowing) return@Runnable
+                val activePlacement = currentTriggerPlacement ?: placement
+                broadcastTriggerBounds(true, activePlacement)
+                triggerAnimator?.cancel()
+                root.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .translationX(0f)
+                    .translationY(0f)
+                    .setDuration(185L)
+                    .setInterpolator(enterInterpolator)
+                    .start()
+                triggerAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
+                    duration = 185L
+                    interpolator = enterInterpolator
+                    addUpdateListener { anim ->
+                        val win = dlg.window ?: return@addUpdateListener
+                        if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                        val lp = win.attributes
+                        lp.alpha = anim.animatedValue as Float
+                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                    }
+                    start()
+                }
+            }
+            pendingTriggerShowRunnable = showRunnable
+            mainHandler.postDelayed(showRunnable, 110L)
+        }
+    }
+
+    private fun startTriggerLumaWatch(placement: NativeSidebarGeometry.TriggerPlacement) {
+        val rect = Rect(
+            placement.x,
+            placement.y,
+            placement.x + placement.width,
+            placement.y + placement.height
+        )
+        LiveBackdropLumaClient.watch(
+            context = appContext,
+            watchId = LiveBackdropLumaClient.WATCH_STASH_TRIGGER,
+            rect = rect,
+            stopWindowTitle = "HyperHaloStashTrigger"
+        ) { luma ->
+            val iv = triggerIconView ?: return@watch
+            val useLight = BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = luma,
+                isDarkTheme = false,
+                currentlyLightText = triggerIconUseLight
+            )
+            if (useLight == triggerIconUseLight) return@watch
+            triggerIconUseLight = useLight
+            triggerBadgeView?.let { applyGlassBadgeStyle(it, useLightForeground = useLight) }
+            val targetColor = if (useLight) {
+                BackdropContrastResolver.LIGHT_ICON_COLOR
+            } else {
+                BackdropContrastResolver.DARK_ICON_COLOR
+            }
+            val startColor = triggerCurrentTint
+            triggerTintAnimator?.cancel()
+            triggerTintAnimator = ValueAnimator.ofArgb(startColor, targetColor).apply {
+                duration = 130L
+                addUpdateListener { anim ->
+                    val c = anim.animatedValue as Int
+                    triggerCurrentTint = c
+                    iv.colorFilter = PorterDuffColorFilter(c, PorterDuff.Mode.SRC_IN)
+                }
+                start()
+            }
+        }
+    }
+
+    fun hideTriggerButton(animate: Boolean = true) {
+        pendingTriggerShowRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingTriggerShowRunnable = null
+        broadcastTriggerBounds(false)
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_TRIGGER)
+        triggerTintAnimator?.cancel()
+        triggerTintAnimator = null
+        triggerAnimator?.cancel()
+        triggerAnimator = null
+        closingTriggerDialogs.toList().forEach { runCatching { it.dismiss() } }
+        closingTriggerDialogs.clear()
+        val dlg = triggerDialog ?: return
+        val root = triggerRoot
+        root?.setOnClickListener(null)
+        triggerDialog = null
+        triggerRoot = null
+        triggerIconView = null
+        triggerIconUseLight = null
+        triggerBadgeView = null
+        currentTriggerPlacement = null
+
+        if (!animate || !dlg.isShowing) {
+            runCatching { dlg.dismiss() }
+            return
+        }
+        closingTriggerDialogs.add(dlg)
+        val startAlpha = dlg.window?.attributes?.alpha ?: 1f
+        root?.animate()?.cancel()
+        root?.animate()
+            ?.scaleX(0.88f)
+            ?.scaleY(0.88f)
+            ?.setDuration(105L)
+            ?.setInterpolator(AccelerateInterpolator())
+            ?.start()
+        triggerAnimator = ValueAnimator.ofFloat(startAlpha, 0f).apply {
+            duration = 105L
+            interpolator = AccelerateInterpolator()
+            addUpdateListener { anim ->
+                val win = dlg.window ?: return@addUpdateListener
+                if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                val lp = win.attributes
+                lp.alpha = anim.animatedValue as Float
+                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    closingTriggerDialogs.remove(dlg)
+                    runCatching { dlg.dismiss() }
+                }
+            })
+            start()
+        }
+    }
+
+    // =========================================================================
+    // 2. Secondary Soft-Glass Mixed Content Panel + Native Drag Convergence
+    // =========================================================================
+
+    fun showPanel(
+        side: PortalSide,
+        isDark: Boolean,
+        anchorCenterY: Int,
+        anchorRefH: Int,
+        foregroundPackage: String,
+        onPrepareBeforeNativeDrag: () -> Unit,
+        onNativeDragStarted: (NativeDragSession) -> Unit,
+        onNativeDragFinished: () -> Unit,
+        onResolvePendingDockDrop: (NativeDragSession) -> Boolean,
+        onEmptyDropRestore: () -> Unit,
+        onRequestDismissAll: () -> Unit
+    ) {
+        val currentItems = TransferStationStore.items()
+        if (currentItems.isEmpty()) {
+            onRequestDismissAll()
+            return
+        }
+        dismissPanelImmediate()
+
+        panelOpen = true
+        nativeDragInFlight = false
+        dropConsumedByDock = false
+        panelSide = side
+        panelIsDark = isDark
+        activeDragForegroundPkg = foregroundPackage
+        onPrepareBeforeDrag = onPrepareBeforeNativeDrag
+        onNativeDragBegin = onNativeDragStarted
+        onNativeDragComplete = onNativeDragFinished
+        this.onResolvePendingDockDrop = onResolvePendingDockDrop
+        this.onEmptyDropRestore = onEmptyDropRestore
+        onPanelDismissAll = onRequestDismissAll
+        selectedIds.clear()
+
+        val bounds = realScreenBounds()
+        val screenW = bounds.width()
+        val screenH = bounds.height()
+        panelDockRefH = if (anchorRefH > 0) anchorRefH else (screenH * 0.50f).toInt()
+        panelDockCenterY = if (anchorCenterY > 0) anchorCenterY else screenH / 2
+
+        val maxPanelW = (screenW - dp(28)).coerceIn(dp(232), dp(308))
+
+        val dlg = dialogFactory(true, false)
+        val root = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = true
+            clipToPadding = true
+        }
+
+        // Header
+        val header = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val titleTv = TextView(appContext).apply {
+            text = "中转站"
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.parseColor(if (isDark) "#FFFFFFFF" else "#F2111827"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val countTv = TextView(appContext).apply {
+            text = "${currentItems.size} 项"
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor(if (isDark) "#D9FFFFFF" else "#B8111827"))
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#14000000"))
+                cornerRadius = dp(999).toFloat()
+            }
+        }
+        header.addView(titleTv)
+        header.addView(countTv)
+        panelCountView = countTv
+
+        val topDivider = makeHairlineDivider(isDark)
+
+        // Clipped scrollable items container
+        val listLayout = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        panelListLayout = listLayout
+
+        val scroll = ScrollView(appContext).apply {
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            isVerticalScrollBarEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            addView(listLayout)
+        }
+        panelScrollView = scroll
+
+        val bottomDivider = makeHairlineDivider(isDark)
+
+        // Footer ("全选" / "清空")
+        val footer = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val selectAllBtn = makeFooterButton("全选", isDark, isDestructive = false) { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            val all = TransferStationStore.items()
+            if (selectedIds.size == all.size && all.isNotEmpty()) {
+                selectedIds.clear()
+            } else {
+                selectedIds.clear()
+                all.forEach { selectedIds.add(it.id) }
+            }
+            refreshSelectionVisuals()
+        }
+        val spacer = View(appContext).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val clearBtn = makeFooterButton("清空", isDark, isDestructive = true) { v ->
+            v.isEnabled = false
+            v.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            val rows = itemRowViews.values.toList()
+            if (rows.isEmpty()) {
+                TransferStationStore.clearAll(appContext)
+                onPanelDismissAll?.invoke()
+                return@makeFooterButton
+            }
+            val shiftDir = if (panelSide == PortalSide.RIGHT) 1f else -1f
+            rows.forEachIndexed { idx, rowView ->
+                rowView.animate().cancel()
+                rowView.animate()
+                    .translationX(shiftDir * dp(64).toFloat())
+                    .alpha(0f)
+                    .setStartDelay(idx.coerceAtMost(5) * 18L)
+                    .setDuration(105L)
+                    .setInterpolator(AccelerateInterpolator())
+                    .start()
+            }
+            val totalDelay = 105L + rows.lastIndex.coerceAtLeast(0).coerceAtMost(5) * 18L
+            mainHandler.postDelayed({
+                TransferStationStore.clearAll(appContext)
+                onPanelDismissAll?.invoke()
+            }, totalDelay)
+        }
+        panelSelectAllBtn = selectAllBtn
+        footer.addView(selectAllBtn)
+        footer.addView(spacer)
+        footer.addView(clearBtn)
+
+        root.addView(header)
+        root.addView(topDivider)
+        root.addView(scroll)
+        root.addView(bottomDivider)
+        root.addView(footer)
+        panelRoot = root
+
+        populateItems(currentItems, staggerEntrance = false)
+        prestageImagesAsync(currentItems)
+
+        val (panelW, panelH) = measurePanelSize(maxPanelW, screenH)
+        val targetX = if (side == PortalSide.RIGHT) {
+            screenW - dp(14) - panelW
+        } else {
+            dp(14)
+        }
+        val minTopY = dp(48)
+        val maxTopY = (screenH - dp(40) - panelH).coerceAtLeast(minTopY)
+        val targetY = (panelDockCenterY - panelH / 2).coerceIn(minTopY, maxTopY)
+        panelTargetX = targetX
+        panelTargetY = targetY
+        panelTargetW = panelW
+        panelTargetH = panelH
+        val enterOffsetX = (if (side == PortalSide.RIGHT) dp(18) else -dp(18)).toFloat()
+
+        dlg.setContentView(root, ViewGroup.LayoutParams(panelW, panelH))
+        dlg.window?.let { win ->
+            HyperMaterialHelper.applyWindowGlassBlur(
+                appContext,
+                win,
+                dp(20).toFloat(),
+                isDark,
+                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+            )
+            win.setLayout(panelW, panelH)
+            win.attributes = win.attributes.apply {
+                title = "HyperHaloStashPanel"
+                configureEdgeToEdgeOverlay(this)
+                width = panelW
+                height = panelH
+                gravity = Gravity.TOP or Gravity.START
+                x = targetX
+                y = targetY
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
+            }
+        }
+        panelDialog = dlg
+        root.translationX = enterOffsetX
+        root.scaleX = 0.95f
+        root.scaleY = 0.95f
+        root.alpha = 0f
+
+        runCatching { dlg.show() }.onFailure { err ->
+            DiagnosticLogger.e("TransferStation", "Failed to show panel dialog", err)
+            dismissPanelImmediate()
+            return
+        }
+
+        // Attach ACTION_DRAG_ENDED listener on root so native cross-app drag lifecycle is tracked safely.
+        // Always return false for ACTION_DROP so the hidden panel never swallows drops meant for other windows.
+        root.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    handleNativeDragEnded(event.result)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        HyperMaterialHelper.runWhenMaterialReady(dlg) {
+            if (panelDialog !== dlg || !dlg.isShowing || !panelOpen) return@runWhenMaterialReady
+            panelAnimator?.cancel()
+            dlg.window?.let { win ->
+                if (win.decorView.isAttachedToWindow) {
+                    val lp = win.attributes
+                    if (lp.alpha != 1f) {
+                        lp.alpha = 1f
+                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                    }
+                }
+            }
+            root.animate().cancel()
+            root.animate()
+                .translationX(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(220L)
+                .setInterpolator(enterInterpolator)
+                .start()
+        }
+    }
+
+    fun markDropConsumedByDock() {
+        dropConsumedByDock = true
+    }
+
+    fun syncItemsChanged(items: List<StashItem>) {
+        if (!panelOpen || nativeDragInFlight) return
+        if (items.isEmpty()) {
+            onPanelDismissAll?.invoke()
+            return
+        }
+        val validIds = items.map { it.id }.toSet()
+        selectedIds.retainAll(validIds)
+        panelCountView?.let { tv ->
+            val nextText = "${items.size} 项"
+            if (tv.text?.toString() != nextText) {
+                tv.text = nextText
+                tv.animate().cancel()
+                tv.scaleX = 1.18f
+                tv.scaleY = 1.18f
+                tv.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(140L)
+                    .setInterpolator(OvershootInterpolator(1.25f))
+                    .start()
+            }
+        }
+        val list = panelListLayout
+        if (list != null) {
+            val iterator = itemRowViews.entries.iterator()
+            while (iterator.hasNext()) {
+                val (id, view) = iterator.next()
+                if (id !in validIds) {
+                    view.animate().cancel()
+                    list.removeView(view)
+                    iterator.remove()
+                }
+            }
+            items.forEachIndexed { idx, item ->
+                val desiredBottom = if (idx == items.lastIndex) 0 else dp(8)
+                val existing = itemRowViews[item.id]
+                if (existing != null) {
+                    val curIdx = list.indexOfChild(existing)
+                    if (curIdx != idx) {
+                        list.removeView(existing)
+                        val lp = (existing.layoutParams as? LinearLayout.LayoutParams)
+                            ?: LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                        lp.bottomMargin = desiredBottom
+                        list.addView(existing, idx, lp)
+                    } else {
+                        val lp = existing.layoutParams as? LinearLayout.LayoutParams
+                        if (lp != null && lp.bottomMargin != desiredBottom) {
+                            lp.bottomMargin = desiredBottom
+                            existing.layoutParams = lp
+                        }
+                    }
+                } else {
+                    val row = buildItemRow(item)
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = desiredBottom
+                    }
+                    list.addView(row, idx, lp)
+                    itemRowViews[item.id] = row
+                }
+            }
+            refreshSelectionVisuals()
+        } else {
+            populateItems(items, staggerEntrance = false)
+        }
+        prestageImagesAsync(items)
+        relayoutOpenPanel(animate = true)
+    }
+
+    fun animatePanelOut(durationMs: Long = 160L, onEnd: (() -> Unit)? = null) {
+        if (!panelOpen) {
+            onEnd?.invoke()
+            return
+        }
+        if (nativeDragInFlight) {
+            // Keep invisible drag host alive until ACTION_DRAG_ENDED arrives.
+            onEnd?.invoke()
+            return
+        }
+        panelOpen = false
+        panelAnimator?.cancel()
+        val dlg = panelDialog
+        val root = panelRoot
+        if (dlg == null || !dlg.isShowing) {
+            dismissPanelImmediate()
+            onEnd?.invoke()
+            return
+        }
+        val shift = (if (panelSide == PortalSide.RIGHT) dp(16) else -dp(16)).toFloat()
+        closingPanelDialogs.add(dlg)
+        if (root != null) {
+            root.animate().cancel()
+            root.animate()
+                .translationX(shift)
+                .scaleX(0.95f)
+                .scaleY(0.95f)
+                .alpha(0f)
+                .setDuration(durationMs)
+                .setInterpolator(AccelerateInterpolator())
+                .withEndAction {
+                    closingPanelDialogs.remove(dlg)
+                    if (!panelOpen) {
+                        dismissPanelImmediate()
+                        onEnd?.invoke()
+                    } else {
+                        runCatching { dlg.dismiss() }
+                    }
+                }
+                .start()
+        } else {
+            closingPanelDialogs.remove(dlg)
+            dismissPanelImmediate()
+            onEnd?.invoke()
+        }
+    }
+
+    fun dismissPanelImmediate() {
+        dismissLiveGlassDragCard()
+        panelOpen = false
+        nativeDragInFlight = false
+        dropConsumedByDock = false
+        activeDragSession = null
+        onPrepareBeforeDrag = null
+        this.onResolvePendingDockDrop = null
+        this.onEmptyDropRestore = null
+        panelAnimator?.cancel()
+        panelAnimator = null
+        closingPanelDialogs.toList().forEach { runCatching { it.dismiss() } }
+        closingPanelDialogs.clear()
+        panelDialog?.let { runCatching { it.dismiss() } }
+        panelDialog = null
+        panelRoot = null
+        panelCountView = null
+        panelListLayout = null
+        panelSelectAllBtn = null
+        panelScrollView = null
+        selectedIds.clear()
+        itemRowViews.clear()
+    }
+
+    private fun populateItems(items: List<StashItem>, staggerEntrance: Boolean = false) {
+        val list = panelListLayout ?: return
+        list.removeAllViews()
+        itemRowViews.clear()
+        items.forEachIndexed { idx, item ->
+            val row = buildItemRow(item)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = if (idx == items.lastIndex) 0 else dp(8)
+            }
+            list.addView(row, lp)
+            itemRowViews[item.id] = row
+        }
+        refreshSelectionVisuals()
+        if (staggerEntrance) {
+            itemRowViews.values.forEach { row ->
+                row.alpha = 0f
+                row.translationY = dp(10).toFloat()
+                row.scaleX = 0.96f
+                row.scaleY = 0.96f
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildItemRow(item: StashItem): View {
+        val row = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), dp(9), dp(6), dp(9))
+        }
+
+        if (item.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank()) {
+            val thumbView = ImageView(appContext).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Color.parseColor(if (panelIsDark) "#26FFFFFF" else "#14000000"))
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, dp(8).toFloat())
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                    marginEnd = dp(10)
+                }
+            }
+            loadThumbnailAsync(item.imagePath, dp(48), thumbView)
+            row.addView(thumbView)
+
+            val labelCol = LinearLayout(appContext).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val title = TextView(appContext).apply {
+                text = if (item.payloadType == com.hyperhalo.core.PayloadType.GIF) "GIF 动图" else "图片"
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(Color.parseColor(if (panelIsDark) "#F2FFFFFF" else "#EB111827"))
+                maxLines = 1
+            }
+            val sub = TextView(appContext).apply {
+                text = item.mimeType.substringAfter('/').uppercase()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.parseColor(if (panelIsDark) "#99FFFFFF" else "#80111827"))
+                maxLines = 1
+            }
+            labelCol.addView(title)
+            labelCol.addView(sub)
+            row.addView(labelCol)
+        } else {
+            val tv = TextView(appContext).apply {
+                text = item.text
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setLineSpacing(0f, 1.18f)
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(Color.parseColor(if (panelIsDark) "#F2FFFFFF" else "#EB111827"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(tv)
+        }
+
+        // Subtle single-item delete '×' button
+        val deleteBtn = TextView(appContext).apply {
+            text = "×"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor(if (panelIsDark) "#73FFFFFF" else "#66111827"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.animate().cancel()
+                        v.animate().scaleX(0.90f).scaleY(0.90f).setDuration(75L).start()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.animate().cancel()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                }
+                false
+            }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                removeSingleItemAnimated(item.id, row)
+            }
+        }
+        row.addView(deleteBtn)
+
+        // Gesture handling: tap toggles selection, horizontal pull or brief hold immediately converges & starts native drag.
+        val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop.toFloat().coerceAtLeast(dp(8).toFloat())
+        var downX = 0f
+        var downY = 0f
+        var downRawX = 0f
+        var downRawY = 0f
+        var scrolling = false
+        var longPressTriggered = false
+        val longPressRunnable = Runnable {
+            if (!panelOpen || nativeDragInFlight || scrolling || longPressTriggered || !row.isAttachedToWindow) return@Runnable
+            longPressTriggered = true
+            row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            beginConvergeAndNativeDrag(item, row, downRawX, downRawY)
+        }
+
+        row.setOnTouchListener { v, event ->
+            if (nativeDragInFlight) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    scrolling = false
+                    longPressTriggered = false
+                    v.animate().cancel()
+                    v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(85L).start()
+                    mainHandler.postDelayed(longPressRunnable, 220L)
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (longPressTriggered) return@setOnTouchListener true
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (!scrolling) {
+                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.2f) {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            longPressTriggered = true
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            beginConvergeAndNativeDrag(item, row, event.rawX, event.rawY)
+                            return@setOnTouchListener true
+                        } else if (abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.15f) {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            scrolling = true
+                            val targetScale = if (item.id in selectedIds) 1.02f else 1f
+                            v.animate().cancel()
+                            v.animate().scaleX(targetScale).scaleY(targetScale).setDuration(110L).start()
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            return@setOnTouchListener false
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (longPressTriggered) return@setOnTouchListener true
+                    if (!scrolling) {
+                        // Tap: toggle selection
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        val prevSelected = item.id in selectedIds
+                        if (!selectedIds.add(item.id)) {
+                            selectedIds.remove(item.id)
+                        }
+                        if (prevSelected == (item.id in selectedIds)) {
+                            val targetScale = if (item.id in selectedIds) 1.02f else 1f
+                            v.animate().cancel()
+                            v.animate().scaleX(targetScale).scaleY(targetScale).setDuration(120L).start()
+                        }
+                        refreshSelectionVisuals()
+                    } else {
+                        val targetScale = if (item.id in selectedIds) 1.02f else 1f
+                        v.animate().cancel()
+                        v.animate().scaleX(targetScale).scaleY(targetScale).setDuration(120L).start()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    val targetScale = if (item.id in selectedIds) 1.02f else 1f
+                    v.animate().cancel()
+                    v.animate().scaleX(targetScale).scaleY(targetScale).setDuration(120L)
+                        .setInterpolator(DecelerateInterpolator(1.4f)).start()
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        return row
+    }
+
+    private fun removeSingleItemAnimated(itemId: Long, row: View, swipeDir: Float = 1f) {
+        row.animate().cancel()
+        row.animate()
+            .translationX(swipeDir * dp(120).toFloat())
+            .scaleY(0.86f)
+            .alpha(0f)
+            .setDuration(140L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                selectedIds.remove(itemId)
+                TransferStationStore.removeByIds(appContext, setOf(itemId))
+            }
+            .start()
+    }
+
+    private fun refreshSelectionVisuals() {
+        val total = TransferStationStore.count()
+        panelSelectAllBtn?.text = if (total > 0 && selectedIds.size == total) "取消全选" else "全选"
+
+        for ((id, view) in itemRowViews) {
+            val selected = id in selectedIds
+            val prevSelected = view.tag as? Boolean
+            if (prevSelected == selected) continue
+            view.tag = selected
+            applyItemCardStyle(view, selected)
+            view.animate().cancel()
+            val targetScale = if (selected) 1.02f else 1f
+            if (prevSelected == null) {
+                view.scaleX = targetScale
+                view.scaleY = targetScale
+            } else {
+                view.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(130L)
+                    .setInterpolator(if (selected) OvershootInterpolator(1.25f) else DecelerateInterpolator(1.5f))
+                    .start()
+            }
+        }
+    }
+
+    private fun applyItemCardStyle(view: View, selected: Boolean) {
+        val bgColor: Int
+        val strokeColor: Int
+        val strokeWidth: Int
+        if (selected) {
+            bgColor = Color.parseColor(if (panelIsDark) "#47FFFFFF" else "#EBFFFFFF")
+            strokeColor = Color.parseColor(if (panelIsDark) "#80FFFFFF" else "#FFFFFFFF")
+            strokeWidth = dp(1).coerceAtLeast(1)
+        } else {
+            bgColor = Color.parseColor(if (panelIsDark) "#1AFFFFFF" else "#14000000")
+            strokeColor = Color.TRANSPARENT
+            strokeWidth = 0
+        }
+        val bg = (view.background as? GradientDrawable) ?: GradientDrawable().also {
+            it.cornerRadius = dp(12).toFloat()
+            view.background = it
+        }
+        bg.setColor(bgColor)
+        bg.setStroke(strokeWidth, strokeColor)
+    }
+
+    private fun beginConvergeAndNativeDrag(
+        pressedItem: StashItem,
+        pressedRow: View,
+        rawX: Float,
+        rawY: Float
+    ) {
+        val all = TransferStationStore.items()
+        val itemsToDrag = if (selectedIds.isNotEmpty()) {
+            all.filter { it.id in selectedIds }.ifEmpty { listOf(pressedItem) }
+        } else {
+            listOf(pressedItem)
+        }
+        if (itemsToDrag.isEmpty()) return
+
+        val dragIds = itemsToDrag.map { it.id }.toSet()
+        val session = NativeDragSession(items = itemsToDrag, itemIds = dragIds, startRawX = rawX)
+        activeDragSession = session
+        nativeDragInFlight = true
+        dropConsumedByDock = false
+
+        // Subtle convergence visual on other selected cards toward the pressed card
+        val pressedLoc = IntArray(2)
+        pressedRow.getLocationOnScreen(pressedLoc)
+        val anchorCX = pressedLoc[0] + pressedRow.width / 2f
+        val anchorCY = pressedLoc[1] + pressedRow.height / 2f
+        for ((id, rowView) in itemRowViews) {
+            if (id in dragIds && rowView !== pressedRow) {
+                val loc = IntArray(2)
+                rowView.getLocationOnScreen(loc)
+                val dx = (anchorCX - (loc[0] + rowView.width / 2f)) * 0.45f
+                val dy = (anchorCY - (loc[1] + rowView.height / 2f)) * 0.45f
+                rowView.animate()
+                    .translationX(dx)
+                    .translationY(dy)
+                    .scaleX(0.72f)
+                    .scaleY(0.72f)
+                    .alpha(0f)
+                    .setDuration(130L)
+                    .setInterpolator(AccelerateInterpolator())
+                    .start()
+            }
+        }
+
+        // Prepare underlying app BEFORE starting native drag so backdropView never blocks ACTION_DROP.
+        onPrepareBeforeDrag?.invoke()
+
+        val clipData = buildDragClipData(itemsToDrag, activeDragForegroundPkg)
+        if (clipData == null) {
+            nativeDragInFlight = false
+            activeDragSession = null
+            return
+        }
+
+        val useLiveGlassCard = isLiveDragCardAvailable()
+        val shadowBuilder: View.DragShadowBuilder = if (useLiveGlassCard) {
+            TransparentDragShadow()
+        } else {
+            val previewThumb = itemsToDrag
+                .firstOrNull { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+                ?.imagePath
+                ?.let { loadThumbnail(it, dp(52)) }
+            val labelText = when {
+                itemsToDrag.size == 1 && itemsToDrag[0].kind == StashItemKind.TEXT -> itemsToDrag[0].text
+                itemsToDrag.any { it.kind == StashItemKind.TEXT } ->
+                    TransferStationStore.mergeTexts(itemsToDrag, " ")
+                else -> "图片"
+            }
+            StackedCardDragShadow(
+                count = itemsToDrag.size,
+                label = labelText,
+                thumbnail = previewThumb,
+                isDark = panelIsDark,
+                density = appContext.resources.displayMetrics.density
+            )
+        }
+
+        val hostView = panelRoot ?: pressedRow
+        val flags = View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ
+        val started = runCatching {
+            hostView.startDragAndDrop(clipData, shadowBuilder, session, flags)
+        }.getOrDefault(false)
+
+        if (!started) {
+            nativeDragInFlight = false
+            activeDragSession = null
+            return
+        }
+
+        // Shrink the panel host to 1x1 off-screen while keeping it attached as the ACTION_DRAG_ENDED receiver.
+        panelDialog?.window?.let { win ->
+            val lp = win.attributes
+            lp.width = 1
+            lp.height = 1
+            lp.x = -100
+            lp.y = -100
+            lp.alpha = 0f
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+        }
+
+        if (useLiveGlassCard) {
+            showLiveGlassDragCard(itemsToDrag, rawX, rawY)
+        }
+
+        // Arm global pointer feed in controller (pilfer=false) while keeping HyperHalo Side Dock armed.
+        onNativeDragBegin?.invoke(session)
+    }
+
+    private fun showLiveGlassDragCard(items: List<StashItem>, rawX: Float, rawY: Float) {
+        dismissLiveGlassDragCard()
+        val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+        val leadItem = items.firstOrNull()
+        val leadIsImage = leadItem?.kind == StashItemKind.IMAGE && !leadItem.imagePath.isNullOrBlank()
+        val isDark = panelIsDark
+        val dlg = dialogFactory(false, true)
+        stashDragHoveringDock = false
+        stashDragTextUseLight = null
+        stashDragRevealed = false
+
+        val rootView: View
+        val cardView: View
+        var tvRef: TextView? = null
+        val isWindowGlass: Boolean
+
+        if (leadIsImage) {
+            isWindowGlass = false
+            val firstPath = leadItem!!.imagePath!!
+            val thumb = loadThumbnail(firstPath, dp(140))
+            val pad = dp(18)
+            val wrapper = FrameLayout(appContext).apply {
+                clipChildren = false
+                clipToPadding = false
+                setPadding(pad, pad, pad, pad)
+            }
+            val maxSide = dp(108)
+            val srcW = (thumb?.width ?: maxSide).coerceAtLeast(1)
+            val srcH = (thumb?.height ?: maxSide).coerceAtLeast(1)
+            val ratio = srcW.toFloat() / srcH.toFloat()
+            val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
+            val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
+
+            val frame = FrameLayout(appContext).apply {
+                layoutParams = FrameLayout.LayoutParams(targetW, targetH)
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    cornerRadius = dp(18).toFloat()
+                    setStroke(dp(2), Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
+                }
+                elevation = dp(if (items.size > 1) 4 else 7).toFloat()
+                clipChildren = false
+                clipToPadding = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    outlineAmbientShadowColor = Color.parseColor(if (isDark) "#33000000" else "#1F000000")
+                    outlineSpotShadowColor = Color.parseColor(if (isDark) "#40000000" else "#2E000000")
+                }
+            }
+            if (items.size > 1) {
+                // Real-glass back stack windows are created just before dlg.show() for Z-order parity.
+            }
+            val img = ImageView(appContext).apply {
+                if (thumb != null) setImageBitmap(thumb)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(17).toFloat())
+                    }
+                }
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            val halo = GlowHaloView(appContext).apply {
+                cornerRadiusPx = dp(18).toFloat()
+                haloInsetPx = pad.toFloat()
+                layoutParams = FrameLayout.LayoutParams(targetW + pad * 2, targetH + pad * 2).apply {
+                    leftMargin = -pad
+                    topMargin = -pad
+                }
+                enableAmbient(0.55f)
+            }
+            frame.addView(halo)
+            frame.addView(img)
+            if (items.size > 1) {
+                frame.addView(buildInlineDragCountBadge(items.size, isDark, onImage = true))
+            }
+            wrapper.addView(frame)
+            rootView = wrapper
+            cardView = frame
+        } else {
+            isWindowGlass = true
+            val merged = TransferStationStore.mergeTexts(textItems).ifBlank { "拖拽到目标应用" }
+            val leadText = leadItem?.text?.trim().orEmpty().ifBlank { merged }
+            val textView = TextView(appContext).apply {
+                text = leadText
+                setTextColor(
+                    if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR
+                    else BackdropContrastResolver.DARK_TEXT_COLOR
+                )
+                setShadowLayer(
+                    dp(2).toFloat(),
+                    0f,
+                    0f,
+                    if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW
+                    else BackdropContrastResolver.DARK_TEXT_SHADOW
+                )
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dp(176)
+                setPadding(dp(15), dp(11), dp(if (items.size > 1) 30 else 15), dp(11))
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            tvRef = textView
+
+            val textHalo = GlowHaloView(appContext).apply {
+                compact = true
+                cornerRadiusPx = dp(18).toFloat()
+                haloInsetPx = 0.6f * appContext.resources.displayMetrics.density
+                layoutParams = FrameLayout.LayoutParams(0, 0)
+                enableAmbient(0.55f)
+            }
+            val badgeView = if (items.size > 1) {
+                buildInlineDragCountBadge(items.size, isDark, onImage = false)
+            } else {
+                null
+            }
+            stashDragBadgeView = badgeView
+
+            val textCard = object : FrameLayout(appContext) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    measureChild(textView, widthMeasureSpec, heightMeasureSpec)
+                    val w = textView.measuredWidth
+                    val h = textView.measuredHeight
+                    textHalo.measure(
+                        MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+                    )
+                    if (badgeView != null && badgeView.visibility != View.GONE) {
+                        measureChildWithMargins(
+                            badgeView,
+                            MeasureSpec.makeMeasureSpec(w, MeasureSpec.AT_MOST),
+                            0,
+                            MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST),
+                            0
+                        )
+                    }
+                    setMeasuredDimension(w, h)
+                }
+            }.apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+                background = null
+                elevation = 0f
+            }
+            textCard.addView(textView)
+            textCard.addView(textHalo)
+            if (badgeView != null) {
+                textCard.addView(badgeView)
+            }
+            rootView = textCard
+            cardView = textCard
+        }
+
+        dlg.setContentView(
+            rootView,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        rootView.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(320), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dp(220), View.MeasureSpec.AT_MOST)
+        )
+        val estW = rootView.measuredWidth.coerceAtLeast(dp(96))
+        val estH = rootView.measuredHeight.coerceAtLeast(dp(56))
+        stashDragW = estW
+        stashDragH = estH
+        stashDragIsWindowGlass = isWindowGlass
+        stashDragCardView = cardView
+        stashDragTextView = tvRef
+
+        if (items.size > 1) {
+            val visibleW = if (isWindowGlass) estW else (estW - dp(36)).coerceAtLeast(dp(56))
+            val visibleH = if (isWindowGlass) estH else (estH - dp(36)).coerceAtLeast(dp(44))
+            val initFrontX = (rawX - visibleW / 2f).roundToInt()
+            val initFrontY = (rawY - visibleH / 2f).roundToInt()
+            stashDragFannedStack.show(
+                backItems = items.drop(1).take(MAX_VISIBLE_STACK_CARDS - 1),
+                totalItemCount = items.size,
+                frontCardW = visibleW,
+                frontCardH = visibleH,
+                frontX = initFrontX,
+                frontY = initFrontY,
+                isDark = if (isWindowGlass) (stashDragTextUseLight ?: isDark) else isDark,
+                initialScale = if (isWindowGlass) 1f else 1.05f,
+                animateFanIn = true,
+                startHiddenForWarmup = isWindowGlass,
+                enableCenterCutout = isWindowGlass
+            )
+        }
+
+        dlg.window?.let { win ->
+            win.setTitle("HyperHaloStashDragCard")
+            if (isWindowGlass) {
+                HyperMaterialHelper.applyWindowGlassBlur(
+                    appContext,
+                    win,
+                    dp(18).toFloat(),
+                    isDark,
+                    HyperMaterialHelper.GlassSurfaceStyle.DEFAULT,
+                    smoothCorner = false
+                )
+            } else {
+                win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            }
+            win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            win.attributes = win.attributes.apply {
+                title = "HyperHaloStashDragCard"
+                configureEdgeToEdgeOverlay(this)
+                width = WindowManager.LayoutParams.WRAP_CONTENT
+                height = WindowManager.LayoutParams.WRAP_CONTENT
+                gravity = Gravity.TOP or Gravity.START
+                x = (rawX - estW / 2f).roundToInt()
+                y = (rawY - estH / 2f).roundToInt()
+                alpha = if (isWindowGlass) HyperMaterialHelper.WARMUP_HIDDEN_ALPHA else 1f
+            }
+        }
+        stashDragDialog = dlg
+        runCatching { dlg.show() }.onFailure {
+            dismissLiveGlassDragCard()
+            return
+        }
+
+        if (isWindowGlass) {
+            HyperMaterialHelper.runWhenMaterialReady(dlg) {
+                if (stashDragDialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+                val win = dlg.window ?: return@runWhenMaterialReady
+                val actualW = rootView.width.takeIf { it > 0 } ?: estW
+                val actualH = rootView.height.takeIf { it > 0 } ?: estH
+                stashDragW = actualW
+                stashDragH = actualH
+                val lp = win.attributes
+                val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
+                scaleTarget.scaleX = 0.86f
+                scaleTarget.scaleY = 0.86f
+                val revealFrontAndBack = {
+                    if (stashDragDialog === dlg && dlg.isShowing && !stashDragRevealed) {
+                        stashDragRevealed = true
+                        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+                        pendingStashDragRevealRunnable = null
+                        val curLp = win.attributes
+                        val startA = curLp.alpha
+                        win.decorView.invalidateOutline()
+                        val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                        st.resetPivot()
+                        st.animate().cancel()
+                        st.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(165L)
+                            .setInterpolator(DecelerateInterpolator(1.6f))
+                            .start()
+                        liveDragExitAnimator?.cancel()
+                        liveDragExitAnimator = ValueAnimator.ofFloat(startA, 1f).apply {
+                            duration = 130L
+                            interpolator = DecelerateInterpolator(1.5f)
+                            addUpdateListener { anim ->
+                                if (stashDragDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                                val ulp = win.attributes
+                                ulp.alpha = anim.animatedValue as Float
+                                runCatching { windowManager?.updateViewLayout(win.decorView, ulp) }
+                            }
+                            start()
+                        }
+                        stashDragFannedStack.revealAndFanOut(curLp.x, curLp.y, actualW, actualH, 1f)
+                    }
+                }
+                if (stashDragTextView != null) {
+                    startStashDragCardLumaWatch(lp.x, lp.y, actualW, actualH, onFirstSample = revealFrontAndBack)
+                    val fallback = Runnable { revealFrontAndBack() }
+                    pendingStashDragRevealRunnable = fallback
+                    mainHandler.postDelayed(fallback, 55L)
+                } else {
+                    revealFrontAndBack()
+                }
+            }
+        } else {
+            cardView.scaleX = 0.88f
+            cardView.scaleY = 0.88f
+            cardView.animate()
+                .scaleX(1.05f)
+                .scaleY(1.05f)
+                .setDuration(140L)
+                .setInterpolator(OvershootInterpolator(1.12f))
+                .start()
+            val pad = dp(18)
+            val visW = (estW - pad * 2).coerceAtLeast(dp(56))
+            val visH = (estH - pad * 2).coerceAtLeast(dp(44))
+            val initX = (rawX - visW / 2f).roundToInt()
+            val initY = (rawY - visH / 2f).roundToInt()
+            stashDragFannedStack.revealAndFanOut(initX, initY, visW, visH, 1.05f)
+        }
+    }
+
+    private inner class FannedBackStack(private val title: String) {
+        private var backDialog: Dialog? = null
+        private var backRoot: CutoutStackRootLayout? = null
+        private var backW: Int = 0
+        private var backH: Int = 0
+        private var frontW: Int = 0
+        private var frontH: Int = 0
+        private var itemCount: Int = 0
+        private var contentKey: String = ""
+        private var activeIsDark: Boolean = false
+        private var currentScale: Float = 1f
+        private var lastBackItems: List<StashItem> = emptyList()
+        private var lastTotalCount: Int = 0
+        private val layerHosts = mutableListOf<Pair<View, DragStackLayerSpec>>()
+        private var enterAlphaAnimator: ObjectAnimator? = null
+        private var scaleAnimator: ObjectAnimator? = null
+        private var exitAnimator: ValueAnimator? = null
+        private var latestFrontX: Int = 0
+        private var latestFrontY: Int = 0
+        private var latestFrontW: Int = 0
+        private var latestFrontH: Int = 0
+        private var hasPendingPosition: Boolean = false
+        private var isVisible: Boolean = false
+        private var activeCutoutEnabled: Boolean = true
+
+        fun prepareWindowSlot() {
+            val existing = backDialog
+            if (existing != null && existing.isShowing && backRoot != null) {
+                return
+            }
+            dismiss()
+            val stackRoot = CutoutStackRootLayout(appContext, 0, 0, dp(17).toFloat()).apply {
+                clipChildren = false
+                clipToPadding = false
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val dlg = dialogFactory(false, true)
+            dlg.setContentView(
+                stackRoot,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            dlg.window?.let { win ->
+                win.setTitle(title)
+                win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                win.setLayout(1, 1)
+                win.attributes = win.attributes.apply {
+                    this.title = this@FannedBackStack.title
+                    configureEdgeToEdgeOverlay(this)
+                    width = 1
+                    height = 1
+                    gravity = Gravity.TOP or Gravity.START
+                    x = -100
+                    y = -100
+                    alpha = 0f
+                }
+            }
+            backDialog = dlg
+            backRoot = stackRoot
+            backW = 1
+            backH = 1
+            frontW = 0
+            frontH = 0
+            isVisible = false
+            activeCutoutEnabled = true
+            hasPendingPosition = false
+            stackRoot.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    if (backDialog === dlg && isVisible && hasPendingPosition) {
+                        updatePosition(latestFrontX, latestFrontY, latestFrontW, latestFrontH)
+                    }
+                }
+
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            })
+            runCatching { dlg.show() }.onFailure { dismiss() }
+        }
+
+        private fun hideStandby() {
+            enterAlphaAnimator?.cancel()
+            enterAlphaAnimator = null
+            scaleAnimator?.cancel()
+            scaleAnimator = null
+            exitAnimator?.cancel()
+            exitAnimator = null
+            layerHosts.clear()
+            backRoot?.animate()?.cancel()
+            backRoot?.removeAllViews()
+            isVisible = false
+            itemCount = 0
+            contentKey = ""
+            hasPendingPosition = false
+            backW = 1
+            backH = 1
+            val dlg = backDialog ?: return
+            val win = dlg.window ?: return
+            val lp = win.attributes
+            lp.width = 1
+            lp.height = 1
+            lp.x = -100
+            lp.y = -100
+            lp.alpha = 0f
+            if (dlg.isShowing && win.decorView.isAttachedToWindow) {
+                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            } else {
+                win.attributes = lp
+            }
+        }
+
+        private fun buildKey(backItems: List<StashItem>): String =
+            backItems.joinToString("|") { "${it.id}:${it.kind}:${it.imagePath.orEmpty()}:${it.text.take(16)}" }
+
+        private fun populateLayers(
+            stackRoot: CutoutStackRootLayout,
+            backItems: List<StashItem>,
+            totalItemCount: Int,
+            frontCardW: Int,
+            frontCardH: Int,
+            isDark: Boolean,
+            animateFanIn: Boolean
+        ) {
+            stackRoot.removeAllViews()
+            layerHosts.clear()
+            val density = appContext.resources.displayMetrics.density
+            val layers = computeDragStackLayers(totalItemCount, frontCardW, frontCardH, density)
+            val blurPad = dp(20)
+            for (layer in layers) {
+                val item = if (layer.depthIndex == 2) {
+                    backItems.getOrNull(1) ?: backItems.lastOrNull()
+                } else {
+                    backItems.firstOrNull()
+                }
+                val cardW = (frontCardW * layer.scale).roundToInt().coerceAtLeast(dp(56))
+                val cardH = (frontCardH * layer.scale).roundToInt().coerceAtLeast(dp(44))
+
+                val layerShadow = buildBlurShadowLayer(
+                    width = cardW,
+                    height = cardH,
+                    blurPx = 4.5f * density,
+                    color = Color.parseColor(if (isDark) "#66000000" else "#33000000"),
+                    pad = blurPad
+                ).apply {
+                    if (animateFanIn) {
+                        rotation = 0f
+                        translationX = 0f
+                        translationY = 0f
+                        scaleX = 0.86f
+                        scaleY = 0.86f
+                        alpha = 0f
+                    } else {
+                        rotation = layer.rotationDeg
+                        translationX = layer.translationXPx
+                        translationY = layer.translationYPx
+                        alpha = 1f
+                    }
+                }
+                stackRoot.addView(
+                    layerShadow,
+                    FrameLayout.LayoutParams(cardW + blurPad * 2, cardH + blurPad * 2, Gravity.CENTER)
+                )
+                if (animateFanIn) {
+                    layerHosts.add(layerShadow to layer.copy(alpha = 1f))
+                }
+
+                val cardBody = buildBackStackCardBody(
+                    item = item,
+                    cardW = cardW,
+                    cardH = cardH,
+                    isDark = isDark,
+                    depthIndex = layer.depthIndex,
+                    contentBlurPx = layer.blurRadiusPx
+                )
+                val layerHost = FrameLayout(appContext).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                    if (animateFanIn) {
+                        rotation = 0f
+                        translationX = 0f
+                        translationY = 0f
+                        scaleX = 0.86f
+                        scaleY = 0.86f
+                        alpha = 0f
+                    } else {
+                        rotation = layer.rotationDeg
+                        translationX = layer.translationXPx
+                        translationY = layer.translationYPx
+                        alpha = layer.alpha
+                    }
+                }
+                layerHost.addView(cardBody, FrameLayout.LayoutParams(cardW, cardH, Gravity.CENTER))
+                stackRoot.addView(
+                    layerHost,
+                    FrameLayout.LayoutParams(cardW + blurPad * 2, cardH + blurPad * 2, Gravity.CENTER)
+                )
+                if (animateFanIn) {
+                    layerHosts.add(layerHost to layer)
+                }
+            }
+
+            val frontShadowW = (frontCardW - dp(4)).coerceAtLeast(dp(20))
+            val frontShadowH = (frontCardH - dp(4)).coerceAtLeast(dp(20))
+            val frontContactShadow = buildBlurShadowLayer(
+                width = frontShadowW,
+                height = frontShadowH,
+                blurPx = dp(5).toFloat(),
+                color = Color.parseColor(if (isDark) "#80000000" else "#3D000000"),
+                pad = blurPad
+            ).apply {
+                translationY = dp(2).toFloat()
+            }
+            stackRoot.addView(
+                frontContactShadow,
+                FrameLayout.LayoutParams(frontShadowW + blurPad * 2, frontShadowH + blurPad * 2, Gravity.CENTER)
+            )
+        }
+
+        fun updateTheme(isDark: Boolean) {
+            if (activeIsDark == isDark) return
+            activeIsDark = isDark
+            val root = backRoot ?: return
+            val dlg = backDialog ?: return
+            if (!dlg.isShowing || lastBackItems.isEmpty() || frontW <= 0 || frontH <= 0) return
+            populateLayers(root, lastBackItems, lastTotalCount, frontW, frontH, isDark, animateFanIn = false)
+        }
+
+        fun show(
+            backItems: List<StashItem>,
+            totalItemCount: Int,
+            frontCardW: Int,
+            frontCardH: Int,
+            frontX: Int,
+            frontY: Int,
+            isDark: Boolean,
+            initialScale: Float? = null,
+            animateFanIn: Boolean = false,
+            startHiddenForWarmup: Boolean = false,
+            enableCenterCutout: Boolean = true
+        ) {
+            if (totalItemCount <= 1 || backItems.isEmpty() || frontCardW <= 0 || frontCardH <= 0) {
+                if (backDialog != null) {
+                    hideStandby()
+                } else {
+                    dismiss()
+                }
+                return
+            }
+            val cappedCount = totalItemCount.coerceAtMost(MAX_VISIBLE_STACK_CARDS)
+            val key = buildKey(backItems)
+            val existing = backDialog
+            val existingRoot = backRoot
+            if (existing != null &&
+                existing.isShowing &&
+                existingRoot != null &&
+                isVisible &&
+                itemCount == cappedCount &&
+                frontW == frontCardW &&
+                frontH == frontCardH &&
+                activeIsDark == isDark &&
+                activeCutoutEnabled == enableCenterCutout &&
+                contentKey == key
+            ) {
+                if (initialScale != null && abs(initialScale - currentScale) > 0.001f) {
+                    animateScale(initialScale, 90L)
+                }
+                if (exitAnimator == null && enterAlphaAnimator?.isRunning != true && existingRoot.alpha < 0.999f) {
+                    existingRoot.alpha = 1f
+                }
+                updatePosition(frontX, frontY, frontCardW, frontCardH)
+                return
+            }
+
+            val density = appContext.resources.displayMetrics.density
+            val layers = computeDragStackLayers(totalItemCount, frontCardW, frontCardH, density)
+            if (layers.isEmpty()) {
+                if (backDialog != null) {
+                    hideStandby()
+                } else {
+                    dismiss()
+                }
+                return
+            }
+
+            val (backWinW, backWinH) = computeBackStackWindowSize(frontCardW, frontCardH, layers, density)
+            val reuseExisting = existing != null && existing.isShowing && existingRoot != null
+            if (reuseExisting) {
+                val wasVisible = isVisible
+                exitAnimator?.cancel()
+                exitAnimator = null
+                if (initialScale != null) {
+                    currentScale = initialScale
+                }
+                existingRoot.updateCutout(frontCardW, frontCardH, enableCenterCutout)
+                lastBackItems = backItems.toList()
+                lastTotalCount = totalItemCount
+                populateLayers(existingRoot, backItems, totalItemCount, frontCardW, frontCardH, isDark, animateFanIn)
+                existing.window?.let { win ->
+                    val lp = win.attributes
+                    configureEdgeToEdgeOverlay(lp)
+                    lp.width = backWinW
+                    lp.height = backWinH
+                    lp.gravity = Gravity.TOP or Gravity.START
+                    lp.x = frontX + (frontCardW - backWinW) / 2
+                    lp.y = frontY + (frontCardH - backWinH) / 2
+                    lp.alpha = if (startHiddenForWarmup) HyperMaterialHelper.WARMUP_HIDDEN_ALPHA else 1f
+                    if (win.decorView.isAttachedToWindow) {
+                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                            .onFailure {
+                                win.setLayout(backWinW, backWinH)
+                                win.attributes = lp
+                            }
+                    } else {
+                        win.setLayout(backWinW, backWinH)
+                        win.attributes = lp
+                    }
+                }
+                backW = backWinW
+                backH = backWinH
+                frontW = frontCardW
+                frontH = frontCardH
+                latestFrontX = frontX
+                latestFrontY = frontY
+                latestFrontW = frontCardW
+                latestFrontH = frontCardH
+                hasPendingPosition = false
+                itemCount = cappedCount
+                contentKey = key
+                activeIsDark = isDark
+                activeCutoutEnabled = enableCenterCutout
+                isVisible = true
+                existingRoot.pivotX = backWinW / 2f
+                existingRoot.pivotY = backWinH / 2f
+                when {
+                    animateFanIn -> {
+                        existingRoot.scaleX = 0.88f * currentScale
+                        existingRoot.scaleY = 0.88f * currentScale
+                        existingRoot.alpha = 1f
+                    }
+                    !wasVisible -> {
+                        existingRoot.scaleX = 0.88f * currentScale
+                        existingRoot.scaleY = 0.88f * currentScale
+                        existingRoot.alpha = 0f
+                        enterAlphaAnimator?.cancel()
+                        scaleAnimator?.cancel()
+                        enterAlphaAnimator = ObjectAnimator.ofFloat(existingRoot, View.ALPHA, 0f, 1f).apply {
+                            duration = 165L
+                            interpolator = DecelerateInterpolator(1.4f)
+                            start()
+                        }
+                        animateScale(currentScale, 165L, OvershootInterpolator(1.15f))
+                    }
+                    else -> {
+                        if (enterAlphaAnimator?.isRunning != true && existingRoot.alpha < 0.999f) {
+                            existingRoot.alpha = 1f
+                        }
+                        if (scaleAnimator?.isRunning != true) {
+                            existingRoot.scaleX = currentScale
+                            existingRoot.scaleY = currentScale
+                        }
+                    }
+                }
+                return
+            }
+
+            dismiss()
+            if (initialScale != null) {
+                currentScale = initialScale
+            }
+
+            val stackRoot = CutoutStackRootLayout(appContext, frontCardW, frontCardH, dp(17).toFloat()).apply {
+                clipChildren = false
+                clipToPadding = false
+                updateCutout(frontCardW, frontCardH, enableCenterCutout)
+                pivotX = backWinW / 2f
+                pivotY = backWinH / 2f
+                layoutParams = ViewGroup.LayoutParams(backWinW, backWinH)
+            }
+            lastBackItems = backItems.toList()
+            lastTotalCount = totalItemCount
+            populateLayers(stackRoot, backItems, totalItemCount, frontCardW, frontCardH, isDark, animateFanIn)
+
+            val dlg = dialogFactory(false, true)
+            dlg.setContentView(stackRoot, ViewGroup.LayoutParams(backWinW, backWinH))
+            dlg.window?.let { win ->
+                win.setTitle(title)
+                win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                win.setLayout(backWinW, backWinH)
+                win.attributes = win.attributes.apply {
+                    this.title = this@FannedBackStack.title
+                    configureEdgeToEdgeOverlay(this)
+                    width = backWinW
+                    height = backWinH
+                    gravity = Gravity.TOP or Gravity.START
+                    x = frontX + (frontCardW - backWinW) / 2
+                    y = frontY + (frontCardH - backWinH) / 2
+                    alpha = if (startHiddenForWarmup) HyperMaterialHelper.WARMUP_HIDDEN_ALPHA else 1f
+                }
+            }
+            backDialog = dlg
+            backRoot = stackRoot
+            backW = backWinW
+            backH = backWinH
+            frontW = frontCardW
+            frontH = frontCardH
+            latestFrontX = frontX
+            latestFrontY = frontY
+            latestFrontW = frontCardW
+            latestFrontH = frontCardH
+            hasPendingPosition = false
+            itemCount = cappedCount
+            contentKey = key
+            activeIsDark = isDark
+            activeCutoutEnabled = enableCenterCutout
+            isVisible = true
+            stackRoot.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    if (backDialog === dlg && isVisible && hasPendingPosition) {
+                        updatePosition(latestFrontX, latestFrontY, latestFrontW, latestFrontH)
+                    }
+                }
+
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            })
+            stackRoot.pivotX = backWinW / 2f
+            stackRoot.pivotY = backWinH / 2f
+            if (animateFanIn) {
+                stackRoot.scaleX = 0.88f * currentScale
+                stackRoot.scaleY = 0.88f * currentScale
+                stackRoot.alpha = 1f
+                runCatching { dlg.show() }.onFailure { dismiss() }
+            } else {
+                stackRoot.scaleX = 0.88f * currentScale
+                stackRoot.scaleY = 0.88f * currentScale
+                stackRoot.alpha = 0f
+                runCatching { dlg.show() }.onSuccess {
+                    enterAlphaAnimator?.cancel()
+                    scaleAnimator?.cancel()
+                    enterAlphaAnimator = ObjectAnimator.ofFloat(stackRoot, View.ALPHA, 0f, 1f).apply {
+                        duration = 165L
+                        interpolator = DecelerateInterpolator(1.4f)
+                        start()
+                    }
+                    animateScale(currentScale, 165L, OvershootInterpolator(1.15f))
+                }.onFailure {
+                    dismiss()
+                }
+            }
+        }
+
+        fun revealAndFanOut(frontX: Int, frontY: Int, frontCardW: Int, frontCardH: Int, targetScale: Float) {
+            currentScale = targetScale
+            val dlg = backDialog ?: return
+            val root = backRoot ?: return
+            val win = dlg.window ?: return
+            val runReveal = {
+                if (backDialog === dlg && dlg.isShowing && win.decorView.isAttachedToWindow) {
+                    if (frontCardW > 0 && frontCardH > 0) {
+                        root.updateCutoutSize(frontCardW, frontCardH)
+                    }
+                    val bw = backW.takeIf { it > 0 } ?: win.decorView.width
+                    val bh = backH.takeIf { it > 0 } ?: win.decorView.height
+                    val lp = win.attributes
+                    lp.x = frontX + (frontCardW - bw) / 2
+                    lp.y = frontY + (frontCardH - bh) / 2
+                    lp.alpha = 1f
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                    enterAlphaAnimator?.cancel()
+                    enterAlphaAnimator = null
+                    scaleAnimator?.cancel()
+                    scaleAnimator = null
+                    root.alpha = 1f
+                    root.pivotX = bw / 2f
+                    root.pivotY = bh / 2f
+                    root.animate().cancel()
+                    animateScale(targetScale, 155L, OvershootInterpolator(1.12f))
+                    val fanInterp = OvershootInterpolator(1.08f)
+                    for ((host, spec) in layerHosts) {
+                        host.animate().cancel()
+                        host.animate()
+                            .rotation(spec.rotationDeg)
+                            .translationX(spec.translationXPx)
+                            .translationY(spec.translationYPx)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .alpha(spec.alpha)
+                            .setDuration(195L)
+                            .setInterpolator(fanInterp)
+                            .start()
+                    }
+                }
+            }
+            if (win.decorView.isAttachedToWindow) {
+                runReveal()
+            } else {
+                win.decorView.post { runReveal() }
+            }
+        }
+
+        fun updatePosition(frontX: Int, frontY: Int, frontCardW: Int, frontCardH: Int) {
+            latestFrontX = frontX
+            latestFrontY = frontY
+            latestFrontW = frontCardW
+            latestFrontH = frontCardH
+            hasPendingPosition = true
+            if (!isVisible) return
+            val dlg = backDialog ?: return
+            val win = dlg.window ?: return
+            if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return
+            if (frontCardW > 0 && frontCardH > 0) {
+                backRoot?.updateCutoutSize(frontCardW, frontCardH)
+            }
+            val bw = backW.takeIf { it > 0 } ?: win.decorView.width
+            val bh = backH.takeIf { it > 0 } ?: win.decorView.height
+            val nx = frontX + (frontCardW - bw) / 2
+            val ny = frontY + (frontCardH - bh) / 2
+            val lp = win.attributes
+            if (lp.x != nx || lp.y != ny) {
+                lp.x = nx
+                lp.y = ny
+                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            }
+            hasPendingPosition = false
+        }
+
+        fun animateScale(
+            targetScale: Float,
+            durationMs: Long = 110L,
+            interpolator: TimeInterpolator? = null
+        ) {
+            currentScale = targetScale
+            val root = backRoot ?: return
+            val pw = backW.takeIf { it > 0 } ?: root.width
+            val ph = backH.takeIf { it > 0 } ?: root.height
+            if (pw > 0 && ph > 0) {
+                root.pivotX = pw / 2f
+                root.pivotY = ph / 2f
+            }
+            if (exitAnimator == null && enterAlphaAnimator?.isRunning != true && root.alpha < 0.999f) {
+                root.alpha = 1f
+            }
+            scaleAnimator?.cancel()
+            scaleAnimator = ObjectAnimator.ofPropertyValuesHolder(
+                root,
+                PropertyValuesHolder.ofFloat(View.SCALE_X, targetScale),
+                PropertyValuesHolder.ofFloat(View.SCALE_Y, targetScale)
+            ).apply {
+                duration = durationMs
+                if (interpolator != null) this.interpolator = interpolator
+                start()
+            }
+        }
+
+        fun animateExit(
+            targetScale: Float,
+            targetAlpha: Float = 0f,
+            shiftX: Int = 0,
+            durationMs: Long = 120L,
+            interpolator: TimeInterpolator = AccelerateInterpolator()
+        ) {
+            val dlg = backDialog ?: return
+            val root = backRoot
+            val win = dlg.window ?: return
+            if (!dlg.isShowing || !win.decorView.isAttachedToWindow) {
+                dismiss()
+                return
+            }
+            enterAlphaAnimator?.cancel()
+            enterAlphaAnimator = null
+            scaleAnimator?.cancel()
+            scaleAnimator = null
+            exitAnimator?.cancel()
+            if (root != null) {
+                val pw = backW.takeIf { it > 0 } ?: root.width
+                val ph = backH.takeIf { it > 0 } ?: root.height
+                if (pw > 0 && ph > 0) {
+                    root.pivotX = pw / 2f
+                    root.pivotY = ph / 2f
+                }
+                root.animate().cancel()
+                root.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(durationMs)
+                    .setInterpolator(interpolator)
+                    .start()
+            }
+            val startX = win.attributes.x
+            val startAlpha = win.attributes.alpha
+            exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs
+                this.interpolator = interpolator
+                addUpdateListener { a ->
+                    if (backDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                    val f = a.animatedFraction
+                    val lp = win.attributes
+                    if (shiftX != 0) lp.x = (startX + shiftX * f).roundToInt()
+                    lp.alpha = startAlpha + (targetAlpha - startAlpha) * f
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (targetAlpha <= 0.01f && backDialog === dlg) {
+                            dismiss()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun animateSuctionTo(
+            targetCX: Int,
+            targetCY: Int,
+            targetScale: Float = 0.22f,
+            durationMs: Long = 170L,
+            interpolator: TimeInterpolator = AccelerateInterpolator(1.3f)
+        ) {
+            val dlg = backDialog ?: return
+            val root = backRoot
+            val win = dlg.window ?: return
+            if (!dlg.isShowing || !win.decorView.isAttachedToWindow) {
+                dismiss()
+                return
+            }
+            enterAlphaAnimator?.cancel()
+            enterAlphaAnimator = null
+            scaleAnimator?.cancel()
+            scaleAnimator = null
+            exitAnimator?.cancel()
+            if (root != null) {
+                val pw = backW.takeIf { it > 0 } ?: root.width
+                val ph = backH.takeIf { it > 0 } ?: root.height
+                if (pw > 0 && ph > 0) {
+                    root.pivotX = pw / 2f
+                    root.pivotY = ph / 2f
+                }
+                root.animate().cancel()
+                root.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(durationMs)
+                    .setInterpolator(interpolator)
+                    .start()
+            }
+            val startX = win.attributes.x
+            val startY = win.attributes.y
+            val startAlpha = win.attributes.alpha
+            val bw = backW.takeIf { it > 0 } ?: win.decorView.width
+            val bh = backH.takeIf { it > 0 } ?: win.decorView.height
+            val endX = targetCX - bw / 2
+            val endY = targetCY - bh / 2
+            exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs
+                this.interpolator = interpolator
+                addUpdateListener { a ->
+                    if (backDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                    val f = a.animatedFraction
+                    val lp = win.attributes
+                    lp.x = (startX + (endX - startX) * f).roundToInt()
+                    lp.y = (startY + (endY - startY) * f).roundToInt()
+                    lp.alpha = startAlpha * (1f - f)
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (backDialog === dlg) {
+                            dismiss()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun dismiss() {
+            enterAlphaAnimator?.cancel()
+            enterAlphaAnimator = null
+            scaleAnimator?.cancel()
+            scaleAnimator = null
+            exitAnimator?.cancel()
+            exitAnimator = null
+            hasPendingPosition = false
+            isVisible = false
+            activeCutoutEnabled = true
+            layerHosts.clear()
+            backRoot?.animate()?.cancel()
+            backDialog?.let { runCatching { it.dismiss() } }
+            backDialog = null
+            backRoot = null
+            backW = 0
+            backH = 0
+            frontW = 0
+            frontH = 0
+            itemCount = 0
+            contentKey = ""
+            currentScale = 1f
+        }
+    }
+
+    private inner class CutoutStackRootLayout(
+        context: Context,
+        initCutoutW: Int,
+        initCutoutH: Int,
+        private val cutoutRadiusPx: Float
+    ) : FrameLayout(context) {
+        private var cutoutW = initCutoutW
+        private var cutoutH = initCutoutH
+        private var cutoutEnabled = true
+        private val cutoutPath = Path()
+        private val cutoutRect = RectF()
+
+        fun updateCutout(w: Int, h: Int, enabled: Boolean) {
+            if ((w > 0 && h > 0 && (cutoutW != w || cutoutH != h)) || cutoutEnabled != enabled) {
+                if (w > 0 && h > 0) {
+                    cutoutW = w
+                    cutoutH = h
+                }
+                cutoutEnabled = enabled
+                invalidate()
+            }
+        }
+
+        fun updateCutoutSize(w: Int, h: Int) {
+            updateCutout(w, h, cutoutEnabled)
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            val cw = (cutoutW - dp(2)).coerceAtLeast(0)
+            val ch = (cutoutH - dp(2)).coerceAtLeast(0)
+            if (cutoutEnabled && cw > 0 && ch > 0 && width > 0 && height > 0) {
+                val left = (width - cw) / 2f
+                val top = (height - ch) / 2f
+                cutoutRect.set(left, top, left + cw, top + ch)
+                cutoutPath.reset()
+                cutoutPath.addRoundRect(cutoutRect, cutoutRadiusPx, cutoutRadiusPx, Path.Direction.CW)
+                val save = canvas.save()
+                canvas.clipOutPath(cutoutPath)
+                super.dispatchDraw(canvas)
+                canvas.restoreToCount(save)
+            } else {
+                super.dispatchDraw(canvas)
+            }
+        }
+    }
+
+    private fun createBlurredBackCardBitmap(
+        path: String,
+        src: Bitmap,
+        blurRadiusPx: Float
+    ): Bitmap {
+        val density = appContext.resources.displayMetrics.density
+        val bucketKey = "$path@${(blurRadiusPx / density).roundToInt()}"
+        synchronized(blurredBackThumbCache) {
+            blurredBackThumbCache[bucketKey]?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        val maxSide = if (blurRadiusPx >= dp(3)) 42 else 56
+        val srcW = src.width.coerceAtLeast(1)
+        val srcH = src.height.coerceAtLeast(1)
+        val ratio = srcW.toFloat() / srcH.toFloat()
+        val dstW = (if (ratio >= 1f) maxSide else (maxSide * ratio).roundToInt()).coerceAtLeast(12)
+        val dstH = (if (ratio >= 1f) (maxSide / ratio).roundToInt() else maxSide).coerceAtLeast(12)
+        val scaled = runCatching {
+            val argbSrc = if (src.config == Bitmap.Config.ARGB_8888) {
+                src
+            } else {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            val s = Bitmap.createScaledBitmap(argbSrc, dstW, dstH, true)
+            if (argbSrc !== src && argbSrc !== s) argbSrc.recycle()
+            if (s.config == Bitmap.Config.ARGB_8888 && s.isMutable) {
+                s
+            } else {
+                val copy = s.copy(Bitmap.Config.ARGB_8888, true)
+                if (copy !== s) s.recycle()
+                copy
+            }
+        }.getOrNull() ?: return src
+        val w = scaled.width
+        val h = scaled.height
+        val pixels = IntArray(w * h)
+        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+        val radius = if (blurRadiusPx >= dp(3)) 3 else 2
+        boxBlurArgbPixels(pixels, w, h, radius)
+        boxBlurArgbPixels(pixels, w, h, radius)
+        scaled.setPixels(pixels, 0, w, 0, 0, w, h)
+        synchronized(blurredBackThumbCache) {
+            if (blurredBackThumbCache.size >= 24) {
+                val oldestKey = blurredBackThumbCache.entries.firstOrNull()?.key
+                if (oldestKey != null) blurredBackThumbCache.remove(oldestKey)
+            }
+            blurredBackThumbCache[bucketKey] = scaled
+        }
+        return scaled
+    }
+
+    private fun buildBackStackCardBody(
+        item: StashItem?,
+        cardW: Int,
+        cardH: Int,
+        isDark: Boolean,
+        depthIndex: Int,
+        contentBlurPx: Float = 0f
+    ): View {
+        val density = appContext.resources.displayMetrics.density
+        val radiusPx = dp(18).toFloat()
+        val frame = FrameLayout(appContext).apply {
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, v.width, v.height, radiusPx)
+                }
+            }
+        }
+        val rimStrokePx = (1.25f * density).roundToInt().coerceAtLeast(1)
+        if (item?.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank()) {
+            val backThumb = loadThumbnail(item.imagePath, dp(140))
+            val imgView = ImageView(appContext).apply {
+                if (backThumb != null && !backThumb.isRecycled) {
+                    val displayBmp = if (contentBlurPx > 0f) {
+                        createBlurredBackCardBitmap(item.imagePath, backThumb, contentBlurPx)
+                    } else {
+                        backThumb
+                    }
+                    setImageBitmap(displayBmp)
+                }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+            }
+            frame.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isDark) "#E221242C" else "#EDF3F4F6"))
+                cornerRadius = radiusPx
+            }
+            frame.addView(imgView)
+
+            val dimColor = when {
+                isDark && depthIndex >= 2 -> "#38000000"
+                isDark -> "#22000000"
+                depthIndex >= 2 -> "#26000000"
+                else -> "#14000000"
+            }
+            frame.addView(
+                View(appContext).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor(dimColor))
+                        cornerRadius = radiusPx
+                    }
+                    layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+                }
+            )
+            if (!isDark) {
+                frame.addView(
+                    View(appContext).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.TRANSPARENT)
+                            cornerRadius = radiusPx
+                            setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#2E000000"))
+                        }
+                        layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+                    }
+                )
+            }
+            frame.addView(
+                View(appContext).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        cornerRadius = radiusPx
+                        setStroke(rimStrokePx, Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
+                    }
+                    layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+                }
+            )
+        } else {
+            val fillColor = when {
+                isDark && depthIndex >= 2 -> "#E221242C"
+                isDark -> "#EB2C303A"
+                depthIndex >= 2 -> "#EDF3F4F6"
+                else -> "#F5FFFFFF"
+            }
+            frame.background = GradientDrawable().apply {
+                setColor(Color.parseColor(fillColor))
+                cornerRadius = radiusPx
+            }
+            val labelText = when {
+                item?.kind == StashItemKind.TEXT && item.text.isNotBlank() -> item.text.trim()
+                item?.kind == StashItemKind.IMAGE -> "图片"
+                else -> ""
+            }
+            if (labelText.isNotEmpty()) {
+                val textView = TextView(appContext).apply {
+                    text = labelText
+                    setTextColor(
+                        if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR
+                        else BackdropContrastResolver.DARK_TEXT_COLOR
+                    )
+                    alpha = if (depthIndex >= 2) 0.48f else 0.68f
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 4
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(10), dp(5), dp(10), dp(6))
+                    layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+                }
+                frame.addView(textView)
+            }
+            val textRimColor = Color.parseColor(
+                when {
+                    isDark && depthIndex >= 2 -> "#47FFFFFF"
+                    isDark -> "#66FFFFFF"
+                    depthIndex >= 2 -> "#24000000"
+                    else -> "#2E000000"
+                }
+            )
+            frame.addView(
+                View(appContext).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        cornerRadius = radiusPx
+                        setStroke((1.2f * density).roundToInt().coerceAtLeast(1), textRimColor)
+                    }
+                    layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+                }
+            )
+        }
+        return frame
+    }
+
+    private fun buildBlurShadowLayer(
+        width: Int,
+        height: Int,
+        blurPx: Float,
+        color: Int,
+        pad: Int
+    ): ImageView {
+        val totalW = width + pad * 2
+        val totalH = height + pad * 2
+        val scale = 0.5f
+        val bmpW = (totalW * scale).roundToInt().coerceAtLeast(1)
+        val bmpH = (totalH * scale).roundToInt().coerceAtLeast(1)
+        val shadowBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(shadowBmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            maskFilter = BlurMaskFilter((blurPx * scale).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+        }
+        val rect = RectF(
+            pad * scale,
+            pad * scale,
+            (pad + width) * scale,
+            (pad + height) * scale
+        )
+        val corner = dp(18) * scale
+        canvas.drawRoundRect(rect, corner, corner, paint)
+        return ImageView(appContext).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            setImageBitmap(shadowBmp)
+            layoutParams = FrameLayout.LayoutParams(totalW, totalH, Gravity.CENTER)
+        }
+    }
+
+    private fun applyGlassBadgeStyle(
+        badge: TextView,
+        useLightForeground: Boolean,
+        onImage: Boolean = false
+    ) {
+        val fillColor: Int
+        val strokeColor: Int
+        val textColor: Int
+        when {
+            onImage -> {
+                fillColor = Color.parseColor("#AD111827")
+                strokeColor = Color.parseColor("#66FFFFFF")
+                textColor = Color.parseColor("#FFFFFFFF")
+            }
+            useLightForeground -> {
+                fillColor = Color.parseColor("#47FFFFFF")
+                strokeColor = Color.parseColor("#66FFFFFF")
+                textColor = Color.parseColor("#F5FFFFFF")
+            }
+            else -> {
+                fillColor = Color.parseColor("#30111827")
+                strokeColor = Color.parseColor("#38111827")
+                textColor = Color.parseColor("#F2111827")
+            }
+        }
+        badge.setTextColor(textColor)
+        badge.background = GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = dp(999).toFloat()
+            setStroke((0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private fun buildDragCountBadge(count: Int, isDark: Boolean, frameW: Int, pad: Int): TextView =
+        TextView(appContext).apply {
+            text = count.toString()
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            minWidth = dp(18)
+            setPadding(dp(4), 0, dp(4), 0)
+            applyGlassBadgeStyle(this, useLightForeground = isDark)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(18),
+                Gravity.TOP or Gravity.START
+            ).apply {
+                leftMargin = (pad + frameW - dp(12)).coerceAtLeast(0)
+                topMargin = (pad - dp(5)).coerceAtLeast(0)
+            }
+        }
+
+    private fun buildInlineDragCountBadge(
+        count: Int,
+        isDark: Boolean,
+        onImage: Boolean = false
+    ): TextView =
+        TextView(appContext).apply {
+            text = count.toString()
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            minWidth = dp(17)
+            setPadding(dp(4), 0, dp(4), 0)
+            applyGlassBadgeStyle(this, useLightForeground = isDark, onImage = onImage)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(17),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(5)
+                marginEnd = dp(5)
+            }
+        }
+
+    fun createGlassCountBadge(count: Int, isDark: Boolean, onImage: Boolean = false): TextView =
+        buildInlineDragCountBadge(count, isDark, onImage = onImage)
+
+    fun updateGlassCountBadgeTheme(
+        badge: TextView,
+        useLightForeground: Boolean,
+        onImage: Boolean = false
+    ) {
+        applyGlassBadgeStyle(badge, useLightForeground = useLightForeground, onImage = onImage)
+    }
+
+    fun prepareMultiCollectBackStackWindow() {
+        multiCollectFannedStack.prepareWindowSlot()
+    }
+
+    fun showMultiCollectBackStack(
+        backItems: List<StashItem>,
+        totalItemCount: Int,
+        frontCardW: Int,
+        frontCardH: Int,
+        frontX: Int,
+        frontY: Int,
+        isDark: Boolean,
+        initialScale: Float? = null,
+        enableCenterCutout: Boolean = true
+    ) {
+        multiCollectFannedStack.show(
+            backItems = backItems,
+            totalItemCount = totalItemCount,
+            frontCardW = frontCardW,
+            frontCardH = frontCardH,
+            frontX = frontX,
+            frontY = frontY,
+            isDark = isDark,
+            initialScale = initialScale,
+            animateFanIn = false,
+            startHiddenForWarmup = false,
+            enableCenterCutout = enableCenterCutout
+        )
+    }
+
+    fun animateMultiCollectBackStackScale(
+        targetScale: Float,
+        durationMs: Long = 110L,
+        interpolator: TimeInterpolator? = null
+    ) {
+        multiCollectFannedStack.animateScale(targetScale, durationMs, interpolator)
+    }
+
+    fun animateMultiCollectBackStackExit(
+        targetScale: Float,
+        targetAlpha: Float = 0f,
+        shiftX: Int = 0,
+        durationMs: Long = 120L,
+        interpolator: TimeInterpolator = AccelerateInterpolator()
+    ) {
+        multiCollectFannedStack.animateExit(targetScale, targetAlpha, shiftX, durationMs, interpolator)
+    }
+
+    fun animateMultiCollectBackStackSuctionTo(
+        targetCX: Int,
+        targetCY: Int,
+        durationMs: Long = 170L
+    ) {
+        multiCollectFannedStack.animateSuctionTo(targetCX, targetCY, 0.18f, durationMs)
+    }
+
+    fun updateMultiCollectBackStackPosition(frontX: Int, frontY: Int, frontW: Int, frontH: Int) {
+        multiCollectFannedStack.updatePosition(frontX, frontY, frontW, frontH)
+    }
+
+    fun updateMultiCollectBackStackTheme(isDark: Boolean) {
+        multiCollectFannedStack.updateTheme(isDark)
+    }
+
+    fun dismissMultiCollectBackStack() {
+        multiCollectFannedStack.dismiss()
+    }
+
+    private fun startStashDragCardLumaWatch(
+        cardX: Int,
+        cardY: Int,
+        cardW: Int,
+        cardH: Int,
+        onFirstSample: (() -> Unit)? = null
+    ) {
+        LiveBackdropLumaClient.watch(
+            context = appContext,
+            watchId = LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD,
+            rect = Rect(cardX, cardY, cardX + cardW, cardY + cardH),
+            stopWindowTitle = "HyperHaloStashDragCard",
+            minIntervalMs = 80L
+        ) { luma ->
+            val tv = stashDragTextView ?: return@watch
+            val useLight = BackdropContrastResolver.resolveUseLightText(
+                backdropLuma = luma,
+                isDarkTheme = panelIsDark,
+                currentlyLightText = stashDragTextUseLight
+            )
+            val isFirstReveal = !stashDragRevealed
+            if (!isFirstReveal && useLight == stashDragTextUseLight) return@watch
+            stashDragTextUseLight = useLight
+            stashDragBadgeView?.let { badge ->
+                applyGlassBadgeStyle(badge, useLightForeground = useLight, onImage = false)
+            }
+            stashDragFannedStack.updateTheme(isDark = useLight)
+            val targetColor = if (useLight) {
+                BackdropContrastResolver.LIGHT_TEXT_COLOR
+            } else {
+                BackdropContrastResolver.DARK_TEXT_COLOR
+            }
+            val targetShadow = if (useLight) {
+                BackdropContrastResolver.LIGHT_TEXT_SHADOW
+            } else {
+                BackdropContrastResolver.DARK_TEXT_SHADOW
+            }
+            tv.setShadowLayer(dp(2).toFloat(), 0f, 0f, targetShadow)
+            stashDragTextColorAnim?.cancel()
+            if (isFirstReveal) {
+                tv.setTextColor(targetColor)
+                onFirstSample?.invoke()
+            } else {
+                stashDragTextColorAnim = ValueAnimator.ofArgb(tv.currentTextColor, targetColor).apply {
+                    duration = 130L
+                    addUpdateListener { anim -> tv.setTextColor(anim.animatedValue as Int) }
+                    start()
+                }
+            }
+        }
+    }
+
+    fun updateLiveDragCardPosition(rawX: Float, rawY: Float, hoveringDock: Boolean) {
+        pendingDragRawX = rawX
+        pendingDragRawY = rawY
+        pendingDragHoverDock = hoveringDock
+        if (!dragFrameScheduled) {
+            dragFrameScheduled = true
+            choreographer.postFrameCallback(dragFrameCallback)
+        }
+    }
+
+    private fun applyLiveDragCardPosition(rawX: Float, rawY: Float, hoveringDock: Boolean) {
+        lastLiveDragRawX = rawX
+        lastLiveDragRawY = rawY
+        val dlg = stashDragDialog ?: return
+        val win = dlg.window ?: return
+        if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return
+        val w = win.decorView.width.takeIf { it > 0 } ?: stashDragW
+        val h = win.decorView.height.takeIf { it > 0 } ?: stashDragH
+        stashDragW = w
+        stashDragH = h
+        val nx = (rawX - w / 2f).roundToInt()
+        val ny = (rawY - h / 2f).roundToInt()
+        val lp = win.attributes
+        if (lp.x != nx || lp.y != ny) {
+            lp.x = nx
+            lp.y = ny
+            runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            if (stashDragTextView != null) {
+                startStashDragCardLumaWatch(nx, ny, w, h)
+            }
+            val pad = if (stashDragIsWindowGlass) 0 else dp(18)
+            val visW = (w - pad * 2).coerceAtLeast(dp(56))
+            val visH = (h - pad * 2).coerceAtLeast(dp(44))
+            stashDragFannedStack.updatePosition(nx + pad, ny + pad, visW, visH)
+        }
+        if (hoveringDock != stashDragHoveringDock) {
+            stashDragHoveringDock = hoveringDock
+            val scaleTarget = if (stashDragIsWindowGlass) {
+                HyperMaterialHelper.resolveScaleTargetView(win)
+            } else {
+                stashDragCardView
+            }
+            val interp = DecelerateInterpolator(1.4f)
+            val s = if (stashDragIsWindowGlass) {
+                if (hoveringDock) 0.88f else 1f
+            } else {
+                if (hoveringDock) 0.78f else 1.05f
+            }
+            if (scaleTarget != null) {
+                scaleTarget.resetPivot()
+                scaleTarget.animate().cancel()
+                scaleTarget.animate()
+                    .scaleX(s)
+                    .scaleY(s)
+                    .setDuration(110L)
+                    .setInterpolator(interp)
+                    .start()
+            }
+            stashDragFannedStack.animateScale(s, 110L, interp)
+        }
+    }
+
+    fun animateLiveDragCardSuctionTo(
+        targetCX: Int,
+        targetCY: Int,
+        durationMs: Long = 125L,
+        onEnd: () -> Unit
+    ) {
+        val dlg = stashDragDialog
+        val win = dlg?.window
+        if (dlg == null || win == null || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
+            animatePanelOut(durationMs) { onEnd() }
+            return
+        }
+        if (dragFrameScheduled) {
+            choreographer.removeFrameCallback(dragFrameCallback)
+            dragFrameScheduled = false
+        }
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        liveDragExitAnimator?.cancel()
+
+        val frontW = win.decorView.width.takeIf { it > 0 } ?: stashDragW
+        val frontH = win.decorView.height.takeIf { it > 0 } ?: stashDragH
+        val startX = win.attributes.x
+        val startY = win.attributes.y
+        val startAlpha = win.attributes.alpha
+        val endX = targetCX - frontW / 2
+        val endY = targetCY - frontH / 2
+        val interp = AccelerateInterpolator(1.3f)
+
+        val scaleTarget = if (stashDragIsWindowGlass) {
+            HyperMaterialHelper.resolveScaleTargetView(win)
+        } else {
+            stashDragCardView
+        }
+        scaleTarget?.let { st ->
+            st.resetPivot()
+            st.animate().cancel()
+            st.animate()
+                .scaleX(0.22f)
+                .scaleY(0.22f)
+                .setDuration(durationMs)
+                .setInterpolator(interp)
+                .start()
+        }
+        stashDragFannedStack.animateSuctionTo(targetCX, targetCY, 0.22f, durationMs, interp)
+        liveDragExitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = interp
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                if (stashDragDialog === dlg && dlg.isShowing && win.decorView.isAttachedToWindow) {
+                    val lp = win.attributes
+                    lp.x = (startX + (endX - startX) * f).roundToInt()
+                    lp.y = (startY + (endY - startY) * f).roundToInt()
+                    lp.alpha = startAlpha * (1f - f)
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    dismissPanelImmediate()
+                    onEnd()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun animateLiveDragCardAcceptedExit(onEnd: () -> Unit) {
+        val dlg = stashDragDialog
+        val win = dlg?.window
+        if (dlg == null || win == null || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
+            dismissPanelImmediate()
+            onEnd()
+            return
+        }
+        liveDragExitAnimator?.cancel()
+        val durationMs = 120L
+        val interp = AccelerateInterpolator()
+        val scaleTarget = if (stashDragIsWindowGlass) {
+            HyperMaterialHelper.resolveScaleTargetView(win)
+        } else {
+            stashDragCardView
+        }
+        scaleTarget?.animate()?.cancel()
+        scaleTarget?.animate()?.scaleX(0.74f)?.scaleY(0.74f)?.setDuration(durationMs)?.setInterpolator(interp)?.start()
+        stashDragFannedStack.animateExit(0.74f, 0f, 0, durationMs, interp)
+        val startAlpha = win.attributes.alpha
+        liveDragExitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = interp
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                if (stashDragDialog === dlg && dlg.isShowing && win.decorView.isAttachedToWindow) {
+                    val lp = win.attributes
+                    lp.alpha = startAlpha * (1f - f)
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    dismissPanelImmediate()
+                    onEnd()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun restorePanelAfterEmptyDrop(session: NativeDragSession) {
+        nativeDragInFlight = false
+        activeDragSession = null
+        dropConsumedByDock = false
+        onEmptyDropRestore?.invoke()
+
+        val dlg = panelDialog
+        val root = panelRoot
+        val win = dlg?.window
+        if (dlg != null && root != null && win != null && dlg.isShowing) {
+            panelOpen = true
+            val lp = win.attributes
+            configureEdgeToEdgeOverlay(lp)
+            lp.width = panelTargetW
+            lp.height = panelTargetH
+            lp.x = panelTargetX
+            lp.y = panelTargetY
+            lp.alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
+            lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            runCatching {
+                windowManager?.updateViewLayout(win.decorView, lp)
+                win.decorView.invalidateOutline()
+            }
+            root.scaleX = 0.94f
+            root.scaleY = 0.94f
+            root.animate().cancel()
+            root.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(210L)
+                .setInterpolator(enterInterpolator)
+                .start()
+            panelAnimator?.cancel()
+            panelAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
+                duration = 210L
+                interpolator = enterInterpolator
+                addUpdateListener { anim ->
+                    if (panelDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                    val ulp = win.attributes
+                    ulp.alpha = anim.animatedValue as Float
+                    runCatching { windowManager?.updateViewLayout(win.decorView, ulp) }
+                }
+                start()
+            }
+            val rowInterp = OvershootInterpolator(1.1f)
+            for ((id, rowView) in itemRowViews) {
+                val targetScale = if (id in selectedIds) 1.02f else 1f
+                rowView.animate().cancel()
+                rowView.animate()
+                    .translationX(0f)
+                    .translationY(0f)
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .alpha(1f)
+                    .setDuration(210L)
+                    .setInterpolator(rowInterp)
+                    .start()
+            }
+        } else {
+            onPanelDismissAll?.invoke()
+            dismissLiveGlassDragCard()
+            return
+        }
+
+        // Fly the live drag card + collapsed back stack smoothly back into the restored panel center.
+        val dragDlg = stashDragDialog
+        val dragWin = dragDlg?.window
+        if (dragDlg == null || dragWin == null || !dragDlg.isShowing || !dragWin.decorView.isAttachedToWindow) {
+            dismissLiveGlassDragCard()
+            return
+        }
+        if (dragFrameScheduled) {
+            choreographer.removeFrameCallback(dragFrameCallback)
+            dragFrameScheduled = false
+        }
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        liveDragExitAnimator?.cancel()
+
+        val destCX = panelTargetX + panelTargetW / 2
+        val destCY = panelTargetY + panelTargetH / 2
+        val frontW = dragWin.decorView.width.takeIf { it > 0 } ?: stashDragW
+        val frontH = dragWin.decorView.height.takeIf { it > 0 } ?: stashDragH
+        val startX = dragWin.attributes.x
+        val startY = dragWin.attributes.y
+        val startAlpha = dragWin.attributes.alpha
+        val endX = destCX - frontW / 2
+        val endY = destCY - frontH / 2
+
+        val durationMs = 210L
+        val scaleTarget = if (stashDragIsWindowGlass) {
+            HyperMaterialHelper.resolveScaleTargetView(dragWin)
+        } else {
+            stashDragCardView
+        }
+        scaleTarget?.animate()?.cancel()
+        scaleTarget?.animate()
+            ?.scaleX(0.65f)
+            ?.scaleY(0.65f)
+            ?.setDuration(durationMs)
+            ?.setInterpolator(enterInterpolator)
+            ?.start()
+        stashDragFannedStack.animateSuctionTo(destCX, destCY, 0.65f, 180L, enterInterpolator)
+        liveDragExitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = enterInterpolator
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                if (stashDragDialog === dragDlg && dragDlg.isShowing && dragWin.decorView.isAttachedToWindow) {
+                    val lp = dragWin.attributes
+                    lp.x = (startX + (endX - startX) * f).roundToInt()
+                    lp.y = (startY + (endY - startY) * f).roundToInt()
+                    lp.alpha = startAlpha * (1f - f)
+                    runCatching { windowManager?.updateViewLayout(dragWin.decorView, lp) }
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    dismissLiveGlassDragCard()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun dismissLiveGlassDragCard() {
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        liveDragExitAnimator?.cancel()
+        liveDragExitAnimator = null
+        stashDragRevealed = false
+        if (dragFrameScheduled) {
+            choreographer.removeFrameCallback(dragFrameCallback)
+            dragFrameScheduled = false
+        }
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD)
+        stashDragTextColorAnim?.cancel()
+        stashDragTextColorAnim = null
+        stashDragCardView?.animate()?.cancel()
+        stashDragFannedStack.dismiss()
+        stashDragDialog?.let { runCatching { it.dismiss() } }
+        stashDragDialog = null
+        stashDragCardView = null
+        stashDragTextView = null
+        stashDragBadgeView = null
+        stashDragTextUseLight = null
+        stashDragIsWindowGlass = false
+        stashDragW = 0
+        stashDragH = 0
+        lastLiveDragRawX = -1f
+        lastLiveDragRawY = -1f
+        stashDragHoveringDock = false
+    }
+
+    private fun handleNativeDragEnded(nativeResultAccepted: Boolean) {
+        val session = activeDragSession
+        val consumedByDock = dropConsumedByDock
+        val fgPkg = activeDragForegroundPkg
+        val completeCallback = onNativeDragComplete
+        val pendingDockResolver = onResolvePendingDockDrop
+
+        // If already dropped on a Dock icon, let the Dock drop suction animation own teardown.
+        if (consumedByDock) {
+            return
+        }
+
+        if (session != null) {
+            val handledByPendingDock = pendingDockResolver?.invoke(session) == true
+            if (handledByPendingDock) {
+                return
+            }
+            if (nativeResultAccepted) {
+                val hasText = session.items.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+                val imageItems = session.items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+                if (hasText && imageItems.isNotEmpty() && fgPkg !in RICH_MIXED_DROP_PACKAGES) {
+                    HyperFreeformLauncher.deliverImagesToForegroundApp(
+                        context = appContext,
+                        imageItems = imageItems,
+                        foregroundPackage = fgPkg,
+                        toastMessage = "文字已填入，请发送图片"
+                    )
+                }
+                TransferStationStore.removeByIds(appContext, session.itemIds)
+                animateLiveDragCardAcceptedExit {
+                    completeCallback?.invoke()
+                }
+                return
+            }
+            // Empty drop: keep items in Transfer Station, but fade out the dragged card directly
+            // without reopening the Transfer Station panel.
+            nativeDragInFlight = false
+            activeDragSession = null
+            dropConsumedByDock = false
+            animateLiveDragCardAcceptedExit {
+                completeCallback?.invoke()
+            }
+            return
+        }
+
+        dismissPanelImmediate()
+        completeCallback?.invoke()
+    }
+
+    private fun buildDragClipData(items: List<StashItem>, targetPkg: String): ClipData? {
+        val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+        val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        val mergedText = TransferStationStore.mergeTexts(textItems)
+
+        if (imageItems.isEmpty()) {
+            if (mergedText.isBlank()) return null
+            return ClipData.newPlainText("HyperHaloStash", mergedText)
+        }
+
+        val uris = mutableListOf<Pair<Uri, String>>()
+        for (img in imageItems) {
+            val originalPath = img.imagePath!!
+            val staged = stagedDragFiles[originalPath]?.takeIf { it.exists() && it.length() > 0L }
+            val file = staged ?: File(originalPath)
+            if (!file.exists() || file.length() <= 0L) continue
+            val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+            val pair = HyperFreeformLauncher.prepareShareableUri(
+                context = appContext,
+                file = file,
+                format = fmt,
+                targetPkg = targetPkg,
+                payloadType = img.payloadType
+            ) ?: continue
+            uris += pair
+        }
+        if (uris.isEmpty()) {
+            return if (mergedText.isNotBlank()) ClipData.newPlainText("HyperHaloStash", mergedText) else null
+        }
+
+        val mimeTypes = mutableListOf<String>()
+        if (mergedText.isNotBlank()) mimeTypes += ClipDescription.MIMETYPE_TEXT_PLAIN
+        uris.forEach { (_, mime) ->
+            if (mime !in mimeTypes) mimeTypes += mime
+        }
+        val desc = ClipDescription("HyperHaloStash", mimeTypes.toTypedArray())
+        val firstClipItem = if (mergedText.isNotBlank()) {
+            ClipData.Item(mergedText)
+        } else {
+            ClipData.Item(uris.first().first)
+        }
+        val clip = ClipData(desc, firstClipItem)
+        val uriStart = if (mergedText.isNotBlank()) 0 else 1
+        for (i in uriStart until uris.size) {
+            clip.addItem(ClipData.Item(uris[i].first))
+        }
+        return clip
+    }
+
+    private fun measurePanelSize(maxPanelW: Int, screenH: Int): Pair<Int, Int> {
+        val list = panelListLayout ?: return maxPanelW to dp(240)
+        list.measure(
+            View.MeasureSpec.makeMeasureSpec(maxPanelW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val headerAndFooterReserve = dp(92)
+        val maxH = max(panelDockRefH.coerceAtLeast((screenH * 0.44f).toInt()), dp(220))
+            .coerceAtMost((screenH * 0.62f).toInt())
+        val targetH = (list.measuredHeight + headerAndFooterReserve).coerceIn(dp(156), maxH)
+        return maxPanelW to targetH
+    }
+
+    private fun relayoutOpenPanel(animate: Boolean = true) {
+        val dlg = panelDialog ?: return
+        val win = dlg.window ?: return
+        if (!dlg.isShowing) return
+        val bounds = realScreenBounds()
+        val maxPanelW = (bounds.width() - dp(28)).coerceIn(dp(232), dp(308))
+        val (panelW, panelH) = measurePanelSize(maxPanelW, bounds.height())
+        val targetX = if (panelSide == PortalSide.RIGHT) {
+            bounds.width() - dp(14) - panelW
+        } else {
+            dp(14)
+        }
+        val minTopY = dp(48)
+        val maxTopY = (bounds.height() - dp(40) - panelH).coerceAtLeast(minTopY)
+        val targetY = (panelDockCenterY - panelH / 2).coerceIn(minTopY, maxTopY)
+        panelTargetX = targetX
+        panelTargetY = targetY
+        panelTargetW = panelW
+        panelTargetH = panelH
+
+        val lp = win.attributes
+        configureEdgeToEdgeOverlay(lp)
+        val prevW = lp.width
+        val prevH = lp.height
+        val sizeChanged = prevW != panelW || prevH != panelH
+        if (lp.x == targetX && lp.y == targetY && !sizeChanged) {
+            return
+        }
+        lp.x = targetX
+        lp.y = targetY
+        lp.width = panelW
+        lp.height = panelH
+        runCatching {
+            windowManager?.updateViewLayout(win.decorView, lp)
+            win.decorView.invalidateOutline()
+        }.onFailure {
+            win.setLayout(panelW, panelH)
+        }
+        if (sizeChanged) {
+            win.decorView.post {
+                if (panelOpen && panelDialog === dlg && dlg.isShowing) {
+                    runCatching {
+                        HyperMaterialHelper.applyWindowGlassBlur(
+                            appContext,
+                            win,
+                            dp(20).toFloat(),
+                            panelIsDark,
+                            HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun makeHairlineDivider(isDark: Boolean): View =
+        View(appContext).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+            setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#1A000000"))
+        }
+
+    private fun makeFooterButton(
+        label: String,
+        isDark: Boolean,
+        isDestructive: Boolean,
+        onClick: (View) -> Unit
+    ): TextView = TextView(appContext).apply {
+        text = label
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(
+            Color.parseColor(
+                when {
+                    isDestructive && isDark -> "#FFFF8A80"
+                    isDestructive && !isDark -> "#FFDC2626"
+                    isDark -> "#E6FFFFFF"
+                    else -> "#D9111827"
+                }
+            )
+        )
+        setPadding(dp(14), dp(6), dp(14), dp(6))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (isDark) "#1FFFFFFF" else "#12000000"))
+            cornerRadius = dp(999).toFloat()
+        }
+        setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(75L).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120L)
+                        .setInterpolator(OvershootInterpolator(1.2f)).start()
+                }
+            }
+            false
+        }
+        setOnClickListener(onClick)
+    }
+
+    private fun prestageImagesAsync(items: List<StashItem>) {
+        val toStage = items.mapNotNull { item ->
+            if (item.kind != StashItemKind.IMAGE) return@mapNotNull null
+            val path = item.imagePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val existing = stagedDragFiles[path]
+            if (existing != null && existing.exists() && existing.length() > 0L) return@mapNotNull null
+            path
+        }
+        if (toStage.isEmpty()) return
+        runCatching {
+            workerExecutor.execute {
+                for (path in toStage) {
+                    runCatching {
+                        val cur = stagedDragFiles[path]
+                        if (cur != null && cur.exists() && cur.length() > 0L) return@runCatching
+                        val src = File(path)
+                        if (!src.exists() || src.length() <= 0L) return@runCatching
+                        if (!src.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) return@runCatching
+                        val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(src), src.extension)
+                        val staged = HyperFreeformLauncher.prestageStashFile(appContext, src, fmt.ext)
+                        if (staged != null && staged.exists() && staged.length() > 0L) {
+                            stagedDragFiles[path] = staged
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun lookupCachedThumbnail(path: String, minBucketPx: Int): Bitmap? {
+        val exactKey = "$path@$minBucketPx"
+        synchronized(thumbCache) {
+            thumbCache[exactKey]?.takeIf { !it.isRecycled }?.let { return it }
+            for ((k, bmp) in thumbCache) {
+                if (bmp.isRecycled) continue
+                if (!k.startsWith("$path@")) continue
+                val bucket = k.substringAfter('@').toIntOrNull() ?: continue
+                if (bucket >= minBucketPx) return bmp
+            }
+        }
+        return null
+    }
+
+    private fun putCachedThumbnail(key: String, bmp: Bitmap) {
+        synchronized(thumbCache) {
+            if (thumbCache.size >= 32) {
+                val oldestKey = thumbCache.entries.firstOrNull()?.key
+                if (oldestKey != null) thumbCache.remove(oldestKey)
+            }
+            thumbCache[key] = bmp
+        }
+    }
+
+    private fun loadThumbnailAsync(path: String, targetPx: Int, imageView: ImageView) {
+        val key = "$path@$targetPx"
+        lookupCachedThumbnail(path, targetPx)?.let { cached ->
+            imageView.tag = key
+            imageView.setImageBitmap(cached)
+            return
+        }
+        imageView.tag = key
+        runCatching {
+            workerExecutor.execute {
+                val bmp = lookupCachedThumbnail(path, targetPx)
+                    ?: decodeThumbnailBitmap(path, targetPx)?.also { putCachedThumbnail(key, it) }
+                    ?: return@execute
+                mainHandler.post {
+                    if (imageView.tag == key) {
+                        imageView.setImageBitmap(bmp)
+                        if (imageView.isAttachedToWindow) {
+                            imageView.alpha = 0.2f
+                            imageView.animate().alpha(1f).setDuration(90L).start()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadThumbnail(path: String, maxSidePx: Int): Bitmap? {
+        val bucketPx = max(maxSidePx, dp(120))
+        lookupCachedThumbnail(path, bucketPx)?.let { return it }
+        val bmp = decodeThumbnailBitmap(path, bucketPx) ?: return null
+        putCachedThumbnail("$path@$bucketPx", bmp)
+        return bmp
+    }
+
+    private fun decodeThumbnailBitmap(path: String, maxSidePx: Int): Bitmap? {
+        val effectiveMaxSide = maxSidePx.coerceAtLeast(1)
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val maxDim = max(bounds.outWidth, bounds.outHeight)
+            if (maxDim <= 0) return@runCatching null
+            var sample = 1
+            while (maxDim / sample > effectiveMaxSide * 2) sample *= 2
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val srcFile = File(path)
+                if (!srcFile.exists() || srcFile.length() <= 0L) return null
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(srcFile)) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val maxDim = max(info.size.width, info.size.height)
+                    if (maxDim > effectiveMaxSide * 2) {
+                        val ratio = (effectiveMaxSide * 2).toFloat() / maxDim.toFloat()
+                        decoder.setTargetSize(
+                            (info.size.width * ratio).roundToInt().coerceAtLeast(1),
+                            (info.size.height * ratio).roundToInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    companion object {
+        internal const val MAX_VISIBLE_STACK_CARDS = 3
+
+        internal fun boxBlurArgbPixels(pixels: IntArray, width: Int, height: Int, radius: Int) {
+            if (width <= 0 || height <= 0 || radius <= 0 || pixels.size < width * height) return
+            val temp = IntArray(width * height)
+            val div = radius * 2 + 1
+            for (y in 0 until height) {
+                val rowOff = y * width
+                var sumA = 0
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                for (i in -radius..radius) {
+                    val c = pixels[rowOff + i.coerceIn(0, width - 1)]
+                    sumA += (c ushr 24) and 0xFF
+                    sumR += (c ushr 16) and 0xFF
+                    sumG += (c ushr 8) and 0xFF
+                    sumB += c and 0xFF
+                }
+                for (x in 0 until width) {
+                    temp[rowOff + x] = ((sumA / div) shl 24) or
+                        ((sumR / div) shl 16) or
+                        ((sumG / div) shl 8) or
+                        (sumB / div)
+                    val outC = pixels[rowOff + (x - radius).coerceIn(0, width - 1)]
+                    val inC = pixels[rowOff + (x + radius + 1).coerceIn(0, width - 1)]
+                    sumA += ((inC ushr 24) and 0xFF) - ((outC ushr 24) and 0xFF)
+                    sumR += ((inC ushr 16) and 0xFF) - ((outC ushr 16) and 0xFF)
+                    sumG += ((inC ushr 8) and 0xFF) - ((outC ushr 8) and 0xFF)
+                    sumB += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
+            for (x in 0 until width) {
+                var sumA = 0
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                for (i in -radius..radius) {
+                    val c = temp[i.coerceIn(0, height - 1) * width + x]
+                    sumA += (c ushr 24) and 0xFF
+                    sumR += (c ushr 16) and 0xFF
+                    sumG += (c ushr 8) and 0xFF
+                    sumB += c and 0xFF
+                }
+                for (y in 0 until height) {
+                    pixels[y * width + x] = ((sumA / div) shl 24) or
+                        ((sumR / div) shl 16) or
+                        ((sumG / div) shl 8) or
+                        (sumB / div)
+                    val outC = temp[(y - radius).coerceIn(0, height - 1) * width + x]
+                    val inC = temp[(y + radius + 1).coerceIn(0, height - 1) * width + x]
+                    sumA += ((inC ushr 24) and 0xFF) - ((outC ushr 24) and 0xFF)
+                    sumR += ((inC ushr 16) and 0xFF) - ((outC ushr 16) and 0xFF)
+                    sumG += ((inC ushr 8) and 0xFF) - ((outC ushr 8) and 0xFF)
+                    sumB += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
+        }
+
+        internal fun resolveTargetItemsForClick(
+            allItems: List<StashItem>,
+            selectedIds: Set<Long>
+        ): List<StashItem> {
+            if (allItems.isEmpty()) return emptyList()
+            if (selectedIds.isEmpty()) return allItems
+            return allItems.filter { it.id in selectedIds }.ifEmpty { allItems }
+        }
+
+        internal data class DragStackLayerSpec(
+            val depthIndex: Int,
+            val scale: Float,
+            val rotationDeg: Float,
+            val translationXPx: Float,
+            val translationYPx: Float,
+            val blurRadiusPx: Float,
+            val alpha: Float
+        )
+
+        /**
+         * Computes bottom-to-top back-card transforms for a fanned drag stack capped at
+         * [MAX_VISIBLE_STACK_CARDS] visible cards (front upright card + up to 2 blurred back cards).
+         */
+        internal fun computeDragStackLayers(
+            itemCount: Int,
+            frontW: Int,
+            frontH: Int,
+            density: Float
+        ): List<DragStackLayerSpec> {
+            if (itemCount <= 1) return emptyList()
+            val aspect = (frontW.toFloat() / frontH.coerceAtLeast(1)).coerceIn(0.75f, 3.4f)
+            val t = ((2.6f - aspect).coerceIn(0f, 1.6f) / 1.6f)
+            val angle2 = -(8.2f + t * 4.0f) // CCW: -8.2 deg (wide) to -12.2 deg (square/portrait)
+            val angle3 = +(9.0f + t * 4.2f) // CW:  +9.0 deg (wide) to +13.2 deg (square/portrait)
+            val txMag = (8.5f - t * 1.5f) * density
+            val layers = ArrayList<DragStackLayerSpec>(2)
+            if (itemCount >= MAX_VISIBLE_STACK_CARDS) {
+                layers.add(
+                    DragStackLayerSpec(
+                        depthIndex = 2,
+                        scale = 0.92f,
+                        rotationDeg = angle3,
+                        translationXPx = txMag,
+                        translationYPx = -13.5f * density,
+                        blurRadiusPx = 3.4f * density,
+                        alpha = 0.96f
+                    )
+                )
+            }
+            layers.add(
+                DragStackLayerSpec(
+                    depthIndex = 1,
+                    scale = 0.96f,
+                    rotationDeg = angle2,
+                    translationXPx = -txMag,
+                    translationYPx = -9.0f * density,
+                    blurRadiusPx = 2.0f * density,
+                    alpha = 0.99f
+                )
+            )
+            return layers
+        }
+
+        internal fun computeBackStackWindowSize(
+            frontW: Int,
+            frontH: Int,
+            layers: List<DragStackLayerSpec>,
+            density: Float
+        ): Pair<Int, Int> {
+            val blurPadPx = 20f * density
+            val paddedW = frontW + blurPadPx * 2f
+            val paddedH = frontH + blurPadPx * 2f
+            val maxAngleRad = Math.toRadians(
+                (layers.maxOfOrNull { abs(it.rotationDeg) } ?: 12f).toDouble() + 1.5
+            )
+            val rotW = ceil(paddedW * cos(maxAngleRad) + paddedH * sin(maxAngleRad)).toInt()
+            val rotH = ceil(paddedW * sin(maxAngleRad) + paddedH * cos(maxAngleRad)).toInt()
+            val maxShiftX = ceil((layers.maxOfOrNull { abs(it.translationXPx) } ?: (7f * density)) * 2f).toInt()
+            val maxShiftY = ceil((layers.maxOfOrNull { abs(it.translationYPx) } ?: (12f * density)) * 2f).toInt()
+            val extraSafety = ceil(10f * density).toInt()
+            return (rotW + maxShiftX + extraSafety) to (rotH + maxShiftY + extraSafety)
+        }
+
+        // Note/doc apps that support receiving mixed text + image URIs directly via native ACTION_DROP.
+        private val RICH_MIXED_DROP_PACKAGES = setOf(
+            "com.miui.notes",
+            "com.google.android.keep",
+            "md.obsidian",
+            "notion.id",
+            "com.evernote",
+            "com.microsoft.office.onenote",
+            "com.wps.moffice_eng",
+            "com.tencent.docs"
+        )
+    }
+
+    /**
+     * Nearly-invisible drag shadow used when our real-glass overlay drag card follows the pointer.
+     */
+    private class TransparentDragShadow : View.DragShadowBuilder() {
+        override fun onProvideShadowMetrics(outShadowSize: Point, outShadowTouchPoint: Point) {
+            outShadowSize.set(2, 2)
+            outShadowTouchPoint.set(1, 1)
+        }
+
+        override fun onDrawShadow(canvas: Canvas) = Unit
+    }
+
+    /**
+     * Custom stacked soft-glass DragShadowBuilder fallback when system_server hook is inactive.
+     */
+    private class StackedCardDragShadow(
+        private val count: Int,
+        private val label: String,
+        private val thumbnail: Bitmap?,
+        private val isDark: Boolean,
+        private val density: Float
+    ) : View.DragShadowBuilder() {
+
+        private val cardW = (156f * density).roundToInt()
+        private val cardH = (64f * density).roundToInt()
+        private val totalW = cardW + (42f * density).roundToInt()
+        private val totalH = cardH + (44f * density).roundToInt()
+
+        override fun onProvideShadowMetrics(outShadowSize: Point, outShadowTouchPoint: Point) {
+            outShadowSize.set(totalW, totalH)
+            outShadowTouchPoint.set(totalW / 2, totalH / 2)
+        }
+
+        override fun onDrawShadow(canvas: Canvas) {
+            val radius = 16f * density
+            val left = (totalW - cardW) / 2f
+            val top = (totalH - cardH) / 2f
+            val frontRect = RectF(left, top, left + cardW, top + cardH)
+
+            if (count >= 3) {
+                val back3Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isDark) "#8A1D222C" else "#99DFE4EE")
+                }
+                canvas.save()
+                canvas.translate(6.5f * density, -11f * density)
+                canvas.rotate(7.8f, frontRect.centerX(), frontRect.centerY())
+                canvas.drawRoundRect(frontRect, radius, radius, back3Paint)
+                canvas.restore()
+            }
+
+            if (count >= 2) {
+                val back2Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isDark) "#A8252A36" else "#B8ECEFF6")
+                }
+                canvas.save()
+                canvas.translate(-6.5f * density, -7f * density)
+                canvas.rotate(-7.0f, frontRect.centerX(), frontRect.centerY())
+                canvas.drawRoundRect(frontRect, radius, radius, back2Paint)
+                canvas.restore()
+            }
+
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (isDark) "#E61E222D" else "#F2F7F9FC")
+            }
+            val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (isDark) "#66FFFFFF" else "#FFFFFFFF")
+                style = Paint.Style.STROKE
+                strokeWidth = 1f * density
+            }
+            canvas.drawRoundRect(frontRect, radius, radius, fillPaint)
+            canvas.drawRoundRect(frontRect, radius, radius, rimPaint)
+
+            var textLeft = frontRect.left + 12f * density
+            if (thumbnail != null && !thumbnail.isRecycled) {
+                val thumbSize = 42f * density
+                val thumbRect = RectF(
+                    frontRect.left + 11f * density,
+                    frontRect.centerY() - thumbSize / 2f,
+                    frontRect.left + 11f * density + thumbSize,
+                    frontRect.centerY() + thumbSize / 2f
+                )
+                val clip = Path().apply {
+                    addRoundRect(thumbRect, 8f * density, 8f * density, Path.Direction.CW)
+                }
+                canvas.save()
+                canvas.clipPath(clip)
+                canvas.drawBitmap(thumbnail, null, thumbRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                canvas.restore()
+                textLeft = thumbRect.right + 10f * density
+            }
+
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF111827")
+                textSize = 13f * density
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+            val maxTextW = (frontRect.right - textLeft - 14f * density).coerceAtLeast(10f)
+            val truncated = TextUtils.ellipsize(
+                label.replace('\n', ' ').trim(),
+                android.text.TextPaint(textPaint),
+                maxTextW,
+                TextUtils.TruncateAt.END
+            ).toString()
+            val fm = textPaint.fontMetrics
+            val baseline = frontRect.centerY() - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(truncated, textLeft, baseline, textPaint)
+
+            if (count > 1) {
+                val badgeCx = frontRect.right - 2f * density
+                val badgeCy = frontRect.top + 2f * density
+                val badgeR = 11f * density
+                val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isDark) "#59FFFFFF" else "#2B111827")
+                }
+                val badgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isDark) "#80FFFFFF" else "#3D111827")
+                    style = Paint.Style.STROKE
+                    strokeWidth = 0.8f * density
+                }
+                canvas.drawCircle(badgeCx, badgeCy, badgeR, badgeBg)
+                canvas.drawCircle(badgeCx, badgeCy, badgeR, badgeStroke)
+
+                val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isDark) "#F5FFFFFF" else "#EB111827")
+                    textSize = 10.5f * density
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    textAlign = Paint.Align.CENTER
+                }
+                val bfm = badgeText.fontMetrics
+                canvas.drawText(
+                    count.toString(),
+                    badgeCx,
+                    badgeCy - (bfm.ascent + bfm.descent) / 2f,
+                    badgeText
+                )
+            }
+        }
+    }
+}

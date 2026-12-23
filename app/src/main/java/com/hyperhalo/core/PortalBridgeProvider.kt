@@ -4,17 +4,23 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Message
+import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import com.hyperhalo.overlay.PortalOverlayService
+import com.hyperhalo.xposed.ContentCaptureHook
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Cross-process IPC bridge hosted inside HyperHalo:
@@ -44,6 +50,7 @@ class PortalBridgeProvider : ContentProvider() {
     override fun onCreate(): Boolean {
         context?.applicationContext?.let {
             PortalPrefs.init(it)
+            TransferStationStore.init(it)
             HyperMaterialHelper.init(it)
         }
         return true
@@ -108,6 +115,7 @@ class PortalBridgeProvider : ContentProvider() {
                     anchorParagraphRatio = bundle.getFloat(PortalOverlayService.EXTRA_ANCHOR_RATIO, -1f)
                 )
                 PortalOverlayService.openFromBridge(ctx.applicationContext ?: ctx, payload)
+                DiagnosticLogger.i("PortalBridgeProvider", "open_portal src=${payload.sourcePackage} type=${payload.type}")
                 Bundle().apply { putBoolean("ok", true) }
             }
 
@@ -187,6 +195,54 @@ class PortalBridgeProvider : ContentProvider() {
                 val maxDistPx = 64f * ctx.resources.displayMetrics.density
                 val waitStartMs = SystemClock.uptimeMillis()
 
+                var triggeredOnDemand = false
+                if (reqPkg in ON_DEMAND_ANIMATED_PKGS && reqX >= 0f && reqY >= 0f) {
+                    val hostMessenger = getHostMessenger(reqPkg)
+                    if (hostMessenger != null) {
+                        var onDemandToken: String? = null
+                        mediaLock.withLock {
+                            if (recentMediaEntry == null && pendingMediaEntry == null) {
+                                val tok = "ondemand:${captureSeq.incrementAndGet()}"
+                                pendingMediaEntry = PendingMediaEntry(
+                                    sourcePkg = reqPkg,
+                                    touchX = reqX,
+                                    touchY = reqY,
+                                    token = tok,
+                                    timestampMs = SystemClock.uptimeMillis()
+                                )
+                                onDemandToken = tok
+                            }
+                        }
+                        val tokenToSend = onDemandToken
+                        if (tokenToSend != null) {
+                            val msg = Message.obtain(
+                                null,
+                                ContentCaptureHook.MSG_HOST_EXTRACT_ANIMATED_AT_POINT,
+                                reqX.roundToInt(),
+                                reqY.roundToInt()
+                            ).apply {
+                                data = Bundle().apply { putString(KEY_TOKEN, tokenToSend) }
+                            }
+                            val sent = runCatching {
+                                hostMessenger.send(msg)
+                                true
+                            }.getOrDefault(false)
+                            if (sent) {
+                                triggeredOnDemand = true
+                            } else {
+                                hostMessengers.remove(reqPkg, hostMessenger)
+                                mediaLock.withLock {
+                                    if (pendingMediaEntry?.token == tokenToSend) {
+                                        pendingMediaEntry = null
+                                    }
+                                    mediaCondition.signalAll()
+                                }
+                            }
+                        }
+                    }
+                }
+                val waitTimeoutMs = if (triggeredOnDemand) ON_DEMAND_WAIT_TIMEOUT_MS else PENDING_WAIT_TIMEOUT_MS
+
                 mediaLock.withLock {
                     while (true) {
                         val now = SystemClock.uptimeMillis()
@@ -216,7 +272,7 @@ class PortalBridgeProvider : ContentProvider() {
                         }
 
                         val elapsedMs = now - waitStartMs
-                        val remainingMs = PENDING_WAIT_TIMEOUT_MS - elapsedMs
+                        val remainingMs = waitTimeoutMs - elapsedMs
                         if (remainingMs <= 0L) {
                             if (pendingMediaEntry === pending) {
                                 pendingMediaEntry = null
@@ -233,6 +289,115 @@ class PortalBridgeProvider : ContentProvider() {
                     }
                 }
                 Bundle().apply { putBoolean("hit", false) }
+            }
+
+            METHOD_NATIVE_SIDEBAR_SHOWN -> {
+                val appCtx = ctx.applicationContext ?: ctx
+                TransferStationStore.init(appCtx)
+                if (TransferStationStore.isEmpty()) {
+                    return Bundle().apply {
+                        putBoolean("ok", false)
+                        putBoolean(KEY_HAS_STASH, false)
+                    }
+                }
+                val bundle = extras ?: return Bundle().apply {
+                    putBoolean("ok", false)
+                    putBoolean(KEY_HAS_STASH, true)
+                }
+                val left = bundle.getInt("left", 0)
+                val top = bundle.getInt("top", 0)
+                val right = bundle.getInt("right", 0)
+                val bottom = bundle.getInt("bottom", 0)
+                if (right <= left || bottom <= top) {
+                    return Bundle().apply {
+                        putBoolean("ok", false)
+                        putBoolean(KEY_HAS_STASH, true)
+                    }
+                }
+                PortalOverlayService.notifyNativeSidebarShown(
+                    appCtx,
+                    NativeSidebarGeometry.ScreenRect(left, top, right, bottom),
+                    exact = bundle.getBoolean("exact", false),
+                    topAppPackage = bundle.getString("top_app_pkg").orEmpty()
+                )
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_HAS_STASH, true)
+                }
+            }
+
+            METHOD_NATIVE_SIDEBAR_HIDDEN -> {
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalOverlayService.notifyNativeSidebarHidden(appCtx)
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_HAS_STASH, !TransferStationStore.isEmpty())
+                }
+            }
+
+            METHOD_OPEN_TRANSFER_STATION -> {
+                val appCtx = ctx.applicationContext ?: ctx
+                TransferStationStore.init(appCtx)
+                PortalOverlayService.openTransferStationFromBridge(appCtx)
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_HAS_STASH, !TransferStationStore.isEmpty())
+                }
+            }
+
+            METHOD_REGISTER_HOST_MESSENGER -> {
+                val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
+                val hostPkg = bundle.getString(KEY_HOST_PKG).orEmpty().trim()
+                @Suppress("DEPRECATION")
+                val messenger = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    bundle.getParcelable(KEY_HOST_MESSENGER, Messenger::class.java)
+                } else {
+                    bundle.getParcelable(KEY_HOST_MESSENGER) as? Messenger
+                }
+                val ok = if (hostPkg.isNotBlank() && messenger != null && messenger.binder?.isBinderAlive == true) {
+                    val prev = hostMessengers.put(hostPkg, messenger)
+                    val isResumed = bundle.getBoolean(KEY_RESUMED, false)
+                    val prevResumedPkg = latestResumedHostPkg
+                    if (isResumed) {
+                        latestResumedHostPkg = hostPkg
+                        latestResumedHostUptimeMs = SystemClock.uptimeMillis()
+                    }
+                    if (prev == null || (isResumed && prevResumedPkg != hostPkg)) {
+                        DiagnosticLogger.i("PortalBridgeProvider", "register_host_messenger pkg=$hostPkg resumed=$isResumed")
+                    }
+                    true
+                } else {
+                    false
+                }
+                Bundle().apply { putBoolean("ok", ok) }
+            }
+
+            METHOD_COLLECT_ITEM -> {
+                val settings = PortalPrefs.settings.value
+                if (!settings.moduleEnabled) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
+                val type = runCatching {
+                    PayloadType.valueOf(
+                        bundle.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.TEXT.name
+                    )
+                }.getOrDefault(PayloadType.TEXT)
+                val payload = PortalPayload(
+                    type = type,
+                    text = bundle.getString(PortalOverlayService.EXTRA_TEXT).orEmpty(),
+                    imagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH),
+                    sourcePackage = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty(),
+                    touchX = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f),
+                    touchY = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f),
+                    contentLeft = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_LEFT, -1),
+                    contentTop = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_TOP, -1),
+                    contentRight = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_RIGHT, -1),
+                    contentBottom = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_BOTTOM, -1)
+                )
+                PortalOverlayService.appendCollectItemFromBridge(ctx.applicationContext ?: ctx, payload)
+                DiagnosticLogger.i("PortalBridgeProvider", "collect_item src=${payload.sourcePackage} type=${payload.type}")
+                Bundle().apply { putBoolean("ok", true) }
             }
 
             else -> super.call(method, arg, extras)
@@ -293,19 +458,63 @@ class PortalBridgeProvider : ContentProvider() {
         const val METHOD_ABORT_RECENT_MEDIA = "abort_recent_media"
         const val METHOD_CLEAR_RECENT_MEDIA = "clear_recent_media"
         const val METHOD_CONSUME_RECENT_MEDIA = "consume_recent_media"
+        const val METHOD_NATIVE_SIDEBAR_SHOWN = "native_sidebar_shown"
+        const val METHOD_NATIVE_SIDEBAR_HIDDEN = "native_sidebar_hidden"
+        const val METHOD_OPEN_TRANSFER_STATION = "open_transfer_station"
+        const val METHOD_COLLECT_ITEM = "collect_item"
+        const val METHOD_REGISTER_HOST_MESSENGER = "register_host_messenger"
 
         const val KEY_FILENAME = "filename"
         const val KEY_IMAGE_PATH = "image_path"
         const val KEY_WRITE_URI = "write_uri"
         const val KEY_TOKEN = "token"
+        const val KEY_HAS_STASH = "has_stash"
+        const val KEY_HOST_PKG = "host_pkg"
+        const val KEY_HOST_MESSENGER = "host_messenger"
+        const val KEY_RESUMED = "resumed"
 
         private const val RECENT_MEDIA_TTL_MS = 2200L
         private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
         private const val PENDING_WAIT_TIMEOUT_MS = 2200L
+        private const val ON_DEMAND_WAIT_TIMEOUT_MS = 450L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
+        private val ON_DEMAND_ANIMATED_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
         private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+(?:_\d+)?\.(jpg|png|gif|webp)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt", "rw", "rwt")
         private val captureSeq = AtomicLong(0L)
+
+        private val hostMessengers = ConcurrentHashMap<String, Messenger>()
+        @Volatile
+        private var latestResumedHostPkg: String = ""
+        @Volatile
+        private var latestResumedHostUptimeMs: Long = 0L
+
+        fun getHostMessenger(pkg: String): Messenger? {
+            if (pkg.isBlank()) return null
+            val m = hostMessengers[pkg] ?: return null
+            if (m.binder?.isBinderAlive == true) return m
+            hostMessengers.remove(pkg, m)
+            return null
+        }
+
+        fun getLatestResumedHost(): Pair<String, Long> =
+            latestResumedHostPkg to latestResumedHostUptimeMs
+
+        fun snapshotDiagnosticInfo(): String {
+            val now = SystemClock.uptimeMillis()
+            val ageMs = if (latestResumedHostUptimeMs > 0L) (now - latestResumedHostUptimeMs).coerceAtLeast(0L) else -1L
+            val hosts = hostMessengers.entries
+                .sortedBy { it.key }
+                .joinToString(", ") { (pkg, m) ->
+                    val alive = runCatching { m.binder?.isBinderAlive == true }.getOrDefault(false)
+                    "$pkg(alive=$alive)"
+                }
+                .ifBlank { "(none)" }
+            return buildString {
+                appendLine("latestResumedHost: ${latestResumedHostPkg.ifBlank { "(none)" }} (ageMs=$ageMs)")
+                append("hostMessengers: $hosts")
+            }
+        }
 
         private val mediaLock = ReentrantLock()
         private val mediaCondition = mediaLock.newCondition()
@@ -345,7 +554,7 @@ class PortalBridgeProvider : ContentProvider() {
         fun captureDir(context: android.content.Context): File =
             File(context.cacheDir, "portal_images").apply { mkdirs() }
 
-        fun pruneOldCaptures(dir: File, maxFiles: Int = 12) {
+        fun pruneOldCaptures(dir: File, maxFiles: Int = 28) {
             val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
             if (files.size > maxFiles) {
                 files.drop(maxFiles).forEach { runCatching { it.delete() } }

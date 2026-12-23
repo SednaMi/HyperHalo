@@ -43,6 +43,7 @@ internal class SecondaryCapsule(
     private val chips = mutableListOf<Chip>()
     private val bounds = Rect()
     private var highlightedChip: Chip? = null
+    private var keepDefaultSelected: Boolean = false
 
     private val idleTextColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D9111827")
     private val activeTextColor = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF000000")
@@ -64,7 +65,8 @@ internal class SecondaryCapsule(
         slotCenterY: Int,
         dockLeft: Int,
         dockRight: Int,
-        capsuleOnLeft: Boolean
+        capsuleOnLeft: Boolean,
+        defaultSelectFirst: Boolean = false
     ) {
         dismiss(animate = false)
         if (actions.isEmpty()) return
@@ -112,6 +114,10 @@ internal class SecondaryCapsule(
         }
         chips += newChips
         bounds.set(x, y, x + w, y + h)
+        keepDefaultSelected = defaultSelectFirst && newChips.size == 1
+        if (keepDefaultSelected) {
+            setHighlight(newChips[0], playHaptic = false)
+        }
 
         val dlg = dialogFactory()
         dlg.setContentView(row, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -125,6 +131,7 @@ internal class SecondaryCapsule(
             )
             win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
+                title = "HyperHaloSecondaryCapsule"
                 gravity = Gravity.TOP or Gravity.START
                 this.x = x
                 this.y = y
@@ -169,7 +176,11 @@ internal class SecondaryCapsule(
         val inside = rawX >= bounds.left - padX && rawX <= bounds.right + padX &&
             rawY >= bounds.top - padY && rawY <= bounds.bottom + padY
         if (!inside) {
-            setHighlight(null)
+            if (!keepDefaultSelected) {
+                setHighlight(null)
+            } else {
+                setHighlight(chips.firstOrNull(), playHaptic = false)
+            }
             return false
         }
         val nearest = chips.minByOrNull { chip ->
@@ -180,7 +191,7 @@ internal class SecondaryCapsule(
         return true
     }
 
-    private fun setHighlight(chip: Chip?) {
+    private fun setHighlight(chip: Chip?, playHaptic: Boolean = true) {
         if (chip === highlightedChip) return
         highlightedChip?.let { prev ->
             (prev.view.background as? GradientDrawable)?.apply {
@@ -210,12 +221,15 @@ internal class SecondaryCapsule(
             cur.view.setTextColor(activeTextColor)
             cur.view.animate().cancel()
             cur.view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(90L).start()
-            cur.view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            if (playHaptic) {
+                cur.view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            }
         }
     }
 
     fun dismiss(animate: Boolean = false) {
         highlightedChip = null
+        keepDefaultSelected = false
         chips.clear()
         windowAnimator?.cancel()
         windowAnimator = null

@@ -1,0 +1,101 @@
+package com.hyperhalo.core
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TransferStationStoreTest {
+
+    @After
+    fun tearDown() {
+        TransferStationStore.clearAll(null)
+    }
+
+    @Test
+    fun addText_dedupesRapidDuplicatesAndAllowsLaterRepeat() {
+        val first = TransferStationStore.addText("第一条评论", nowMs = 1_000L)
+        assertNotNull(first)
+        assertEquals(1, TransferStationStore.count())
+
+        // Rapid duplicate within 800ms ignored
+        assertNull(TransferStationStore.addText("第一条评论", nowMs = 1_400L))
+        assertEquals(1, TransferStationStore.count())
+
+        // Same text after window allowed
+        assertNotNull(TransferStationStore.addText("第一条评论", nowMs = 2_000L))
+        assertEquals(2, TransferStationStore.count())
+    }
+
+    @Test
+    fun addText_evictsOldestWhenExceedingMaxItems() {
+        for (i in 1..(TransferStationStore.MAX_ITEMS + 3)) {
+            TransferStationStore.addText("item-$i", nowMs = i * 1_000L)
+        }
+        val items = TransferStationStore.items()
+        assertEquals(TransferStationStore.MAX_ITEMS, items.size)
+        assertEquals("item-4", items.first().text)
+        assertEquals("item-23", items.last().text)
+    }
+
+    @Test
+    fun removeByIds_keepsUnselectedItemsAndMergeTextsPreservesOrder() {
+        val a = TransferStationStore.addText("第一段", nowMs = 1_000L)!!
+        val b = TransferStationStore.addText("第二段", nowMs = 2_000L)!!
+        val c = TransferStationStore.addText("第三段", nowMs = 3_000L)!!
+
+        assertEquals("第一段\n第三段", TransferStationStore.mergeTexts(listOf(a, c)))
+
+        TransferStationStore.removeByIds(null, setOf(a.id, c.id))
+        val remaining = TransferStationStore.items()
+        assertEquals(listOf(b.id), remaining.map { it.id })
+        assertEquals("第二段", remaining.first().text)
+
+        TransferStationStore.clearAll(null)
+        assertTrue(TransferStationStore.isEmpty())
+    }
+
+    @Test
+    fun sessionIndex_roundTripsItemsAndRejectsCorruptInput() {
+        val items = listOf(
+            StashItem(
+                id = 3L,
+                kind = StashItemKind.TEXT,
+                text = "第一行\t带制表符\n第二行 🚀",
+                imagePath = null,
+                payloadType = PayloadType.TEXT,
+                mimeType = "text/plain",
+                sourcePackage = "com.ss.android.ugc.aweme",
+                createdAtMs = 1_700_000_000_000L
+            ),
+            StashItem(
+                id = 7L,
+                kind = StashItemKind.IMAGE,
+                text = "",
+                imagePath = "/data/user/0/io.github.sednami.hyperhalo/cache/transfer_stash/stash_7_123.jpg",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/jpeg",
+                sourcePackage = "com.tencent.mm",
+                createdAtMs = 1_700_000_005_000L
+            )
+        )
+        val encoded = TransferStationStore.encodeSessionIndex(
+            bootCount = 42,
+            nextSeq = 8L,
+            items = items
+        )
+        val decoded = TransferStationStore.decodeSessionIndex(encoded)
+        assertNotNull(decoded)
+        assertEquals(42, decoded!!.bootCount)
+        assertEquals(8L, decoded.nextSeq)
+        assertEquals(items, decoded.items)
+
+        assertNull(TransferStationStore.decodeSessionIndex(""))
+        assertNull(TransferStationStore.decodeSessionIndex("v2\t42\t8\n"))
+        assertNull(TransferStationStore.decodeSessionIndex("v1\tnotanint\t8\n"))
+        assertNull(TransferStationStore.decodeSessionIndex("v1\t42\t8\n3\tTEXT\tbadcol\n"))
+        assertNull(TransferStationStore.decodeSessionIndex("v1\t42\t8\n3\tTEXT\tTEXT\t100\t!!!\ta\t\tb\n"))
+    }
+}

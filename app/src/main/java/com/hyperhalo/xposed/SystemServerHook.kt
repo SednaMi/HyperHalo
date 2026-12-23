@@ -10,7 +10,9 @@ import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.graphics.Region
 import android.hardware.HardwareBuffer
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -21,12 +23,20 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Parcel
 import android.os.SystemClock
+import android.provider.Settings
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.SurfaceControl
+import android.view.WindowManager
 import android.widget.Toast
 import com.hyperhalo.BuildConfig
 import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.HyperFreeformLauncher
+import com.hyperhalo.core.NativeSidebarGeometry
 import io.github.libxposed.api.XposedInterface
+import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -64,14 +74,108 @@ object SystemServerHook {
     const val ACTION_SYSTEM_CLIPBOARD = "com.hyperhalo.INTERNAL_SYSTEM_CLIPBOARD"
     const val ACTION_SYSTEM_OCR = "com.hyperhalo.INTERNAL_SYSTEM_OCR"
     const val ACTION_SYSTEM_LUMA_MAP = "com.hyperhalo.INTERNAL_SYSTEM_LUMA_MAP"
+    const val ACTION_STASH_OBSERVER = "com.hyperhalo.INTERNAL_STASH_OBSERVER"
+    const val ACTION_STASH_TRIGGER_BOUNDS = "com.hyperhalo.INTERNAL_STASH_TRIGGER_BOUNDS"
+    const val ACTION_DISMISS_NATIVE_SIDEBAR = "com.hyperhalo.INTERNAL_DISMISS_NATIVE_SIDEBAR"
+    const val ACTION_LUMA_WATCH = "com.hyperhalo.INTERNAL_LUMA_WATCH"
+    const val ACTION_INJECT_BACK = "com.hyperhalo.INTERNAL_INJECT_BACK"
+    const val ACTION_INJECT_SCROLL = "com.hyperhalo.INTERNAL_INJECT_SCROLL"
+    const val ACTION_READ_HYPERHALO_LOGCAT = "com.hyperhalo.INTERNAL_READ_HYPERHALO_LOGCAT"
+
+    const val MSG_SIDEBAR_SHOWN = 101
+    const val MSG_SIDEBAR_HIDDEN = 102
+    const val MSG_OPEN_TRANSFER_STATION = 103
+    const val MSG_LUMA_SAMPLE = 201
+    const val MSG_SECONDARY_TAP = 1001
+    const val MSG_SECONDARY_SWIPE_START = 1002
+    const val MSG_SECONDARY_SWIPE_MOVE = 1003
+    const val MSG_SECONDARY_SWIPE_END = 1004
+    const val MSG_SECONDARY_SWIPE_CANCEL = 1005
+    const val MSG_LOGCAT_RESULT = 5101
+
+    private data class WindowIdentity(
+        val pkg: String?,
+        val title: String?,
+        val windowType: Int,
+        val windowGravity: Int
+    )
+
+    private data class LumaWatchEntry(
+        val watchId: Int,
+        val sampler: SystemLumaSampler,
+        val messenger: Messenger
+    )
 
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     private val lumaExecutor = Executors.newSingleThreadExecutor()
+    private val lumaWatchExecutor = Executors.newSingleThreadExecutor()
+    private val diagnosticExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val activeLumaWatches = ConcurrentHashMap<Int, LumaWatchEntry>()
+    private val lumaWatchSeq = ConcurrentHashMap<Int, Int>()
 
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
 
     private val activePointerMessengerRef = AtomicReference<Messenger?>(null)
+    private val activeStashMessengerRef = AtomicReference<Messenger?>(null)
+
+    @Volatile
+    private var stashActiveHint: Boolean = false
+
+    @Volatile
+    private var wmsInstanceRef: WeakReference<Any>? = null
+
+    @Volatile
+    private var activeNativeSidebarRef: WeakReference<Any>? = null
+
+    @Volatile
+    private var lastSidebarVisible: Boolean = false
+
+    @Volatile
+    private var lastSidebarRect: NativeSidebarGeometry.ScreenRect? = null
+
+    @Volatile
+    private var lastSidebarNotifyMs: Long = 0L
+
+    @Volatile
+    private var lastEdgeTouchSide: Int = 0
+
+    @Volatile
+    private var lastEdgeTouchY: Int = -1
+
+    @Volatile
+    private var lastEdgeTouchUptimeMs: Long = 0L
+
+    @Volatile
+    private var lastForegroundUserAppPkg: String = ""
+
+    @Volatile
+    private var lastSyntheticMoveMs: Long = 0L
+
+    @Volatile
+    private var activeTriggerBounds: Rect? = null
+
+    @Volatile
+    private var triggerTapDown: Boolean = false
+
+    @Volatile
+    private var triggerDownX: Float = 0f
+
+    @Volatile
+    private var triggerDownY: Float = 0f
+
+    @Volatile
+    private var triggerDownMs: Long = 0L
+
+    private val sidebarRescanRunnable = Runnable {
+        lumaWatchExecutor.execute {
+            scanCurrentNativeSidebar(wmsInstanceRef?.get())
+        }
+    }
+
+    @Volatile
+    private var activeSystemToast: Toast? = null
 
     @Volatile
     private var systemClassLoader: ClassLoader? = null
@@ -87,6 +191,36 @@ object SystemServerHook {
 
     @Volatile
     private var lastMoveEventTime: Long = -1L
+
+    @Volatile
+    private var primaryDragPointerId: Int = -1
+
+    @Volatile
+    private var secondaryTapPointerId: Int = -1
+
+    @Volatile
+    private var secondaryDownX: Float = 0f
+
+    @Volatile
+    private var secondaryDownY: Float = 0f
+
+    @Volatile
+    private var secondaryDownMs: Long = 0L
+
+    @Volatile
+    private var secondaryMovedTooFar: Boolean = false
+
+    @Volatile
+    private var secondarySwiping: Boolean = false
+
+    @Volatile
+    private var secondaryLastX: Float = 0f
+
+    @Volatile
+    private var secondaryLastY: Float = 0f
+
+    @Volatile
+    private var lastSecondaryMoveDispatchMs: Long = 0L
 
     @Volatile
     private var lastMiuiEventUptimeMs: Long = 0L
@@ -139,7 +273,9 @@ object SystemServerHook {
         hookBackgroundActivityStart(xposed, classLoader)
         hookAppsFilter(xposed, classLoader)
         hookPointerSessionBridge(xposed, classLoader)
+        hookDragStateMove(xposed, classLoader)
         hookPassWindowBlurWhitelist(xposed, classLoader)
+        hookNativeSidebarWindows(xposed, classLoader)
     }
 
     private fun hookPassWindowBlurWhitelist(xposed: XposedInterface, classLoader: ClassLoader) {
@@ -352,9 +488,17 @@ object SystemServerHook {
             val taskClass = XposedReflect.findClass("com.android.server.wm.Task", classLoader)
             XposedReflect.hookAllMethods(xposed, taskClass, "moveTaskToFront") { chain ->
                 try {
+                    val task = chain.thisObject
+                    val pkg = task?.let { extractTaskPackage(it) }
+                    if (!pkg.isNullOrBlank() &&
+                        pkg != HYPER_HALO_PKG &&
+                        pkg != NativeSidebarGeometry.SECURITY_CENTER_PKG &&
+                        pkg != "com.android.systemui" &&
+                        pkg != "android"
+                    ) {
+                        lastForegroundUserAppPkg = pkg
+                    }
                     if (SystemClock.uptimeMillis() <= pendingGeminiFreeformUntilMs) {
-                        val task = chain.thisObject
-                        val pkg = task?.let { extractTaskPackage(it) }
                         if (pkg == GOOGLE_APP_PKG) {
                             val currentMode = runCatching {
                                 XposedReflect.callMethod(task, "getWindowingMode") as? Int
@@ -592,6 +736,7 @@ object SystemServerHook {
                 try {
                     val wms = chain.thisObject
                     if (wms != null) {
+                        wmsInstanceRef = WeakReference(wms)
                         wmsContext = runCatching {
                             XposedReflect.getObjectField(wms, "mContext") as? Context
                         }.getOrNull()
@@ -625,7 +770,14 @@ object SystemServerHook {
                             action != ACTION_POINTER_SESSION &&
                             action != ACTION_SYSTEM_CLIPBOARD &&
                             action != ACTION_SYSTEM_OCR &&
-                            action != ACTION_SYSTEM_LUMA_MAP
+                            action != ACTION_SYSTEM_LUMA_MAP &&
+                            action != ACTION_STASH_OBSERVER &&
+                            action != ACTION_STASH_TRIGGER_BOUNDS &&
+                            action != ACTION_DISMISS_NATIVE_SIDEBAR &&
+                            action != ACTION_LUMA_WATCH &&
+                            action != ACTION_INJECT_BACK &&
+                            action != ACTION_INJECT_SCROLL &&
+                            action != ACTION_READ_HYPERHALO_LOGCAT
                         ) {
                             return@intercept chain.proceed()
                         }
@@ -654,8 +806,89 @@ object SystemServerHook {
                             val text = runCatching {
                                 intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
                             }.getOrNull()
+                            val imageUriStr = runCatching {
+                                intent.getStringExtra("image_uri")?.takeIf { it.isNotBlank() }
+                            }.getOrNull()
                             if (text != null) {
                                 writeSystemClipboard(xposed, text)
+                            } else if (imageUriStr != null) {
+                                writeSystemClipboardUri(xposed, imageUriStr)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_STASH_OBSERVER) {
+                            val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
+                            val rescan = runCatching { intent.getBooleanExtra("rescan", false) }.getOrDefault(false)
+                            stashActiveHint = active
+                            if (active || rescan) {
+                                val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
+                                if (messenger != null) {
+                                    activeStashMessengerRef.set(messenger)
+                                }
+                                lumaWatchExecutor.execute {
+                                    scanCurrentNativeSidebar(wmsInstanceRef?.get())
+                                }
+                            } else {
+                                activeStashMessengerRef.set(null)
+                                lastSidebarVisible = false
+                                lastSidebarRect = null
+                                activeNativeSidebarRef = null
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_STASH_TRIGGER_BOUNDS) {
+                            val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
+                            if (active) {
+                                val l = runCatching { intent.getIntExtra("left", 0) }.getOrDefault(0)
+                                val t = runCatching { intent.getIntExtra("top", 0) }.getOrDefault(0)
+                                val r = runCatching { intent.getIntExtra("right", 0) }.getOrDefault(0)
+                                val b = runCatching { intent.getIntExtra("bottom", 0) }.getOrDefault(0)
+                                activeTriggerBounds = if (r > l && b > t) Rect(l, t, r, b) else null
+                            } else {
+                                activeTriggerBounds = null
+                                triggerTapDown = false
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_DISMISS_NATIVE_SIDEBAR) {
+                            dismissFocusedNativeSidebar(xposed)
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_LUMA_WATCH) {
+                            handleLumaWatchBroadcast(xposed, intent)
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_INJECT_BACK) {
+                            lumaWatchExecutor.execute {
+                                injectSystemBackPress(xposed)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_INJECT_SCROLL) {
+                            val sx = runCatching { intent.getFloatExtra("x", -1f) }.getOrDefault(-1f)
+                            val sy = runCatching { intent.getFloatExtra("y", -1f) }.getOrDefault(-1f)
+                            val vscroll = runCatching { intent.getFloatExtra("vscroll", 0f) }.getOrDefault(0f)
+                            val hscroll = runCatching { intent.getFloatExtra("hscroll", 0f) }.getOrDefault(0f)
+                            if (sx >= 0f && sy >= 0f && (vscroll != 0f || hscroll != 0f)) {
+                                lumaWatchExecutor.execute {
+                                    injectSystemMouseScroll(xposed, sx, sy, vscroll, hscroll)
+                                }
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_READ_HYPERHALO_LOGCAT) {
+                            if (isCallingUidHyperHalo()) {
+                                val replyMessenger = extractMessenger(intent)
+                                if (replyMessenger != null) {
+                                    handleReadHyperHaloLogcat(replyMessenger)
+                                }
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -684,6 +917,11 @@ object SystemServerHook {
                         }.getOrDefault(false)
 
                         if (active) {
+                            primaryDragPointerId = -1
+                            secondaryTapPointerId = -1
+                            secondaryMovedTooFar = false
+                            secondarySwiping = false
+                            lastSecondaryMoveDispatchMs = 0L
                             val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
                             if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
                                 activePointerMessengerRef.set(null)
@@ -706,6 +944,11 @@ object SystemServerHook {
                                 }
                             }
                         } else {
+                            primaryDragPointerId = -1
+                            secondaryTapPointerId = -1
+                            secondaryMovedTooFar = false
+                            secondarySwiping = false
+                            lastSecondaryMoveDispatchMs = 0L
                             activePointerMessengerRef.set(null)
                         }
                         return@intercept defaultBroadcastReturn(chain.executable as? Method)
@@ -748,8 +991,67 @@ object SystemServerHook {
     private fun onGlobalMotionEvent(event: MotionEvent) {
         hasObservedInputEvent = true
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> isFingerDown = true
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isFingerDown = false
+            MotionEvent.ACTION_DOWN -> {
+                isFingerDown = true
+                val tb = activeTriggerBounds
+                if (tb != null &&
+                    event.rawX >= tb.left - 16f &&
+                    event.rawX <= tb.right + 16f &&
+                    event.rawY >= tb.top - 16f &&
+                    event.rawY <= tb.bottom + 16f
+                ) {
+                    triggerTapDown = true
+                    triggerDownX = event.rawX
+                    triggerDownY = event.rawY
+                    triggerDownMs = SystemClock.uptimeMillis()
+                } else {
+                    triggerTapDown = false
+                }
+                if (stashActiveHint) {
+                    val ctx = wmsContext ?: resolveSystemContext()
+                    val screenW = ctx?.resources?.displayMetrics?.widthPixels ?: 0
+                    if (screenW > 0) {
+                        val edgePx = (screenW * 0.055f).coerceIn(42f, 66f)
+                        when {
+                            event.rawX <= edgePx -> {
+                                lastEdgeTouchSide = -1
+                                lastEdgeTouchY = event.rawY.roundToInt()
+                                lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
+                            }
+                            event.rawX >= screenW - edgePx -> {
+                                lastEdgeTouchSide = 1
+                                lastEdgeTouchY = event.rawY.roundToInt()
+                                lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
+                            }
+                        }
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                isFingerDown = true
+                if (stashActiveHint && lastEdgeTouchUptimeMs > 0L && (SystemClock.uptimeMillis() - lastEdgeTouchUptimeMs) <= 350L) {
+                    lastEdgeTouchY = event.rawY.roundToInt()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                isFingerDown = false
+                if (triggerTapDown) {
+                    triggerTapDown = false
+                    val dist = kotlin.math.hypot(
+                        (event.rawX - triggerDownX).toDouble(),
+                        (event.rawY - triggerDownY).toDouble()
+                    )
+                    val dt = SystemClock.uptimeMillis() - triggerDownMs
+                    if (dist <= 48.0 && dt <= 700L) {
+                        activeTriggerBounds = null
+                        triggerOpenTransferStationFromHook()
+                    }
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isFingerDown = false
+                triggerTapDown = false
+            }
         }
         if (activePointerMessengerRef.get() != null) {
             dispatchGlobalPointerEvent(event)
@@ -905,7 +1207,10 @@ object SystemServerHook {
             }.getOrNull() ?: return
             Handler(Looper.getMainLooper()).post {
                 runCatching {
-                    Toast.makeText(ctx, message, duration).show()
+                    activeSystemToast?.cancel()
+                    val toast = Toast.makeText(ctx, message, duration)
+                    activeSystemToast = toast
+                    toast.show()
                     if (BuildConfig.DEBUG) {
                         XposedReflect.logInfo(xposed, TAG, "shown system toast")
                     }
@@ -947,6 +1252,1026 @@ object SystemServerHook {
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
+    }
+
+    private fun writeSystemClipboardUri(xposed: XposedInterface, uriString: String) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val ctx = resolveSystemContext() ?: return
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
+            Handler(Looper.getMainLooper()).post {
+                val innerIdentity = Binder.clearCallingIdentity()
+                try {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "HyperHaloImage", uri))
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "system clipboard URI write failed: ${t.message}")
+                } finally {
+                    Binder.restoreCallingIdentity(innerIdentity)
+                }
+            }
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun isStashObservationActive(): Boolean {
+        val messenger = activeStashMessengerRef.get()
+        if (messenger != null && messenger.binder?.isBinderAlive != true) {
+            activeStashMessengerRef.compareAndSet(messenger, null)
+        }
+        return stashActiveHint || activeStashMessengerRef.get() != null
+    }
+
+    private fun hookNativeSidebarWindows(xposed: XposedInterface, classLoader: ClassLoader) {
+        val wmsClass = runCatching {
+            XposedReflect.findClass("com.android.server.wm.WindowManagerService", classLoader)
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "WMS class lookup failed for sidebar hook: ${err.message}")
+        }.getOrNull()
+
+        val wsClass = runCatching {
+            XposedReflect.findClass("com.android.server.wm.WindowState", classLoader)
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "WindowState class lookup failed for sidebar hook: ${err.message}")
+        }.getOrNull()
+
+        var relayoutHooked = false
+        var surfaceShownHooked = false
+        var removeClientHooked = false
+        var wsRemoveHooked = false
+
+        if (wmsClass != null) {
+            relayoutHooked = runCatching {
+                XposedReflect.hookAllMethods(xposed, wmsClass, "relayoutWindow") { chain ->
+                    val result = chain.proceed()
+                    if (!isStashObservationActive()) return@hookAllMethods result
+                    val wms = chain.thisObject ?: return@hookAllMethods result
+                    wmsInstanceRef = WeakReference(wms)
+                    runCatching {
+                        val winState = findWindowStateFromArgs(wms, chain.args) ?: return@runCatching
+                        val id = readWindowIdentity(winState)
+                        if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) return@runCatching
+                        val vis = readWindowVisibility(winState, chain.args)
+                        handleNativeSidebarState(winState, id, vis)
+                    }
+                    result
+                }
+                true
+            }.onFailure { err ->
+                XposedReflect.logWarn(xposed, TAG, "WMS.relayoutWindow sidebar hook failed: ${err.message}")
+            }.getOrDefault(false)
+
+            removeClientHooked = runCatching {
+                XposedReflect.hookAllMethods(xposed, wmsClass, "removeClientToken") { chain ->
+                    if (isStashObservationActive()) {
+                        val wms = chain.thisObject
+                        if (wms != null) {
+                            runCatching {
+                                val winState = findWindowStateFromArgs(wms, chain.args) ?: return@runCatching
+                                val id = readWindowIdentity(winState)
+                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
+                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
+                                        notifySidebarHidden()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+                true
+            }.onFailure { err ->
+                XposedReflect.logWarn(xposed, TAG, "WMS.removeClientToken sidebar hook skipped: ${err.message}")
+            }.getOrDefault(false)
+        }
+
+        if (wsClass != null) {
+            surfaceShownHooked = runCatching {
+                XposedReflect.hookAllMethods(xposed, wsClass, "onSurfaceShownChanged") { chain ->
+                    val res = chain.proceed()
+                    if (!isStashObservationActive()) return@hookAllMethods res
+                    val winState = chain.thisObject ?: return@hookAllMethods res
+                    val shown = chain.args.firstOrNull() as? Boolean ?: return@hookAllMethods res
+                    runCatching {
+                        val id = readWindowIdentity(winState)
+                        if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) return@runCatching
+                        if (!shown) {
+                            if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
+                                notifySidebarHidden()
+                            }
+                        } else {
+                            handleNativeSidebarState(winState, id, vis = 0)
+                        }
+                    }
+                    res
+                }
+                true
+            }.onFailure { err ->
+                XposedReflect.logWarn(xposed, TAG, "WindowState.onSurfaceShownChanged sidebar hook skipped: ${err.message}")
+            }.getOrDefault(false)
+
+            val wsRemoveIfPossible = runCatching {
+                XposedReflect.hookAllMethods(xposed, wsClass, "removeIfPossible") { chain ->
+                    if (isStashObservationActive()) {
+                        val winState = chain.thisObject
+                        if (winState != null) {
+                            runCatching {
+                                val id = readWindowIdentity(winState)
+                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
+                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
+                                        notifySidebarHidden()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+                true
+            }.getOrDefault(false)
+
+            val wsRemoveImmediately = runCatching {
+                XposedReflect.hookAllMethods(xposed, wsClass, "removeImmediately") { chain ->
+                    if (isStashObservationActive()) {
+                        val winState = chain.thisObject
+                        if (winState != null) {
+                            runCatching {
+                                val id = readWindowIdentity(winState)
+                                if (NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) {
+                                    if (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null) {
+                                        notifySidebarHidden()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+                true
+            }.getOrDefault(false)
+            wsRemoveHooked = wsRemoveIfPossible || wsRemoveImmediately
+        }
+
+        XposedReflect.logInfo(
+            xposed,
+            TAG,
+            "Native sidebar hooks installed (relayout=$relayoutHooked, surfaceShown=$surfaceShownHooked, removeClient=$removeClientHooked, wsRemove=$wsRemoveHooked)"
+        )
+    }
+
+    private fun isNativeToolBoxShowing(ctx: Context): Boolean = runCatching {
+        Settings.Global.getInt(ctx.contentResolver, "tool_box_show_state", 0) != 0
+    }.getOrDefault(false)
+
+    private fun isWindowAttrAlphaVisible(winState: Any): Boolean {
+        val alpha = runCatching {
+            val attrs = XposedReflect.getObjectField(winState, "mAttrs") ?: return@runCatching 1f
+            XposedReflect.getObjectField(attrs, "alpha") as? Float ?: 1f
+        }.getOrDefault(1f)
+        return alpha > 0.05f
+    }
+
+    private fun scanCurrentNativeSidebar(wms: Any?) {
+        if (wms == null || !isStashObservationActive()) return
+        val ctx = wmsContext ?: resolveSystemContext() ?: return
+        if (!isNativeToolBoxShowing(ctx)) {
+            notifySidebarHidden()
+            return
+        }
+        val (screenW, screenH, density) = readRealDisplaySize(null, ctx)
+        if (screenW > screenH) {
+            notifySidebarHidden()
+            return
+        }
+        val windows = snapshotWindows(wms)
+        var bestWin: Any? = null
+        var bestId: WindowIdentity? = null
+        var bestIsExact = false
+        var bestWidthDelta = Int.MAX_VALUE
+        val targetPillW = (66f * density).toInt()
+        for (winState in windows) {
+            val id = readWindowIdentity(winState)
+            if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) continue
+            val vis = readWindowVisibility(winState, emptyList())
+            if (vis != 0) continue
+            if (!isWindowAttrAlphaVisible(winState)) continue
+            val frame = readWindowFrame(winState)
+            val touchable = readWindowTouchableRect(winState)
+            val exactCandidate = when {
+                touchable != null && NativeSidebarGeometry.isExpandedSidebarRect(touchable, screenW, screenH, density) -> touchable
+                frame != null && NativeSidebarGeometry.isExpandedSidebarRect(frame, screenW, screenH, density) -> frame
+                else -> null
+            }
+            val isExact = exactCandidate != null
+            val widthDelta = if (exactCandidate != null) kotlin.math.abs(exactCandidate.width - targetPillW) else Int.MAX_VALUE
+            if (bestWin == null || (isExact && !bestIsExact) || (isExact == bestIsExact && widthDelta < bestWidthDelta)) {
+                bestWin = winState
+                bestId = id
+                bestIsExact = isExact
+                bestWidthDelta = widthDelta
+            }
+        }
+        if (bestWin != null && bestId != null) {
+            handleNativeSidebarState(bestWin, bestId, vis = 0, fromScan = true)
+        }
+    }
+
+    private fun readRealDisplaySize(winState: Any?, ctx: Context): Triple<Int, Int, Float> {
+        val density = ctx.resources.displayMetrics.density
+        if (winState != null) {
+            val dc = runCatching { XposedReflect.callMethod(winState, "getDisplayContent") }.getOrNull()
+            if (dc != null) {
+                val bounds = runCatching { XposedReflect.callMethod(dc, "getBounds") as? Rect }.getOrNull()
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return Triple(bounds.width(), bounds.height(), density)
+                }
+                val info = runCatching { XposedReflect.getObjectField(dc, "mDisplayInfo") }.getOrNull()
+                if (info != null) {
+                    val lw = runCatching { XposedReflect.getIntField(info, "logicalWidth") }.getOrDefault(0)
+                    val lh = runCatching { XposedReflect.getIntField(info, "logicalHeight") }.getOrDefault(0)
+                    if (lw > 0 && lh > 0) {
+                        return Triple(lw, lh, density)
+                    }
+                }
+            }
+        }
+        val wm = runCatching { ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
+        val maxBounds = runCatching { wm?.maximumWindowMetrics?.bounds }.getOrNull()
+        if (maxBounds != null && maxBounds.width() > 0 && maxBounds.height() > 0) {
+            return Triple(maxBounds.width(), maxBounds.height(), density)
+        }
+        val dm = ctx.resources.displayMetrics
+        return Triple(dm.widthPixels, dm.heightPixels, density)
+    }
+
+    private fun readWindowTouchableRect(winState: Any): NativeSidebarGeometry.ScreenRect? {
+        val region = Region()
+        val gotViaMethod = runCatching {
+            val m = winState.javaClass.methods.firstOrNull {
+                it.name == "getTouchableRegion" && it.parameterTypes.size == 1 && it.parameterTypes[0] == Region::class.java
+            } ?: return@runCatching false
+            m.invoke(winState, region)
+            true
+        }.getOrDefault(false)
+        if (!gotViaMethod || region.isEmpty) {
+            val fieldRegion = runCatching {
+                XposedReflect.getObjectField(winState, "mGivenTouchableRegion") as? Region
+            }.getOrNull()
+            if (fieldRegion != null && !fieldRegion.isEmpty) {
+                region.set(fieldRegion)
+            }
+        }
+        if (region.isEmpty) return null
+        val b = region.bounds
+        if (b.right <= b.left || b.bottom <= b.top) return null
+        return NativeSidebarGeometry.ScreenRect(b.left, b.top, b.right, b.bottom)
+    }
+
+    private fun resolveTopUserAppPackage(wms: Any?): String {
+        val excluded = setOf(
+            HYPER_HALO_PKG,
+            NativeSidebarGeometry.SECURITY_CENTER_PKG,
+            "com.android.systemui",
+            "android"
+        )
+        if (wms != null) {
+            val focused = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+            if (focused != null) {
+                val id = readWindowIdentity(focused)
+                if (!id.pkg.isNullOrBlank() && id.pkg !in excluded) {
+                    return id.pkg
+                }
+            }
+            val windows = snapshotWindows(wms)
+            var candidate = ""
+            for (ws in windows) {
+                val vis = readWindowVisibility(ws, emptyList())
+                if (vis != 0) continue
+                val id = readWindowIdentity(ws)
+                if (id.windowType == 1 && !id.pkg.isNullOrBlank() && id.pkg !in excluded) {
+                    candidate = id.pkg
+                }
+            }
+            if (candidate.isNotBlank()) {
+                return candidate
+            }
+        }
+        return lastForegroundUserAppPkg
+    }
+
+    private fun hookDragStateMove(xposed: XposedInterface, classLoader: ClassLoader) {
+        val hooked = runCatching {
+            val dragStateClass = XposedReflect.findClass("com.android.server.wm.DragState", classLoader)
+            var count = 0
+            for (method in dragStateClass.declaredMethods) {
+                if (method.name != "notifyMoveLocked") continue
+                val floatIndices = method.parameterTypes.mapIndexedNotNull { idx, cls ->
+                    if (cls == Float::class.javaPrimitiveType || cls == Float::class.javaObjectType) idx else null
+                }
+                if (floatIndices.size < 2) continue
+                xposed.hook(method).intercept { chain ->
+                    val res = chain.proceed()
+                    try {
+                        val messenger = activePointerMessengerRef.get()
+                        if (messenger != null) {
+                            val now = SystemClock.uptimeMillis()
+                            if (now - maxOf(lastMoveDispatchMs, lastSyntheticMoveMs) >= 8L) {
+                                val x = (chain.getArg(floatIndices[0]) as? Number)?.toFloat()
+                                val y = (chain.getArg(floatIndices[1]) as? Number)?.toFloat()
+                                if (x != null && y != null) {
+                                    lastSyntheticMoveMs = now
+                                    val msg = Message.obtain(null, MotionEvent.ACTION_MOVE, x.roundToInt(), y.roundToInt())
+                                    runCatching { messenger.send(msg) }.onFailure {
+                                        activePointerMessengerRef.compareAndSet(messenger, null)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    res
+                }
+                count++
+            }
+            count > 0
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "DragState.notifyMoveLocked hook skipped: ${err.message}")
+        }.getOrDefault(false)
+        XposedReflect.logInfo(xposed, TAG, "DragState.notifyMoveLocked hook installed=$hooked")
+    }
+
+    private fun snapshotWindows(wms: Any): List<Any> {
+        return runCatching {
+            val lock = runCatching { XposedReflect.getObjectField(wms, "mGlobalLock") }.getOrNull()
+            val copy: () -> List<Any> = {
+                val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                windowMap?.values?.filterNotNull()?.toList().orEmpty()
+            }
+            if (lock != null) {
+                synchronized(lock) { copy() }
+            } else {
+                copy()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun findWindowStateFromArgs(wms: Any, args: List<Any?>): Any? {
+        for (arg in args) {
+            if (arg == null) continue
+            if (arg.javaClass.name.endsWith(".WindowState")) {
+                return arg
+            }
+        }
+        val windowMap = runCatching {
+            XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+        }.getOrNull() ?: return null
+        for (arg in args) {
+            if (arg == null) continue
+            if (arg is IBinder) {
+                val hit = runCatching { windowMap[arg] }.getOrNull()
+                if (hit != null) return hit
+            }
+            val binder = runCatching {
+                val m = arg.javaClass.methods.firstOrNull { it.name == "asBinder" && it.parameterTypes.isEmpty() }
+                m?.invoke(arg) as? IBinder
+            }.getOrNull() ?: continue
+            val hit = runCatching { windowMap[binder] }.getOrNull()
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    private fun readWindowIdentity(winState: Any): WindowIdentity {
+        val attrs = runCatching { XposedReflect.getObjectField(winState, "mAttrs") }.getOrNull()
+        val pkg = runCatching {
+            XposedReflect.callMethod(winState, "getOwningPackage") as? String
+        }.getOrNull() ?: runCatching {
+            attrs?.let { XposedReflect.getObjectField(it, "packageName") as? String }
+        }.getOrNull()
+        val rawTitle = runCatching {
+            attrs?.let { XposedReflect.callMethod(it, "getTitle")?.toString() }
+        }.getOrNull()
+        val windowTag = runCatching {
+            XposedReflect.callMethod(winState, "getWindowTag")?.toString()
+        }.getOrNull()
+        val surfaceTag = runCatching {
+            val sc = XposedReflect.callMethod(winState, "getSurfaceControl") as? SurfaceControl
+            sc?.toString()
+        }.getOrNull()
+        val resolvedTitle = when {
+            !rawTitle.isNullOrBlank() && NativeSidebarGeometry.NATIVE_SIDEBAR_TITLES.any { rawTitle.contains(it) } -> rawTitle
+            !windowTag.isNullOrBlank() && NativeSidebarGeometry.NATIVE_SIDEBAR_TITLES.any { windowTag.contains(it) } -> windowTag
+            !surfaceTag.isNullOrBlank() && NativeSidebarGeometry.NATIVE_SIDEBAR_TITLES.any { surfaceTag.contains(it) } -> {
+                NativeSidebarGeometry.NATIVE_SIDEBAR_TITLES.first { surfaceTag.contains(it) }
+            }
+            else -> rawTitle ?: windowTag ?: surfaceTag
+        }
+        val windowType = runCatching {
+            attrs?.let { XposedReflect.getIntField(it, "type") } ?: -1
+        }.getOrDefault(-1)
+        val windowGravity = runCatching {
+            attrs?.let { XposedReflect.getIntField(it, "gravity") } ?: 0
+        }.getOrDefault(0)
+        return WindowIdentity(pkg, resolvedTitle, windowType, windowGravity)
+    }
+
+    private fun readWindowVisibility(winState: Any, args: List<Any?>): Int {
+        val fieldVis = runCatching {
+            XposedReflect.getObjectField(winState, "mViewVisibility") as? Int
+        }.getOrNull()
+        if (fieldVis != null) return fieldVis
+        for (arg in args) {
+            if (arg is Int && (arg == 0 || arg == 4 || arg == 8)) {
+                return arg
+            }
+        }
+        return 8
+    }
+
+    private fun readWindowFrame(winState: Any): NativeSidebarGeometry.ScreenRect? {
+        val rect = runCatching {
+            XposedReflect.callMethod(winState, "getFrame") as? Rect
+        }.getOrNull() ?: runCatching {
+            val frames = XposedReflect.getObjectField(winState, "mWindowFrames")
+            frames?.let { XposedReflect.getObjectField(it, "mFrame") as? Rect }
+        }.getOrNull() ?: return null
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return null
+        return NativeSidebarGeometry.ScreenRect(rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    private fun handleNativeSidebarState(
+        winState: Any,
+        id: WindowIdentity,
+        vis: Int,
+        fromScan: Boolean = false
+    ) {
+        if (id.windowType == NativeSidebarGeometry.TYPE_SIDEBAR_HANDLE) {
+            return
+        }
+        if (vis != 0) {
+            if (lastSidebarVisible && (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null)) {
+                notifySidebarHidden()
+            }
+            return
+        }
+        val ctx = wmsContext ?: resolveSystemContext() ?: return
+        if (!isNativeToolBoxShowing(ctx)) {
+            if (lastSidebarVisible) {
+                notifySidebarHidden()
+            }
+            return
+        }
+        if (!isWindowAttrAlphaVisible(winState)) {
+            if (lastSidebarVisible && activeNativeSidebarRef?.get() === winState) {
+                notifySidebarHidden()
+            }
+            return
+        }
+        val (screenW, screenH, density) = readRealDisplaySize(winState, ctx)
+        if (screenW > screenH) {
+            if (lastSidebarVisible) {
+                notifySidebarHidden()
+            }
+            return
+        }
+
+        // When invoked from a single-window hook callback, pick the best visible sidebar window
+        // so a full-width container never shadows a narrower child/sibling pill window.
+        var targetWin = winState
+        var targetId = id
+        var frameRect = readWindowFrame(targetWin)
+        var touchableRect = readWindowTouchableRect(targetWin)
+        val wms = wmsInstanceRef?.get()
+        if (!fromScan && wms != null) {
+            val targetPillW = (66f * density).toInt()
+            var bestExact: NativeSidebarGeometry.ScreenRect? = when {
+                touchableRect != null && NativeSidebarGeometry.isExpandedSidebarRect(touchableRect, screenW, screenH, density) -> touchableRect
+                frameRect != null && NativeSidebarGeometry.isExpandedSidebarRect(frameRect, screenW, screenH, density) -> frameRect
+                else -> null
+            }
+            if (bestExact == null) {
+                val windows = snapshotWindows(wms)
+                var bestWidthDelta = Int.MAX_VALUE
+                for (ws in windows) {
+                    if (ws === winState) continue
+                    val candId = readWindowIdentity(ws)
+                    if (!NativeSidebarGeometry.isNativeSidebarWindow(candId.pkg, candId.title, candId.windowType)) continue
+                    if (readWindowVisibility(ws, emptyList()) != 0) continue
+                    val candFrame = readWindowFrame(ws)
+                    val candTouch = readWindowTouchableRect(ws)
+                    val candExact = when {
+                        candTouch != null && NativeSidebarGeometry.isExpandedSidebarRect(candTouch, screenW, screenH, density) -> candTouch
+                        candFrame != null && NativeSidebarGeometry.isExpandedSidebarRect(candFrame, screenW, screenH, density) -> candFrame
+                        else -> null
+                    } ?: continue
+                    val delta = kotlin.math.abs(candExact.width - targetPillW)
+                    if (bestExact == null || delta < bestWidthDelta) {
+                        bestExact = candExact
+                        bestWidthDelta = delta
+                        targetWin = ws
+                        targetId = candId
+                        frameRect = candFrame
+                        touchableRect = candTouch
+                    }
+                }
+            }
+        }
+
+        val rawBounds = runCatching {
+            Settings.Secure.getString(ctx.contentResolver, "sidebar_bounds")
+        }.getOrNull()
+        val handleBounds = NativeSidebarGeometry.parseSidebarBounds(rawBounds)
+        val dockLineLocation = runCatching {
+            Settings.Global.getInt(ctx.contentResolver, "dock_line_location", 0)
+        }.getOrDefault(0)
+
+        val now = SystemClock.uptimeMillis()
+        val recentEdgeSide = if (now - lastEdgeTouchUptimeMs <= 1500L) {
+            when (lastEdgeTouchSide) {
+                -1 -> com.hyperhalo.core.PortalSide.LEFT
+                1 -> com.hyperhalo.core.PortalSide.RIGHT
+                else -> null
+            }
+        } else {
+            null
+        }
+        val recentEdgeTouchY = if (now - lastEdgeTouchUptimeMs <= 1500L && lastEdgeTouchY > 0) {
+            lastEdgeTouchY
+        } else {
+            null
+        }
+        val visualRect = NativeSidebarGeometry.resolveVisualSidebarRect(
+            windowFrame = frameRect,
+            windowType = targetId.windowType,
+            windowGravity = targetId.windowGravity,
+            handleBounds = handleBounds,
+            dockLineLocation = dockLineLocation,
+            screenW = screenW,
+            screenH = screenH,
+            density = density,
+            recentEdgeSide = recentEdgeSide,
+            touchableRect = touchableRect,
+            recentEdgeTouchY = recentEdgeTouchY
+        )
+
+        if (visualRect == null) {
+            if (lastSidebarVisible && activeNativeSidebarRef?.get() === targetWin) {
+                notifySidebarHidden()
+            }
+            return
+        }
+
+        val isExactNarrow =
+            (touchableRect != null && NativeSidebarGeometry.isExpandedSidebarRect(touchableRect, screenW, screenH, density)) ||
+                (frameRect != null && NativeSidebarGeometry.isExpandedSidebarRect(frameRect, screenW, screenH, density))
+
+        val wasVisible = lastSidebarVisible
+        val rectChanged = lastSidebarRect != visualRect
+        if (wasVisible && !rectChanged && (now - lastSidebarNotifyMs) < 80L) {
+            return
+        }
+        lastSidebarVisible = true
+        lastSidebarRect = visualRect
+        lastSidebarNotifyMs = now
+        activeNativeSidebarRef = WeakReference(targetWin)
+
+        val topAppPkg = resolveTopUserAppPackage(wms)
+        if (!wasVisible || rectChanged) {
+            xposedRef?.let { xp ->
+                XposedReflect.logInfo(
+                    xp,
+                    TAG,
+                    "sidebar title=${targetId.title} frame=$frameRect touchable=$touchableRect resolved=$visualRect exact=$isExactNarrow edgeSide=$recentEdgeSide edgeY=$recentEdgeTouchY topApp=$topAppPkg"
+                )
+            }
+        }
+        if (!wasVisible) {
+            mainHandler.removeCallbacks(sidebarRescanRunnable)
+            mainHandler.postDelayed(sidebarRescanRunnable, 130L)
+            mainHandler.postDelayed({
+                lumaWatchExecutor.execute {
+                    scanCurrentNativeSidebar(wmsInstanceRef?.get())
+                }
+            }, 280L)
+        }
+
+        val extras = Bundle().apply {
+            putInt("left", visualRect.left)
+            putInt("top", visualRect.top)
+            putInt("right", visualRect.right)
+            putInt("bottom", visualRect.bottom)
+            putString("title", targetId.title.orEmpty())
+            putString("top_app_pkg", topAppPkg)
+            putBoolean("exact", isExactNarrow)
+        }
+        lumaWatchExecutor.execute {
+            val identity = Binder.clearCallingIdentity()
+            val bridgeReply = try {
+                runCatching {
+                    ctx.contentResolver.call(
+                        com.hyperhalo.core.PortalBridgeProvider.CONTENT_URI,
+                        com.hyperhalo.core.PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_SHOWN,
+                        null,
+                        extras
+                    )
+                }.getOrNull()
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+            if (bridgeReply != null) {
+                if (!bridgeReply.getBoolean(com.hyperhalo.core.PortalBridgeProvider.KEY_HAS_STASH, true)) {
+                    stashActiveHint = false
+                    lastSidebarVisible = false
+                    lastSidebarRect = null
+                    activeNativeSidebarRef = null
+                }
+                return@execute
+            }
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            val msg = Message.obtain(null, MSG_SIDEBAR_SHOWN).apply { data = extras }
+            runCatching { fallbackMessenger.send(msg) }.onFailure {
+                activeStashMessengerRef.compareAndSet(fallbackMessenger, null)
+            }
+        }
+    }
+
+    private fun triggerOpenTransferStationFromHook() {
+        val ctx = wmsContext ?: resolveSystemContext()
+        lumaWatchExecutor.execute {
+            val bridgeOk = if (ctx != null) {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    runCatching {
+                        ctx.contentResolver.call(
+                            com.hyperhalo.core.PortalBridgeProvider.CONTENT_URI,
+                            com.hyperhalo.core.PortalBridgeProvider.METHOD_OPEN_TRANSFER_STATION,
+                            null,
+                            null
+                        )
+                    }.getOrNull() != null
+                } finally {
+                    Binder.restoreCallingIdentity(identity)
+                }
+            } else {
+                false
+            }
+            if (bridgeOk) return@execute
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            runCatching {
+                fallbackMessenger.send(Message.obtain(null, MSG_OPEN_TRANSFER_STATION))
+            }.onFailure {
+                activeStashMessengerRef.compareAndSet(fallbackMessenger, null)
+            }
+        }
+    }
+
+    private fun notifySidebarHidden() {
+        if (!lastSidebarVisible) return
+        lastSidebarVisible = false
+        lastSidebarRect = null
+        activeNativeSidebarRef = null
+        lastSidebarNotifyMs = SystemClock.uptimeMillis()
+        val ctx = wmsContext ?: resolveSystemContext()
+        lumaWatchExecutor.execute {
+            val bridgeOk = if (ctx != null) {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    runCatching {
+                        ctx.contentResolver.call(
+                            com.hyperhalo.core.PortalBridgeProvider.CONTENT_URI,
+                            com.hyperhalo.core.PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,
+                            null,
+                            null
+                        )
+                    }.getOrNull() != null
+                } finally {
+                    Binder.restoreCallingIdentity(identity)
+                }
+            } else {
+                false
+            }
+            if (bridgeOk) return@execute
+            val fallbackMessenger = activeStashMessengerRef.get() ?: return@execute
+            runCatching {
+                fallbackMessenger.send(Message.obtain(null, MSG_SIDEBAR_HIDDEN))
+            }.onFailure {
+                activeStashMessengerRef.compareAndSet(fallbackMessenger, null)
+            }
+        }
+    }
+
+    private fun dismissFocusedNativeSidebar(xposed: XposedInterface) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val ctx = wmsContext ?: resolveSystemContext()
+            val wms = wmsInstanceRef?.get()
+            val focusedWin = if (wms != null) {
+                runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                    ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+            } else {
+                null
+            }
+            val focusedIsSidebar = if (focusedWin != null) {
+                val id = readWindowIdentity(focusedWin)
+                NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)
+            } else {
+                false
+            }
+            val toolBoxShown = ctx?.let {
+                runCatching {
+                    Settings.Global.getInt(it.contentResolver, "tool_box_show_state", 0) != 0
+                }.getOrDefault(false)
+            } ?: false
+
+            if (!focusedIsSidebar && !lastSidebarVisible && !toolBoxShown) {
+                return
+            }
+
+            if (ctx != null) {
+                runCatching {
+                    val hideIntent = Intent("com.android.systemui.fsgesture").apply {
+                        setPackage(NativeSidebarGeometry.SECURITY_CENTER_PKG)
+                    }
+                    ctx.sendBroadcast(hideIntent)
+                }.onFailure { err ->
+                    XposedReflect.logWarn(xposed, TAG, "dismissNativeSidebar broadcast failed: ${err.message}")
+                }
+            }
+
+            if (!focusedIsSidebar) {
+                return
+            }
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+            val up = KeyEvent(now, now + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+            injectSystemInputEvent(xposed, down)
+            injectSystemInputEvent(xposed, up)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun injectSystemInputEvent(xposed: XposedInterface, event: InputEvent): Boolean {
+        val inputMgr = runCatching {
+            val cls = XposedReflect.findClass("android.hardware.input.InputManagerGlobal", systemClassLoader)
+            XposedReflect.callStaticMethod(cls, "getInstance")
+        }.getOrNull() ?: runCatching {
+            val cls = XposedReflect.findClass("android.hardware.input.InputManager", systemClassLoader)
+            XposedReflect.callStaticMethod(cls, "getInstance")
+        }.getOrNull() ?: return false
+        val injectMethod = inputMgr.javaClass.methods.firstOrNull {
+            it.name == "injectInputEvent" && it.parameterTypes.size == 2
+        } ?: return false
+        return runCatching {
+            injectMethod.invoke(inputMgr, event, 0)
+            true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "injectSystemInputEvent failed: ${err.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun injectSystemBackPress(xposed: XposedInterface) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+            val up = KeyEvent(now, now + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+            injectSystemInputEvent(xposed, down)
+            injectSystemInputEvent(xposed, up)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun injectSystemMouseScroll(
+        xposed: XposedInterface,
+        x: Float,
+        y: Float,
+        vscroll: Float,
+        hscroll: Float
+    ) {
+        val identity = Binder.clearCallingIdentity()
+        var event: MotionEvent? = null
+        try {
+            val now = SystemClock.uptimeMillis()
+            val props = arrayOf(
+                MotionEvent.PointerProperties().apply {
+                    id = 0
+                    toolType = MotionEvent.TOOL_TYPE_MOUSE
+                }
+            )
+            val coords = arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    this.x = x
+                    this.y = y
+                    setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll)
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll)
+                }
+            )
+            event = MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_SCROLL,
+                1,
+                props,
+                coords,
+                0,
+                0,
+                1f,
+                1f,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                0
+            )
+            injectSystemInputEvent(xposed, event)
+        } finally {
+            runCatching { event?.recycle() }
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun handleReadHyperHaloLogcat(replyMessenger: Messenger) {
+        diagnosticExecutor.execute {
+            val identity = Binder.clearCallingIdentity()
+            var exitCode = -1
+            val logText = try {
+                val proc = ProcessBuilder(
+                    "logcat",
+                    "-d",
+                    "-b",
+                    "main",
+                    "-v",
+                    "time",
+                    "-s",
+                    "HyperHalo.Entry:V",
+                    "HyperHalo.Capture:V",
+                    "HyperHalo.ContentExt:V",
+                    "HyperHalo.SystemServer:V",
+                    "HyperHalo.Extractor:V",
+                    "HyperHalo.AICR:V",
+                    "HyperFreeformLauncher:V",
+                    "HyperMaterialHelper:V",
+                    "PortalOverlayController:V",
+                    "PortalBridgeProvider:V",
+                    "TransferStation:V",
+                    "BigBangPanel:V"
+                ).redirectErrorStream(true).start()
+                val rawOut = proc.inputStream.bufferedReader().use { it.readText() }
+                val finished = proc.waitFor(1500L, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    exitCode = -2
+                } else {
+                    exitCode = proc.exitValue()
+                }
+                val filteredLines = rawOut.lineSequence()
+                    .map { it.trimEnd() }
+                    .filter { it.isNotBlank() && !it.startsWith("--------- beginning of ") }
+                    .toList()
+                    .takeLast(180)
+                val joined = filteredLines.joinToString("\n")
+                if (joined.length > 24_000) joined.takeLast(24_000) else joined
+            } catch (err: Throwable) {
+                "logcat error: ${err.javaClass.simpleName}: ${err.message}"
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+            val reply = Message.obtain(null, MSG_LOGCAT_RESULT).apply {
+                data = Bundle().apply {
+                    putString("logcat", logText)
+                    putInt("exit_code", exitCode)
+                }
+            }
+            runCatching { replyMessenger.send(reply) }
+        }
+    }
+
+    private fun handleLumaWatchBroadcast(xposed: XposedInterface, intent: Intent) {
+        val op = runCatching { intent.getStringExtra("op") }.getOrNull().orEmpty()
+        when (op) {
+            "remove" -> {
+                val watchId = runCatching { intent.getIntExtra("watch_id", -1) }.getOrDefault(-1)
+                if (watchId > 0) {
+                    lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 }
+                    activeLumaWatches.remove(watchId)?.let { entry ->
+                        lumaWatchExecutor.execute { entry.sampler.destroy() }
+                    }
+                }
+            }
+            "clear_all" -> {
+                lumaWatchSeq.keys.toList().forEach { key ->
+                    lumaWatchSeq.compute(key) { _, v -> (v ?: 0) + 1 }
+                }
+                val entries = activeLumaWatches.values.toList()
+                activeLumaWatches.clear()
+                if (entries.isNotEmpty()) {
+                    lumaWatchExecutor.execute {
+                        entries.forEach { it.sampler.destroy() }
+                    }
+                }
+            }
+            "upsert" -> {
+                val watchId = runCatching { intent.getIntExtra("watch_id", -1) }.getOrDefault(-1)
+                val left = runCatching { intent.getIntExtra("left", 0) }.getOrDefault(0)
+                val top = runCatching { intent.getIntExtra("top", 0) }.getOrDefault(0)
+                val right = runCatching { intent.getIntExtra("right", 0) }.getOrDefault(0)
+                val bottom = runCatching { intent.getIntExtra("bottom", 0) }.getOrDefault(0)
+                val stopTitle = runCatching { intent.getStringExtra("stop_title").orEmpty() }.getOrDefault("")
+                val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
+                if (watchId <= 0 || right <= left || bottom <= top || messenger == null) return
+                val rect = Rect(left, top, right, bottom)
+                val seq = lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 } ?: 1
+                lumaWatchExecutor.execute {
+                    upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt = 0)
+                }
+            }
+        }
+    }
+
+    private fun upsertLumaWatch(
+        xposed: XposedInterface,
+        watchId: Int,
+        rect: Rect,
+        stopTitle: String,
+        messenger: Messenger,
+        seq: Int,
+        attempt: Int
+    ) {
+        if (lumaWatchSeq[watchId] != seq) return
+        if (messenger.binder?.isBinderAlive != true) {
+            activeLumaWatches.remove(watchId)?.sampler?.destroy()
+            return
+        }
+        val wms = wmsInstanceRef?.get()
+        val stopLayer = if (wms != null) findStopLayerForTitle(wms, stopTitle) else null
+        if (stopLayer == null) {
+            if (attempt < 4) {
+                mainHandler.postDelayed({
+                    lumaWatchExecutor.execute {
+                        upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt + 1)
+                    }
+                }, 25L)
+            }
+            return
+        }
+        val existing = activeLumaWatches[watchId]
+        val entry = if (existing != null && existing.messenger.binder === messenger.binder) {
+            existing
+        } else {
+            existing?.sampler?.destroy()
+            val sampler = SystemLumaSampler(lumaWatchExecutor) { medianLuma ->
+                val cur = activeLumaWatches[watchId] ?: return@SystemLumaSampler
+                if (cur.messenger.binder?.isBinderAlive != true) {
+                    activeLumaWatches.remove(watchId)?.sampler?.destroy()
+                    return@SystemLumaSampler
+                }
+                val scaled = (medianLuma.coerceIn(0f, 1f) * 10000f).roundToInt()
+                runCatching {
+                    cur.messenger.send(Message.obtain(null, MSG_LUMA_SAMPLE, watchId, scaled))
+                }.onFailure {
+                    activeLumaWatches.remove(watchId)?.sampler?.destroy()
+                }
+            }
+            LumaWatchEntry(watchId, sampler, messenger).also {
+                activeLumaWatches[watchId] = it
+            }
+        }
+        val ok = entry.sampler.update(stopLayer, rect)
+        if (!ok && BuildConfig.DEBUG) {
+            XposedReflect.logWarn(xposed, TAG, "lumaWatch($watchId) register failed for stop=$stopTitle rect=$rect")
+        }
+    }
+
+    private fun findStopLayerForTitle(wms: Any, stopTitle: String): SurfaceControl? {
+        val windows = snapshotWindows(wms)
+        var exactMatch: Any? = null
+        var backdropMatch: Any? = null
+        var fallbackMatch: Any? = null
+        for (winState in windows) {
+            val id = readWindowIdentity(winState)
+            if (id.pkg != HYPER_HALO_PKG) continue
+            val vis = readWindowVisibility(winState, emptyList())
+            if (vis != 0) continue
+            val title = id.title.orEmpty()
+            if (stopTitle.isNotEmpty() && title.contains(stopTitle)) {
+                exactMatch = winState
+                break
+            }
+            if (backdropMatch == null && title.contains("HyperHaloBackdrop")) {
+                backdropMatch = winState
+            }
+            if (fallbackMatch == null) {
+                fallbackMatch = winState
+            }
+        }
+        val chosen = exactMatch ?: backdropMatch ?: fallbackMatch ?: return null
+        return runCatching {
+            val sc = XposedReflect.callMethod(chosen, "getSurfaceControl") as? SurfaceControl
+            sc?.takeIf { it.isValid }
+        }.getOrNull()
     }
 
     private fun handleSystemAicrOcr(
@@ -1416,29 +2741,189 @@ object SystemServerHook {
         }.getOrNull()
     }
 
+    private fun rawXAt(event: MotionEvent, index: Int): Float =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) event.getRawX(index) else event.getX(index)
+
+    private fun rawYAt(event: MotionEvent, index: Int): Float =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) event.getRawY(index) else event.getY(index)
+
     private fun dispatchGlobalPointerEvent(event: MotionEvent) {
         val action = event.actionMasked
         if (action != MotionEvent.ACTION_MOVE &&
+            action != MotionEvent.ACTION_POINTER_DOWN &&
+            action != MotionEvent.ACTION_POINTER_UP &&
             action != MotionEvent.ACTION_UP &&
             action != MotionEvent.ACTION_CANCEL
         ) {
             return
         }
 
-        val messenger = if (action == MotionEvent.ACTION_MOVE) {
+        if (primaryDragPointerId == -1 && event.pointerCount > 0) {
+            primaryDragPointerId = event.getPointerId(0)
+        }
+
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
             val active = activePointerMessengerRef.get() ?: return
-            if (event.eventTime == lastMoveEventTime) return
+            val idx = event.actionIndex
+            val pid = event.getPointerId(idx)
+            if (pid != primaryDragPointerId && secondaryTapPointerId == -1 && active.binder?.isBinderAlive == true) {
+                secondaryTapPointerId = pid
+                secondaryDownX = rawXAt(event, idx)
+                secondaryDownY = rawYAt(event, idx)
+                secondaryLastX = secondaryDownX
+                secondaryLastY = secondaryDownY
+                secondaryDownMs = SystemClock.uptimeMillis()
+                secondaryMovedTooFar = false
+                secondarySwiping = false
+                lastSecondaryMoveDispatchMs = 0L
+            }
+            return
+        }
+
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            val idx = event.actionIndex
+            val pid = event.getPointerId(idx)
+            val ux = rawXAt(event, idx)
+            val uy = rawYAt(event, idx)
+            if (pid == secondaryTapPointerId) {
+                val dt = SystemClock.uptimeMillis() - secondaryDownMs
+                val dist = kotlin.math.hypot(
+                    (ux - secondaryDownX).toDouble(),
+                    (uy - secondaryDownY).toDouble()
+                )
+                val wasSwiping = secondarySwiping
+                secondaryTapPointerId = -1
+                secondarySwiping = false
+                secondaryMovedTooFar = false
+                lastSecondaryMoveDispatchMs = 0L
+                val messenger = activePointerMessengerRef.get() ?: return
+                if (wasSwiping) {
+                    val msg = Message.obtain(null, MSG_SECONDARY_SWIPE_END, ux.roundToInt(), uy.roundToInt())
+                    runCatching { messenger.send(msg) }.onFailure {
+                        activePointerMessengerRef.compareAndSet(messenger, null)
+                    }
+                } else if (dt <= 380L && dist <= 64.0) {
+                    val msg = Message.obtain(null, MSG_SECONDARY_TAP, ux.roundToInt(), uy.roundToInt())
+                    runCatching { messenger.send(msg) }.onFailure {
+                        activePointerMessengerRef.compareAndSet(messenger, null)
+                    }
+                }
+                return
+            }
+            if (pid == primaryDragPointerId) {
+                val wasSwiping = secondarySwiping
+                val cancelX = secondaryLastX.roundToInt()
+                val cancelY = secondaryLastY.roundToInt()
+                primaryDragPointerId = -1
+                secondaryTapPointerId = -1
+                secondaryMovedTooFar = false
+                secondarySwiping = false
+                lastSecondaryMoveDispatchMs = 0L
+                lastMoveEventTime = -1L
+                val messenger = activePointerMessengerRef.getAndSet(null) ?: return
+                if (wasSwiping) {
+                    runCatching {
+                        messenger.send(Message.obtain(null, MSG_SECONDARY_SWIPE_CANCEL, cancelX, cancelY))
+                    }
+                }
+                val msg = Message.obtain(null, MotionEvent.ACTION_UP, ux.roundToInt(), uy.roundToInt())
+                runCatching { messenger.send(msg) }.onFailure {
+                    activePointerMessengerRef.compareAndSet(messenger, null)
+                }
+                return
+            }
+            return
+        }
+
+        if (action == MotionEvent.ACTION_MOVE) {
+            val active = activePointerMessengerRef.get() ?: return
             val now = SystemClock.uptimeMillis()
+            if (secondaryTapPointerId != -1) {
+                val sIdx = event.findPointerIndex(secondaryTapPointerId)
+                if (sIdx >= 0) {
+                    val sx = rawXAt(event, sIdx)
+                    val sy = rawYAt(event, sIdx)
+                    secondaryLastX = sx
+                    secondaryLastY = sy
+                    val dist = kotlin.math.hypot(
+                        (sx - secondaryDownX).toDouble(),
+                        (sy - secondaryDownY).toDouble()
+                    )
+                    if (!secondarySwiping && dist > 20.0) {
+                        secondarySwiping = true
+                        secondaryMovedTooFar = true
+                        lastSecondaryMoveDispatchMs = now
+                        runCatching {
+                            active.send(
+                                Message.obtain(
+                                    null,
+                                    MSG_SECONDARY_SWIPE_START,
+                                    secondaryDownX.roundToInt(),
+                                    secondaryDownY.roundToInt()
+                                )
+                            )
+                            active.send(
+                                Message.obtain(
+                                    null,
+                                    MSG_SECONDARY_SWIPE_MOVE,
+                                    sx.roundToInt(),
+                                    sy.roundToInt()
+                                )
+                            )
+                        }.onFailure {
+                            activePointerMessengerRef.compareAndSet(active, null)
+                            return
+                        }
+                    } else if (secondarySwiping && now - lastSecondaryMoveDispatchMs >= 6L) {
+                        lastSecondaryMoveDispatchMs = now
+                        runCatching {
+                            active.send(
+                                Message.obtain(
+                                    null,
+                                    MSG_SECONDARY_SWIPE_MOVE,
+                                    sx.roundToInt(),
+                                    sy.roundToInt()
+                                )
+                            )
+                        }.onFailure {
+                            activePointerMessengerRef.compareAndSet(active, null)
+                            return
+                        }
+                    } else if (dist > 76.0) {
+                        secondaryMovedTooFar = true
+                    }
+                }
+            }
+            if (event.eventTime == lastMoveEventTime) return
             if (now - lastMoveDispatchMs < 6L) return
             lastMoveEventTime = event.eventTime
             lastMoveDispatchMs = now
-            active
-        } else {
-            lastMoveEventTime = -1L
-            activePointerMessengerRef.getAndSet(null) ?: return
+            val pIdx = event.findPointerIndex(primaryDragPointerId).takeIf { it >= 0 } ?: 0
+            val msg = Message.obtain(null, action, rawXAt(event, pIdx).roundToInt(), rawYAt(event, pIdx).roundToInt())
+            runCatching {
+                active.send(msg)
+            }.onFailure {
+                activePointerMessengerRef.compareAndSet(active, null)
+            }
+            return
         }
 
-        val msg = Message.obtain(null, action, event.rawX.toInt(), event.rawY.toInt())
+        val wasSwiping = secondarySwiping
+        val cancelX = secondaryLastX.roundToInt()
+        val cancelY = secondaryLastY.roundToInt()
+        primaryDragPointerId = -1
+        secondaryTapPointerId = -1
+        secondaryMovedTooFar = false
+        secondarySwiping = false
+        lastSecondaryMoveDispatchMs = 0L
+        lastMoveEventTime = -1L
+        val messenger = activePointerMessengerRef.getAndSet(null) ?: return
+        if (wasSwiping) {
+            runCatching {
+                messenger.send(Message.obtain(null, MSG_SECONDARY_SWIPE_CANCEL, cancelX, cancelY))
+            }
+        }
+        val msg = Message.obtain(null, action, event.rawX.roundToInt(), event.rawY.roundToInt())
         runCatching {
             messenger.send(msg)
         }.onFailure {

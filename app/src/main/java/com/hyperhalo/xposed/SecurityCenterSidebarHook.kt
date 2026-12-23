@@ -1,0 +1,342 @@
+package com.hyperhalo.xposed
+
+import android.content.Context
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import com.hyperhalo.core.NativeSidebarGeometry
+import com.hyperhalo.core.PortalBridgeProvider
+import io.github.libxposed.api.XposedInterface
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Optional precision booster inside `com.miui.securitycenter`.
+ * Watches native sidebar root views via WindowManagerGlobal and reports the exact visible
+ * pill bounds (`exact = true`) to HyperHalo's PortalBridgeProvider without touching UI behavior.
+ */
+object SecurityCenterSidebarHook {
+
+    private const val TAG = "HyperHalo.SecSidebar"
+    private const val DEBOUNCE_MS = 50L
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val ipcExecutor = Executors.newSingleThreadExecutor()
+
+    private class TrackedRoot(
+        val viewRef: WeakReference<View>,
+        val title: String,
+        val layoutListener: View.OnLayoutChangeListener,
+        val attachListener: View.OnAttachStateChangeListener
+    )
+
+    private val trackedRoots: MutableMap<View, TrackedRoot> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    @Volatile
+    private var lastReportedRect: NativeSidebarGeometry.ScreenRect? = null
+
+    @Volatile
+    private var lastReportedVisible: Boolean = false
+
+    @Volatile
+    private var pendingReportRunnable: Runnable? = null
+
+    @Volatile
+    private var activeRootRef: WeakReference<View>? = null
+
+    fun install(xposed: XposedInterface, classLoader: ClassLoader) {
+        val wmgClass = runCatching {
+            XposedReflect.findClass("android.view.WindowManagerGlobal", classLoader)
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal lookup failed: ${err.message}")
+        }.getOrNull() ?: return
+
+        val addHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, wmgClass, "addView") { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val view = chain.args.firstOrNull() as? View ?: return@runCatching
+                    val params = chain.args.getOrNull(1) as? WindowManager.LayoutParams ?: return@runCatching
+                    val title = params.title?.toString()
+                    if (!NativeSidebarGeometry.isNativeSidebarWindow(
+                            NativeSidebarGeometry.SECURITY_CENTER_PKG,
+                            title,
+                            params.type
+                        )
+                    ) {
+                        return@runCatching
+                    }
+                    trackSidebarRoot(view, title.orEmpty())
+                }
+                result
+            }
+            true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.addView hook failed: ${err.message}")
+        }.getOrDefault(false)
+
+        val removeHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, wmgClass, "removeViewLocked") { chain ->
+                runCatching {
+                    val args = chain.args
+                    val view = args.firstOrNull { it is View } as? View
+                    if (view != null) {
+                        untrackSidebarRoot(view)
+                    }
+                }
+                chain.proceed()
+            }
+            true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.removeViewLocked hook failed: ${err.message}")
+        }.getOrDefault(false)
+
+        XposedReflect.logInfo(xposed, TAG, "SecurityCenterSidebarHook installed (add=$addHooked, remove=$removeHooked)")
+    }
+
+    private fun trackSidebarRoot(root: View, title: String) {
+        if (trackedRoots.containsKey(root)) return
+        val layoutListener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            scheduleReport(v)
+        }
+        val attachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                scheduleReport(v)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                if (activeRootRef?.get() === v) {
+                    reportHidden(v.context)
+                }
+            }
+        }
+        trackedRoots[root] = TrackedRoot(WeakReference(root), title, layoutListener, attachListener)
+        root.addOnLayoutChangeListener(layoutListener)
+        root.addOnAttachStateChangeListener(attachListener)
+        scheduleReport(root)
+    }
+
+    private fun untrackSidebarRoot(root: View) {
+        val tracked = trackedRoots.remove(root) ?: return
+        runCatching { root.removeOnLayoutChangeListener(tracked.layoutListener) }
+        runCatching { root.removeOnAttachStateChangeListener(tracked.attachListener) }
+        if (activeRootRef?.get() === root) {
+            pendingReportRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingReportRunnable = null
+            reportHidden(root.context)
+        }
+    }
+
+    private fun scheduleReport(root: View) {
+        pendingReportRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingReportRunnable = null
+            inspectAndReport(root)
+        }
+        pendingReportRunnable = r
+        mainHandler.postDelayed(r, DEBOUNCE_MS)
+    }
+
+    private fun isNativeToolBoxShowing(ctx: Context): Boolean = runCatching {
+        Settings.Global.getInt(ctx.contentResolver, "tool_box_show_state", 0) != 0
+    }.getOrDefault(false)
+
+    private fun inspectAndReport(root: View) {
+        val ctx = root.context?.applicationContext ?: root.context ?: return
+        if (!isNativeToolBoxShowing(ctx)) {
+            if (activeRootRef?.get() === root || lastReportedVisible) {
+                reportHidden(ctx)
+            }
+            return
+        }
+        if (!root.isAttachedToWindow || root.visibility != View.VISIBLE || !root.isShown) {
+            if (activeRootRef?.get() === root) {
+                reportHidden(ctx)
+            }
+            return
+        }
+        val (screenW, screenH, density) = readRealScreenMetrics(root, ctx)
+        if (screenW <= 0 || screenH <= 0 || screenW > screenH) {
+            if (activeRootRef?.get() === root) {
+                reportHidden(ctx)
+            }
+            return
+        }
+
+        val pillRect = findSidebarPillRect(root, screenW, screenH, density)
+        if (pillRect == null) {
+            if (activeRootRef?.get() === root) {
+                reportHidden(ctx)
+            }
+            return
+        }
+        activeRootRef = WeakReference(root)
+        if (lastReportedVisible && lastReportedRect == pillRect) return
+        lastReportedVisible = true
+        lastReportedRect = pillRect
+
+        val trackedTitle = trackedRoots[root]?.title.orEmpty()
+        ipcExecutor.execute {
+            runCatching {
+                val extras = Bundle().apply {
+                    putInt("left", pillRect.left)
+                    putInt("top", pillRect.top)
+                    putInt("right", pillRect.right)
+                    putInt("bottom", pillRect.bottom)
+                    putString("title", trackedTitle)
+                    putBoolean("exact", true)
+                }
+                ctx.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_SHOWN,
+                    null,
+                    extras
+                )
+            }
+        }
+    }
+
+    private fun reportHidden(context: Context) {
+        activeRootRef = null
+        if (!lastReportedVisible) return
+        lastReportedVisible = false
+        lastReportedRect = null
+        val appCtx = context.applicationContext ?: context
+        ipcExecutor.execute {
+            runCatching {
+                appCtx.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,
+                    null,
+                    null
+                )
+            }
+        }
+    }
+
+    private fun readRealScreenMetrics(root: View, ctx: Context): Triple<Int, Int, Float> {
+        val density = ctx.resources.displayMetrics.density
+        val wm = runCatching { ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
+        val bounds: Rect? = runCatching { wm?.maximumWindowMetrics?.bounds }.getOrNull()
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            return Triple(bounds.width(), bounds.height(), density)
+        }
+        val dm = ctx.resources.displayMetrics
+        return Triple(dm.widthPixels, dm.heightPixels, density)
+    }
+
+    private fun findSidebarPillRect(
+        root: View,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): NativeSidebarGeometry.ScreenRect? {
+        val minW = (44f * density).toInt()
+        val maxW = (140f * density).toInt()
+        val minH = (120f * density).toInt()
+        val maxH = (screenH * 0.88f).toInt()
+        val maxEdgeDist = (40f * density).toInt()
+        val loc = IntArray(2)
+
+        val candidates = ArrayList<NativeSidebarGeometry.ScreenRect>()
+        val extraParts = ArrayList<NativeSidebarGeometry.ScreenRect>()
+        val minPartW = (36f * density).toInt()
+
+        fun visit(v: View) {
+            if (!v.isShown || v.alpha <= 0.15f) return
+            val w = v.width
+            val h = v.height
+            if (w in minPartW..maxW && h > 0) {
+                v.getLocationOnScreen(loc)
+                val left = loc[0]
+                var top = loc[1]
+                val right = left + w
+                var bottom = top + h
+                // Inset transparent outer padding so the trigger hugs the real glass edge closely.
+                if (v.background == null && (v.paddingTop > 0 || v.paddingBottom > 0)) {
+                    val insetTop = top + v.paddingTop
+                    val insetBottom = bottom - v.paddingBottom
+                    if (insetBottom > insetTop) {
+                        top = insetTop
+                        bottom = insetBottom
+                    }
+                }
+                val nearLeft = left in -maxEdgeDist..maxEdgeDist
+                val nearRight = (screenW - right) in -maxEdgeDist..maxEdgeDist
+                if ((nearLeft || nearRight) && top >= 0 && bottom <= screenH + maxEdgeDist) {
+                    val clamped = NativeSidebarGeometry.ScreenRect(
+                        left = left.coerceIn(0, screenW),
+                        top = top.coerceIn(0, screenH),
+                        right = right.coerceIn(0, screenW),
+                        bottom = bottom.coerceIn(0, screenH)
+                    )
+                    if (clamped.width > 0 && clamped.height > 0) {
+                        if (w in minW..maxW && h in minH..maxH) {
+                            candidates.add(clamped)
+                        } else if (h < minH) {
+                            extraParts.add(clamped)
+                        }
+                    }
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val child = v.getChildAt(i) ?: continue
+                    visit(child)
+                }
+            }
+        }
+
+        visit(root)
+        if (candidates.isEmpty()) return null
+
+        // Pick the tallest enclosing pill container (breaking ties by largest area)
+        // so an inner RecyclerView never shadows the outer capsule or bottom "更多应用" footer.
+        val anchor = candidates.maxWithOrNull(
+            compareBy<NativeSidebarGeometry.ScreenRect> { it.height }
+                .thenBy { it.width.toLong() * it.height.toLong() }
+        ) ?: return null
+
+        var uLeft = anchor.left
+        var uTop = anchor.top
+        var uRight = anchor.right
+        var uBottom = anchor.bottom
+        val maxCenterDx = (28f * density).toInt()
+        val maxVertGap = (28f * density).toInt()
+        val anchorCx = anchor.centerX
+
+        val allParts = candidates + extraParts
+        var changed = true
+        while (changed) {
+            changed = false
+            for (part in allParts) {
+                if (kotlin.math.abs(part.centerX - anchorCx) > maxCenterDx) continue
+                val withinBand = part.top <= uBottom + maxVertGap && part.bottom >= uTop - maxVertGap
+                if (!withinBand) continue
+                val nextLeft = minOf(uLeft, part.left)
+                val nextTop = minOf(uTop, part.top)
+                val nextRight = maxOf(uRight, part.right)
+                val nextBottom = maxOf(uBottom, part.bottom)
+                if ((nextBottom - nextTop) > maxH) continue
+                if (nextLeft != uLeft || nextTop != uTop || nextRight != uRight || nextBottom != uBottom) {
+                    uLeft = nextLeft
+                    uTop = nextTop
+                    uRight = nextRight
+                    uBottom = nextBottom
+                    changed = true
+                }
+            }
+        }
+
+        return NativeSidebarGeometry.ScreenRect(uLeft, uTop, uRight, uBottom)
+            .takeIf { it.width > 0 && it.height > 0 }
+    }
+}

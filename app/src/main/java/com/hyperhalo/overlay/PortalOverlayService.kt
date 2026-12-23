@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PayloadType
 import com.hyperhalo.core.PortalPayload
 import com.hyperhalo.core.PortalSide
@@ -92,6 +93,31 @@ class PortalOverlayService : Service() {
         fun triggerCapture(context: Context, side: PortalSide = PortalSide.RIGHT) {
             val controller = PortalOverlayController.getInstance(context)
             mainHandler.post { controller.triggerScreenCapture(side) }
+        }
+
+        fun notifyNativeSidebarShown(
+            context: Context,
+            rect: NativeSidebarGeometry.ScreenRect,
+            exact: Boolean = false,
+            topAppPackage: String = ""
+        ) {
+            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
+            mainHandler.post { controller.onNativeSidebarShownFromBridge(rect, exact, topAppPackage) }
+        }
+
+        fun notifyNativeSidebarHidden(context: Context) {
+            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
+            mainHandler.post { controller.onNativeSidebarHiddenFromBridge() }
+        }
+
+        fun openTransferStationFromBridge(context: Context) {
+            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
+            mainHandler.post { controller.onOpenTransferStationFromTriggerTap() }
+        }
+
+        fun appendCollectItemFromBridge(context: Context, payload: PortalPayload) {
+            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
+            mainHandler.post { controller.onCollectItemFromBridge(payload) }
         }
 
         fun openDemo(
