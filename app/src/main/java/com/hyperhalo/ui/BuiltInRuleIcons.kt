@@ -75,8 +75,8 @@ object BuiltInRuleIcons {
             }
             "save_contact" -> drawSaveContactIcon(safeSize, cornerPx)
             "browser" -> {
-                val browserPkg = UrlExtractor.resolveDefaultBrowserPackage(context)
-                val drawable = browserPkg?.takeIf { it.isNotBlank() }?.let { loadAppIconDrawable(context, it) }
+                val browserPkg = getDefaultBrowserPackageCached(context)
+                val drawable = browserPkg.takeIf { it.isNotBlank() }?.let { loadAppIconDrawable(context, it) }
                 if (drawable != null) {
                     renderDrawableAsSquircle(drawable, safeSize, cornerPx)
                 } else {
@@ -182,7 +182,7 @@ object BuiltInRuleIcons {
 
         when (ruleId) {
             "bigbang" -> {
-                val baseStrokeW = (s * 0.068f).coerceAtLeast(1.8f)
+                val baseStrokeW = (s * 0.065f).coerceAtLeast(1.8f)
                 val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = tint
                     style = Paint.Style.FILL
@@ -220,7 +220,7 @@ object BuiltInRuleIcons {
             }
 
             "copy" -> {
-                val strokeW = (s * 0.062f).coerceAtLeast(1.6f)
+                val strokeW = (s * 0.065f).coerceAtLeast(1.6f)
                 val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = tint
                     style = Paint.Style.STROKE

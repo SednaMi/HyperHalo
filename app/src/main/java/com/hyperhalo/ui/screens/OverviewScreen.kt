@@ -3,14 +3,20 @@ package com.hyperhalo.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import android.widget.Toast
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
@@ -22,11 +28,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.em
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -34,24 +42,35 @@ import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.RootScreenCapture
+import com.hyperhalo.core.SystemToastHelper
 import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
-import com.hyperhalo.overlay.PortalOverlayService
 import com.hyperhalo.ui.components.SegmentedOptionRow
+import com.hyperhalo.ui.components.StatusBadgeChip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun OverviewScreen(contentPadding: PaddingValues) {
+fun OverviewScreen(
+    contentPadding: PaddingValues,
+    scrollBehavior: ScrollBehavior
+) {
     val context = LocalContext.current
+    val layoutDirection = LocalLayoutDirection.current
     val settings by PortalPrefs.settings.collectAsState()
     val xposedService by HyperHaloApp.xposedService.collectAsState()
     val activated = xposedService != null
@@ -102,23 +121,32 @@ fun OverviewScreen(contentPadding: PaddingValues) {
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .nestedScroll(scrollBehavior.nestedScrollConnection)
+            .overScrollVertical()
+            .scrollEndHaptic(),
         contentPadding = PaddingValues(
             top = contentPadding.calculateTopPadding() + 8.dp,
             bottom = contentPadding.calculateBottomPadding() + 24.dp,
-            start = 12.dp,
-            end = 12.dp
+            start = contentPadding.calculateStartPadding(layoutDirection) + 12.dp,
+            end = contentPadding.calculateEndPadding(layoutDirection) + 12.dp
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
+        item(key = "status_card") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(animationSpec = tween(200))
+            ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
                         text = if (activated) "LSPosed 模块已激活" else "LSPosed 模块未激活",
-                        fontSize = 18.sp,
+                        style = MiuixTheme.textStyles.title3,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (activated) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface
+                        color = if (activated) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -127,61 +155,80 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                         } else {
                             "请在 LSPosed 中勾选 HyperHalo（系统框架、传送门及常用 App），重启后长按文字或图片即可触发。"
                         },
-                        fontSize = 13.sp,
+                        style = MiuixTheme.textStyles.body2.copy(lineHeight = 1.4.em),
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    val overlayLabel = if (canDrawOverlays) "悬浮窗：已授权" else "悬浮窗：未授权"
-                    val rootLabel = when (rootAvailable) {
-                        true -> "Root：已授权"
-                        false -> "Root：未授权"
-                        null -> "Root：检测中…"
-                    }
-                    val sfgLabel = when {
-                        !settings.useHyperLightSfg -> {
-                            systemMaterialName?.let { "  ·  材质：$it" }.orEmpty()
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusBadgeChip(
+                            label = if (canDrawOverlays) "悬浮窗已授权" else "悬浮窗未授权",
+                            isPositive = canDrawOverlays
+                        )
+                        StatusBadgeChip(
+                            label = when (rootAvailable) {
+                                true -> "Root 已授权"
+                                false -> "Root 未授权"
+                                null -> "Root 检测中"
+                            },
+                            isPositive = rootAvailable
+                        )
+                        when {
+                            !settings.useHyperLightSfg -> {
+                                systemMaterialName?.let { name ->
+                                    StatusBadgeChip(label = "材质：$name", isPositive = true)
+                                }
+                            }
+                            sfgSnapshot?.active == true -> {
+                                StatusBadgeChip(label = "SFG 已联动", isPositive = true)
+                            }
+                            sfgSnapshot?.connected == true -> {
+                                StatusBadgeChip(label = "SFG 未开启", isPositive = null)
+                            }
                         }
-                        sfgSnapshot?.active == true -> "  ·  SFG：已联动"
-                        sfgSnapshot?.connected == true -> "  ·  SFG：已接入(未开启)"
-                        else -> ""
+                        xposedService?.let { service ->
+                            StatusBadgeChip(
+                                label = "${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})",
+                                isPositive = true
+                            )
+                        }
                     }
-                    val service = xposedService
-                    val fwLabel = if (service != null) {
-                        "  ·  ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})"
-                    } else {
-                        ""
-                    }
-                    Text(
-                        text = "$overlayLabel  ·  $rootLabel$sfgLabel$fwLabel",
-                        fontSize = 12.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    )
                 }
             }
         }
 
         updateInfo?.let { info ->
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+            item(key = "update_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(200),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(160)
+                        )
+                ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
                             text = "发现新版本 v${info.latestVersion}",
-                            fontSize = 16.sp,
+                            style = MiuixTheme.textStyles.title4,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary
                         )
                         Text(
                             text = "当前版本 v${info.currentVersion}，点击下方前往下载最新签名安装包。",
-                            fontSize = 13.sp,
+                            style = MiuixTheme.textStyles.body2.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
                         if (info.releaseNotes.isNotBlank()) {
                             Text(
                                 text = info.releaseNotes,
-                                fontSize = 12.sp,
+                                style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                                 maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -196,9 +243,13 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                                     )
                                 }
                             },
+                            colors = ButtonDefaults.buttonColorsPrimary(),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(text = "前往下载 v${info.latestVersion}")
+                            Text(
+                                text = "前往下载 v${info.latestVersion}",
+                                color = MiuixTheme.colorScheme.onPrimary
+                            )
                         }
                     }
                 }
@@ -206,8 +257,16 @@ fun OverviewScreen(contentPadding: PaddingValues) {
         }
 
         if (!canDrawOverlays) {
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+            item(key = "overlay_perm_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(200),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(160)
+                        )
+                ) {
                     ArrowPreference(
                         title = "授予悬浮窗权限",
                         summary = "侧边拖拽图标栏需要悬浮窗权限",
@@ -221,7 +280,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                                 true
                             }.getOrDefault(false)
                             if (!ok) {
-                                Toast.makeText(context, "无法打开悬浮窗授权页", Toast.LENGTH_SHORT).show()
+                                SystemToastHelper.show(context, "无法打开悬浮窗授权页")
                             }
                         }
                     )
@@ -229,7 +288,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
             }
         }
 
-        item {
+        item(key = "taplus_settings") {
             Card(modifier = Modifier.fillMaxWidth()) {
                 ArrowPreference(
                     title = "打开小米原生传送门设置",
@@ -243,17 +302,21 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                             true
                         }.getOrDefault(false)
                         if (!ok) {
-                            Toast.makeText(context, "未找到小米传送门设置页", Toast.LENGTH_SHORT).show()
+                            SystemToastHelper.show(context, "未找到小米传送门设置页")
                         }
                     }
                 )
             }
         }
 
-        item { SmallTitle(text = "交互与开门方式") }
+        item(key = "interaction_header") { SmallTitle(text = "交互与开门方式") }
 
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
+        item(key = "interaction_card") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(animationSpec = tween(180))
+            ) {
                 SwitchPreference(
                     title = "启用 HyperHalo 任意门",
                     summary = "总开关",
@@ -282,13 +345,14 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     checked = settings.autoCopyOnLaunch,
                     onCheckedChange = { checked -> PortalPrefs.update { it.copy(autoCopyOnLaunch = checked) } }
                 )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "侧边栏停靠模式",
-                        fontSize = 14.sp,
+                        style = MiuixTheme.textStyles.headline1,
                         fontWeight = FontWeight.Medium,
                         color = MiuixTheme.colorScheme.onSurface
                     )
@@ -310,26 +374,27 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                             "LEFT" -> "始终在屏幕左侧展开图标栏，适合左手单手握持操作。"
                             else -> "始终在屏幕右侧展开图标栏，适合右手单手大拇指直接拖入。"
                         },
-                        fontSize = 12.sp,
+                        style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
                 }
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "长按判定时长（当前 ${settings.longPressDelayMs}ms）",
-                        fontSize = 14.sp,
+                        style = MiuixTheme.textStyles.headline1.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.Medium,
                         color = MiuixTheme.colorScheme.onSurface
                     )
                     SegmentedOptionRow(
                         options = listOf(
-                            500 to "500",
-                            680 to "680",
-                            900 to "900",
-                            1200 to "1200"
+                            500 to "500ms",
+                            680 to "680ms",
+                            900 to "900ms",
+                            1200 to "1200ms"
                         ),
                         selected = settings.longPressDelayMs,
                         onSelect = { ms ->
@@ -338,7 +403,7 @@ fun OverviewScreen(contentPadding: PaddingValues) {
                     )
                     Text(
                         text = "调整模块长按防误触时长；若系统自带传送门触发太快，可在「系统设置 → 无障碍 → 触摸和按住延迟」中调成中/长。",
-                        fontSize = 12.sp,
+                        style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
                 }

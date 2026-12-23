@@ -65,5 +65,5 @@
     <!-- Crisp 4-point HyperOS AI sparkle inside upper-right portal -->
     <path
         android:fillColor="#F5FFFFFF"
-        android:pathData="M64,39 L65.3,43.2 L69.5,44.5 L65.3,45.8 L64,50 L62.7,45.8 L58.5,44.5 L62.7,43.2 Z" />
+        android:pathData="M65.5,37 L66.8,41.2 L71,42.5 L66.8,43.8 L65.5,48 L64.2,43.8 L60,42.5 L64.2,41.2 Z" />
 </vector>

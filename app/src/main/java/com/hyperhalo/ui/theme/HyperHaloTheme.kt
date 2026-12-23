@@ -1,19 +1,20 @@
 package com.hyperhalo.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.darkColorScheme
-import top.yukonga.miuix.kmp.theme.lightColorScheme
+import top.yukonga.miuix.kmp.theme.ThemeController
 
 @Composable
 fun HyperHaloTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    val colors = if (darkTheme) darkColorScheme() else lightColorScheme()
+    val controller = remember {
+        ThemeController(colorSchemeMode = ColorSchemeMode.System)
+    }
     MiuixTheme(
-        colors = colors,
+        controller = controller,
         content = content
     )
 }
