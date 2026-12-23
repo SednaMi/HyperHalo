@@ -10,6 +10,11 @@ enum class TokenKind {
     PUNCT
 }
 
+enum class BigBangMode {
+    WORD,
+    SENTENCE
+}
+
 data class BigBangToken(
     val index: Int,
     val text: String,
@@ -79,6 +84,198 @@ object BigBangTokenizer {
 
         return mergeConsecutivePunctuation(result)
     }
+
+    private val versionOrDecimalRegex = Regex("""v?\d+(?:\.\d+)+""", RegexOption.IGNORE_CASE)
+    private val commonAbbrevRegex = Regex(
+        """\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e|U\.S|U\.K|No)\.""",
+        RegexOption.IGNORE_CASE
+    )
+    private val leadingListMarkerRegex = Regex("""^\s*\d{1,3}\.\s+""")
+    private val sentenceClosingChars = setOf('”', '’', '」', '』', '》', '）', ')', ']', '"', '\'')
+    private val fullWidthTerminators = setOf('。', '！', '？', '；')
+    private val asciiTerminators = setOf('.', '!', '?', ';')
+
+    fun tokenizeBySentence(
+        rawText: String,
+        customCleanRules: List<UrlCleanRule> = emptyList()
+    ): List<BigBangToken> {
+        if (rawText.isBlank()) return emptyList()
+
+        val result = mutableListOf<BigBangToken>()
+        val len = rawText.length
+        var lineStart = 0
+        var paragraphIndex = 0
+
+        while (lineStart <= len) {
+            var lineEnd = lineStart
+            while (lineEnd < len && rawText[lineEnd] != '\n' && rawText[lineEnd] != '\r') {
+                lineEnd++
+            }
+            val line = rawText.substring(lineStart, lineEnd)
+            val beforeCount = result.size
+            if (line.isNotBlank()) {
+                splitLineIntoSentences(
+                    line = line,
+                    baseOffset = lineStart,
+                    paragraphIndex = paragraphIndex,
+                    customCleanRules = customCleanRules,
+                    out = result
+                )
+            }
+            if (result.size > beforeCount) {
+                paragraphIndex++
+            }
+
+            if (lineEnd >= len) break
+            lineStart = if (rawText[lineEnd] == '\r' && lineEnd + 1 < len && rawText[lineEnd + 1] == '\n') {
+                lineEnd + 2
+            } else {
+                lineEnd + 1
+            }
+        }
+
+        return result
+    }
+
+    private fun splitLineIntoSentences(
+        line: String,
+        baseOffset: Int,
+        paragraphIndex: Int,
+        customCleanRules: List<UrlCleanRule>,
+        out: MutableList<BigBangToken>
+    ) {
+        val protectedRanges = mutableListOf<IntRange>()
+        UrlExtractor.findUrlSpans(line, customCleanRules).forEach { span ->
+            if (span.end > span.start) protectedRanges += span.start until span.end
+        }
+        versionOrDecimalRegex.findAll(line).forEach { m ->
+            protectedRanges += m.range
+        }
+        commonAbbrevRegex.findAll(line).forEach { m ->
+            protectedRanges += m.range
+        }
+        leadingListMarkerRegex.find(line)?.let { m ->
+            protectedRanges += m.range
+        }
+
+        fun isProtected(idx: Int): Boolean = protectedRanges.any { idx in it }
+
+        var segStart = 0
+        var i = 0
+        val len = line.length
+        while (i < len) {
+            val ch = line[i]
+            var splitEnd = -1
+
+            if (!isProtected(i)) {
+                when {
+                    ch in fullWidthTerminators -> {
+                        var end = i + 1
+                        while (end < len && line[end] in fullWidthTerminators) end++
+                        while (end < len && line[end] in sentenceClosingChars) end++
+                        splitEnd = end
+                    }
+
+                    ch == '…' -> {
+                        var end = i + 1
+                        while (end < len && line[end] == '…') end++
+                        val hasEllipsisRun = (end - i) >= 2
+                        if (hasEllipsisRun) {
+                            while (end < len && line[end] in sentenceClosingChars) end++
+                            val restHasContent = line.substring(end).any { !it.isWhitespace() }
+                            if (restHasContent) {
+                                splitEnd = end
+                            } else {
+                                i = end
+                                continue
+                            }
+                        }
+                    }
+
+                    ch in asciiTerminators -> {
+                        val nextIdx = i + 1
+                        val nextCh = if (nextIdx < len) line[nextIdx] else null
+                        val validBoundary = nextCh == null ||
+                            nextCh.isWhitespace() ||
+                            nextCh in sentenceClosingChars ||
+                            isCjkChar(nextCh)
+                        if (validBoundary) {
+                            var end = nextIdx
+                            while (end < len && line[end] in asciiTerminators) end++
+                            while (end < len && line[end] in sentenceClosingChars) end++
+                            splitEnd = end
+                        }
+                    }
+                }
+            }
+
+            if (splitEnd > segStart) {
+                emitSentenceToken(line, segStart, splitEnd, baseOffset, paragraphIndex, out)
+                segStart = splitEnd
+                i = splitEnd
+            } else {
+                i++
+            }
+        }
+
+        if (segStart < len) {
+            emitSentenceToken(line, segStart, len, baseOffset, paragraphIndex, out)
+        }
+    }
+
+    private fun emitSentenceToken(
+        line: String,
+        rawStart: Int,
+        rawEnd: Int,
+        baseOffset: Int,
+        paragraphIndex: Int,
+        out: MutableList<BigBangToken>
+    ) {
+        var s = rawStart
+        var e = rawEnd
+        while (s < e && (line[s].isWhitespace() || line[s] in "\u200B\u200C\u200D\u2060\uFEFF")) s++
+        while (e > s && (line[e - 1].isWhitespace() || line[e - 1] in "\u200B\u200C\u200D\u2060\uFEFF")) e--
+        if (s >= e) return
+        val clean = cleanVisibleToken(line.substring(s, e))
+        if (clean.isEmpty()) return
+        out += BigBangToken(
+            index = out.size,
+            text = clean,
+            kind = TokenKind.WORD,
+            paragraphIndex = paragraphIndex,
+            startOffset = baseOffset + s,
+            endOffset = baseOffset + e
+        )
+    }
+
+    fun mapSelectionAcrossModes(
+        sourceTokens: List<BigBangToken>,
+        selectedIndices: Set<Int>,
+        targetTokens: List<BigBangToken>
+    ): Set<Int> {
+        if (sourceTokens.isEmpty() || selectedIndices.isEmpty() || targetTokens.isEmpty()) {
+            return emptySet()
+        }
+        val selectedSpans = sourceTokens
+            .filter { it.index in selectedIndices && it.endOffset > it.startOffset }
+            .map { it.startOffset to it.endOffset }
+        if (selectedSpans.isEmpty()) return emptySet()
+
+        val mapped = linkedSetOf<Int>()
+        for (target in targetTokens) {
+            if (target.endOffset <= target.startOffset) continue
+            val overlaps = selectedSpans.any { (s, e) ->
+                target.startOffset < e && target.endOffset > s
+            }
+            if (overlaps) {
+                mapped.add(target.index)
+            }
+        }
+        return mapped
+    }
+
+    private fun isCjkChar(ch: Char): Boolean =
+        ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
 
     private const val ESTIMATED_CHARS_PER_LINE = 22f
 
@@ -476,6 +673,7 @@ object BigBangTokenizer {
 
     private fun needsSpaceBetween(left: String, right: String): Boolean {
         if (left.isEmpty() || right.isEmpty()) return false
-        return isAsciiAlphaNum(left.last()) && isAsciiAlphaNum(right.first())
+        val last = left.last()
+        return (isAsciiAlphaNum(last) || last in ".!?;:,") && isAsciiAlphaNum(right.first())
     }
 }

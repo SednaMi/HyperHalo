@@ -21,6 +21,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
@@ -31,16 +32,22 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.hyperhalo.core.BigBangMode
 import com.hyperhalo.core.BigBangToken
 import com.hyperhalo.core.BigBangTokenizer
+import com.hyperhalo.core.CardTopHint
+import com.hyperhalo.core.CardTopHintResolver
 import com.hyperhalo.core.DiagnosticLogger
 import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
-import com.hyperhalo.core.QuickConversionEngine
 import com.hyperhalo.core.SystemToastHelper
 import com.hyperhalo.core.TokenKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -64,7 +71,9 @@ internal class BigBangPanelController(
     initialText: String,
     private val anchorCharOffset: Int = -1,
     private val anchorParagraphRatio: Float = -1f,
-    private val conversionProvider: ((String) -> QuickConversionEngine.ConversionResult?)? = null,
+    private val syncHintProvider: ((String) -> CardTopHint?)? = null,
+    private val asyncTranslationProvider: (suspend (String) -> CardTopHint?)? = null,
+    private val coroutineScope: CoroutineScope? = null,
     private val onSelectionChanged: (selectedText: String, baseText: String) -> Unit,
     private val onDragHover: (rawX: Float, rawY: Float) -> Unit,
     private val onDragFinish: (isUp: Boolean, selectedText: String) -> DropOutcome
@@ -73,6 +82,7 @@ internal class BigBangPanelController(
     enum class DropOutcome {
         LAUNCHED_AND_DISMISSED,
         RETOKENIZE_IN_PLACE,
+        STASHING_ANIMATED,
         RELEASED_OFF_TARGET
     }
 
@@ -84,6 +94,7 @@ internal class BigBangPanelController(
     }
 
     private var baseText: String = initialText
+    private var mode: BigBangMode = BigBangMode.WORD
     private var tokens: List<BigBangToken> =
         BigBangTokenizer.tokenize(initialText, PortalPrefs.getUrlCleanRules())
     private var focusedParagraphIndex: Int =
@@ -102,14 +113,21 @@ internal class BigBangPanelController(
     private var tempDragDialog: Dialog? = null
     private var tempDragRoot: View? = null
 
+    private var topRootLayout: LinearLayout? = null
+    private var modeHeaderView: LinearLayout? = null
+    private var modeWordTab: TextView? = null
+    private var modeSentenceTab: TextView? = null
+    private var modeHeaderHeightPx: Int = 0
     private var topScrollView: ScrollView? = null
     private var chipLayout: WrapChipLayout? = null
     private var bottomContainerView: LinearLayout? = null
     private var bottomScrollView: PreviewScrollView? = null
     private var bottomTextView: TextView? = null
-    private var bottomConversionDivider: View? = null
-    private var bottomConversionView: TextView? = null
-    private var activeBottomConversion: QuickConversionEngine.ConversionResult? = null
+    private var bottomHintDivider: View? = null
+    private var bottomHintView: TextView? = null
+    private var activeBottomHint: CardTopHint? = null
+    private var bottomHintJob: Job? = null
+    private var bottomHintGeneration: Int = 0
 
     private var screenW = 0
     private var screenH = 0
@@ -200,23 +218,68 @@ internal class BigBangPanelController(
         cardMaxW = (screenW - dp(77) - dp(10) - dp(14)).coerceAtLeast(dp(180))
         baseTopCardX = if (activeSide == PortalSide.RIGHT) dp(14) else dp(87)
 
-        // --- Top Card Dialog (adaptive width + wrap_content height up to ~65% of sidebar height) ---
+        // --- Top Card Dialog (mode segmented header + wrap_content chips/sentences up to ~65% of sidebar height) ---
         val tDialog = createPanelDialog()
+        modeHeaderHeightPx = dp(38)
+        val headerRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        modeHeaderView = headerRow
+        val segmentedGroup = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isDark) "#1FFFFFFF" else "#14000000"))
+                cornerRadius = dp(999).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val wordTab = createModeTabView("按词") { switchMode(BigBangMode.WORD) }
+        val sentenceTab = createModeTabView("按句") { switchMode(BigBangMode.SENTENCE) }
+        modeWordTab = wordTab
+        modeSentenceTab = sentenceTab
+        segmentedGroup.addView(wordTab)
+        segmentedGroup.addView(sentenceTab)
+        headerRow.addView(segmentedGroup)
+        updateModeHeaderStyle()
+
+        val headerDivider = View(appContext).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+            setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#1A000000"))
+        }
+
         val wrapLayout = WrapChipLayout(appContext).apply {
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(14), dp(16), dp(14), dp(16))
+            setPadding(dp(14), dp(12), dp(14), dp(16))
         }
         chipLayout = wrapLayout
 
         val scroll = ScrollView(appContext).apply {
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BOUNDS
             isVerticalScrollBarEnabled = false
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(24))
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
             addView(
                 wrapLayout,
                 FrameLayout.LayoutParams(
@@ -227,6 +290,16 @@ internal class BigBangPanelController(
         }
         topScrollView = scroll
 
+        val rootContainer = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = true
+            clipToPadding = true
+            addView(headerRow)
+            addView(headerDivider)
+            addView(scroll)
+        }
+        topRootLayout = rootContainer
+
         populateChips()
         val topMetrics = measureTopCardSize()
         topCardW = topMetrics.width
@@ -235,9 +308,9 @@ internal class BigBangPanelController(
         currentTopY = computeTopY(topCardH, includeBottom = false, bottomH = 0)
 
         val startX = topCardX + if (activeSide == PortalSide.RIGHT) dp(24) else -dp(24)
-        scroll.scaleX = 0.94f
-        scroll.scaleY = 0.94f
-        tDialog.setContentView(scroll, ViewGroup.LayoutParams(topCardW, topCardH))
+        rootContainer.scaleX = 0.94f
+        rootContainer.scaleY = 0.94f
+        tDialog.setContentView(rootContainer, ViewGroup.LayoutParams(topCardW, topCardH))
         tDialog.window?.let { win ->
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
@@ -255,7 +328,7 @@ internal class BigBangPanelController(
                 gravity = Gravity.TOP or Gravity.START
                 x = startX
                 y = currentTopY
-                alpha = 0f
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
             }
         }
         topDialog = tDialog
@@ -265,10 +338,10 @@ internal class BigBangPanelController(
             return
         }
 
-        runWhenWindowReady(tDialog) {
-            if (dismissed || topDialog !== tDialog || !tDialog.isShowing) return@runWhenWindowReady
+        HyperMaterialHelper.runWhenMaterialReady(tDialog) {
+            if (dismissed || topDialog !== tDialog || !tDialog.isShowing) return@runWhenMaterialReady
             scrollToFocusedParagraph()
-            scroll.animate()
+            rootContainer.animate()
                 .scaleX(1f)
                 .scaleY(1f)
                 .setDuration(320L)
@@ -280,7 +353,7 @@ internal class BigBangPanelController(
                 toX = topCardX,
                 fromY = null,
                 toY = null,
-                fromAlpha = 0f,
+                fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
                 toAlpha = 1f,
                 durationMs = 320L,
                 interpolator = enterInterpolator
@@ -288,34 +361,99 @@ internal class BigBangPanelController(
         }
     }
 
-    fun reTokenize(newText: String) {
-        if (dismissed) return
-        val nextTokens = BigBangTokenizer.tokenize(newText, PortalPrefs.getUrlCleanRules())
+    private fun createModeTabView(label: String, onClick: () -> Unit): TextView {
+        return TextView(appContext).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onClick()
+            }
+        }
+    }
+
+    private fun updateModeHeaderStyle() {
+        val wordSelected = mode == BigBangMode.WORD
+        applyModeTabStyle(modeWordTab, wordSelected)
+        applyModeTabStyle(modeSentenceTab, !wordSelected)
+    }
+
+    private fun applyModeTabStyle(tab: TextView?, selected: Boolean) {
+        tab ?: return
+        tab.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+        tab.setTextColor(
+            Color.parseColor(
+                when {
+                    selected && isDark -> "#FFFFFFFF"
+                    selected && !isDark -> "#FF000000"
+                    isDark -> "#B8FFFFFF"
+                    else -> "#B8111827"
+                }
+            )
+        )
+        tab.background = GradientDrawable().apply {
+            cornerRadius = dp(999).toFloat()
+            if (selected) {
+                setColor(Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF"))
+                setStroke(dp(1).coerceAtLeast(1), Color.parseColor(if (isDark) "#73FFFFFF" else "#FFFFFFFF"))
+            } else {
+                setColor(Color.TRANSPARENT)
+            }
+        }
+    }
+
+    private fun switchMode(newMode: BigBangMode) {
+        if (dismissed || mode == newMode) return
+        val cleanRules = PortalPrefs.getUrlCleanRules()
+        val nextTokens = when (newMode) {
+            BigBangMode.WORD -> BigBangTokenizer.tokenize(baseText, cleanRules)
+            BigBangMode.SENTENCE -> BigBangTokenizer.tokenizeBySentence(baseText, cleanRules)
+        }
         if (nextTokens.isEmpty()) return
-        baseText = newText
-        tokens = nextTokens
+
+        chipLayout?.cancelSentenceAssist()
         cancelFocusGlow(restoreStyle = false)
-        focusedParagraphIndex = -1
-        hasUserInteracted = false
+        hasUserInteracted = true
+        val mappedSelection = BigBangTokenizer.mapSelectionAcrossModes(tokens, selectedIndices, nextTokens)
+        mode = newMode
+        tokens = nextTokens
         selectedIndices.clear()
+        selectedIndices.addAll(mappedSelection)
+        updateModeHeaderStyle()
         populateChips()
         animateRetokenizedChips()
         topScrollView?.scrollTo(0, 0)
+        relayoutTopCard(keepBottomVisible = selectedIndices.isNotEmpty())
+        val joined = currentSelectedText
+        syncCardLayout(joined, animate = true)
+        onSelectionChanged(joined, baseText)
+    }
 
+    private fun relayoutTopCard(keepBottomVisible: Boolean) {
         val topMetrics = measureTopCardSize()
         val newTopW = topMetrics.width
         val newTopH = topMetrics.height
         topCardW = newTopW
         topCardH = newTopH
         topCardX = computeTopX(newTopW)
-        val newTopY = computeTopY(newTopH, includeBottom = false, bottomH = 0)
+        val newTopY = computeTopY(
+            topH = newTopH,
+            includeBottom = keepBottomVisible && bottomVisible,
+            bottomH = if (keepBottomVisible && bottomVisible) bottomCardH else 0
+        )
         val prevTopY = currentTopY
         currentTopY = newTopY
 
-        topScrollView?.layoutParams?.let { slp ->
-            slp.width = newTopW
-            slp.height = newTopH
-            topScrollView?.layoutParams = slp
+        topRootLayout?.layoutParams?.let { rlp ->
+            rlp.width = newTopW
+            rlp.height = newTopH
+            topRootLayout?.layoutParams = rlp
         }
 
         topDialog?.let { dlg ->
@@ -334,6 +472,19 @@ internal class BigBangPanelController(
                 }.onFailure {
                     win.setLayout(newTopW, newTopH)
                 }
+                win.decorView.post {
+                    if (!dismissed && topDialog === dlg && dlg.isShowing) {
+                        runCatching {
+                            HyperMaterialHelper.applyWindowGlassBlur(
+                                appContext,
+                                win,
+                                dp(20).toFloat(),
+                                isDark,
+                                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                            )
+                        }
+                    }
+                }
                 if (startY != newTopY || startAlpha < 0.99f || prevTopY != newTopY) {
                     animateDialogWindow(
                         dialog = dlg,
@@ -349,6 +500,25 @@ internal class BigBangPanelController(
                 }
             }
         }
+    }
+
+    fun reTokenize(newText: String) {
+        if (dismissed) return
+        val nextTokens = BigBangTokenizer.tokenize(newText, PortalPrefs.getUrlCleanRules())
+        if (nextTokens.isEmpty()) return
+        baseText = newText
+        mode = BigBangMode.WORD
+        tokens = nextTokens
+        chipLayout?.cancelSentenceAssist()
+        cancelFocusGlow(restoreStyle = false)
+        focusedParagraphIndex = -1
+        hasUserInteracted = false
+        selectedIndices.clear()
+        updateModeHeaderStyle()
+        populateChips()
+        animateRetokenizedChips()
+        topScrollView?.scrollTo(0, 0)
+        relayoutTopCard(keepBottomVisible = false)
         hideBottomDialog(animate = true)
         onSelectionChanged("", baseText)
     }
@@ -415,6 +585,10 @@ internal class BigBangPanelController(
     fun dismissImmediate() {
         dismissed = true
         bottomVisible = false
+        bottomHintGeneration++
+        bottomHintJob?.cancel()
+        bottomHintJob = null
+        chipLayout?.cancelSentenceAssist()
         cancelPendingTempDragFrame()
         cancelFocusGlow(restoreStyle = false)
         dialogAnimators.values.toList().forEach { it.cancel() }
@@ -426,14 +600,18 @@ internal class BigBangPanelController(
         bottomDialog?.let { runCatching { it.dismiss() } }
         topDialog = null
         bottomDialog = null
+        topRootLayout = null
+        modeHeaderView = null
+        modeWordTab = null
+        modeSentenceTab = null
         topScrollView = null
         chipLayout = null
         bottomContainerView = null
         bottomScrollView = null
         bottomTextView = null
-        bottomConversionDivider = null
-        bottomConversionView = null
-        activeBottomConversion = null
+        bottomHintDivider = null
+        bottomHintView = null
+        activeBottomHint = null
         chipViews.clear()
     }
 
@@ -442,16 +620,25 @@ internal class BigBangPanelController(
         container.removeAllViews()
         chipViews.clear()
 
+        val sentenceMode = mode == BigBangMode.SENTENCE
         for (token in tokens) {
             val chip = TextView(appContext).apply {
                 text = token.text
                 tag = token.index
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                gravity = Gravity.CENTER
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-                val hPad = if (token.kind == TokenKind.PUNCT) dp(8) else dp(10)
-                setPadding(hPad, dp(6), hPad, dp(6))
+                if (sentenceMode) {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    isSingleLine = false
+                    ellipsize = null
+                    setLineSpacing(0f, 1.20f)
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                } else {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    val hPad = if (token.kind == TokenKind.PUNCT) dp(8) else dp(10)
+                    setPadding(hPad, dp(6), hPad, dp(6))
+                }
                 isClickable = false
                 isFocusable = false
             }
@@ -788,13 +975,27 @@ internal class BigBangPanelController(
 
     private fun measureTopCardSize(): TopMetrics {
         val wrap = chipLayout ?: return TopMetrics(cardMaxW, dp(96))
+        modeHeaderView?.let { header ->
+            header.measure(
+                View.MeasureSpec.makeMeasureSpec(cardMaxW, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            modeHeaderHeightPx = header.measuredHeight + 1
+        }
+        if (modeHeaderHeightPx <= 0) {
+            modeHeaderHeightPx = dp(44)
+        }
         wrap.measure(
             View.MeasureSpec.makeMeasureSpec(cardMaxW, View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
         val maxTopH = (dockRefH * 0.65f).roundToInt().coerceAtLeast(dp(120))
-        val targetW = wrap.measuredWidth.coerceIn(dp(120).coerceAtMost(cardMaxW), cardMaxW)
-        val targetH = wrap.measuredHeight.coerceIn(dp(56), maxTopH)
+        val targetW = if (mode == BigBangMode.SENTENCE) {
+            cardMaxW
+        } else {
+            wrap.measuredWidth.coerceIn(dp(140).coerceAtMost(cardMaxW), cardMaxW)
+        }
+        val targetH = (wrap.measuredHeight + modeHeaderHeightPx).coerceIn(dp(56) + modeHeaderHeightPx, maxTopH)
         return TopMetrics(targetW, targetH)
     }
 
@@ -818,7 +1019,7 @@ internal class BigBangPanelController(
 
     private fun measureBottomCardSize(
         text: String,
-        conversion: QuickConversionEngine.ConversionResult?
+        hint: CardTopHint?
     ): BottomMetrics {
         val minW = dp(112)
         val maxW = cardMaxW
@@ -840,8 +1041,8 @@ internal class BigBangPanelController(
             val w = initialLayout.getLineWidth(i)
             if (w > widestLine) widestLine = w
         }
-        if (conversion != null) {
-            val convPaint = bottomConversionView?.paint ?: TextPaint().apply {
+        if (hint != null) {
+            val hintPaint = bottomHintView?.paint ?: TextPaint().apply {
                 isAntiAlias = true
                 textSize = TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_SP,
@@ -850,8 +1051,8 @@ internal class BigBangPanelController(
                 )
                 typeface = Typeface.DEFAULT_BOLD
             }
-            val convWidth = convPaint.measureText(conversion.displayLine)
-            if (convWidth > widestLine) widestLine = convWidth
+            val hintWidth = hintPaint.measureText(hint.displayLine).coerceAtMost(maxTextW.toFloat())
+            if (hintWidth > widestLine) widestLine = hintWidth
         }
         val targetW = (ceil(widestLine.toDouble()).toInt() + dp(4) + hPad).coerceIn(minW, maxW)
         val finalLayout = if (targetW < maxW) {
@@ -867,8 +1068,8 @@ internal class BigBangPanelController(
             initialLayout
         }
         val textH = (finalLayout.height + vPad).coerceIn(dp(50), dp(112))
-        val convExtraH = if (conversion != null) dp(34) else 0
-        val targetH = textH + convExtraH
+        val hintExtraH = if (hint != null) dp(34) else 0
+        val targetH = textH + hintExtraH
         return BottomMetrics(targetW, targetH, finalLayout.lineCount)
     }
 
@@ -914,7 +1115,7 @@ internal class BigBangPanelController(
             isFillViewport = true
             addView(previewText)
         }
-        val convDivider = View(appContext).apply {
+        val hintDivider = View(appContext).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 1
@@ -925,7 +1126,7 @@ internal class BigBangPanelController(
             setBackgroundColor(Color.parseColor(if (isDark) "#2EFFFFFF" else "#1A000000"))
             visibility = View.GONE
         }
-        val convText = TextView(appContext).apply {
+        val hintText = TextView(appContext).apply {
             text = ""
             setTextColor(Color.parseColor(if (isDark) "#FFE5E7EB" else "#E61F2937"))
             setShadowLayer(
@@ -946,10 +1147,10 @@ internal class BigBangPanelController(
             )
             visibility = View.GONE
             setOnClickListener { view ->
-                val conv = activeBottomConversion ?: return@setOnClickListener
+                val hint = activeBottomHint ?: return@setOnClickListener
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                HyperFreeformLauncher.copyTextReliably(appContext, conv.copyValue)
-                SystemToastHelper.show(appContext, "已复制换算结果：${conv.copyValue}")
+                HyperFreeformLauncher.copyTextReliably(appContext, hint.copyValue)
+                SystemToastHelper.show(appContext, hint.copyToast)
             }
         }
         val container = LinearLayout(appContext).apply {
@@ -959,14 +1160,14 @@ internal class BigBangPanelController(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             addView(scroll)
-            addView(convDivider)
-            addView(convText)
+            addView(hintDivider)
+            addView(hintText)
         }
         bottomContainerView = container
         bottomTextView = previewText
         bottomScrollView = scroll
-        bottomConversionDivider = convDivider
-        bottomConversionView = convText
+        bottomHintDivider = hintDivider
+        bottomHintView = hintText
 
         bDialog.setContentView(
             container,
@@ -992,7 +1193,7 @@ internal class BigBangPanelController(
                 gravity = Gravity.TOP or Gravity.START
                 x = topCardX
                 y = currentTopY + topCardH + pairGapH
-                alpha = 0f
+                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
             }
         }
         bottomDialog = bDialog
@@ -1002,135 +1203,172 @@ internal class BigBangPanelController(
     private fun syncCardLayout(selectedText: String, animate: Boolean) {
         if (dismissed) return
         val hasSelection = selectedText.isNotBlank()
+        val generation = ++bottomHintGeneration
+        bottomHintJob?.cancel()
+        bottomHintJob = null
 
         if (hasSelection) {
-            val bDlg = ensureBottomDialog()
-            val conversion = conversionProvider?.invoke(selectedText)
-            activeBottomConversion = conversion
-            val metrics = measureBottomCardSize(selectedText, conversion)
-            val newW = metrics.width
-            val newH = metrics.height
-            val newTopY = computeTopY(topCardH, includeBottom = true, bottomH = newH)
-            val newBottomY = newTopY + topCardH + pairGapH
-            val newBottomX = if (activeSide == PortalSide.RIGHT) {
-                baseTopCardX + cardMaxW - newW
-            } else {
-                baseTopCardX
-            }
+            val syncHint = syncHintProvider?.invoke(selectedText)
+            applyBottomCardState(selectedText, syncHint, animate)
 
-            animateTopDialogY(newTopY, animate)
-
-            val wasVisible = bottomVisible
-            bottomVisible = true
-            bottomCardW = newW
-            bottomCardH = newH
-            bottomCardX = newBottomX
-            bottomCardY = newBottomY
-
-            bottomTextView?.apply {
-                gravity = if (metrics.lineCount <= 1) {
-                    Gravity.CENTER_VERTICAL or Gravity.START
-                } else {
-                    Gravity.TOP or Gravity.START
-                }
-                text = selectedText
-            }
-            bottomConversionDivider?.visibility = if (conversion != null) View.VISIBLE else View.GONE
-            bottomConversionView?.apply {
-                if (conversion != null) {
-                    text = conversion.displayLine
-                    visibility = View.VISIBLE
-                } else {
-                    text = ""
-                    visibility = View.GONE
-                }
-            }
-            bottomScrollView?.apply {
-                scrollTo(0, 0)
-                requestLayout()
-            }
-            bottomTextView?.requestLayout()
-            bottomContainerView?.requestLayout()
-
-            bDlg.window?.let { win ->
-                val lp = win.attributes
-                lp.width = newW
-                lp.height = newH
-                if (!wasVisible || !bDlg.isShowing) {
-                    val startY = newBottomY + dp(18)
-                    lp.x = newBottomX
-                    lp.y = if (animate) startY else newBottomY
-                    lp.alpha = if (animate) 0f else 1f
-                    win.setLayout(newW, newH)
-                    win.attributes = lp
-                    if (animate) {
-                        bottomContainerView?.apply {
-                            animate().cancel()
-                            scaleX = 0.93f
-                            scaleY = 0.93f
-                        }
-                    } else {
-                        bottomContainerView?.apply {
-                            animate().cancel()
-                            scaleX = 1f
-                            scaleY = 1f
-                        }
-                    }
-                    if (!bDlg.isShowing) {
-                        runCatching { bDlg.show() }.onFailure { err ->
-                            DiagnosticLogger.w("BigBangPanel", "Failed to show bottomDialog", err)
-                        }
-                    } else {
-                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
-                    }
-                    win.decorView.invalidateOutline()
-                    if (animate) {
-                        runWhenWindowReady(bDlg) {
-                            if (dismissed || !bottomVisible || bottomDialog !== bDlg || !bDlg.isShowing) {
-                                return@runWhenWindowReady
-                            }
-                            bottomContainerView?.animate()
-                                ?.scaleX(1f)
-                                ?.scaleY(1f)
-                                ?.setDuration(290L)
-                                ?.setInterpolator(enterInterpolator)
-                                ?.start()
-                            animateDialogWindow(
-                                dialog = bDlg,
-                                fromX = null,
-                                toX = null,
-                                fromY = startY,
-                                toY = bottomCardY,
-                                fromAlpha = 0f,
-                                toAlpha = 1f,
-                                durationMs = 290L,
-                                interpolator = enterInterpolator
-                            )
-                        }
-                    }
-                } else {
-                    lp.x = newBottomX
-                    lp.y = newBottomY
-                    lp.alpha = 1f
-                    bottomContainerView?.apply {
-                        scaleX = 1f
-                        scaleY = 1f
-                    }
-                    dialogAnimators.remove(bDlg)?.cancel()
-                    runCatching {
-                        windowManager?.updateViewLayout(win.decorView, lp)
-                        win.decorView.invalidateOutline()
-                        win.findViewById<View>(android.R.id.content)?.invalidateOutline()
-                    }.onFailure {
-                        win.setLayout(newW, newH)
+            val scope = coroutineScope
+            val translate = asyncTranslationProvider
+            if (scope != null && translate != null &&
+                CardTopHintResolver.shouldAttemptTranslation(syncHint, selectedText, PortalPrefs.getUrlCleanRules())
+            ) {
+                bottomHintJob = scope.launch {
+                    delay(160L)
+                    if (dismissed || generation != bottomHintGeneration) return@launch
+                    val asyncHint = translate(selectedText) ?: return@launch
+                    if (dismissed || generation != bottomHintGeneration) return@launch
+                    if (CardTopHintResolver.canReplace(activeBottomHint, asyncHint)) {
+                        applyBottomCardState(selectedText, asyncHint, animate = false)
                     }
                 }
             }
         } else {
-            activeBottomConversion = null
+            activeBottomHint = null
             val newTopY = computeTopY(topCardH, includeBottom = false, bottomH = 0)
             animateTopDialogY(newTopY, animate)
             hideBottomDialog(animate)
+        }
+    }
+
+    private fun applyBottomCardState(selectedText: String, hint: CardTopHint?, animate: Boolean) {
+        if (dismissed || selectedText.isBlank()) return
+        val bDlg = ensureBottomDialog()
+        activeBottomHint = hint
+        val metrics = measureBottomCardSize(selectedText, hint)
+        val newW = metrics.width
+        val newH = metrics.height
+        val newTopY = computeTopY(topCardH, includeBottom = true, bottomH = newH)
+        val newBottomY = newTopY + topCardH + pairGapH
+        val newBottomX = if (activeSide == PortalSide.RIGHT) {
+            baseTopCardX + cardMaxW - newW
+        } else {
+            baseTopCardX
+        }
+
+        animateTopDialogY(newTopY, animate)
+
+        val wasVisible = bottomVisible
+        bottomVisible = true
+        bottomCardW = newW
+        bottomCardH = newH
+        bottomCardX = newBottomX
+        bottomCardY = newBottomY
+
+        bottomTextView?.apply {
+            gravity = if (metrics.lineCount <= 1) {
+                Gravity.CENTER_VERTICAL or Gravity.START
+            } else {
+                Gravity.TOP or Gravity.START
+            }
+            text = selectedText
+        }
+        bottomHintDivider?.visibility = if (hint != null) View.VISIBLE else View.GONE
+        bottomHintView?.apply {
+            if (hint != null) {
+                text = hint.displayLine
+                visibility = View.VISIBLE
+            } else {
+                text = ""
+                visibility = View.GONE
+            }
+        }
+        bottomScrollView?.apply {
+            scrollTo(0, 0)
+            requestLayout()
+        }
+        bottomTextView?.requestLayout()
+        bottomContainerView?.requestLayout()
+
+        bDlg.window?.let { win ->
+            val lp = win.attributes
+            lp.width = newW
+            lp.height = newH
+            if (!wasVisible || !bDlg.isShowing) {
+                val startY = newBottomY + dp(18)
+                lp.x = newBottomX
+                lp.y = if (animate) startY else newBottomY
+                lp.alpha = if (animate) HyperMaterialHelper.WARMUP_HIDDEN_ALPHA else 1f
+                win.setLayout(newW, newH)
+                win.attributes = lp
+                if (animate) {
+                    bottomContainerView?.apply {
+                        animate().cancel()
+                        scaleX = 0.93f
+                        scaleY = 0.93f
+                    }
+                } else {
+                    bottomContainerView?.apply {
+                        animate().cancel()
+                        scaleX = 1f
+                        scaleY = 1f
+                    }
+                }
+                if (!bDlg.isShowing) {
+                    runCatching { bDlg.show() }.onFailure { err ->
+                        DiagnosticLogger.w("BigBangPanel", "Failed to show bottomDialog", err)
+                    }
+                } else {
+                    runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                }
+                win.decorView.invalidateOutline()
+                if (animate) {
+                    HyperMaterialHelper.runWhenMaterialReady(bDlg) {
+                        if (dismissed || !bottomVisible || bottomDialog !== bDlg || !bDlg.isShowing) {
+                            return@runWhenMaterialReady
+                        }
+                        bottomContainerView?.animate()
+                            ?.scaleX(1f)
+                            ?.scaleY(1f)
+                            ?.setDuration(290L)
+                            ?.setInterpolator(enterInterpolator)
+                            ?.start()
+                        animateDialogWindow(
+                            dialog = bDlg,
+                            fromX = null,
+                            toX = null,
+                            fromY = startY,
+                            toY = bottomCardY,
+                            fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
+                            toAlpha = 1f,
+                            durationMs = 290L,
+                            interpolator = enterInterpolator
+                        )
+                    }
+                }
+            } else {
+                lp.x = newBottomX
+                lp.y = newBottomY
+                lp.alpha = 1f
+                bottomContainerView?.apply {
+                    scaleX = 1f
+                    scaleY = 1f
+                }
+                dialogAnimators.remove(bDlg)?.cancel()
+                runCatching {
+                    windowManager?.updateViewLayout(win.decorView, lp)
+                    win.decorView.invalidateOutline()
+                    win.findViewById<View>(android.R.id.content)?.invalidateOutline()
+                }.onFailure {
+                    win.setLayout(newW, newH)
+                }
+                win.decorView.post {
+                    if (!dismissed && bottomVisible && bottomDialog === bDlg && bDlg.isShowing) {
+                        runCatching {
+                            HyperMaterialHelper.applyWindowGlassBlur(
+                                appContext,
+                                win,
+                                dp(20).toFloat(),
+                                isDark,
+                                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1214,6 +1452,15 @@ internal class BigBangPanelController(
         private var activeDraggedText = ""
         private val dragSlopPx = dp(8).toFloat()
 
+        val currentDraggedText: String
+            get() = activeDraggedText.ifBlank { currentSelectedText }
+
+        fun cancelActiveDrag() {
+            dragging = false
+            scrollingPreview = false
+            activeDraggedText = ""
+        }
+
         @SuppressLint("ClickableViewAccessibility")
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             if (dismissed) return false
@@ -1282,6 +1529,8 @@ internal class BigBangPanelController(
                                 post { reTokenize(selected) }
                             }
 
+                            DropOutcome.STASHING_ANIMATED -> Unit
+
                             DropOutcome.RELEASED_OFF_TARGET -> {
                                 fadeOutTempDragCard()
                                 animatePanelsAlpha(1f, 130L)
@@ -1349,7 +1598,7 @@ internal class BigBangPanelController(
         chip.setTextColor(textColor)
         chip.background = GradientDrawable().apply {
             setColor(bgColor)
-            cornerRadius = dp(999).toFloat()
+            cornerRadius = if (mode == BigBangMode.SENTENCE) dp(12).toFloat() else dp(999).toFloat()
             if (strokeWidth > 0) {
                 setStroke(strokeWidth, strokeColor)
             }
@@ -1474,6 +1723,64 @@ internal class BigBangPanelController(
                 runCatching { dlg.dismiss() }
             }
         }
+    }
+
+    val activeDragText: String
+        get() = bottomScrollView?.currentDraggedText?.takeIf { it.isNotBlank() } ?: currentSelectedText
+
+    fun animateTempDragCardSuctionTo(targetCX: Int, targetCY: Int, onEnd: () -> Unit) {
+        bottomScrollView?.cancelActiveDrag()
+        cancelPendingTempDragFrame()
+        animatePanelsAlpha(0f, 155L)
+        val dlg = tempDragDialog
+        val win = dlg?.window
+        if (dlg == null || win == null || !dlg.isShowing) {
+            dismissTempDragCardImmediate()
+            onEnd()
+            return
+        }
+        val root = tempDragRoot
+        val w = (root?.width?.takeIf { it > 0 } ?: root?.measuredWidth ?: dp(108)).coerceAtLeast(dp(84))
+        val h = (root?.height?.takeIf { it > 0 } ?: root?.measuredHeight ?: dp(48)).coerceAtLeast(dp(44))
+        val startX = win.attributes.x
+        val startY = win.attributes.y
+        val endX = (targetCX - w / 2f).roundToInt()
+        val endY = (targetCY - h / 2f).roundToInt()
+        val dx = endX - startX
+        val dy = endY - startY
+        val startAlpha = win.attributes.alpha
+
+        val scaleTarget = win.findViewById<View>(android.R.id.content) ?: root
+        scaleTarget?.animate()?.cancel()
+        scaleTarget?.animate()
+            ?.scaleX(0.18f)
+            ?.scaleY(0.18f)
+            ?.setDuration(170L)
+            ?.setInterpolator(AccelerateInterpolator(1.3f))
+            ?.start()
+
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 170L
+            interpolator = AccelerateInterpolator(1.3f)
+            addUpdateListener { a ->
+                if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                val f = a.animatedFraction
+                val lp = win.attributes
+                lp.x = (startX + dx * f).roundToInt()
+                lp.y = (startY + dy * f).roundToInt()
+                lp.alpha = startAlpha * (1f - f)
+                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    runningAnimators.remove(this@apply)
+                    dismissTempDragCardImmediate()
+                    onEnd()
+                }
+            })
+        }
+        runningAnimators.add(anim)
+        anim.start()
     }
 
     private fun dismissTempDragCardImmediate() {
@@ -1657,6 +1964,90 @@ internal class BigBangPanelController(
         private var sweepTargetSelect = true
         private var preSweepSelected: Set<Int> = emptySet()
         private var lastSweptChipIndex = -1
+        private var lastTouchRawY = 0f
+        private var sentenceEdgeScrollRunning = false
+        private val sentenceHoldRunnable = Runnable {
+            if (!dismissed && mode == BigBangMode.SENTENCE && gestureMode == GestureMode.PENDING && downChipIndex >= 0) {
+                gestureMode = GestureMode.SWEEP
+                parent?.requestDisallowInterceptTouchEvent(true)
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                lastSweptChipIndex = downChipIndex
+                applySweepRange(downChipIndex, downChipIndex, sweepTargetSelect, preSweepSelected)
+                updateSentenceEdgeScroll(lastTouchRawY)
+            }
+        }
+        private val sentenceScrollLoc = IntArray(2)
+        private val sentenceEdgeScrollCallback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!sentenceEdgeScrollRunning || dismissed || gestureMode != GestureMode.SWEEP) {
+                    sentenceEdgeScrollRunning = false
+                    return
+                }
+                val sv = topScrollView ?: run {
+                    sentenceEdgeScrollRunning = false
+                    return
+                }
+                sv.getLocationOnScreen(sentenceScrollLoc)
+                val edgeZone = dp(40).toFloat()
+                val topEdge = sentenceScrollLoc[1] + edgeZone
+                val bottomEdge = sentenceScrollLoc[1] + sv.height - edgeZone
+                val step = when {
+                    lastTouchRawY < topEdge && sv.canScrollVertically(-1) -> {
+                        val t = ((topEdge - lastTouchRawY) / edgeZone).coerceIn(0f, 1f)
+                        -(dp(4) + (t * dp(10)).roundToInt())
+                    }
+                    lastTouchRawY > bottomEdge && sv.canScrollVertically(1) -> {
+                        val t = ((lastTouchRawY - bottomEdge) / edgeZone).coerceIn(0f, 1f)
+                        dp(4) + (t * dp(10)).roundToInt()
+                    }
+                    else -> 0
+                }
+                if (step != 0) {
+                    sv.scrollBy(0, step)
+                    val localY = lastTouchRawY - sentenceScrollLoc[1] + sv.scrollY - paddingTop
+                    val hit = hitTestChipIndex(width / 2f, localY)
+                    if (hit >= 0 && hit != lastSweptChipIndex) {
+                        lastSweptChipIndex = hit
+                        if (applySweepRange(downChipIndex, hit, sweepTargetSelect, preSweepSelected)) {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                    }
+                    Choreographer.getInstance().postFrameCallback(this)
+                } else {
+                    sentenceEdgeScrollRunning = false
+                }
+            }
+        }
+
+        fun cancelSentenceAssist() {
+            removeCallbacks(sentenceHoldRunnable)
+            if (sentenceEdgeScrollRunning) {
+                sentenceEdgeScrollRunning = false
+                Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+            }
+        }
+
+        private fun updateSentenceEdgeScroll(rawY: Float) {
+            if (mode != BigBangMode.SENTENCE || gestureMode != GestureMode.SWEEP) {
+                if (sentenceEdgeScrollRunning) {
+                    sentenceEdgeScrollRunning = false
+                    Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+                }
+                return
+            }
+            val sv = topScrollView ?: return
+            sv.getLocationOnScreen(sentenceScrollLoc)
+            val edgeZone = dp(40).toFloat()
+            val nearEdge = (rawY < sentenceScrollLoc[1] + edgeZone && sv.canScrollVertically(-1)) ||
+                (rawY > sentenceScrollLoc[1] + sv.height - edgeZone && sv.canScrollVertically(1))
+            if (nearEdge && !sentenceEdgeScrollRunning) {
+                sentenceEdgeScrollRunning = true
+                Choreographer.getInstance().postFrameCallback(sentenceEdgeScrollCallback)
+            } else if (!nearEdge && sentenceEdgeScrollRunning) {
+                sentenceEdgeScrollRunning = false
+                Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+            }
+        }
 
         private fun paragraphOf(child: View): Int {
             val tokenIdx = (child.tag as? Int) ?: -1
@@ -1667,6 +2058,33 @@ internal class BigBangPanelController(
             val widthMode = MeasureSpec.getMode(widthMeasureSpec)
             val maxWidth = MeasureSpec.getSize(widthMeasureSpec)
             val availWidth = (maxWidth - paddingLeft - paddingRight).coerceAtLeast(1)
+
+            if (mode == BigBangMode.SENTENCE) {
+                val sentenceParagraphGap = dp(14)
+                var totalHeight = 0
+                var prevParagraph = -1
+                var visibleCount = 0
+                val childWidthSpec = MeasureSpec.makeMeasureSpec(availWidth, MeasureSpec.EXACTLY)
+                val childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                for (i in 0 until childCount) {
+                    val child = getChildAt(i)
+                    if (child.visibility == View.GONE) continue
+                    child.measure(childWidthSpec, childHeightSpec)
+                    val para = paragraphOf(child)
+                    if (visibleCount > 0) {
+                        totalHeight += if (prevParagraph >= 0 && para != prevParagraph) {
+                            sentenceParagraphGap
+                        } else {
+                            verticalSpacing
+                        }
+                    }
+                    totalHeight += child.measuredHeight
+                    prevParagraph = para
+                    visibleCount++
+                }
+                setMeasuredDimension(maxWidth, totalHeight + paddingTop + paddingBottom)
+                return
+            }
 
             var lineWidth = 0
             var maxLineWidth = 0
@@ -1716,6 +2134,30 @@ internal class BigBangPanelController(
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             val availWidth = (r - l - paddingLeft - paddingRight).coerceAtLeast(1)
+            if (mode == BigBangMode.SENTENCE) {
+                val sentenceParagraphGap = dp(14)
+                var y = paddingTop
+                var prevParagraph = -1
+                var visibleCount = 0
+                for (i in 0 until childCount) {
+                    val child = getChildAt(i)
+                    if (child.visibility == View.GONE) continue
+                    val para = paragraphOf(child)
+                    if (visibleCount > 0) {
+                        y += if (prevParagraph >= 0 && para != prevParagraph) {
+                            sentenceParagraphGap
+                        } else {
+                            verticalSpacing
+                        }
+                    }
+                    val targetH = child.measuredHeight
+                    child.layout(paddingLeft, y, paddingLeft + availWidth, y + targetH)
+                    y += targetH
+                    prevParagraph = para
+                    visibleCount++
+                }
+                return
+            }
             val rows = mutableListOf<MutableList<View>>()
             val rowParagraphs = mutableListOf<Int>()
             var currentRow = mutableListOf<View>()
@@ -1831,31 +2273,69 @@ internal class BigBangPanelController(
                     clearFocusHighlightIfNeeded()
                     downX = event.x
                     downY = event.y
+                    lastTouchRawY = event.rawY
                     downChipIndex = hit
                     sweepTargetSelect = hit !in selectedIndices
                     preSweepSelected = selectedIndices.toSet()
                     gestureMode = GestureMode.PENDING
                     lastSweptChipIndex = -1
+                    if (mode == BigBangMode.SENTENCE) {
+                        val sv = topScrollView
+                        val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
+                        if (scrollable) {
+                            postDelayed(sentenceHoldRunnable, 180L)
+                        }
+                    }
                     return true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    lastTouchRawY = event.rawY
                     val dx = abs(event.x - downX)
                     val dy = abs(event.y - downY)
                     when (gestureMode) {
                         GestureMode.PENDING -> {
-                            if (dx > sweepSlop && dx >= dy * 0.85f) {
-                                gestureMode = GestureMode.SWEEP
-                                parent?.requestDisallowInterceptTouchEvent(true)
-                                val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
-                                lastSweptChipIndex = cur
-                                if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            if (mode == BigBangMode.SENTENCE) {
+                                val sv = topScrollView
+                                val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
+                                if (!scrollable && (dy > sweepSlop || dx > sweepSlop)) {
+                                    removeCallbacks(sentenceHoldRunnable)
+                                    gestureMode = GestureMode.SWEEP
+                                    parent?.requestDisallowInterceptTouchEvent(true)
+                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
+                                    lastSweptChipIndex = cur
+                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
+                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                } else if (scrollable && dx > sweepSlop && dx >= dy * 0.85f) {
+                                    removeCallbacks(sentenceHoldRunnable)
+                                    gestureMode = GestureMode.SWEEP
+                                    parent?.requestDisallowInterceptTouchEvent(true)
+                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
+                                    lastSweptChipIndex = cur
+                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
+                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                } else if (scrollable && dy > sweepSlop && dy > dx * 1.15f) {
+                                    removeCallbacks(sentenceHoldRunnable)
+                                    gestureMode = GestureMode.SCROLL
+                                    parent?.requestDisallowInterceptTouchEvent(false)
+                                    return false
                                 }
-                            } else if (dy > sweepSlop && dy > dx * 1.15f) {
-                                gestureMode = GestureMode.SCROLL
-                                parent?.requestDisallowInterceptTouchEvent(false)
-                                return false
+                            } else {
+                                if (dx > sweepSlop && dx >= dy * 0.85f) {
+                                    gestureMode = GestureMode.SWEEP
+                                    parent?.requestDisallowInterceptTouchEvent(true)
+                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
+                                    lastSweptChipIndex = cur
+                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
+                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                } else if (dy > sweepSlop && dy > dx * 1.15f) {
+                                    gestureMode = GestureMode.SCROLL
+                                    parent?.requestDisallowInterceptTouchEvent(false)
+                                    return false
+                                }
                             }
                         }
 
@@ -1867,6 +2347,9 @@ internal class BigBangPanelController(
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
                             }
+                            if (mode == BigBangMode.SENTENCE) {
+                                updateSentenceEdgeScroll(event.rawY)
+                            }
                         }
 
                         else -> return false
@@ -1875,6 +2358,7 @@ internal class BigBangPanelController(
                 }
 
                 MotionEvent.ACTION_UP -> {
+                    cancelSentenceAssist()
                     if (gestureMode == GestureMode.PENDING && downChipIndex >= 0) {
                         if (setChipSelected(downChipIndex, sweepTargetSelect)) {
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -1885,6 +2369,7 @@ internal class BigBangPanelController(
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
+                    cancelSentenceAssist()
                     resetGesture()
                     return true
                 }
@@ -1893,6 +2378,7 @@ internal class BigBangPanelController(
         }
 
         private fun resetGesture() {
+            cancelSentenceAssist()
             gestureMode = GestureMode.NONE
             downChipIndex = -1
             preSweepSelected = emptySet()

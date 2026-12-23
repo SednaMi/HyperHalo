@@ -214,4 +214,52 @@ class BigBangTokenizerTest {
         val maxPara = tokens.maxOf { it.paragraphIndex }
         assertEquals(maxPara, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = 0.98f, rawText = raw))
     }
+
+    @Test
+    fun tokenizeBySentence_splitsProperlyAndProtectsUrlsDecimalsAndListMarkers() {
+        val raw = """
+            1. 升级 HyperOS v0.6.0，访问 https://example.com/a.b?c=1！效果不错。
+            第二段的第一句。“真的吗？”他问道。……后面还有一句。
+            Hello Mr. Smith! Version 3.14 is ready.
+        """.trimIndent()
+        val sentences = BigBangTokenizer.tokenizeBySentence(raw)
+        val texts = sentences.map { it.text }
+
+        assertEquals(
+            listOf(
+                "1. 升级 HyperOS v0.6.0，访问 https://example.com/a.b?c=1！",
+                "效果不错。",
+                "第二段的第一句。",
+                "“真的吗？”",
+                "他问道。",
+                "……",
+                "后面还有一句。",
+                "Hello Mr. Smith!",
+                "Version 3.14 is ready."
+            ),
+            texts
+        )
+
+        val enJoined = BigBangTokenizer.joinSelectedTokens(sentences, setOf(7, 8))
+        assertEquals("Hello Mr. Smith! Version 3.14 is ready.", enJoined)
+
+        val zhJoined = BigBangTokenizer.joinSelectedTokens(sentences, setOf(0, 1))
+        assertEquals("1. 升级 HyperOS v0.6.0，访问 https://example.com/a.b?c=1！效果不错。", zhJoined)
+    }
+
+    @Test
+    fun mapSelectionAcrossModes_preservesSelectedSpanBetweenSentenceAndWord() {
+        val raw = "第一句话很清晰。第二句话用来测试映射！"
+        val sentenceTokens = BigBangTokenizer.tokenizeBySentence(raw)
+        val wordTokens = BigBangTokenizer.tokenize(raw)
+
+        // Select second sentence -> switch to word mode -> all words in second sentence stay selected
+        val mappedWords = BigBangTokenizer.mapSelectionAcrossModes(sentenceTokens, setOf(1), wordTokens)
+        assertTrue(mappedWords.isNotEmpty())
+        assertEquals("第二句话用来测试映射！", BigBangTokenizer.joinSelectedTokens(wordTokens, mappedWords))
+
+        // Switch back to sentence mode -> second sentence stays selected
+        val mappedSentences = BigBangTokenizer.mapSelectionAcrossModes(wordTokens, mappedWords, sentenceTokens)
+        assertEquals(setOf(1), mappedSentences)
+    }
 }
