@@ -33,7 +33,9 @@ import com.hyperhalo.core.QuickConversionEngine
 import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
 import com.hyperhalo.ui.components.SelectablePillChip
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.SmallTitle
@@ -63,6 +65,7 @@ fun SettingsScreen(contentPadding: PaddingValues) {
     var updateStatusText by remember { mutableStateOf<String?>(null) }
     var latestUpdateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var logExportStatus by remember { mutableStateOf<String?>(null) }
+    var exportingLog by remember { mutableStateOf(false) }
 
     var newBlacklistPkg by remember { mutableStateOf("") }
     var fxStatusText by remember { mutableStateOf<String?>(null) }
@@ -325,19 +328,28 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                     title = "导出运行日志",
                     summary = "一键打包设备信息、规则状态与最近运行日志，便于排查问题与反馈",
                     onClick = {
-                        DiagnosticLogger.exportToCacheFile(context)
-                            .onSuccess { file ->
-                                DiagnosticLogger.shareExportedLog(context, file)
-                                    .onSuccess {
-                                        logExportStatus = "已导出：${file.name}"
-                                    }
-                                    .onFailure { err ->
-                                        logExportStatus = "调起分享失败：${err.message}"
-                                    }
+                        if (exportingLog) return@ArrowPreference
+                        exportingLog = true
+                        logExportStatus = "正在打包运行日志..."
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                DiagnosticLogger.exportToCacheFile(context)
                             }
-                            .onFailure { err ->
-                                logExportStatus = "导出日志失败：${err.message}"
-                            }
+                            result
+                                .onSuccess { file ->
+                                    DiagnosticLogger.shareExportedLog(context, file)
+                                        .onSuccess {
+                                            logExportStatus = "已导出：${file.name}"
+                                        }
+                                        .onFailure { err ->
+                                            logExportStatus = "调起分享失败：${err.message}"
+                                        }
+                                }
+                                .onFailure { err ->
+                                    logExportStatus = "导出日志失败：${err.message}"
+                                }
+                            exportingLog = false
+                        }
                     }
                 )
 

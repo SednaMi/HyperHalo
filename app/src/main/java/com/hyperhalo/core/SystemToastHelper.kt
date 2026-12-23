@@ -1,14 +1,16 @@
 package com.hyperhalo.core
 
+import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import com.hyperhalo.BuildConfig
-import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 
 /**
@@ -30,12 +32,14 @@ object SystemToastHelper {
             runCatching { activeToast?.cancel() }
             activeToast = null
 
-            val notificationsEnabled = runCatching {
+            val hasPostNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                appCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            val canShowDirectToast = hasPostNotifPerm && runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)
                     ?.areNotificationsEnabled() == true
             }.getOrDefault(false)
 
-            if (notificationsEnabled) {
+            if (canShowDirectToast) {
                 val shown = runCatching {
                     val toast = Toast.makeText(appCtx, clean, duration)
                     activeToast = toast
@@ -46,19 +50,17 @@ object SystemToastHelper {
                 if (shown) return@Runnable
             }
 
-            if (HyperHaloApp.isModuleActivated()) {
-                val sent = runCatching {
-                    val intent = Intent(SystemServerHook.ACTION_SYSTEM_TOAST).apply {
-                        setPackage(appCtx.packageName)
-                        putExtra("message", clean)
-                        putExtra("duration", duration)
-                    }
-                    appCtx.sendBroadcast(intent)
-                    if (BuildConfig.DEBUG) Log.i(TAG, "system_server toast broadcast sent")
-                    true
-                }.getOrDefault(false)
-                if (sent) return@Runnable
-            }
+            val sent = runCatching {
+                val intent = Intent(SystemServerHook.ACTION_SYSTEM_TOAST).apply {
+                    setPackage(appCtx.packageName)
+                    putExtra("message", clean)
+                    putExtra("duration", duration)
+                }
+                appCtx.sendBroadcast(intent)
+                if (BuildConfig.DEBUG) Log.i(TAG, "system_server toast broadcast sent")
+                true
+            }.getOrDefault(false)
+            if (sent) return@Runnable
 
             runCatching {
                 val toast = Toast.makeText(appCtx, clean, duration)

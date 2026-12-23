@@ -3,14 +3,23 @@ package com.hyperhalo.core
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.hyperhalo.BuildConfig
 import com.hyperhalo.HyperHaloApp
+import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Lightweight in-memory ring-buffer diagnostic logger + one-click log exporter for SettingsScreen.
@@ -81,6 +90,10 @@ object DiagnosticLogger {
         sb.appendLine("Rules: custom=${PortalPrefs.getCustomRules().size}, disabled=${settings.disabledRuleIds.size}, blacklist=${settings.blacklistedPackages.size}")
         sb.appendLine()
 
+        sb.appendLine("----- Bridge & Hook Status -----")
+        sb.appendLine(PortalBridgeProvider.snapshotDiagnosticInfo())
+        sb.appendLine()
+
         sb.appendLine("----- In-App Ring Buffer (${snapshotLines().size} lines) -----")
         val buffered = snapshotLines()
         if (buffered.isEmpty()) {
@@ -91,7 +104,7 @@ object DiagnosticLogger {
         sb.appendLine()
 
         sb.appendLine("----- Recent Logcat (HyperHalo) -----")
-        val logcat = collectRecentLogcat()
+        val logcat = collectRecentLogcat(context)
         if (logcat.isBlank()) {
             sb.appendLine("(logcat unavailable in app sandbox)")
         } else {
@@ -100,31 +113,92 @@ object DiagnosticLogger {
         return sb.toString()
     }
 
-    private fun collectRecentLogcat(): String {
-        return runCatching {
+    private fun collectRecentLogcat(context: Context): String {
+        val (sysText, sysStatus) = querySystemServerLogcat(context)
+        if (sysText.isNotBlank()) {
+            return "[source=system_server]\n$sysText"
+        }
+
+        var appExitCode = -1
+        val appFiltered = runCatching {
             val proc = ProcessBuilder(
                 "logcat",
                 "-d",
-                "-t",
-                "300",
+                "-b",
+                "main",
+                "--pid=${Process.myPid()}",
                 "-v",
-                "time",
-                "-s",
-                "HyperHalo.Entry:V",
-                "HyperHalo.Capture:V",
-                "HyperHalo.ContentExt:V",
-                "HyperHalo.SystemServer:V",
-                "HyperHalo.Extractor:V",
-                "HyperHalo.AICR:V",
-                "HyperFreeformLauncher:V",
-                "HyperMaterialHelper:V",
-                "PortalOverlayController:V",
-                "BigBangPanel:V"
+                "time"
             ).redirectErrorStream(true).start()
             val out = proc.inputStream.bufferedReader().use { it.readText() }
-            proc.waitFor()
-            out.trim()
+            val finished = proc.waitFor(1200L, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                appExitCode = -2
+            } else {
+                appExitCode = proc.exitValue()
+            }
+            val tags = listOf(
+                "HyperHalo.",
+                "HyperFreeformLauncher",
+                "HyperMaterialHelper",
+                "PortalOverlayController",
+                "PortalBridgeProvider",
+                "TransferStation",
+                "BigBangPanel"
+            )
+            out.lineSequence()
+                .map { it.trimEnd() }
+                .filter { line ->
+                    line.isNotBlank() &&
+                        !line.startsWith("--------- beginning of ") &&
+                        tags.any { tag -> line.contains(tag) }
+                }
+                .toList()
+                .takeLast(180)
+                .joinToString("\n")
         }.getOrDefault("")
+
+        if (appFiltered.isNotBlank()) {
+            return "[source=app_pid_fallback (system_server=$sysStatus; reboot needed for cross-process logcat)]\n$appFiltered"
+        }
+        return "(no matching logcat lines; system_server=$sysStatus, app_pid_exit=$appExitCode)"
+    }
+
+    private fun querySystemServerLogcat(context: Context): Pair<String, String> {
+        val ht = HandlerThread("HyperHaloLogcatReply")
+        return try {
+            ht.start()
+            val latch = CountDownLatch(1)
+            val resultRef = AtomicReference("")
+            val statusRef = AtomicReference("timed_out")
+            val replyMessenger = Messenger(
+                Handler(ht.looper) { msg: Message ->
+                    if (msg.what == SystemServerHook.MSG_LOGCAT_RESULT) {
+                        val text = msg.data?.getString("logcat").orEmpty().trim()
+                        val exitCode = msg.data?.getInt("exit_code", -1) ?: -1
+                        resultRef.set(text)
+                        statusRef.set(if (text.isBlank()) "empty(exit=$exitCode)" else "ok(exit=$exitCode)")
+                        latch.countDown()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            )
+            val appCtx = context.applicationContext ?: context
+            val intent = Intent(SystemServerHook.ACTION_READ_HYPERHALO_LOGCAT).apply {
+                setPackage(appCtx.packageName)
+                putExtra("messenger", replyMessenger)
+            }
+            appCtx.sendBroadcast(intent)
+            latch.await(900L, TimeUnit.MILLISECONDS)
+            resultRef.get() to statusRef.get()
+        } catch (err: Throwable) {
+            "" to "error(${err.javaClass.simpleName})"
+        } finally {
+            runCatching { ht.quitSafely() }
+        }
     }
 
     fun exportToCacheFile(context: Context): Result<File> = runCatching {
