@@ -52,6 +52,13 @@ class HyperHaloEntry : XposedModule() {
                 return@runCatching
             }
 
+            if (param.packageName == "com.tencent.mobileqq" || param.packageName == "com.tencent.tim") {
+                val allowQqHook = runCatching {
+                    prefs?.getBoolean("qq_in_process_hook_enabled", false) == true
+                }.getOrDefault(false)
+                if (!allowQqHook) return@runCatching
+            }
+
             if (param.packageName == "com.tencent.mm") {
                 WeChatScanHook.install(this, param.packageName)
             }

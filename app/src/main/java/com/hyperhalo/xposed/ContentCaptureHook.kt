@@ -275,6 +275,13 @@ object ContentCaptureHook {
         pkgName: String,
         prefs: SharedPreferences?
     ) {
+        val allowQqHook = runCatching {
+            prefs?.getBoolean("qq_in_process_hook_enabled", false) == true
+        }.getOrDefault(false)
+        if (!allowQqHook) {
+            XposedReflect.logInfo(xposed, TAG, "minimal-footprint skipped for $pkgName (QQ safe mode)")
+            return
+        }
         val hookContentExt = runCatching {
             prefs?.getBoolean("hook_content_extension", true) != false
         }.getOrDefault(true)
@@ -310,10 +317,6 @@ object ContentCaptureHook {
                                 override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
                                 override fun onActivityDestroyed(activity: Activity) = Unit
                             })
-                        }
-                        runCatching {
-                            val appCl = app.classLoader ?: Thread.currentThread().contextClassLoader
-                            AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, appCl)
                         }
                     }
                 }

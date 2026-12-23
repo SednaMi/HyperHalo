@@ -169,37 +169,11 @@ object AnimatedMediaExtractor {
      * permanent I/O interception overhead and third-party risk-control exposure.
      */
     fun installRuntimeHooks(xposed: XposedInterface, pkgName: String, classLoader: ClassLoader?) {
-        if (pkgName != PKG_DOUYIN && !isQqFamilyPackage(pkgName) && pkgName != PKG_WECHAT) return
+        if (pkgName != PKG_DOUYIN && pkgName != PKG_WECHAT) return
         if (!runtimeHooksInstalled.compareAndSet(false, true)) return
         xposedRef = xposed
 
-        val libraHooked = if (isQqFamilyPackage(pkgName) && classLoader != null) {
-            runCatching {
-                val gifCls = XposedReflect.findClass(
-                    "com.tencent.libra.extension.gif.GifDrawable",
-                    classLoader
-                )
-                val ctor = gifCls.getDeclaredConstructor(
-                    File::class.java,
-                    java.lang.Integer.TYPE,
-                    java.lang.Integer.TYPE
-                )
-                xposed.hook(ctor).intercept { chain ->
-                    val result = chain.proceed()
-                    runCatching {
-                        val self = chain.thisObject
-                        val file = chain.getArg(0) as? File
-                        if (self != null && file != null) {
-                            drawableSourceFiles[self] = file
-                        }
-                    }
-                    result
-                }
-                true
-            }.getOrDefault(false)
-        } else {
-            false
-        }
+        val libraHooked = false
 
         var appOnCreateHooked = false
         if (pkgName == PKG_WECHAT) {

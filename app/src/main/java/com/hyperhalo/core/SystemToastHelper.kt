@@ -50,17 +50,19 @@ object SystemToastHelper {
                 if (shown) return@Runnable
             }
 
-            val sent = runCatching {
-                val intent = Intent(SystemServerHook.ACTION_SYSTEM_TOAST).apply {
-                    setPackage(appCtx.packageName)
-                    putExtra("message", clean)
-                    putExtra("duration", duration)
-                }
-                appCtx.sendBroadcast(intent)
-                if (BuildConfig.DEBUG) Log.i(TAG, "system_server toast broadcast sent")
-                true
-            }.getOrDefault(false)
-            if (sent) return@Runnable
+            if (com.hyperhalo.HyperHaloApp.isModuleActivated()) {
+                val sent = runCatching {
+                    val intent = Intent(SystemServerHook.ACTION_SYSTEM_TOAST).apply {
+                        setPackage(appCtx.packageName)
+                        putExtra("message", clean)
+                        putExtra("duration", duration)
+                    }
+                    appCtx.sendBroadcast(intent)
+                    if (BuildConfig.DEBUG) Log.i(TAG, "system_server toast broadcast sent")
+                    true
+                }.getOrDefault(false)
+                if (sent) return@Runnable
+            }
 
             runCatching {
                 val toast = Toast.makeText(appCtx, clean, duration)
