@@ -2,13 +2,16 @@ package com.hyperhalo.core
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import com.hyperhalo.overlay.PortalOverlayService
 import com.hyperhalo.xposed.ContentCaptureHook
@@ -87,6 +90,15 @@ class PortalBridgeProvider : ContentProvider() {
                 if (sourcePkg.isNotBlank() && sourcePkg in settings.blacklistedPackages) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
+                if (!isTrustedBridgeCaller(ctx) && getCallingPackages(ctx).any { it in settings.blacklistedPackages }) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val rawImagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH)
+                val safeImagePath = rawImagePath?.takeIf { isAllowedImagePath(ctx, it) }
+                if (!rawImagePath.isNullOrBlank() && safeImagePath == null) {
+                    DiagnosticLogger.w("PortalBridgeProvider", "open_portal rejected disallowed image path")
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 val type = runCatching {
                     PayloadType.valueOf(
                         bundle.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.TEXT.name
@@ -101,7 +113,7 @@ class PortalBridgeProvider : ContentProvider() {
                 val payload = PortalPayload(
                     type = type,
                     text = bundle.getString(PortalOverlayService.EXTRA_TEXT).orEmpty(),
-                    imagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH),
+                    imagePath = safeImagePath,
                     sourcePackage = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty(),
                     preferredSide = side,
                     touchX = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f),
@@ -133,6 +145,7 @@ class PortalBridgeProvider : ContentProvider() {
                         token = token,
                         timestampMs = SystemClock.uptimeMillis()
                     )
+                    mediaCondition.signalAll()
                 }
                 Bundle().apply { putBoolean("ok", true) }
             }
@@ -140,7 +153,7 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_CACHE_RECENT_MEDIA -> {
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val imagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH).orEmpty()
-                if (imagePath.isBlank() || !File(imagePath).exists()) {
+                if (imagePath.isBlank() || !isAllowedImagePath(ctx, imagePath)) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 val sourcePkg = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
@@ -292,6 +305,9 @@ class PortalBridgeProvider : ContentProvider() {
             }
 
             METHOD_NATIVE_SIDEBAR_SHOWN -> {
+                if (!isSidebarCallerAllowed(ctx)) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 val appCtx = ctx.applicationContext ?: ctx
                 TransferStationStore.init(appCtx)
                 if (TransferStationStore.isEmpty()) {
@@ -327,6 +343,9 @@ class PortalBridgeProvider : ContentProvider() {
             }
 
             METHOD_NATIVE_SIDEBAR_HIDDEN -> {
+                if (!isSidebarCallerAllowed(ctx)) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 val appCtx = ctx.applicationContext ?: ctx
                 PortalOverlayService.notifyNativeSidebarHidden(appCtx)
                 Bundle().apply {
@@ -336,6 +355,9 @@ class PortalBridgeProvider : ContentProvider() {
             }
 
             METHOD_OPEN_TRANSFER_STATION -> {
+                if (!isSidebarCallerAllowed(ctx)) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 val appCtx = ctx.applicationContext ?: ctx
                 TransferStationStore.init(appCtx)
                 PortalOverlayService.openTransferStationFromBridge(appCtx)
@@ -348,6 +370,10 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_REGISTER_HOST_MESSENGER -> {
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val hostPkg = bundle.getString(KEY_HOST_PKG).orEmpty().trim()
+                if (!isPrivilegedUid() && hostPkg !in getCallingPackages(ctx)) {
+                    DiagnosticLogger.w("PortalBridgeProvider", "register_host_messenger rejected spoofed pkg=$hostPkg")
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 @Suppress("DEPRECATION")
                 val messenger = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     bundle.getParcelable(KEY_HOST_MESSENGER, Messenger::class.java)
@@ -357,10 +383,9 @@ class PortalBridgeProvider : ContentProvider() {
                 val ok = if (hostPkg.isNotBlank() && messenger != null && messenger.binder?.isBinderAlive == true) {
                     val prev = hostMessengers.put(hostPkg, messenger)
                     val isResumed = bundle.getBoolean(KEY_RESUMED, false)
-                    val prevResumedPkg = latestResumedHostPkg
+                    val prevResumedPkg = latestResumedHost.pkg
                     if (isResumed) {
-                        latestResumedHostPkg = hostPkg
-                        latestResumedHostUptimeMs = SystemClock.uptimeMillis()
+                        latestResumedHost = ResumedHost(hostPkg, SystemClock.uptimeMillis())
                     }
                     if (prev == null || (isResumed && prevResumedPkg != hostPkg)) {
                         DiagnosticLogger.i("PortalBridgeProvider", "register_host_messenger pkg=$hostPkg resumed=$isResumed")
@@ -378,6 +403,19 @@ class PortalBridgeProvider : ContentProvider() {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
+                val sourcePkg = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
+                if (sourcePkg.isNotBlank() && sourcePkg in settings.blacklistedPackages) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                if (!isTrustedBridgeCaller(ctx) && getCallingPackages(ctx).any { it in settings.blacklistedPackages }) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val rawImagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH)
+                val safeImagePath = rawImagePath?.takeIf { isAllowedImagePath(ctx, it) }
+                if (!rawImagePath.isNullOrBlank() && safeImagePath == null) {
+                    DiagnosticLogger.w("PortalBridgeProvider", "collect_item rejected disallowed image path")
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
                 val type = runCatching {
                     PayloadType.valueOf(
                         bundle.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.TEXT.name
@@ -386,8 +424,8 @@ class PortalBridgeProvider : ContentProvider() {
                 val payload = PortalPayload(
                     type = type,
                     text = bundle.getString(PortalOverlayService.EXTRA_TEXT).orEmpty(),
-                    imagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH),
-                    sourcePackage = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty(),
+                    imagePath = safeImagePath,
+                    sourcePackage = sourcePkg,
                     touchX = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f),
                     touchY = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f),
                     contentLeft = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_LEFT, -1),
@@ -478,16 +516,72 @@ class PortalBridgeProvider : ContentProvider() {
         private const val PENDING_WAIT_TIMEOUT_MS = 2200L
         private const val ON_DEMAND_WAIT_TIMEOUT_MS = 450L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
+        private data class ResumedHost(val pkg: String, val uptimeMs: Long)
+
         private val ON_DEMAND_ANIMATED_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+        private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
         private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+(?:_\d+)?\.(jpg|png|gif|webp)$""")
-        private val ALLOWED_WRITE_MODES = setOf("w", "wt", "rw", "rwt")
+        private val ALLOWED_WRITE_MODES = setOf("w", "wt")
         private val captureSeq = AtomicLong(0L)
+        private val pruneLock = Any()
 
         private val hostMessengers = ConcurrentHashMap<String, Messenger>()
         @Volatile
-        private var latestResumedHostPkg: String = ""
-        @Volatile
-        private var latestResumedHostUptimeMs: Long = 0L
+        private var latestResumedHost = ResumedHost("", 0L)
+
+        private fun isPrivilegedUid(): Boolean {
+            val uid = Binder.getCallingUid()
+            return uid == Process.myUid() || uid == Process.SYSTEM_UID || uid == 0
+        }
+
+        private fun getCallingPackages(context: Context): Set<String> {
+            val uid = Binder.getCallingUid()
+            if (uid < 0) return emptySet()
+            return runCatching {
+                context.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+            }.getOrDefault(emptySet())
+        }
+
+        private fun isTrustedBridgeCaller(context: Context): Boolean {
+            if (isPrivilegedUid()) return true
+            return getCallingPackages(context).any { it in TRUSTED_BRIDGE_PKGS }
+        }
+
+        private fun isSidebarCallerAllowed(context: Context): Boolean {
+            if (isPrivilegedUid()) return true
+            return NativeSidebarGeometry.SECURITY_CENTER_PKG in getCallingPackages(context)
+        }
+
+        /**
+         * Rejects paths pointing into HyperHalo's private internal directories other than
+         * `cache/portal_images/` and `cache/transfer_stash/` image files (never `session_index.tsv`,
+         * `shared_prefs`, `databases`, `files`, or `cache/logs`).
+         */
+        fun isAllowedImagePath(context: Context, rawPath: String?): Boolean {
+            val path = rawPath?.trim().orEmpty()
+            if (path.isEmpty()) return false
+            return runCatching {
+                val file = File(path)
+                if (!file.exists() || !file.isFile) return@runCatching false
+                val canonical = file.canonicalPath
+                val appCtx = context.applicationContext ?: context
+                val dataRoot = appCtx.dataDir?.canonicalPath?.trimEnd(File.separatorChar)
+                    ?: appCtx.cacheDir?.parentFile?.canonicalPath?.trimEnd(File.separatorChar)
+                    ?: return@runCatching true
+                val dataPrefix = dataRoot + File.separator
+                if (!canonical.startsWith(dataPrefix)) {
+                    return@runCatching true
+                }
+                val portalDir = File(appCtx.cacheDir, "portal_images").canonicalPath.trimEnd(File.separatorChar) + File.separator
+                val stashDir = File(appCtx.cacheDir, TransferStationStore.STASH_DIR_NAME).canonicalPath.trimEnd(File.separatorChar) + File.separator
+                if (canonical.startsWith(portalDir)) return@runCatching true
+                if (canonical.startsWith(stashDir)) {
+                    val name = file.name
+                    return@runCatching !name.startsWith("session_index")
+                }
+                false
+            }.getOrDefault(false)
+        }
 
         fun getHostMessenger(pkg: String): Messenger? {
             if (pkg.isBlank()) return null
@@ -497,12 +591,15 @@ class PortalBridgeProvider : ContentProvider() {
             return null
         }
 
-        fun getLatestResumedHost(): Pair<String, Long> =
-            latestResumedHostPkg to latestResumedHostUptimeMs
+        fun getLatestResumedHost(): Pair<String, Long> {
+            val h = latestResumedHost
+            return h.pkg to h.uptimeMs
+        }
 
         fun snapshotDiagnosticInfo(): String {
             val now = SystemClock.uptimeMillis()
-            val ageMs = if (latestResumedHostUptimeMs > 0L) (now - latestResumedHostUptimeMs).coerceAtLeast(0L) else -1L
+            val h = latestResumedHost
+            val ageMs = if (h.uptimeMs > 0L) (now - h.uptimeMs).coerceAtLeast(0L) else -1L
             val hosts = hostMessengers.entries
                 .sortedBy { it.key }
                 .joinToString(", ") { (pkg, m) ->
@@ -511,7 +608,7 @@ class PortalBridgeProvider : ContentProvider() {
                 }
                 .ifBlank { "(none)" }
             return buildString {
-                appendLine("latestResumedHost: ${latestResumedHostPkg.ifBlank { "(none)" }} (ageMs=$ageMs)")
+                appendLine("latestResumedHost: ${h.pkg.ifBlank { "(none)" }} (ageMs=$ageMs)")
                 append("hostMessengers: $hosts")
             }
         }
@@ -555,9 +652,16 @@ class PortalBridgeProvider : ContentProvider() {
             File(context.cacheDir, "portal_images").apply { mkdirs() }
 
         fun pruneOldCaptures(dir: File, maxFiles: Int = 28) {
-            val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
-            if (files.size > maxFiles) {
-                files.drop(maxFiles).forEach { runCatching { it.delete() } }
+            synchronized(pruneLock) {
+                val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+                if (files.size > maxFiles) {
+                    val now = System.currentTimeMillis()
+                    files.drop(maxFiles).forEach { file ->
+                        if (now - file.lastModified() >= 10_000L) {
+                            runCatching { file.delete() }
+                        }
+                    }
+                }
             }
         }
     }

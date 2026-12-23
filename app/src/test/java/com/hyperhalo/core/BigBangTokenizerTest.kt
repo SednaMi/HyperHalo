@@ -262,4 +262,23 @@ class BigBangTokenizerTest {
         val mappedSentences = BigBangTokenizer.mapSelectionAcrossModes(wordTokens, mappedWords, sentenceTokens)
         assertEquals(setOf(1), mappedSentences)
     }
+
+    @Test
+    fun preservesZwjEmojisAndDoesNotClassifyEmojisAsPunctuation() {
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val coder = "\uD83D\uDC69\u200D\uD83D\uDCBB"
+        val rainbow = "\uD83C\uDFF3\uFE0F\u200D\uD83C\uDF08"
+        val raw = "家人$family 开发者$coder 彩虹$rainbow！"
+        val tokens = BigBangTokenizer.tokenize(raw)
+
+        val joined = tokens.joinToString("") { it.text }
+        assertTrue("Expected family ZWJ emoji intact in $joined", joined.contains(family))
+        assertTrue("Expected coder ZWJ emoji intact in $joined", joined.contains(coder))
+        assertTrue("Expected rainbow ZWJ emoji intact in $joined", joined.contains(rainbow))
+        assertTrue(
+            "Emojis must not be classified as TokenKind.PUNCT: $tokens",
+            tokens.none { it.kind == TokenKind.PUNCT && (it.text.contains(family) || it.text.contains(coder)) }
+        )
+        assertEquals(TokenKind.PUNCT, tokens.last().kind)
+    }
 }

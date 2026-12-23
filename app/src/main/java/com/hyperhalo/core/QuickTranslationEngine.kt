@@ -1,9 +1,11 @@
 package com.hyperhalo.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -13,12 +15,17 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
 
 /**
  * Lightweight, ephemeral quick-translation engine for foreign text snippets.
@@ -166,10 +173,15 @@ object QuickTranslationEngine {
         val raced = withContext(Dispatchers.IO) {
             val winner = CompletableDeferred<String?>()
             val remaining = AtomicInteger(2)
-            coroutineScope {
+            val firstResult = coroutineScope {
                 val youdaoJob = launch {
-                    val res = runCatching { fetchYoudaoMobile(normalized) }.getOrNull()
-                        ?.let { sanitizeResult(it, normalized) }
+                    val res = try {
+                        fetchYoudaoMobile(normalized)?.let { sanitizeResult(it, normalized) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
                     if (res != null) {
                         winner.complete(res)
                     } else if (remaining.decrementAndGet() == 0) {
@@ -177,8 +189,13 @@ object QuickTranslationEngine {
                     }
                 }
                 val googleJob = launch {
-                    val res = runCatching { fetchGoogleAt(normalized) }.getOrNull()
-                        ?.let { sanitizeResult(it, normalized) }
+                    val res = try {
+                        fetchGoogleAt(normalized)?.let { sanitizeResult(it, normalized) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
                     if (res != null) {
                         winner.complete(res)
                     } else if (remaining.decrementAndGet() == 0) {
@@ -189,10 +206,15 @@ object QuickTranslationEngine {
                 youdaoJob.cancel()
                 googleJob.cancel()
                 first
-            } ?: runCatching {
+            }
+            firstResult ?: try {
                 val srcLang = countScripts(normalized).preferredSourceLang()
-                fetchMyMemory(normalized, srcLang)
-            }.getOrNull()?.let { sanitizeResult(it, normalized) }
+                fetchMyMemory(normalized, srcLang)?.let { sanitizeResult(it, normalized) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         if (raced != null) {
@@ -203,7 +225,37 @@ object QuickTranslationEngine {
         return raced
     }
 
-    private fun fetchYoudaoMobile(text: String): String? {
+    private const val MAX_RESPONSE_BYTES = 256L * 1024L
+
+    private suspend fun executeCancellable(request: Request): String? =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bodyText = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val source = resp.body?.source() ?: return@use null
+                            source.request(MAX_RESPONSE_BYTES)
+                            val readLen = minOf(source.buffer.size, MAX_RESPONSE_BYTES)
+                            source.buffer.readUtf8(readLen)
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (cont.isActive) cont.resume(bodyText)
+                }
+            })
+        }
+
+    private suspend fun fetchYoudaoMobile(text: String): String? {
         val body = FormBody.Builder()
             .add("inputtext", text)
             .add("type", "AUTO")
@@ -213,28 +265,22 @@ object QuickTranslationEngine {
             .header("User-Agent", MOBILE_UA)
             .post(body)
             .build()
-        return client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val html = resp.body?.string().orEmpty()
-            parseYoudaoMobileHtml(html)
-        }
+        val html = executeCancellable(request) ?: return null
+        return parseYoudaoMobileHtml(html)
     }
 
-    private fun fetchGoogleAt(text: String): String? {
+    private suspend fun fetchGoogleAt(text: String): String? {
         val encoded = URLEncoder.encode(text, Charsets.UTF_8.name())
         val request = Request.Builder()
             .url("https://translate.googleapis.com/translate_a/single?client=at&sl=auto&tl=zh-CN&dt=t&q=$encoded")
             .header("User-Agent", GOOGLE_AT_UA)
             .get()
             .build()
-        return client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string().orEmpty()
-            parseGoogleAtResponse(body)
-        }
+        val body = executeCancellable(request) ?: return null
+        return parseGoogleAtResponse(body)
     }
 
-    private fun fetchMyMemory(text: String, sourceLang: String): String? {
+    private suspend fun fetchMyMemory(text: String, sourceLang: String): String? {
         val encoded = URLEncoder.encode(text, Charsets.UTF_8.name())
         val pair = URLEncoder.encode("$sourceLang|zh-CN", Charsets.UTF_8.name())
         val request = Request.Builder()
@@ -242,11 +288,8 @@ object QuickTranslationEngine {
             .header("User-Agent", MOBILE_UA)
             .get()
             .build()
-        return client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string().orEmpty()
-            parseMyMemoryResponse(body)
-        }
+        val body = executeCancellable(request) ?: return null
+        return parseMyMemoryResponse(body)
     }
 
     private val json = Json { ignoreUnknownKeys = true }

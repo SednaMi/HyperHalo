@@ -233,14 +233,11 @@ object HyperFreeformLauncher {
                 var probeView: View? = null
                 val handler = Handler(Looper.getMainLooper())
                 val cleanup = Runnable {
-                    try {
-                        notifyCommitted()
-                    } finally {
-                        if (!removed) {
-                            removed = true
-                            probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
-                        }
+                    if (!removed) {
+                        removed = true
+                        probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
                     }
+                    notifyCommitted()
                 }
                 probeView = object : View(appCtx) {
                     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -402,6 +399,12 @@ object HyperFreeformLauncher {
             }
         }
 
+        // Confine paths before exposing via FileProvider or staging copy.
+        if (!PortalBridgeProvider.isAllowedImagePath(context, effectiveFile.absolutePath)) {
+            Log.w(TAG, "prepareShareableUri rejected disallowed path: ${effectiveFile.absolutePath}")
+            return null
+        }
+
         // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
         // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
         if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
@@ -471,12 +474,29 @@ object HyperFreeformLauncher {
     }.getOrNull()
 
     private fun transcodeToStaticJpeg(context: Context, src: File): File? = runCatching {
+        val maxShareSide = 2560
         val bmp: Bitmap? = runCatching {
-            BitmapFactory.decodeFile(src.absolutePath)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(src.absolutePath, bounds)
+            var sample = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim > 0 && maxDim / (sample * 2) >= maxShareSide) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(src.absolutePath, opts)
         }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, _, _ ->
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val maxDim = maxOf(info.size.width, info.size.height)
+                    if (maxDim > maxShareSide) {
+                        val ratio = maxShareSide.toFloat() / maxDim.toFloat()
+                        decoder.setTargetSize(
+                            (info.size.width * ratio).toInt().coerceAtLeast(1),
+                            (info.size.height * ratio).toInt().coerceAtLeast(1)
+                        )
+                    }
                 }
             }.getOrNull()
         } else {
@@ -1255,9 +1275,13 @@ object HyperFreeformLauncher {
             if (context.packageManager.resolveActivity(jdSend, 0) != null) {
                 return jdSend
             }
-            val fallbackUri = "openapp.jdmobile://virtual?params=${
-                IntentRouter.encodeQueryParam("{\"category\":\"jump\",\"des\":\"productList\",\"keyWord\":\"$query\",\"from\":\"search\"}")
-            }"
+            val jdJson = org.json.JSONObject()
+                .put("category", "jump")
+                .put("des", "productList")
+                .put("keyWord", query)
+                .put("from", "search")
+                .toString()
+            val fallbackUri = "openapp.jdmobile://virtual?params=${IntentRouter.encodeQueryParam(jdJson)}"
             return Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUri)).apply {
                 setPackage("com.jingdong.app.mall")
             }
@@ -1300,7 +1324,7 @@ object HyperFreeformLauncher {
 
     private fun prepareWeChatScanImageUri(context: Context, imagePath: String?): Uri? {
         val path = imagePath?.trim().orEmpty()
-        if (path.isEmpty()) return null
+        if (path.isEmpty() || !PortalBridgeProvider.isAllowedImagePath(context, path)) return null
         val srcFile = File(path)
         if (!srcFile.exists() || srcFile.length() <= 0L) return null
 
@@ -1310,8 +1334,9 @@ object HyperFreeformLauncher {
         }.getOrElse {
             runCatching {
                 val dir = PortalBridgeProvider.captureDir(context)
+                PortalBridgeProvider.pruneOldCaptures(dir, 28)
                 val ext = srcFile.extension.ifBlank { "png" }
-                val staged = File(dir, "qr_scan_${System.currentTimeMillis()}.$ext")
+                val staged = File(dir, "qr_scan_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$ext")
                 srcFile.copyTo(staged, overwrite = true)
                 FileProvider.getUriForFile(context, authority, staged)
             }.getOrNull()

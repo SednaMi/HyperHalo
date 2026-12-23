@@ -516,7 +516,7 @@ object IntentRouter {
      */
     fun pinnedTextMatches(payload: PortalPayload): List<RouteMatch> {
         if (payload.type != PayloadType.TEXT) return emptyList()
-        val text = payload.text.trim()
+        val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val byId = allRules().filter { it.enabled }.associateBy { it.id }
         return listOf("bigbang", "copy").mapNotNull { id ->
             val rule = byId[id] ?: return@mapNotNull null
@@ -576,7 +576,7 @@ object IntentRouter {
         val effectiveOrder = customOrderOverride ?: PortalPrefs.settings.value.ruleOrderIds
         val activeRules = orderedRules(effectiveOrder).filter { it.enabled }
         val customCleanRules = PortalPrefs.getUrlCleanRules()
-        val text = payload.text.trim()
+        val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val isImage = payload.type in setOf(
             PayloadType.IMAGE,
             PayloadType.SCREENSHOT,
@@ -725,7 +725,7 @@ object IntentRouter {
             val pattern = rule.matchRegex?.takeIf { it.isNotBlank() }
             if (pattern != null) {
                 val matched = if (!isImage && regexProbeText.isNotBlank()) {
-                    runCatching { Regex(pattern, RegexOption.IGNORE_CASE).find(regexProbeText) }.getOrNull()
+                    runCatching { getCachedRegex(pattern).find(regexProbeText) }.getOrNull()
                 } else {
                     null
                 }
@@ -898,7 +898,7 @@ object IntentRouter {
             extractedGroups
         } else {
             rule.matchRegex?.takeIf { it.isNotBlank() }?.let { pat ->
-                runCatching { Regex(pat, RegexOption.IGNORE_CASE).find(trimmed)?.groupValues }.getOrNull()
+                runCatching { getCachedRegex(pat).find(trimmed)?.groupValues }.getOrNull()
             }.orEmpty()
         }
         if (effectiveGroups.isNotEmpty() && !rule.matchRegex.isNullOrBlank()) {
@@ -941,10 +941,25 @@ object IntentRouter {
         return rule.schemeTemplate.replace("{q}", encodeQueryParam(trimmed))
     }
 
+    private const val MAX_LOCAL_MATCH_CHARS = 4096
+    private const val MAX_REGEX_CACHE_SIZE = 64
+    private val whitespaceCollapseRegex = Regex("""\s+""")
+    private val compiledRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+    private fun getCachedRegex(pattern: String): Regex {
+        compiledRegexCache[pattern]?.let { return it }
+        val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
+        if (compiledRegexCache.size >= MAX_REGEX_CACHE_SIZE) {
+            compiledRegexCache.clear()
+        }
+        compiledRegexCache[pattern] = compiled
+        return compiled
+    }
+
     fun cleanShoppingQuery(raw: String): String {
         val trimmed = raw.trim()
         val stripped = trimmed.replace(taobaoCodeRegex, " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(whitespaceCollapseRegex, " ")
             .trim()
         return stripped.ifBlank { trimmed }
     }
@@ -954,9 +969,10 @@ object IntentRouter {
         customCleanRules: List<UrlCleanRule> = emptyList()
     ): String? {
         if (text.isBlank()) return null
-        val urlSpans = UrlExtractor.findUrlSpans(text, customCleanRules)
+        val bounded = if (text.length > MAX_LOCAL_MATCH_CHARS) text.substring(0, MAX_LOCAL_MATCH_CHARS) else text
+        val urlSpans = UrlExtractor.findUrlSpans(bounded, customCleanRules)
         val maskedText = if (urlSpans.isEmpty()) {
-            text
+            bounded
         } else {
             val chars = text.toCharArray()
             for (span in urlSpans) {

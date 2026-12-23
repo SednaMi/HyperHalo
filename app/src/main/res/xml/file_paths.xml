@@ -2,6 +2,5 @@
 <paths>
     <cache-path name="portal_images" path="portal_images/" />
     <external-cache-path name="portal_ext_images" path="portal_images/" />
-    <cache-path name="transfer_stash" path="transfer_stash/" />
     <cache-path name="logs" path="logs/" />
 </paths>

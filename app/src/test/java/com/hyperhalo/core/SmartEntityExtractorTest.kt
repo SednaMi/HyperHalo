@@ -73,4 +73,17 @@ class SmartEntityExtractorTest {
         assertNull(SmartEntityExtractor.extractPhoneNumber("https://example.com/13800138000"))
         assertNull(SmartEntityExtractor.extractPhoneNumber("顺丰单号 SF1234567890123"))
     }
+
+    @Test
+    fun extractCode_handlesLongWhitespaceWithoutBacktrackingAndKeepsBeforeKeywordMatch() {
+        val padded = "123456" + " ".repeat(350) + "普通文本"
+        val startNs = System.nanoTime()
+        assertNull(SmartEntityExtractor.extractCode(padded))
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assert(elapsedMs < 500L) { "extractCode took too long on whitespace input: ${elapsedMs}ms" }
+
+        val before = SmartEntityExtractor.extractCode("889900 是您的登录验证码，请勿泄露")
+        assertNotNull(before)
+        assertEquals("889900", before!!.code)
+    }
 }

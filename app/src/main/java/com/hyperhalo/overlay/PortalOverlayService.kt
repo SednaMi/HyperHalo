@@ -21,12 +21,16 @@ class PortalOverlayService : Service() {
         val controller = PortalOverlayController.getInstance(applicationContext)
         when (intent?.action) {
             ACTION_OPEN_PORTAL -> {
+                val rawImagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)
+                val safeImagePath = rawImagePath?.takeIf {
+                    com.hyperhalo.core.PortalBridgeProvider.isAllowedImagePath(applicationContext, it)
+                }
                 val payload = PortalPayload(
                     type = runCatching {
                         PayloadType.valueOf(intent.getStringExtra(EXTRA_TYPE) ?: PayloadType.TEXT.name)
                     }.getOrDefault(PayloadType.TEXT),
                     text = intent.getStringExtra(EXTRA_TEXT).orEmpty(),
-                    imagePath = intent.getStringExtra(EXTRA_IMAGE_PATH),
+                    imagePath = safeImagePath,
                     sourcePackage = intent.getStringExtra(EXTRA_SOURCE_PKG).orEmpty(),
                     preferredSide = runCatching {
                         PortalSide.valueOf(intent.getStringExtra(EXTRA_SIDE) ?: PortalSide.RIGHT.name)
@@ -86,13 +90,17 @@ class PortalOverlayService : Service() {
             overrideSide: PortalSide? = null,
             forceSmartHold: Boolean = false
         ) {
-            val controller = PortalOverlayController.getInstance(context)
-            mainHandler.post { controller.showPortal(payload, overrideSide, forceSmartHold) }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).showPortal(payload, overrideSide, forceSmartHold)
+            }
         }
 
         fun triggerCapture(context: Context, side: PortalSide = PortalSide.RIGHT) {
-            val controller = PortalOverlayController.getInstance(context)
-            mainHandler.post { controller.triggerScreenCapture(side) }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).triggerScreenCapture(side)
+            }
         }
 
         fun notifyNativeSidebarShown(
@@ -101,23 +109,31 @@ class PortalOverlayService : Service() {
             exact: Boolean = false,
             topAppPackage: String = ""
         ) {
-            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
-            mainHandler.post { controller.onNativeSidebarShownFromBridge(rect, exact, topAppPackage) }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).onNativeSidebarShownFromBridge(rect, exact, topAppPackage)
+            }
         }
 
         fun notifyNativeSidebarHidden(context: Context) {
-            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
-            mainHandler.post { controller.onNativeSidebarHiddenFromBridge() }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).onNativeSidebarHiddenFromBridge()
+            }
         }
 
         fun openTransferStationFromBridge(context: Context) {
-            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
-            mainHandler.post { controller.onOpenTransferStationFromTriggerTap() }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).onOpenTransferStationFromTriggerTap()
+            }
         }
 
         fun appendCollectItemFromBridge(context: Context, payload: PortalPayload) {
-            val controller = PortalOverlayController.getInstance(context.applicationContext ?: context)
-            mainHandler.post { controller.onCollectItemFromBridge(payload) }
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).onCollectItemFromBridge(payload)
+            }
         }
 
         fun openDemo(

@@ -122,13 +122,15 @@ internal class SecondaryCapsule(
         val dlg = dialogFactory()
         dlg.setContentView(row, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         dlg.window?.let { win ->
-            HyperMaterialHelper.applyWindowGlassBlur(
-                context,
-                win,
-                dp(20).toFloat(),
-                isDark,
-                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-            )
+            runCatching {
+                HyperMaterialHelper.applyWindowGlassBlur(
+                    context,
+                    win,
+                    dp(20).toFloat(),
+                    isDark,
+                    HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                )
+            }
             win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 title = "HyperHaloSecondaryCapsule"
@@ -230,6 +232,7 @@ internal class SecondaryCapsule(
     fun dismiss(animate: Boolean = false) {
         highlightedChip = null
         keepDefaultSelected = false
+        chips.forEach { runCatching { it.view.animate().cancel() } }
         chips.clear()
         windowAnimator?.cancel()
         windowAnimator = null

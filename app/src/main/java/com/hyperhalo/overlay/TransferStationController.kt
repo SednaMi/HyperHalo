@@ -34,6 +34,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Choreographer
 import android.view.DragEvent
@@ -165,6 +166,8 @@ internal class TransferStationController(
     private val stashDragFannedStack = FannedBackStack("HyperHaloStashDragCardBack")
     private var stashDragRevealed: Boolean = false
     private var pendingStashDragRevealRunnable: Runnable? = null
+    private var pendingClearRunnable: Runnable? = null
+    private var pendingFirstSampleCallback: (() -> Unit)? = null
     private var liveDragExitAnimator: ValueAnimator? = null
 
     // --- Reusable fanned back-stack window for live multi-finger tap-to-collect ---
@@ -181,18 +184,25 @@ internal class TransferStationController(
 
     private val selectedIds = linkedSetOf<Long>()
     private val itemRowViews = linkedMapOf<Long, View>()
-    private val thumbCache = LinkedHashMap<String, Bitmap>()
-    private val blurredBackThumbCache = LinkedHashMap<String, Bitmap>()
+    private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
+    private val blurredBackThumbCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
+    private val blurShadowCache = object : LruCache<String, Bitmap>(2 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
     private val stagedDragFiles = ConcurrentHashMap<String, File>()
     private val workerExecutor = ThreadPoolExecutor(
-        0,
+        2,
         2,
         15L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue()
     ) { runnable ->
         Thread(runnable, "HyperHaloStashWorker").apply { isDaemon = true }
-    }
+    }.apply { allowCoreThreadTimeOut(true) }
 
     val isTriggerShowing: Boolean get() = triggerDialog?.isShowing == true
     val isPanelOpen: Boolean get() = panelOpen
@@ -202,17 +212,18 @@ internal class TransferStationController(
         resolveTargetItemsForClick(TransferStationStore.items(), selectedIds)
     fun pruneThumbCache(activeItems: List<StashItem>) {
         if (activeItems.isEmpty()) {
-            synchronized(thumbCache) { thumbCache.clear() }
-            synchronized(blurredBackThumbCache) { blurredBackThumbCache.clear() }
+            thumbCache.evictAll()
+            blurredBackThumbCache.evictAll()
+            blurShadowCache.evictAll()
             stagedDragFiles.clear()
             return
         }
         val activePaths = activeItems.mapNotNull { it.imagePath }.toSet()
-        synchronized(thumbCache) {
-            thumbCache.keys.retainAll { key -> key.substringBefore('@') in activePaths }
+        for (key in thumbCache.snapshot().keys) {
+            if (key.substringBefore('@') !in activePaths) thumbCache.remove(key)
         }
-        synchronized(blurredBackThumbCache) {
-            blurredBackThumbCache.keys.retainAll { key -> key.substringBefore('@') in activePaths }
+        for (key in blurredBackThumbCache.snapshot().keys) {
+            if (key.substringBefore('@') !in activePaths) blurredBackThumbCache.remove(key)
         }
         stagedDragFiles.keys.retainAll(activePaths)
     }
@@ -460,6 +471,7 @@ internal class TransferStationController(
                 if (triggerDialog !== dlg || !dlg.isShowing) return@Runnable
                 val activePlacement = currentTriggerPlacement ?: placement
                 broadcastTriggerBounds(true, activePlacement)
+                startTriggerLumaWatch(activePlacement)
                 triggerAnimator?.cancel()
                 root.animate()
                     .scaleX(1f)
@@ -747,10 +759,14 @@ internal class TransferStationController(
                     .start()
             }
             val totalDelay = 105L + rows.lastIndex.coerceAtLeast(0).coerceAtMost(5) * 18L
-            mainHandler.postDelayed({
+            pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+            val clearTask = Runnable {
+                pendingClearRunnable = null
                 TransferStationStore.clearAll(appContext)
                 onPanelDismissAll?.invoke()
-            }, totalDelay)
+            }
+            pendingClearRunnable = clearTask
+            mainHandler.postDelayed(clearTask, totalDelay)
         }
         panelSelectAllBtn = selectAllBtn
         footer.addView(selectAllBtn)
@@ -979,6 +995,8 @@ internal class TransferStationController(
     }
 
     fun dismissPanelImmediate() {
+        pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearRunnable = null
         dismissLiveGlassDragCard()
         panelOpen = false
         nativeDragInFlight = false
@@ -987,6 +1005,8 @@ internal class TransferStationController(
         onPrepareBeforeDrag = null
         this.onResolvePendingDockDrop = null
         this.onEmptyDropRestore = null
+        panelRoot?.animate()?.cancel()
+        itemRowViews.values.forEach { it.animate().cancel() }
         panelAnimator?.cancel()
         panelAnimator = null
         closingPanelDialogs.toList().forEach { runCatching { it.dismiss() } }
@@ -1050,7 +1070,7 @@ internal class TransferStationController(
                     marginEnd = dp(10)
                 }
             }
-            loadThumbnailAsync(item.imagePath, dp(48), thumbView)
+            loadThumbnailAsync(item.imagePath, max(dp(48), dp(120)), thumbView)
             row.addView(thumbView)
 
             val labelCol = LinearLayout(appContext).apply {
@@ -1111,6 +1131,7 @@ internal class TransferStationController(
                 false
             }
             setOnClickListener { v ->
+                v.isEnabled = false
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 removeSingleItemAnimated(item.id, row)
             }
@@ -1292,6 +1313,11 @@ internal class TransferStationController(
         if (itemsToDrag.isEmpty()) return
 
         val dragIds = itemsToDrag.map { it.id }.toSet()
+        val clipData = buildDragClipData(itemsToDrag, activeDragForegroundPkg)
+        if (clipData == null) {
+            return
+        }
+
         val session = NativeDragSession(items = itemsToDrag, itemIds = dragIds, startRawX = rawX)
         activeDragSession = session
         nativeDragInFlight = true
@@ -1322,13 +1348,6 @@ internal class TransferStationController(
 
         // Prepare underlying app BEFORE starting native drag so backdropView never blocks ACTION_DROP.
         onPrepareBeforeDrag?.invoke()
-
-        val clipData = buildDragClipData(itemsToDrag, activeDragForegroundPkg)
-        if (clipData == null) {
-            nativeDragInFlight = false
-            activeDragSession = null
-            return
-        }
 
         val useLiveGlassCard = isLiveDragCardAvailable()
         val shadowBuilder: View.DragShadowBuilder = if (useLiveGlassCard) {
@@ -1362,6 +1381,21 @@ internal class TransferStationController(
         if (!started) {
             nativeDragInFlight = false
             activeDragSession = null
+            for (rowView in itemRowViews.values) {
+                rowView.animate().cancel()
+                rowView.translationX = 0f
+                rowView.translationY = 0f
+                rowView.scaleX = 1f
+                rowView.scaleY = 1f
+                rowView.alpha = 1f
+            }
+            val restoreCb = onEmptyDropRestore
+            if (restoreCb != null) {
+                restoreCb.invoke()
+            } else {
+                dismissPanelImmediate()
+                onPanelDismissAll?.invoke()
+            }
             return
         }
 
@@ -1979,8 +2013,9 @@ internal class TransferStationController(
             val reuseExisting = existing != null && existing.isShowing && existingRoot != null
             if (reuseExisting) {
                 val wasVisible = isVisible
-                exitAnimator?.cancel()
+                val prevExit = exitAnimator
                 exitAnimator = null
+                prevExit?.cancel()
                 if (initialScale != null) {
                     currentScale = initialScale
                 }
@@ -2293,7 +2328,12 @@ internal class TransferStationController(
                     runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (cancelled) return
                         if (targetAlpha <= 0.01f && backDialog === dlg) {
                             dismiss()
                         }
@@ -2357,7 +2397,12 @@ internal class TransferStationController(
                     runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (cancelled) return
                         if (backDialog === dlg) {
                             dismiss()
                         }
@@ -2368,15 +2413,19 @@ internal class TransferStationController(
         }
 
         fun dismiss() {
-            enterAlphaAnimator?.cancel()
+            val prevEnter = enterAlphaAnimator
             enterAlphaAnimator = null
-            scaleAnimator?.cancel()
+            prevEnter?.cancel()
+            val prevScale = scaleAnimator
             scaleAnimator = null
-            exitAnimator?.cancel()
+            prevScale?.cancel()
+            val prevExit = exitAnimator
             exitAnimator = null
+            prevExit?.cancel()
             hasPendingPosition = false
             isVisible = false
             activeCutoutEnabled = true
+            layerHosts.forEach { (host, _) -> runCatching { host.animate().cancel() } }
             layerHosts.clear()
             backRoot?.animate()?.cancel()
             backDialog?.let { runCatching { it.dismiss() } }
@@ -2445,9 +2494,7 @@ internal class TransferStationController(
     ): Bitmap {
         val density = appContext.resources.displayMetrics.density
         val bucketKey = "$path@${(blurRadiusPx / density).roundToInt()}"
-        synchronized(blurredBackThumbCache) {
-            blurredBackThumbCache[bucketKey]?.takeIf { !it.isRecycled }?.let { return it }
-        }
+        blurredBackThumbCache.get(bucketKey)?.takeIf { !it.isRecycled }?.let { return it }
         val maxSide = if (blurRadiusPx >= dp(3)) 42 else 56
         val srcW = src.width.coerceAtLeast(1)
         val srcH = src.height.coerceAtLeast(1)
@@ -2478,13 +2525,7 @@ internal class TransferStationController(
         boxBlurArgbPixels(pixels, w, h, radius)
         boxBlurArgbPixels(pixels, w, h, radius)
         scaled.setPixels(pixels, 0, w, 0, 0, w, h)
-        synchronized(blurredBackThumbCache) {
-            if (blurredBackThumbCache.size >= 24) {
-                val oldestKey = blurredBackThumbCache.entries.firstOrNull()?.key
-                if (oldestKey != null) blurredBackThumbCache.remove(oldestKey)
-            }
-            blurredBackThumbCache[bucketKey] = scaled
-        }
+        blurredBackThumbCache.put(bucketKey, scaled)
         return scaled
     }
 
@@ -2629,23 +2670,28 @@ internal class TransferStationController(
     ): ImageView {
         val totalW = width + pad * 2
         val totalH = height + pad * 2
-        val scale = 0.5f
-        val bmpW = (totalW * scale).roundToInt().coerceAtLeast(1)
-        val bmpH = (totalH * scale).roundToInt().coerceAtLeast(1)
-        val shadowBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(shadowBmp)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color
-            maskFilter = BlurMaskFilter((blurPx * scale).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+        val cacheKey = "$width:$height:${blurPx.roundToInt()}:$color:$pad"
+        val shadowBmp = blurShadowCache.get(cacheKey)?.takeIf { !it.isRecycled } ?: run {
+            val scale = 0.5f
+            val bmpW = (totalW * scale).roundToInt().coerceAtLeast(1)
+            val bmpH = (totalH * scale).roundToInt().coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                maskFilter = BlurMaskFilter((blurPx * scale).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+            }
+            val rect = RectF(
+                pad * scale,
+                pad * scale,
+                (pad + width) * scale,
+                (pad + height) * scale
+            )
+            val corner = dp(18) * scale
+            canvas.drawRoundRect(rect, corner, corner, paint)
+            blurShadowCache.put(cacheKey, bmp)
+            bmp
         }
-        val rect = RectF(
-            pad * scale,
-            pad * scale,
-            (pad + width) * scale,
-            (pad + height) * scale
-        )
-        val corner = dp(18) * scale
-        canvas.drawRoundRect(rect, corner, corner, paint)
         return ImageView(appContext).apply {
             scaleType = ImageView.ScaleType.FIT_XY
             setImageBitmap(shadowBmp)
@@ -2814,6 +2860,9 @@ internal class TransferStationController(
         cardH: Int,
         onFirstSample: (() -> Unit)? = null
     ) {
+        if (onFirstSample != null) {
+            pendingFirstSampleCallback = onFirstSample
+        }
         LiveBackdropLumaClient.watch(
             context = appContext,
             watchId = LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD,
@@ -2848,7 +2897,9 @@ internal class TransferStationController(
             stashDragTextColorAnim?.cancel()
             if (isFirstReveal) {
                 tv.setTextColor(targetColor)
-                onFirstSample?.invoke()
+                val cb = pendingFirstSampleCallback
+                pendingFirstSampleCallback = null
+                cb?.invoke()
             } else {
                 stashDragTextColorAnim = ValueAnimator.ofArgb(tv.currentTextColor, targetColor).apply {
                     duration = 130L
@@ -2980,7 +3031,12 @@ internal class TransferStationController(
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
                     dismissPanelImmediate()
                     onEnd()
                 }
@@ -2997,7 +3053,9 @@ internal class TransferStationController(
             onEnd()
             return
         }
-        liveDragExitAnimator?.cancel()
+        val prevExit = liveDragExitAnimator
+        liveDragExitAnimator = null
+        prevExit?.cancel()
         val durationMs = 120L
         val interp = AccelerateInterpolator()
         val scaleTarget = if (stashDragIsWindowGlass) {
@@ -3021,7 +3079,12 @@ internal class TransferStationController(
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
                     dismissPanelImmediate()
                     onEnd()
                 }
@@ -3147,7 +3210,12 @@ internal class TransferStationController(
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
                     dismissLiveGlassDragCard()
                 }
             })
@@ -3158,8 +3226,10 @@ internal class TransferStationController(
     private fun dismissLiveGlassDragCard() {
         pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingStashDragRevealRunnable = null
-        liveDragExitAnimator?.cancel()
+        pendingFirstSampleCallback = null
+        val prevExit = liveDragExitAnimator
         liveDragExitAnimator = null
+        prevExit?.cancel()
         stashDragRevealed = false
         if (dragFrameScheduled) {
             choreographer.removeFrameCallback(dragFrameCallback)
@@ -3429,26 +3499,19 @@ internal class TransferStationController(
 
     private fun lookupCachedThumbnail(path: String, minBucketPx: Int): Bitmap? {
         val exactKey = "$path@$minBucketPx"
-        synchronized(thumbCache) {
-            thumbCache[exactKey]?.takeIf { !it.isRecycled }?.let { return it }
-            for ((k, bmp) in thumbCache) {
-                if (bmp.isRecycled) continue
-                if (!k.startsWith("$path@")) continue
-                val bucket = k.substringAfter('@').toIntOrNull() ?: continue
-                if (bucket >= minBucketPx) return bmp
-            }
+        thumbCache.get(exactKey)?.takeIf { !it.isRecycled }?.let { return it }
+        val prefix = "$path@"
+        for ((k, bmp) in thumbCache.snapshot()) {
+            if (bmp.isRecycled) continue
+            if (!k.startsWith(prefix)) continue
+            val bucket = k.substringAfter('@').toIntOrNull() ?: continue
+            if (bucket >= minBucketPx) return bmp
         }
         return null
     }
 
     private fun putCachedThumbnail(key: String, bmp: Bitmap) {
-        synchronized(thumbCache) {
-            if (thumbCache.size >= 32) {
-                val oldestKey = thumbCache.entries.firstOrNull()?.key
-                if (oldestKey != null) thumbCache.remove(oldestKey)
-            }
-            thumbCache[key] = bmp
-        }
+        thumbCache.put(key, bmp)
     }
 
     private fun loadThumbnailAsync(path: String, targetPx: Int, imageView: ImageView) {
@@ -3493,7 +3556,7 @@ internal class TransferStationController(
             val maxDim = max(bounds.outWidth, bounds.outHeight)
             if (maxDim <= 0) return@runCatching null
             var sample = 1
-            while (maxDim / sample > effectiveMaxSide * 2) sample *= 2
+            while (maxDim / (sample * 2) >= effectiveMaxSide) sample *= 2
             BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
         }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {

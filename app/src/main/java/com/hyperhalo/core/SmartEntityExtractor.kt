@@ -50,7 +50,7 @@ object SmartEntityExtractor {
         RegexOption.IGNORE_CASE
     )
     private val otpBeforeKeywordRegex = Regex(
-        """(?<![A-Za-z0-9])([0-9]{4,8})(?![A-Za-z0-9])\s*[（(【\[]?\s*(?:是您的|为您的|为您|是|为|is\s+your)?\s*(?:登录|注册|修改|重置|绑定|支付|动态|短信|安全|身份|邮箱)?(?:验证码|校验码|动态码|确认码|verification\s*code|security\s*code|otp)""",
+        """(?<![A-Za-z0-9])([0-9]{4,8})(?![A-Za-z0-9])\s*(?:[（(【\[]\s*)?(?:(?:是您的|为您的|为您|是|为|is\s+your)\s*)?(?:登录|注册|修改|重置|绑定|支付|动态|短信|安全|身份|邮箱)?(?:验证码|校验码|动态码|确认码|verification\s*code|security\s*code|otp)""",
         RegexOption.IGNORE_CASE
     )
     private val otpFallbackDigitsRegex = Regex("""(?<![A-Za-z0-9])(\d{4,8})(?![A-Za-z0-9])""")

@@ -169,6 +169,8 @@ object SecondarySwipeLogic {
                 } else {
                     velocityY * 0.45f + sampleVelocity * 0.55f
                 }
+            } else {
+                velocityY = 0f
             }
 
             if (scrollRemainderPx * rawDeltaY < 0f) {
@@ -185,10 +187,11 @@ object SecondarySwipeLogic {
         /**
          * Returns the signed fling velocity for [ScrollView.fling], or 0 if below threshold.
          */
-        fun finishFlingVelocityY(): Int {
+        fun finishFlingVelocityY(nowMs: Long = lastTimeMs): Int {
             val v = velocityY
+            val idleMs = nowMs - lastTimeMs
             clear()
-            if (abs(v) < minFlingVelocityPxPerSec) return 0
+            if (idleMs > 120L || abs(v) < minFlingVelocityPxPerSec) return 0
             return v.coerceIn(-maxFlingVelocityPxPerSec, maxFlingVelocityPxPerSec).roundToInt()
         }
     }
@@ -233,9 +236,13 @@ class SecondarySwipeRouter(
     private var lastEdgeBackTriggerMs: Long = 0L
 
     fun onStart(rawX: Float, rawY: Float) {
+        if (activeTarget != SecondarySwipeLogic.Target.NONE) {
+            onCancel(rawX, rawY)
+        }
         val dockView = dockViewProvider()
-        val canScrollDock = dockScrollView.canScrollVertically(-1) || dockScrollView.canScrollVertically(1)
-        val hitDock = if (dockView != null && dockView.width > 0 && dockView.height > 0 && canScrollDock) {
+        val dockAttached = dockView != null && dockView.isAttachedToWindow && dockScrollView.isAttachedToWindow
+        val canScrollDock = dockAttached && (dockScrollView.canScrollVertically(-1) || dockScrollView.canScrollVertically(1))
+        val hitDock = if (dockAttached && dockView != null && dockView.width > 0 && dockView.height > 0 && canScrollDock) {
             dockView.getLocationOnScreen(dockLoc)
             SecondarySwipeLogic.isPointInDockScrollZone(
                 x = rawX,
@@ -282,6 +289,11 @@ class SecondarySwipeRouter(
     fun onMove(rawX: Float, rawY: Float) {
         when (activeTarget) {
             SecondarySwipeLogic.Target.DOCK_SCROLL -> {
+                if (!dockScrollView.isAttachedToWindow) {
+                    tracker.clear()
+                    activeTarget = SecondarySwipeLogic.Target.NONE
+                    return
+                }
                 val dy = tracker.onMove(rawY, SystemClock.uptimeMillis())
                 if (dy != 0) {
                     dockScrollView.scrollBy(0, dy)
@@ -317,8 +329,8 @@ class SecondarySwipeRouter(
     fun onEnd(rawX: Float, rawY: Float) {
         when (activeTarget) {
             SecondarySwipeLogic.Target.DOCK_SCROLL -> {
-                val flingVy = tracker.finishFlingVelocityY()
-                if (flingVy != 0) {
+                val flingVy = tracker.finishFlingVelocityY(SystemClock.uptimeMillis())
+                if (flingVy != 0 && dockScrollView.isAttachedToWindow) {
                     dockScrollView.fling(flingVy)
                 }
             }

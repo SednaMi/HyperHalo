@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import android.os.UserManager
 import android.provider.Settings
 import java.io.File
 import java.util.Base64
@@ -128,54 +129,70 @@ object TransferStationStore {
     fun init(context: Context) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
+        val unlocked = runCatching {
+            appCtx.getSystemService(UserManager::class.java)?.isUserUnlocked ?: true
+        }.getOrDefault(true)
+        if (!unlocked) return
         if (!initialized.compareAndSet(false, true)) return
 
-        val currentBoot = readBootCount(appCtx)
-        val indexFile = sessionIndexFile(appCtx)
-        if (!indexFile.exists() || !indexFile.isFile) {
-            cleanOrphanFiles(appCtx)
-            return
-        }
-        val raw = runCatching { indexFile.readText(Charsets.UTF_8) }.getOrNull()
-        val decoded = raw?.let { decodeSessionIndex(it) }
-        if (decoded == null || decoded.bootCount != currentBoot) {
-            cleanOrphanFiles(appCtx)
-            return
-        }
+        runCatching {
+            val currentBoot = readBootCount(appCtx)
+            val indexFile = sessionIndexFile(appCtx)
+            if (!indexFile.exists() || !indexFile.isFile) {
+                runIoAsync { cleanOrphanFiles(appCtx) }
+                return@runCatching
+            }
+            val raw = runCatching { indexFile.readText(Charsets.UTF_8) }.getOrNull()
+            val decoded = raw?.let { decodeSessionIndex(it) }
+            if (decoded == null || decoded.bootCount != currentBoot) {
+                runIoAsync { cleanOrphanFiles(appCtx) }
+                return@runCatching
+            }
 
-        val validItems = decoded.items.filter { item ->
-            when (item.kind) {
-                StashItemKind.TEXT -> item.text.isNotBlank()
-                StashItemKind.IMAGE -> {
-                    val p = item.imagePath
-                    !p.isNullOrBlank() && File(p).let { it.exists() && it.length() > 0L }
+            val validItems = decoded.items.filter { item ->
+                when (item.kind) {
+                    StashItemKind.TEXT -> item.text.isNotBlank()
+                    StashItemKind.IMAGE -> {
+                        val p = item.imagePath
+                        !p.isNullOrBlank() && File(p).let { it.exists() && it.length() > 0L }
+                    }
                 }
             }
-        }
-        val trimmed = if (validItems.size > MAX_ITEMS) {
-            validItems.takeLast(MAX_ITEMS)
-        } else {
-            validItems
-        }
-        val maxId = trimmed.maxOfOrNull { it.id } ?: 0L
-        val nextSeqVal = maxOf(decoded.nextSeq, maxId + 1L, 1L)
-        var snapshot: List<StashItem> = emptyList()
-        var restoredAny = false
-        synchronized(lock) {
-            if (backing.isEmpty() && trimmed.isNotEmpty()) {
-                backing.addAll(trimmed)
-                snapshot = backing.toList()
-                restoredAny = true
+            val dropped = if (validItems.size > MAX_ITEMS) {
+                validItems.dropLast(MAX_ITEMS)
+            } else {
+                emptyList()
             }
-            if (seq.get() < nextSeqVal) {
-                seq.set(nextSeqVal)
+            val trimmed = if (validItems.size > MAX_ITEMS) {
+                validItems.takeLast(MAX_ITEMS)
+            } else {
+                validItems
             }
-        }
-        if (trimmed.size != decoded.items.size) {
-            persistSession(appCtx, snapshot)
-        }
-        if (restoredAny) {
-            notifyListeners(snapshot)
+            val maxId = trimmed.maxOfOrNull { it.id } ?: 0L
+            val nextSeqVal = maxOf(decoded.nextSeq, maxId + 1L, 1L)
+            var snapshot: List<StashItem> = emptyList()
+            var restoredAny = false
+            synchronized(lock) {
+                if (backing.isEmpty() && trimmed.isNotEmpty()) {
+                    backing.addAll(trimmed)
+                    snapshot = backing.toList()
+                    restoredAny = true
+                } else {
+                    snapshot = backing.toList()
+                }
+                if (seq.get() < nextSeqVal) {
+                    seq.set(nextSeqVal)
+                }
+            }
+            if (dropped.isNotEmpty()) {
+                runIoAsync { dropped.forEach { deleteTempFile(it) } }
+            }
+            if (trimmed.size != decoded.items.size && (restoredAny || snapshot.isNotEmpty())) {
+                runIoAsync { persistSession(appCtx, snapshot) }
+            }
+            if (restoredAny) {
+                notifyListeners(snapshot)
+            }
         }
     }
 
@@ -392,10 +409,24 @@ object TransferStationStore {
     }
 
     private fun cleanOrphanFiles(context: Context) {
+        val activeNames: Set<String>
+        val keepIndex: Boolean
+        synchronized(lock) {
+            activeNames = backing.mapNotNull { it.imagePath?.let { p -> File(p).name } }.toHashSet()
+            keepIndex = backing.isNotEmpty()
+        }
+        val now = System.currentTimeMillis()
         runCatching {
             val dir = File(context.cacheDir, STASH_DIR_NAME)
             if (dir.exists()) {
-                dir.listFiles()?.forEach { runCatching { it.delete() } }
+                dir.listFiles()?.forEach { file ->
+                    val name = file.name
+                    if (name in activeNames) return@forEach
+                    if (keepIndex && name.startsWith(SESSION_INDEX_FILE)) return@forEach
+                    // Guard against racing with an in-progress addFromPayload file copy.
+                    if (name.startsWith("stash_") && now - file.lastModified() < 10_000L) return@forEach
+                    runCatching { file.delete() }
+                }
             }
         }
     }

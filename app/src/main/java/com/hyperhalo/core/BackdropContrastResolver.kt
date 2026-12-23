@@ -116,26 +116,40 @@ object BackdropContrastResolver {
         )
     }
 
-    fun bitmapToLumaGrid(bitmap: Bitmap, screenWidth: Int, screenHeight: Int): LumaGrid {
+    fun bitmapToLumaGrid(bitmap: Bitmap, screenWidth: Int, screenHeight: Int): LumaGrid? {
+        if (bitmap.isRecycled) return null
         val w = bitmap.width
         val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val out = ByteArray(pixels.size)
-        for (i in pixels.indices) {
-            val px = pixels[i]
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            out[i] = rgbToLumaByte(r, g, b)
+        if (w <= 0 || h <= 0) return null
+        val needsSwCopy = bitmap.config == Bitmap.Config.HARDWARE
+        val swBitmap = if (needsSwCopy) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        } else {
+            bitmap
         }
-        return LumaGrid(
-            width = w,
-            height = h,
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            luma = out
-        )
+        return try {
+            val pixels = IntArray(w * h)
+            swBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            val out = ByteArray(pixels.size)
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                out[i] = rgbToLumaByte(r, g, b)
+            }
+            LumaGrid(
+                width = w,
+                height = h,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                luma = out
+            )
+        } finally {
+            if (needsSwCopy && !swBitmap.isRecycled) {
+                swBitmap.recycle()
+            }
+        }
     }
 
     fun sampleRegionLuma(

@@ -64,11 +64,16 @@ object LiveBackdropLumaClient {
         if (rect.width() <= 0 || rect.height() <= 0) return
         val appCtx = context.applicationContext ?: context
         val snapshot = Rect(rect)
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { watch(appCtx, watchId, snapshot, stopWindowTitle, minIntervalMs, onLuma) }
+            return
+        }
         callbacks[watchId] = onLuma
 
         val prevRect = lastSentRects[watchId]
         val prevTitle = lastSentStopTitles[watchId]
         if (prevRect != null && prevTitle == stopWindowTitle && isNearSame(prevRect, snapshot)) {
+            pendingUpserts.remove(watchId)?.let { mainHandler.removeCallbacks(it.runnable) }
             return
         }
 
@@ -97,12 +102,16 @@ object LiveBackdropLumaClient {
     }
 
     fun unwatch(context: Context, watchId: Int) {
+        val appCtx = context.applicationContext ?: context
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { unwatch(appCtx, watchId) }
+            return
+        }
         pendingUpserts.remove(watchId)?.let { mainHandler.removeCallbacks(it.runnable) }
         callbacks.remove(watchId)
         lastSentRects.remove(watchId)
         lastSentStopTitles.remove(watchId)
         lastSentMs.remove(watchId)
-        val appCtx = context.applicationContext ?: context
         runCatching {
             val intent = Intent(SystemServerHook.ACTION_LUMA_WATCH).apply {
                 setPackage(appCtx.packageName)
@@ -114,13 +123,17 @@ object LiveBackdropLumaClient {
     }
 
     fun clearAll(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { clearAll(appCtx) }
+            return
+        }
         pendingUpserts.values.forEach { mainHandler.removeCallbacks(it.runnable) }
         pendingUpserts.clear()
         callbacks.clear()
         lastSentRects.clear()
         lastSentStopTitles.clear()
         lastSentMs.clear()
-        val appCtx = context.applicationContext ?: context
         runCatching {
             val intent = Intent(SystemServerHook.ACTION_LUMA_WATCH).apply {
                 setPackage(appCtx.packageName)

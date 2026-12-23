@@ -68,6 +68,7 @@ fun SettingsScreen(contentPadding: PaddingValues) {
     var exportingLog by remember { mutableStateOf(false) }
 
     var newBlacklistPkg by remember { mutableStateOf("") }
+    var refreshingFx by remember { mutableStateOf(false) }
     var fxStatusText by remember { mutableStateOf<String?>(null) }
     var currencyPickerExpanded by remember { mutableStateOf(false) }
 
@@ -160,19 +161,25 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                     }
                 }
                 ArrowPreference(
-                    title = "静默更新离线汇率缓存",
+                    title = if (refreshingFx) "正在刷新汇率缓存…" else "静默更新离线汇率缓存",
                     summary = fxStatusText ?: "抓取时零网络请求；仅在此处或空闲时静默刷新基准汇率",
                     onClick = {
+                        if (refreshingFx) return@ArrowPreference
+                        refreshingFx = true
                         fxStatusText = "正在静默刷新汇率…"
                         scope.launch {
-                            FxRateCache.refreshIfNeeded(context, force = true)
-                                .onSuccess { ts ->
-                                    val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
-                                    fxStatusText = "汇率缓存已更新（${fmt.format(java.util.Date(ts))}）"
-                                }
-                                .onFailure { err ->
-                                    fxStatusText = "刷新失败，将继续使用离线基准表（${err.message ?: "网络不可用"}）"
-                                }
+                            try {
+                                FxRateCache.refreshIfNeeded(context.applicationContext, force = true)
+                                    .onSuccess { ts ->
+                                        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                        fxStatusText = "汇率缓存已更新（${fmt.format(java.util.Date(ts))}）"
+                                    }
+                                    .onFailure { err ->
+                                        fxStatusText = "刷新失败，将继续使用离线基准表（${err.message ?: "网络不可用"}）"
+                                    }
+                            } finally {
+                                refreshingFx = false
+                            }
                         }
                     }
                 )
@@ -277,19 +284,22 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                         checkingUpdate = true
                         updateStatusText = "正在连接 GitHub Releases 检查更新…"
                         scope.launch {
-                            UpdateChecker.checkLatestRelease(forceRefresh = true)
-                                .onSuccess { info ->
-                                    latestUpdateInfo = info
-                                    updateStatusText = if (info.hasUpdate) {
-                                        "发现新版本 v${info.latestVersion}"
-                                    } else {
-                                        "当前已是最新版本（v${info.latestVersion}）"
+                            try {
+                                UpdateChecker.checkLatestRelease(forceRefresh = true)
+                                    .onSuccess { info ->
+                                        latestUpdateInfo = info
+                                        updateStatusText = if (info.hasUpdate) {
+                                            "发现新版本 v${info.latestVersion}"
+                                        } else {
+                                            "当前已是最新版本（v${info.latestVersion}）"
+                                        }
                                     }
-                                }
-                                .onFailure { err ->
-                                    updateStatusText = "检查更新失败：${err.message ?: "请检查网络"}"
-                                }
-                            checkingUpdate = false
+                                    .onFailure { err ->
+                                        updateStatusText = "检查更新失败：${err.message ?: "请检查网络"}"
+                                    }
+                            } finally {
+                                checkingUpdate = false
+                            }
                         }
                     }
                 )
@@ -332,23 +342,27 @@ fun SettingsScreen(contentPadding: PaddingValues) {
                         exportingLog = true
                         logExportStatus = "正在打包运行日志..."
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                DiagnosticLogger.exportToCacheFile(context)
+                            val appCtx = context.applicationContext ?: context
+                            try {
+                                val result = withContext(Dispatchers.IO) {
+                                    DiagnosticLogger.exportToCacheFile(appCtx)
+                                }
+                                result
+                                    .onSuccess { file ->
+                                        DiagnosticLogger.shareExportedLog(context, file)
+                                            .onSuccess {
+                                                logExportStatus = "已导出：${file.name}"
+                                            }
+                                            .onFailure { err ->
+                                                logExportStatus = "调起分享失败：${err.message}"
+                                            }
+                                    }
+                                    .onFailure { err ->
+                                        logExportStatus = "导出日志失败：${err.message}"
+                                    }
+                            } finally {
+                                exportingLog = false
                             }
-                            result
-                                .onSuccess { file ->
-                                    DiagnosticLogger.shareExportedLog(context, file)
-                                        .onSuccess {
-                                            logExportStatus = "已导出：${file.name}"
-                                        }
-                                        .onFailure { err ->
-                                            logExportStatus = "调起分享失败：${err.message}"
-                                        }
-                                }
-                                .onFailure { err ->
-                                    logExportStatus = "导出日志失败：${err.message}"
-                                }
-                            exportingLog = false
                         }
                     }
                 )

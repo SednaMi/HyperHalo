@@ -93,16 +93,20 @@ internal class BigBangPanelController(
         SCROLL
     }
 
-    private var baseText: String = initialText
+    private var baseText: String = if (initialText.length > MAX_BIGBANG_CHARS) {
+        initialText.substring(0, MAX_BIGBANG_CHARS)
+    } else {
+        initialText
+    }
     private var mode: BigBangMode = BigBangMode.WORD
     private var tokens: List<BigBangToken> =
-        BigBangTokenizer.tokenize(initialText, PortalPrefs.getUrlCleanRules())
+        BigBangTokenizer.tokenize(baseText, PortalPrefs.getUrlCleanRules())
     private var focusedParagraphIndex: Int =
         BigBangTokenizer.resolveAnchorParagraph(
             tokens = tokens,
             anchorCharOffset = anchorCharOffset,
             anchorParagraphRatio = anchorParagraphRatio,
-            rawText = initialText
+            rawText = baseText
         )
     private var hasUserInteracted: Boolean = false
     private val selectedIndices = linkedSetOf<Int>()
@@ -529,6 +533,13 @@ internal class BigBangPanelController(
             return
         }
         dismissed = true
+        bottomHintGeneration++
+        bottomHintJob?.cancel()
+        bottomHintJob = null
+        chipLayout?.cancelSentenceAssist()
+        cancelFocusGlow(restoreStyle = false)
+        topRootLayout?.animate()?.cancel()
+        bottomContainerView?.animate()?.cancel()
         dismissTempDragCardImmediate()
 
         val tDlg = topDialog?.takeIf { it.isShowing }
@@ -942,9 +953,17 @@ internal class BigBangPanelController(
     private fun animateRetokenizedChips() {
         val offsetPx = dp(5).toFloat()
         val interp = DecelerateInterpolator(1.6f)
+        val maxAnimated = 40
         tokens.forEachIndexed { idx, token ->
             val chip = chipViews[token.index] ?: return@forEachIndexed
             chip.animate().cancel()
+            if (idx >= maxAnimated) {
+                chip.alpha = 1f
+                chip.scaleX = 1f
+                chip.scaleY = 1f
+                chip.translationY = 0f
+                return@forEachIndexed
+            }
             chip.alpha = 0f
             chip.scaleX = 0.90f
             chip.scaleY = 0.90f
@@ -1284,6 +1303,8 @@ internal class BigBangPanelController(
         bottomContainerView?.requestLayout()
 
         bDlg.window?.let { win ->
+            dialogAnimators.remove(bDlg)?.cancel()
+            bottomContainerView?.animate()?.cancel()
             val lp = win.attributes
             lp.width = newW
             lp.height = newH
@@ -1772,8 +1793,13 @@ internal class BigBangPanelController(
                 runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
             }
             addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: Animator) {
                     runningAnimators.remove(this@apply)
+                    if (cancelled) return
                     dismissTempDragCardImmediate()
                     onEnd()
                 }
@@ -2004,7 +2030,7 @@ internal class BigBangPanelController(
                 }
                 if (step != 0) {
                     sv.scrollBy(0, step)
-                    val localY = lastTouchRawY - sentenceScrollLoc[1] + sv.scrollY - paddingTop
+                    val localY = lastTouchRawY - sentenceScrollLoc[1] + sv.scrollY
                     val hit = hitTestChipIndex(width / 2f, localY)
                     if (hit >= 0 && hit != lastSweptChipIndex) {
                         lastSweptChipIndex = hit
@@ -2393,4 +2419,8 @@ internal class BigBangPanelController(
             value.toFloat(),
             appContext.resources.displayMetrics
         ).toInt()
+
+    companion object {
+        private const val MAX_BIGBANG_CHARS = 4000
+    }
 }

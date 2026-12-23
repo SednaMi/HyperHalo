@@ -900,23 +900,28 @@ object HyperMaterialHelper {
         }
 
         if (miGlassSupported && passBlurAllowedInProcess != false) {
+            val appCtx = context.applicationContext ?: context
+            val windowRef = WeakReference(window)
+            val decorRef = WeakReference(decor)
             ensureLifecycleAttached(targetView) { attachedTarget ->
+                val w = windowRef.get() ?: return@ensureLifecycleAttached
+                val d = decorRef.get() ?: return@ensureLifecycleAttached
                 val latestUseSfg = PortalPrefs.settings.value.useHyperLightSfg
-                val latestSysMode = if (latestUseSfg) null else resolveSystemMaterialMode(context)
-                val latestRawSfg = getSfgSnapshot(context)
+                val latestSysMode = if (latestUseSfg) null else resolveSystemMaterialMode(appCtx)
+                val latestRawSfg = getSfgSnapshot(appCtx)
                 val latestEffectiveSfg = if (latestUseSfg) latestRawSfg else SfgSnapshot()
                 when {
                     latestSysMode == SystemMaterialMode.BLUR_DISABLED -> {
-                        applySolidSurface(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
+                        applySolidSurface(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
                     }
                     probeOrCheckPassBlurAllowed(attachedTarget) -> {
-                        commitNativeMaterial(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)
+                        commitNativeMaterial(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, force = true, smoothCorner = smoothCorner)
                     }
                     latestUseSfg || latestSysMode == SystemMaterialMode.SOFT_GLASS -> {
-                        applyWindowBlurFallback(context, window, decor, attachedTarget, cornerRadiusPx, isDark, latestEffectiveSfg, surfaceStyle, smoothCorner)
+                        applyWindowBlurFallback(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, latestEffectiveSfg, surfaceStyle, smoothCorner)
                     }
                     else -> {
-                        applySystemFrostedBlur(context, window, decor, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
+                        applySystemFrostedBlur(appCtx, w, d, attachedTarget, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
                     }
                 }
             }
@@ -1354,6 +1359,13 @@ object HyperMaterialHelper {
     }
 
     private fun reapplyTrackedWindows(context: Context, sfg: SfgSnapshot) {
+        val appCtx = context.applicationContext ?: context
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                reapplyTrackedWindows(appCtx, sfg)
+            }
+            return
+        }
         val iterator = trackedWindows.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
@@ -1363,7 +1375,9 @@ object HyperMaterialHelper {
                 continue
             }
             if (win.decorView.isAttachedToWindow) {
-                applyGlassToWindow(context, win, entry.cornerRadiusPx, entry.isDark, sfg, entry.surfaceStyle, entry.smoothCorner)
+                runCatching {
+                    applyGlassToWindow(appCtx, win, entry.cornerRadiusPx, entry.isDark, sfg, entry.surfaceStyle, entry.smoothCorner)
+                }
             }
         }
     }

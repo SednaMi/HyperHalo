@@ -36,7 +36,7 @@ object BigBangTokenizer {
     private val atomicSegmentRegex = Regex(
         """\[[^\s\[\]]{1,12}\]|[A-Za-z0-9]+(?:[._\-+@][A-Za-z0-9]+)+"""
     )
-    private val invisibleCharsRegex = Regex("""[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]""")
+    private val invisibleCharsRegex = Regex("""[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060\uFEFF]""")
 
     private val cjkParticles = setOf(
         '的', '了', '在', '是', '和', '与', '或', '把', '被',
@@ -158,7 +158,19 @@ object BigBangTokenizer {
             protectedRanges += m.range
         }
 
-        fun isProtected(idx: Int): Boolean = protectedRanges.any { idx in it }
+        protectedRanges.sortBy { it.first }
+        var protIdx = 0
+        fun isProtected(idx: Int): Boolean {
+            while (protIdx < protectedRanges.size && protectedRanges[protIdx].last < idx) {
+                protIdx++
+            }
+            var j = protIdx
+            while (j < protectedRanges.size && protectedRanges[j].first <= idx) {
+                if (idx in protectedRanges[j]) return true
+                j++
+            }
+            return false
+        }
 
         var segStart = 0
         var i = 0
@@ -182,7 +194,15 @@ object BigBangTokenizer {
                         val hasEllipsisRun = (end - i) >= 2
                         if (hasEllipsisRun) {
                             while (end < len && line[end] in sentenceClosingChars) end++
-                            val restHasContent = line.substring(end).any { !it.isWhitespace() }
+                            var k = end
+                            var restHasContent = false
+                            while (k < len) {
+                                if (!line[k].isWhitespace()) {
+                                    restHasContent = true
+                                    break
+                                }
+                                k++
+                            }
                             if (restHasContent) {
                                 splitEnd = end
                             } else {
@@ -259,15 +279,29 @@ object BigBangTokenizer {
         val selectedSpans = sourceTokens
             .filter { it.index in selectedIndices && it.endOffset > it.startOffset }
             .map { it.startOffset to it.endOffset }
+            .sortedBy { it.first }
         if (selectedSpans.isEmpty()) return emptySet()
 
-        val mapped = linkedSetOf<Int>()
-        for (target in targetTokens) {
-            if (target.endOffset <= target.startOffset) continue
-            val overlaps = selectedSpans.any { (s, e) ->
-                target.startOffset < e && target.endOffset > s
+        val mergedSpans = ArrayList<Pair<Int, Int>>(selectedSpans.size)
+        for (span in selectedSpans) {
+            val prev = mergedSpans.lastOrNull()
+            if (prev != null && span.first <= prev.second) {
+                mergedSpans[mergedSpans.lastIndex] = prev.first to maxOf(prev.second, span.second)
+            } else {
+                mergedSpans.add(span)
             }
-            if (overlaps) {
+        }
+
+        val sortedTargets = targetTokens
+            .filter { it.endOffset > it.startOffset }
+            .sortedBy { it.startOffset }
+        val mapped = linkedSetOf<Int>()
+        var spanIdx = 0
+        for (target in sortedTargets) {
+            while (spanIdx < mergedSpans.size && mergedSpans[spanIdx].second <= target.startOffset) {
+                spanIdx++
+            }
+            if (spanIdx < mergedSpans.size && target.startOffset < mergedSpans[spanIdx].second && target.endOffset > mergedSpans[spanIdx].first) {
                 mapped.add(target.index)
             }
         }
@@ -539,6 +573,14 @@ object BigBangTokenizer {
                     )
                 } else if (piece.length > 6 && isPureCjk(piece)) {
                     var subOffset = start
+                    while (subOffset < end) {
+                        val ch = segment[subOffset]
+                        if (ch.isWhitespace() || ch in '\u202A'..'\u202E' || ch in "\u200B\u200C\u200E\u200F\u2060\uFEFF") {
+                            subOffset++
+                        } else {
+                            break
+                        }
+                    }
                     for (sub in refineLongCjkToken(piece)) {
                         val cleanSub = cleanVisibleToken(sub)
                         if (cleanSub.isNotEmpty()) {
@@ -659,8 +701,24 @@ object BigBangTokenizer {
     private fun isPureCjk(text: String): Boolean =
         text.all { ch -> ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' }
 
-    private fun isPunctuationOnly(text: String): Boolean =
-        text.all { ch -> !ch.isLetterOrDigit() && !ch.isWhitespace() }
+    private fun isPunctuationOnly(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val type = Character.getType(cp)
+            val isPunct = type == Character.CONNECTOR_PUNCTUATION.toInt() ||
+                type == Character.DASH_PUNCTUATION.toInt() ||
+                type == Character.START_PUNCTUATION.toInt() ||
+                type == Character.END_PUNCTUATION.toInt() ||
+                type == Character.INITIAL_QUOTE_PUNCTUATION.toInt() ||
+                type == Character.FINAL_QUOTE_PUNCTUATION.toInt() ||
+                type == Character.OTHER_PUNCTUATION.toInt()
+            if (!isPunct) return false
+            i += Character.charCount(cp)
+        }
+        return true
+    }
 
     private fun isAsciiAlphaNum(ch: Char): Boolean =
         (ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9')

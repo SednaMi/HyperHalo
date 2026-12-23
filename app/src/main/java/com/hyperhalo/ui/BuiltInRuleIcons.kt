@@ -31,10 +31,26 @@ object BuiltInRuleIcons {
         0xFF06B6D4.toInt() to 0xFF0284C7.toInt()
     )
 
+    @Volatile
+    private var cachedBrowserPkg: String? = null
+    @Volatile
+    private var cachedBrowserPkgAtMs: Long = 0L
+
+    private fun getDefaultBrowserPackageCached(context: Context): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        val prev = cachedBrowserPkg
+        if (prev != null && now - cachedBrowserPkgAtMs < 30_000L) {
+            return prev
+        }
+        val resolved = UrlExtractor.resolveDefaultBrowserPackage(context).orEmpty()
+        cachedBrowserPkg = resolved
+        cachedBrowserPkgAtMs = now
+        return resolved
+    }
+
     fun cacheKey(context: Context, rule: RouteRule): String {
         if (rule.id == "browser") {
-            val browserPkg = UrlExtractor.resolveDefaultBrowserPackage(context).orEmpty()
-            return "browser:$browserPkg"
+            return "browser:${getDefaultBrowserPackageCached(context)}"
         }
         return "${rule.id}:${rule.packageName}"
     }
@@ -147,6 +163,19 @@ object BuiltInRuleIcons {
 
     private fun drawPinnedUtilityGlyph(ruleId: String, sizePx: Int, tint: Int): Bitmap {
         val safeSize = sizePx.coerceAtLeast(1)
+        if (ruleId != "bigbang" && ruleId != "copy" && ruleId != "stash") {
+            return drawLetterFallbackIcon(
+                RouteRule(
+                    id = ruleId,
+                    name = ruleId,
+                    packageName = "",
+                    category = com.hyperhalo.core.IntentCategory.SEARCH,
+                    schemeTemplate = ""
+                ),
+                safeSize,
+                safeSize * (11f / 46f)
+            )
+        }
         val bitmap = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val s = safeSize.toFloat()
@@ -627,7 +656,7 @@ object BuiltInRuleIcons {
      * Fallback for other rules: colored squircle with white first character of rule.name.
      */
     private fun drawLetterFallbackIcon(rule: RouteRule, sizePx: Int, cornerPx: Float): Bitmap {
-        val (startColor, endColor) = fallbackPalettes[abs(rule.id.hashCode()) % fallbackPalettes.size]
+        val (startColor, endColor) = fallbackPalettes[(rule.id.hashCode() and Int.MAX_VALUE) % fallbackPalettes.size]
         val (bitmap, canvas) = createGradientSquircleBitmap(
             sizePx = sizePx,
             cornerPx = cornerPx,

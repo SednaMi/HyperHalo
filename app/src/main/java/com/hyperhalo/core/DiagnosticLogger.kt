@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
@@ -19,6 +20,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -94,8 +96,8 @@ object DiagnosticLogger {
         sb.appendLine(PortalBridgeProvider.snapshotDiagnosticInfo())
         sb.appendLine()
 
-        sb.appendLine("----- In-App Ring Buffer (${snapshotLines().size} lines) -----")
         val buffered = snapshotLines()
+        sb.appendLine("----- In-App Ring Buffer (${buffered.size} lines) -----")
         if (buffered.isEmpty()) {
             sb.appendLine("(no in-app events recorded yet)")
         } else {
@@ -120,24 +122,25 @@ object DiagnosticLogger {
         }
 
         var appExitCode = -1
+        val watchdogHandler = Handler(Looper.getMainLooper())
         val appFiltered = runCatching {
             val proc = ProcessBuilder(
                 "logcat",
                 "-d",
+                "-t",
+                "200",
                 "-b",
                 "main",
                 "--pid=${Process.myPid()}",
                 "-v",
                 "time"
             ).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().use { it.readText() }
-            val finished = proc.waitFor(1200L, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                appExitCode = -2
-            } else {
-                appExitCode = proc.exitValue()
+            val timedOut = AtomicBoolean(false)
+            val killWatchdog = Runnable {
+                timedOut.set(true)
+                runCatching { proc.destroyForcibly() }
             }
+            watchdogHandler.postDelayed(killWatchdog, 1200L)
             val tags = listOf(
                 "HyperHalo.",
                 "HyperFreeformLauncher",
@@ -147,16 +150,29 @@ object DiagnosticLogger {
                 "TransferStation",
                 "BigBangPanel"
             )
-            out.lineSequence()
-                .map { it.trimEnd() }
-                .filter { line ->
-                    line.isNotBlank() &&
-                        !line.startsWith("--------- beginning of ") &&
-                        tags.any { tag -> line.contains(tag) }
+            val ring = ArrayDeque<String>(180)
+            try {
+                proc.inputStream.bufferedReader().use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        val trimmed = line.trimEnd()
+                        if (trimmed.isBlank() ||
+                            trimmed.startsWith("--------- beginning of ") ||
+                            tags.none { tag -> trimmed.contains(tag) }
+                        ) {
+                            continue
+                        }
+                        if (ring.size >= 180) ring.removeFirst()
+                        ring.addLast(trimmed)
+                    }
                 }
-                .toList()
-                .takeLast(180)
-                .joinToString("\n")
+                val finished = proc.waitFor(300L, TimeUnit.MILLISECONDS)
+                appExitCode = if (timedOut.get() || !finished) -2 else proc.exitValue()
+            } finally {
+                watchdogHandler.removeCallbacks(killWatchdog)
+                runCatching { proc.destroyForcibly() }
+            }
+            ring.joinToString("\n")
         }.getOrDefault("")
 
         if (appFiltered.isNotBlank()) {
@@ -192,7 +208,7 @@ object DiagnosticLogger {
                 putExtra("messenger", replyMessenger)
             }
             appCtx.sendBroadcast(intent)
-            latch.await(900L, TimeUnit.MILLISECONDS)
+            latch.await(2000L, TimeUnit.MILLISECONDS)
             resultRef.get() to statusRef.get()
         } catch (err: Throwable) {
             "" to "error(${err.javaClass.simpleName})"
@@ -203,8 +219,8 @@ object DiagnosticLogger {
 
     fun exportToCacheFile(context: Context): Result<File> = runCatching {
         val dir = File(context.cacheDir, "logs").apply { mkdirs() }
-        // Keep only the 5 most recent log files
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach {
+        // Keep only the 5 most recent log files (drop down to 4 before creating the new one)
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
             runCatching { it.delete() }
         }
         val stamp = fileTimeFormat.get()?.format(Date()) ?: System.currentTimeMillis().toString()
