@@ -113,10 +113,17 @@ class GlowHaloView(context: Context) : View(context) {
 
     /** Fades the halo smoothly from its current state to [peak] while continuing rotation seamlessly. */
     fun startAmbient(peak: Float = 0.6f, periodMs: Long = 5200L, fadeInMs: Long = 320L) {
+        ambientMode = true
+        if (!isAttachedToWindow) {
+            // Never start an infinite animator on a detached view (nothing would ever cancel it).
+            // Remember the request; onAttachedToWindow starts it.
+            stopAmbient()
+            ambientPeakOnAttach = peak
+            return
+        }
         val fromProgress = progress
         val startAngle = ((sweepAngle % 360f) + 360f) % 360f
         stopAmbient()
-        ambientMode = true
         val target = peak.coerceIn(0f, 1f)
         fadeAnimator = ValueAnimator.ofFloat(fromProgress, target).apply {
             duration = fadeInMs

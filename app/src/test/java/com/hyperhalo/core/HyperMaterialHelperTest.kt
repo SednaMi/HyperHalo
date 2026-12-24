@@ -226,4 +226,28 @@ class HyperMaterialHelperTest {
         assertTrue(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA > 0f)
         assertEquals(0, kotlin.math.round(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA * 255f).toInt())
     }
+
+    @Test
+    fun shouldProbePassBlur_neverProbedOrAllowed() {
+        assertTrue(HyperMaterialHelper.shouldProbePassBlur(null, 0L, 0L))
+        assertEquals(false, HyperMaterialHelper.shouldProbePassBlur(true, 0L, 1_000_000L))
+    }
+
+    @Test
+    fun shouldProbePassBlur_failureRetriesOnlyAfterCooldown() {
+        val failedAt = 10_000L
+        val cooldown = HyperMaterialHelper.PASS_BLUR_RETRY_COOLDOWN_MS
+        assertEquals(false, HyperMaterialHelper.shouldProbePassBlur(false, failedAt, failedAt + cooldown - 1))
+        assertTrue(HyperMaterialHelper.shouldProbePassBlur(false, failedAt, failedAt + cooldown))
+    }
+
+    @Test
+    fun isSystemModeCacheValid_respectsTtlAndMissingCache() {
+        val ttl = HyperMaterialHelper.SYSTEM_MODE_CACHE_TTL_MS
+        assertEquals(false, HyperMaterialHelper.isSystemModeCacheValid(false, 100L, 101L))
+        assertTrue(HyperMaterialHelper.isSystemModeCacheValid(true, 100L, 100L + ttl - 1))
+        assertEquals(false, HyperMaterialHelper.isSystemModeCacheValid(true, 100L, 100L + ttl))
+        // Clock going backwards must not serve a stale value.
+        assertEquals(false, HyperMaterialHelper.isSystemModeCacheValid(true, 500L, 100L))
+    }
 }

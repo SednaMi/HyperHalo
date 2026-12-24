@@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.graphics.Path;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -268,6 +269,8 @@ public final class HyperLightSoftGlassClient {
     private volatile String clientVersion = "";
     private volatile Snapshot snapshot = Snapshot.empty();
     private volatile boolean started = false;
+    /** Bumped on stop() so in-flight refreshes never deliver callbacks after shutdown. */
+    private volatile int generation = 0;
     private ContentObserver observer;
 
     private static final Map<View, long[]> sAppliedHash =
@@ -281,6 +284,8 @@ public final class HyperLightSoftGlassClient {
     private static volatile Method sSetMiBackgroundBlurMode;
     private static volatile Method sSetMiViewBlurMode;
     private static volatile Method sSetPassWindowBlurEnabled;
+    private static volatile Method sClearMiBackgroundBlendColor;
+    private static volatile Method sSetMiBackgroundBlurPath;
 
     public HyperLightSoftGlassClient(Context context, OnSnapshotChangedListener listener) {
         this(context, null, null, null, listener);
@@ -481,22 +486,30 @@ public final class HyperLightSoftGlassClient {
         invoke(sSetMiViewBlurMode, view, 0);
         invoke(sSetMiBackgroundBlurMode, view, 0);
         invoke(sSetPassWindowBlurEnabled, view, false);
+        invoke(sClearMiBackgroundBlendColor, view);
+        invoke(sSetMiBackgroundBlurPath, view, (Path) null);
+        invoke(sSetMiBackgroundBlurRadius, view, 0);
+        invoke(sSetMiGlassBlurRadius, view, 0, 0);
+        view.setTag(VIEW_TAG_EXTERNAL_MANAGED, null);
     }
 
     public synchronized void start() {
         if (started) {
             return;
         }
-        started = true;
         try {
             ContentResolver cr = appContext.getContentResolver();
-            observer = new ContentObserver(mainHandler) {
+            ContentObserver next = new ContentObserver(mainHandler) {
                 @Override
                 public void onChange(boolean selfChange) {
                     refreshAsync();
                 }
             };
-            cr.registerContentObserver(NOTIFY_URI, false, observer);
+            cr.registerContentObserver(NOTIFY_URI, false, next);
+            observer = next;
+            // Only mark started after a successful registration, otherwise a failure
+            // (e.g. Direct Boot) would permanently poison later start() retries.
+            started = true;
         } catch (Throwable ignored) {
         }
         refreshAsync();
@@ -504,6 +517,7 @@ public final class HyperLightSoftGlassClient {
 
     public synchronized void stop() {
         started = false;
+        generation++;
         mainHandler.removeCallbacksAndMessages(null);
         if (observer != null) {
             try {
@@ -530,22 +544,40 @@ public final class HyperLightSoftGlassClient {
     }
 
     public Snapshot refreshNow() {
+        final int gen = generation;
+        Snapshot next = null;
         try {
             Bundle res = appContext.getContentResolver().call(
                     CALL_URI, METHOD_GET_SNAPSHOT, null, buildCallExtras());
             if (res != null) {
-                Snapshot next = Snapshot.fromBundle(res);
-                Snapshot prev = snapshot;
-                boolean changed = next.revision != prev.revision || !prev.available;
-                snapshot = next;
-                if (changed && listener != null) {
-                    mainHandler.post(() -> listener.onSnapshotChanged(next));
-                }
-                return next;
+                next = Snapshot.fromBundle(res);
             }
         } catch (Throwable ignored) {
         }
-        return snapshot;
+        if (gen != generation) {
+            // stop() happened while the call was in flight: drop the result.
+            return snapshot;
+        }
+        Snapshot prev = snapshot;
+        if (next == null) {
+            // HyperLight missing / uninstalled: do not keep serving a stale "available" snapshot.
+            if (!prev.available) {
+                return prev;
+            }
+            next = Snapshot.empty();
+        }
+        final Snapshot published = next;
+        boolean changed = published.revision != prev.revision || published.available != prev.available
+                || !prev.available;
+        snapshot = published;
+        if (changed && listener != null) {
+            mainHandler.post(() -> {
+                if (gen == generation) {
+                    listener.onSnapshotChanged(published);
+                }
+            });
+        }
+        return published;
     }
 
     private Bundle buildCallExtras() {
@@ -649,6 +681,12 @@ public final class HyperLightSoftGlassClient {
     }
 
     public static boolean shouldApplyGlass(View view, float[] params) {
+        return shouldApplyGlass(view, params, 0, 0, 0);
+    }
+
+    public static boolean shouldApplyGlass(View view, float[] params,
+                                           int smallBlurRadius, int bigBlurRadius,
+                                           int backgroundBlurRadius) {
         if (view == null || params == null) {
             return false;
         }
@@ -656,6 +694,11 @@ public final class HyperLightSoftGlassClient {
         for (float v : params) {
             hash = 31L * hash + Float.floatToIntBits(v);
         }
+        hash = 31L * hash + smallBlurRadius;
+        hash = 31L * hash + bigBlurRadius;
+        hash = 31L * hash + backgroundBlurRadius;
+        hash = 31L * hash + view.getWidth();
+        hash = 31L * hash + view.getHeight();
         synchronized (sAppliedHash) {
             long[] prev = sAppliedHash.get(view);
             if (prev != null && prev[0] == hash) {
@@ -803,6 +846,8 @@ public final class HyperLightSoftGlassClient {
         sSetMiBackgroundBlurMode = findViewMethod("setMiBackgroundBlurMode", int.class);
         sSetMiViewBlurMode = findViewMethod("setMiViewBlurMode", int.class);
         sSetPassWindowBlurEnabled = findViewMethod("setPassWindowBlurEnabled", boolean.class);
+        sClearMiBackgroundBlendColor = findViewMethod("clearMiBackgroundBlendColor");
+        sSetMiBackgroundBlurPath = findViewMethod("setMiBackgroundBlurPath", Path.class);
         sMethodsResolved = true;
     }
 

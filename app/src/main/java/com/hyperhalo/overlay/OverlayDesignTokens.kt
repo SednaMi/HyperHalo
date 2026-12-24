@@ -47,7 +47,9 @@ object OverlayDesignTokens {
         val width: Int,
         val height: Int,
         val topInset: Int,
-        val bottomInset: Int
+        val bottomInset: Int,
+        val leftInset: Int = 0,
+        val rightInset: Int = 0
     )
 
     fun getSafeScreenMetrics(windowManager: WindowManager?, resources: Resources): SafeScreenMetrics {
@@ -64,11 +66,16 @@ object OverlayDesignTokens {
         }.getOrNull()
         val topInset = (insets?.top ?: minTop).coerceAtLeast(minTop)
         val bottomInset = (insets?.bottom ?: minBottom).coerceAtLeast(minBottom)
+        // Horizontal safe area (landscape cutout / gesture bars); no artificial minimum.
+        val leftInset = (insets?.left ?: 0).coerceAtLeast(0)
+        val rightInset = (insets?.right ?: 0).coerceAtLeast(0)
         return SafeScreenMetrics(
             width = width,
             height = height,
             topInset = topInset,
-            bottomInset = bottomInset
+            bottomInset = bottomInset,
+            leftInset = leftInset,
+            rightInset = rightInset
         )
     }
 

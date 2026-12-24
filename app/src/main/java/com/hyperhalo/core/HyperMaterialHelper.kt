@@ -19,6 +19,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -506,6 +507,51 @@ object HyperMaterialHelper {
     @Volatile
     private var passBlurAllowedInProcess: Boolean? = null
 
+    /** Elapsed-realtime of the last failed PassWindowBlur probe (cooldown retry instead of permanent disable). */
+    @Volatile
+    private var passBlurFailedAtMs: Long = 0L
+
+    @Volatile
+    private var lastObserverAttemptMs: Long = 0L
+
+    @Volatile
+    private var cachedSystemMaterialMode: SystemMaterialMode? = null
+
+    @Volatile
+    private var cachedSystemMaterialModeAtMs: Long = 0L
+
+    internal const val PASS_BLUR_RETRY_COOLDOWN_MS = 5_000L
+    internal const val SYSTEM_MODE_CACHE_TTL_MS = 1_000L
+    internal const val OBSERVER_RETRY_COOLDOWN_MS = 5_000L
+    internal const val MATERIAL_READY_TIMEOUT_MS = 3_000L
+    private const val MATERIAL_READY_MAX_CHECKS = 10
+
+    /** True when the PassWindowBlur capability should be (re)probed now. */
+    internal fun shouldProbePassBlur(cachedAllowed: Boolean?, failedAtMs: Long, nowMs: Long): Boolean =
+        when (cachedAllowed) {
+            null -> true
+            true -> false
+            false -> nowMs - failedAtMs >= PASS_BLUR_RETRY_COOLDOWN_MS
+        }
+
+    /** True when a cached system-material mode may still be served without re-reading Settings. */
+    internal fun isSystemModeCacheValid(hasCached: Boolean, cachedAtMs: Long, nowMs: Long): Boolean =
+        hasCached && nowMs >= cachedAtMs && nowMs - cachedAtMs < SYSTEM_MODE_CACHE_TTL_MS
+
+    private fun isPassBlurDisallowedNow(): Boolean =
+        passBlurAllowedInProcess == false &&
+            !shouldProbePassBlur(false, passBlurFailedAtMs, SystemClock.elapsedRealtime())
+
+    private fun resetDecorElevation(decor: View) {
+        if (decor.elevation != 0f) decor.elevation = 0f
+    }
+
+    private fun removeLifecycle(view: View) {
+        val lifecycle = lifecycleMap.remove(view) ?: return
+        view.removeOnAttachStateChangeListener(lifecycle)
+        view.removeOnLayoutChangeListener(lifecycle)
+    }
+
     private val trackedWindows = CopyOnWriteArrayList<TrackedWindow>()
     private val lifecycleMap: MutableMap<View, GlassViewLifecycle> =
         Collections.synchronizedMap(WeakHashMap())
@@ -564,7 +610,12 @@ object HyperMaterialHelper {
     @Synchronized
     fun init(context: Context) {
         val appCtx = context.applicationContext ?: context
-        if (sfgClient != null) return
+        val existing = sfgClient
+        if (existing != null) {
+            // Retry (throttled) when an earlier registration failed, e.g. during Direct Boot.
+            if (!systemMaterialObserverRegistered) registerSystemMaterialObserver(appCtx)
+            return
+        }
         val client = HyperLightSoftGlassClient(
             appCtx,
             BuildConfig.APPLICATION_ID,
@@ -580,11 +631,14 @@ object HyperMaterialHelper {
 
     private fun registerSystemMaterialObserver(appCtx: Context) {
         if (systemMaterialObserverRegistered) return
-        systemMaterialObserverRegistered = true
+        val now = SystemClock.elapsedRealtime()
+        if (lastObserverAttemptMs != 0L && now - lastObserverAttemptMs < OBSERVER_RETRY_COOLDOWN_MS) return
+        lastObserverAttemptMs = now
         runCatching {
             val cr = appCtx.contentResolver
             val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
                 override fun onChange(selfChange: Boolean) {
+                    cachedSystemMaterialMode = null
                     if (!PortalPrefs.settings.value.useHyperLightSfg) {
                         reapplyForSettingsChange(appCtx)
                     }
@@ -593,6 +647,8 @@ object HyperMaterialHelper {
             cr.registerContentObserver(Settings.Secure.getUriFor("material_style"), false, observer)
             cr.registerContentObserver(Settings.Secure.getUriFor("material_style_selected"), false, observer)
             cr.registerContentObserver(Settings.Secure.getUriFor("background_blur_enable"), false, observer)
+            // Only flag as registered once every registration succeeded.
+            systemMaterialObserverRegistered = true
         }
     }
 
@@ -629,6 +685,16 @@ object HyperMaterialHelper {
     }
 
     fun resolveSystemMaterialMode(context: Context): SystemMaterialMode {
+        val now = SystemClock.elapsedRealtime()
+        val cached = cachedSystemMaterialMode
+        if (cached != null && isSystemModeCacheValid(true, cachedSystemMaterialModeAtMs, now)) return cached
+        val mode = readSystemMaterialMode(context)
+        cachedSystemMaterialMode = mode
+        cachedSystemMaterialModeAtMs = now
+        return mode
+    }
+
+    private fun readSystemMaterialMode(context: Context): SystemMaterialMode {
         val cr = context.contentResolver
         val blurEnabled = runCatching {
             Settings.Secure.getInt(cr, "background_blur_enable", 1)
@@ -777,6 +843,7 @@ object HyperMaterialHelper {
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
         }
+        resetDecorElevation(decor)
         windowUsesNativeContentGlass[window] = false
         syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = false)
         val blurRadius = computeSystemFrostedBlurRadiusPx(surfaceStyle)
@@ -858,30 +925,63 @@ object HyperMaterialHelper {
     fun runWhenMaterialReady(dialog: Dialog, onReady: () -> Unit) {
         val win = dialog.window ?: return
         val targetView = resolveGlassTargetView(win)
+        // Weak dialog ref + clearable callback so listeners left on a never-attached view
+        // cannot pin the Dialog / caller closure.
+        val dialogRef = WeakReference(dialog)
+        var pendingOnReady: (() -> Unit)? = onReady
         var fired = false
         var attachListener: View.OnAttachStateChangeListener? = null
         var layoutListener: View.OnLayoutChangeListener? = null
+        val timeoutHandler = Handler(Looper.getMainLooper())
+        var timeoutRunnable: Runnable? = null
 
         fun cleanup() {
             attachListener?.let { targetView.removeOnAttachStateChangeListener(it) }
             layoutListener?.let { targetView.removeOnLayoutChangeListener(it) }
             attachListener = null
             layoutListener = null
+            timeoutRunnable?.let { timeoutHandler.removeCallbacks(it) }
+            timeoutRunnable = null
         }
 
         fun scheduleReadyFrame() {
             if (fired) return
             fired = true
             cleanup()
+            val ready = pendingOnReady
+            pendingOnReady = null
             lifecycleMap[targetView]?.commitIfNeeded(targetView)
             targetView.invalidateOutline()
             targetView.invalidate()
             targetView.postOnAnimation {
-                if (dialog.isShowing && win.decorView.isAttachedToWindow) {
-                    onReady()
+                val d = dialogRef.get()
+                if (d != null && d.isShowing && win.decorView.isAttachedToWindow) {
+                    ready?.invoke()
                 }
             }
         }
+
+        // Safety net: dialog dismissed/collected before the view ever became ready (or still
+        // never ready after a long grace period) -> drop listeners and the callback.
+        var wasShowing = false
+        var checks = 0
+        val watchdog = object : Runnable {
+            override fun run() {
+                if (fired) return
+                val d = dialogRef.get()
+                if (d != null && d.isShowing) wasShowing = true
+                checks++
+                if (d == null || (wasShowing && !d.isShowing) || checks >= MATERIAL_READY_MAX_CHECKS) {
+                    fired = true
+                    pendingOnReady = null
+                    cleanup()
+                } else {
+                    timeoutHandler.postDelayed(this, MATERIAL_READY_TIMEOUT_MS)
+                }
+            }
+        }
+        timeoutRunnable = watchdog
+        timeoutHandler.postDelayed(watchdog, MATERIAL_READY_TIMEOUT_MS)
 
         if (targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
             scheduleReadyFrame()
@@ -930,6 +1030,8 @@ object HyperMaterialHelper {
         val effectiveSfg = if (useHyperLightSfg) sfg else SfgSnapshot()
 
         if (sysMode == SystemMaterialMode.BLUR_DISABLED) {
+            // Solid surface needs no lifecycle; drop any stale one so it cannot re-apply glass later.
+            removeLifecycle(targetView)
             return applySolidSurface(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
         }
 
@@ -982,6 +1084,7 @@ object HyperMaterialHelper {
                 runCatching { window.setBackgroundBlurRadius(0) }
             }
             targetView.background = null
+            resetDecorElevation(decor)
             if (useHyperLightSfg || sysMode == SystemMaterialMode.SOFT_GLASS) {
                 computeWindowBlurRadiusPx(effectiveSfg)
             } else {
@@ -993,7 +1096,7 @@ object HyperMaterialHelper {
             applySystemFrostedBlur(context, window, decor, targetView, cornerRadiusPx, isDark, surfaceStyle, smoothCorner)
         }
 
-        if (miGlassSupported && passBlurAllowedInProcess != false) {
+        if (miGlassSupported && !isPassBlurDisallowedNow()) {
             ensureLifecycleAttached(targetView, nativeRefreshCallback)
             if (targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0) {
                 if (probeOrCheckPassBlurAllowed(targetView)) {
@@ -1062,6 +1165,7 @@ object HyperMaterialHelper {
             (density * 42f).roundToInt().coerceIn(84, 160)
         }
 
+        resetDecorElevation(decor)
         // Clear any residual MiGlass state from both target and decor views
         HyperLightSoftGlassClient.clearSystemGlass(targetView)
         if (decor !== targetView) {
@@ -1155,12 +1259,15 @@ object HyperMaterialHelper {
     }
 
     private fun probeOrCheckPassBlurAllowed(target: View): Boolean {
-        passBlurAllowedInProcess?.let { return it }
+        val now = SystemClock.elapsedRealtime()
+        val cached = passBlurAllowedInProcess
+        if (!shouldProbePassBlur(cached, passBlurFailedAtMs, now)) return cached == true
         if (!target.isAttachedToWindow) return false
         val allowed = runCatching {
             methodSetPassWindowBlurEnabled?.invoke(target, true)
             (methodGetPassWindowBlurEnabled?.invoke(target) as? Boolean) == true
         }.getOrDefault(false)
+        if (!allowed) passBlurFailedAtMs = now
         passBlurAllowedInProcess = allowed
         Log.i(TAG, "probePassWindowBlurAllowed=$allowed")
         return allowed
@@ -1216,6 +1323,7 @@ object HyperMaterialHelper {
             bgBlurPx = adjBg
         }
 
+        resetDecorElevation(decor)
         // Keep DecorView fully transparent & unclipped so MiGlass renders strictly inside
         // targetView's rounded outline/path without leaking black corners on the root surface.
         windowUsesNativeContentGlass[window] = true
@@ -1248,7 +1356,7 @@ object HyperMaterialHelper {
         if (force) {
             HyperLightSoftGlassClient.invalidateAppliedHash(targetView)
         }
-        if (force || HyperLightSoftGlassClient.shouldApplyGlass(targetView, params42)) {
+        if (force || HyperLightSoftGlassClient.shouldApplyGlass(targetView, params42, smallPx, bigPx, bgBlurPx)) {
             HyperLightSoftGlassClient.applySystemGlass(targetView, params42, smallPx, bigPx, bgBlurPx)
             applyMiBackgroundBlurRoundRectPath(targetView, cornerRadiusPx)
             targetView.invalidateOutline()
@@ -1271,6 +1379,7 @@ object HyperMaterialHelper {
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
         }
+        resetDecorElevation(decor)
         windowUsesNativeContentGlass[window] = false
         syncScaleTargetAfterModeSwitch(decor, targetView, usesContentGlass = false)
         val params42 = buildMiGlassParams(sfg)

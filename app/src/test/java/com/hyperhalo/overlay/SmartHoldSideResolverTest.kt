@@ -40,6 +40,38 @@ class SmartHoldSideResolverTest {
     }
 
     @Test
+    fun `stage 1 conflicting signals are resolved symmetrically by drag direction`() {
+        // Anchor deep in left zone, dragged right past threshold into center-right: follow the drag.
+        assertEquals(
+            PortalSide.RIGHT,
+            SmartHoldSideResolver.resolveNextSide(null, 300f, 100f, 1080, 60f)
+        )
+        // Mirror: anchor deep in right zone, dragged left but still inside right zone (>=70%).
+        assertEquals(
+            PortalSide.LEFT,
+            SmartHoldSideResolver.resolveNextSide(null, 780f, 980f, 1080, 60f)
+        )
+    }
+
+    @Test
+    fun `stage 1 is mirror symmetric around screen center`() {
+        val w = 1000
+        val xs = listOf(0f, 100f, 250f, 300f, 400f, 500f)
+        for (x in xs) {
+            for (anchor in listOf(0f, 200f, 500f)) {
+                val left = SmartHoldSideResolver.resolveNextSide(null, x, anchor, w, 60f)
+                val right = SmartHoldSideResolver.resolveNextSide(null, w - x, w - anchor, w, 60f)
+                val mirrored = when (left) {
+                    PortalSide.LEFT -> PortalSide.RIGHT
+                    PortalSide.RIGHT -> PortalSide.LEFT
+                    else -> null
+                }
+                assertEquals("x=$x anchor=$anchor", mirrored, right)
+            }
+        }
+    }
+
+    @Test
     fun `stage 2 applies 15 percent center hysteresis before switching sides`() {
         // Currently RIGHT: crossing center slightly (45% = 486px) stays RIGHT
         assertEquals(
