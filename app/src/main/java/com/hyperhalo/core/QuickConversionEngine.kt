@@ -105,13 +105,26 @@ object QuickConversionEngine {
     )
 
     // --- Regexes with strict boundaries ---
+    private val hexLiteralRegex = Regex("""(?<![A-Za-z0-9_])0x[0-9A-Fa-f]+""")
+    private val rangeConnectorRegex = Regex("""^\s*(?:[-~～–—]+|到|至|to)\s*$""", RegexOption.IGNORE_CASE)
+    private val kuaiClassifierFollowerRegex = Regex(
+        """^(?:电池|电芯|电|饼干|饼|糖|肉|鱼|鸡|鸭|鹅|猪|牛|羊|布|砖|石|木|板|冰|手表|表|屏幕|屏|硬盘|显卡|主板|内存|芯片|玻璃|瓦|地|田|土|云|玉|金|银|铁|铜|钢|炭|煤|肥皂|香皂|橡皮|蛋糕|面包|披萨|豆腐|西瓜|苹果|水果|巧克力|腹肌|肌肉|骨头|皮|纸|牌|奖牌|金牌|银牌|铜牌|碑|毛巾|手帕|抹布|窗帘|地毯|模组|区域)"""
+    )
+    private val yuanNonCurrencyFollowerRegex = Regex(
+        """^(?:[一二三四五六七八九十多高]次|方程|函数|运算|数组|组|环|素|老|勋|宵|旦|气|神|婴|音|宇宙)"""
+    )
+    private val daoNonCurrencyFollowerRegex = Regex(
+        """^(?:流|片|刃|锋|口|疤|伤|客|法|光|剑|叉|具|子|柄|鞘|郎|削|切|砍|捅)"""
+    )
+    private val englishInPhraseFollowerRegex = Regex("""^\s+[A-Za-z0-9]""")
+
     private val prefixCurrencyRegex = Regex(
-        """(?<![A-Za-z0-9_])(HK\$|US\$|NT\$|S\$|A\$|C\$|CA\$|AU\$|CN¥|JP¥|RMB|USD|CNY|HKD|EUR|GBP|JPY|KRW|TWD|SGD|AUD|CAD|CHF|MYR|THB|人民币|美元|美金|港币|港元|欧元|英镑|英磅|日元|日圆|韩元|新台币|台币|新币|澳元|加元|瑞郎|马币|泰铢|[$€£¥₩])(\s*)(\d{1,3}(?:,\d{3})+|\d+(?:\.\d{1,4})?)([kKmMwW万亿]?)(?![A-Za-z0-9_])""",
+        """(?<![A-Za-z0-9_])(HK\$|US\$|NT\$|S\$|A\$|C\$|CA\$|AU\$|CN¥|JP¥|RMB|USD|CNY|HKD|EUR|GBP|JPY|KRW|TWD|SGD|AUD|CAD|CHF|MYR|THB|人民币|美元|美金|港币|港元|欧元|英镑|英磅|日元|日圆|韩元|新台币|台币|新币|澳元|加元|瑞郎|马币|泰铢|[$€£¥₩])(\s*)(\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?)([kKmMwW万亿]?)(?![A-Za-z0-9_])""",
         RegexOption.IGNORE_CASE
     )
 
     private val suffixCurrencyRegex = Regex(
-        """(?<![A-Za-z0-9_.$¥€£])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d{1,4})?)([kKmMwW万亿]?)\s*(USD|CNY|RMB|HKD|EUR|GBP|JPY|KRW|TWD|SGD|AUD|CAD|CHF|MYR|THB|美元|美金|刀|人民币|块|元|港币|港元|欧元|英镑|英磅|镑|日元|日圆|円|韩元|新台币|台币|新币|澳元|加元|瑞郎|马币|泰铢)(?![A-Za-z0-9_])""",
+        """(?<![A-Za-z0-9_.$¥€£])(?<!\d,)(\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?)([kKmMwW万亿]?)\s*(USD|CNY|RMB|HKD|EUR|GBP|JPY|KRW|TWD|SGD|AUD|CAD|CHF|MYR|THB|美元|美金|刀|人民币|块|元|港币|港元|欧元|英镑|英磅|镑|日元|日圆|円|韩元|新台币|台币|新币|澳元|加元|瑞郎|马币|泰铢)(?![A-Za-z0-9_])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -120,7 +133,7 @@ object QuickConversionEngine {
     )
 
     private val unitRegex = Regex(
-        """(?<![A-Za-z0-9_.])(-?\d+(?:\.\d{1,4})?)\s*(°C|°F|℃|℉|km/h|mph|fl\s*oz|sq\s*ft|m²|ft²|km|cm|mm|mi|yd|ft|in|kg|lb|lbs|oz|ml|mL|gal|TB|GB|MB|KB|英里|公里|千米|英尺|英寸|磅|盎司|加仑|摄氏度|华氏度|平方米|平方英尺)(?![A-Za-z0-9_])""",
+        """(?<![A-Za-z0-9_.])(?<!\d,)(-?(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?))\s*(°C|°F|℃|℉|km/h|mph|fl\s*oz|sq\s*ft|m²|ft²|km|cm|mm|mi|yd|ft|in|kg|lb|lbs|oz|ml|mL|gal|TB|GB|MB|KB|英里|公里|千米|英尺|英寸|磅|盎司|加仑|摄氏度|华氏度|平方米|平方英尺)(?![A-Za-z0-9_])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -139,7 +152,7 @@ object QuickConversionEngine {
         "PDT" to ZoneOffset.ofHours(-7),
         "MST" to ZoneOffset.ofHours(-7),
         "MDT" to ZoneOffset.ofHours(-6),
-        "CST" to ZoneOffset.ofHours(-6),
+        "CST" to ZoneOffset.ofHours(8),
         "CDT" to ZoneOffset.ofHours(-5),
         "EST" to ZoneOffset.ofHours(-5),
         "EDT" to ZoneOffset.ofHours(-4),
@@ -193,7 +206,7 @@ object QuickConversionEngine {
         // Never trigger on URLs or hex literals
         if (text.startsWith("http://", ignoreCase = true) ||
             text.startsWith("https://", ignoreCase = true) ||
-            text.contains("0x", ignoreCase = true)
+            hexLiteralRegex.containsMatchIn(text)
         ) {
             return null
         }
@@ -248,6 +261,13 @@ object QuickConversionEngine {
             val numStr = m.groupValues[1]
             val multStr = m.groupValues[2]
             val unit = m.groupValues[3]
+            val after = text.substring((m.range.last + 1).coerceAtMost(text.length))
+            if ((unit == "块" && kuaiClassifierFollowerRegex.containsMatchIn(after)) ||
+                (unit == "元" && yuanNonCurrencyFollowerRegex.containsMatchIn(after)) ||
+                (unit == "刀" && daoNonCurrencyFollowerRegex.containsMatchIn(after))
+            ) {
+                continue
+            }
             val code = mapSymbolOrCode(unit)
             val parsed = parseScaledNumber(numStr, multStr)
             if (code != null && parsed != null && parsed > 0.0) {
@@ -271,11 +291,15 @@ object QuickConversionEngine {
             .take(2)
             .ifEmpty { listOf("CNY") }
 
-        val isStale = ratesUpdatedAtMs <= 0L || (nowMillis - ratesUpdatedAtMs) > STALE_THRESHOLD_MS
+        val isStale = ratesUpdatedAtMs <= 0L ||
+            nowMillis < ratesUpdatedAtMs ||
+            (nowMillis - ratesUpdatedAtMs) > STALE_THRESHOLD_MS
 
         if (hits.size == 2) {
             val first = hits[0]
             val second = hits[1]
+            val between = if (second.start > first.end) text.substring(first.end + 1, second.start) else ""
+            val isRange = rangeConnectorRegex.matches(between)
             val r1 = ratesPerUsd[first.code] ?: BASELINE_RATES_PER_USD[first.code]
             val r2 = ratesPerUsd[second.code] ?: BASELINE_RATES_PER_USD[second.code]
             if (r1 != null && r1 > 0.0 && r2 != null && r2 > 0.0) {
@@ -286,13 +310,13 @@ object QuickConversionEngine {
                 if (dstRate != null && dstRate > 0.0) {
                     val v1 = formatCurrency(dst, (first.amount / r1) * dstRate)
                     val v2 = formatCurrency(dst, (second.amount / r2) * dstRate)
-                    val rangeCopy = "$v1 ~ $v2"
-                    val body = "≈ $rangeCopy"
+                    val combinedCopy = if (isRange) "$v1 ~ $v2" else "$v1 · $v2"
+                    val body = "≈ $combinedCopy"
                     val display = if (isStale) "$body · 较旧" else body
                     return ConversionResult(
                         kind = Kind.CURRENCY,
                         displayLine = display,
-                        copyValue = rangeCopy,
+                        copyValue = combinedCopy,
                         isStale = isStale
                     )
                 }
@@ -415,11 +439,20 @@ object QuickConversionEngine {
             }
         }
 
-        val m = unitRegex.find(text) ?: return null
-        val value = m.groupValues[1].toDoubleOrNull() ?: return null
-        val rawUnit = m.groupValues[2].replace(anyWhitespaceRegex, "").lowercase(Locale.US)
+        for (m in unitRegex.findAll(text)) {
+            val numStr = m.groupValues[1]
+            val value = numStr.replace(",", "").toDoubleOrNull() ?: continue
+            val rawUnit = m.groupValues[2].replace(anyWhitespaceRegex, "").lowercase(Locale.US)
+            if (rawUnit == "in") {
+                val unitOffset = m.value.length - m.groupValues[2].length
+                val hadSpaceBeforeUnit = unitOffset > 0 && m.value[unitOffset - 1].isWhitespace()
+                val after = text.substring((m.range.last + 1).coerceAtMost(text.length))
+                if (hadSpaceBeforeUnit && englishInPhraseFollowerRegex.containsMatchIn(after)) {
+                    continue
+                }
+            }
 
-        val pair: Pair<String, String> = when (rawUnit) {
+            val pair: Pair<String, String> = when (rawUnit) {
             "°f", "℉", "华氏度" -> {
                 val c = (value - 32.0) * 5.0 / 9.0
                 "${formatSmart(c)} °C" to "${formatSmart(c)}°C"
@@ -509,14 +542,20 @@ object QuickConversionEngine {
                 val out = if (value >= 1024.0) "${formatSmart(value / 1024.0)} GB" else "${formatSmart(value * 1024.0)} KB"
                 out to out
             }
+            "kb" -> {
+                val out = if (value >= 1024.0) "${formatSmart(value / 1024.0)} MB" else "${formatSmart(value * 1024.0)} B"
+                out to out
+            }
             else -> null
-        } ?: return null
+        } ?: continue
 
-        return ConversionResult(
-            kind = Kind.UNIT,
-            displayLine = "≈ ${pair.first}",
-            copyValue = pair.second
-        )
+            return ConversionResult(
+                kind = Kind.UNIT,
+                displayLine = "≈ ${pair.first}",
+                copyValue = pair.second
+            )
+        }
+        return null
     }
 
     private fun tryConvertTimezone(
@@ -540,8 +579,14 @@ object QuickConversionEngine {
                 return null
             }
             hour = when (amPm) {
-                "am" -> if (rawHour == 12) 0 else rawHour
-                "pm" -> if (rawHour in 1..11) rawHour + 12 else rawHour
+                "am" -> {
+                    if (rawHour !in 1..12) return null
+                    if (rawHour == 12) 0 else rawHour
+                }
+                "pm" -> {
+                    if (rawHour !in 1..12) return null
+                    if (rawHour in 1..11) rawHour + 12 else rawHour
+                }
                 else -> rawHour
             }
         } else {
@@ -582,18 +627,23 @@ object QuickConversionEngine {
         if (token.startsWith("UTC") || token.startsWith("GMT")) {
             val offsetPart = token.removePrefix("UTC").removePrefix("GMT")
             if (offsetPart.isEmpty()) return ZoneOffset.UTC
-            return runCatching { ZoneOffset.of(normalizeOffset(offsetPart)) }.getOrNull()
+            val normalized = normalizeOffset(offsetPart) ?: return null
+            return runCatching { ZoneOffset.of(normalized) }.getOrNull()
         }
         return null
     }
 
-    private fun normalizeOffset(raw: String): String {
-        val sign = raw.firstOrNull() ?: return "+00:00"
+    private fun normalizeOffset(raw: String): String? {
+        val sign = raw.firstOrNull() ?: return null
+        if (sign != '+' && sign != '-') return null
         val rest = raw.substring(1)
         val parts = rest.split(':')
-        val h = parts[0].toIntOrNull() ?: return "+00:00"
+        if (parts.size > 2) return null
+        val h = parts[0].toIntOrNull() ?: return null
         val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
-        return String.format(Locale.US, "%c%02d:%02d", sign, abs(h).coerceAtMost(18), m.coerceIn(0, 59))
+        if (h !in 0..18 || m !in 0..59) return null
+        if (h == 18 && m > 0) return null
+        return String.format(Locale.US, "%c%02d:%02d", sign, h, m)
     }
 
     private fun formatSmart(value: Double): String {

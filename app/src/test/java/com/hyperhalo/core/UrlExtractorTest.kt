@@ -201,4 +201,43 @@ class UrlExtractorTest {
         assertEquals("http://example.com/test", UrlExtractor.extractFirstUrl("http删//example。com/test"))
         assertEquals("https://amap.com/x", UrlExtractor.extractFirstUrl("地址amap.com/x。"))
     }
+
+    @Test
+    fun findUrlSpans_customCleanRulePreservesExactOffsetsAndMultipleUrls() {
+        val customRule = UrlCleanRule(
+            id = "strip_star",
+            name = "去星号",
+            pattern = """\*+""",
+            replacement = ""
+        )
+        val text = "链接 https://example.com/***abc 验证码 654321 备用 https://b.com/***xyz 结束"
+        val spans = UrlExtractor.findUrlSpans(text, listOf(customRule))
+        assertEquals(2, spans.size)
+
+        assertEquals("https://example.com/abc", spans[0].normalizedUrl)
+        assertEquals("https://example.com/***abc", text.substring(spans[0].start, spans[0].end))
+
+        assertEquals("https://b.com/xyz", spans[1].normalizedUrl)
+        assertEquals("https://b.com/***xyz", text.substring(spans[1].start, spans[1].end))
+        assertTrue(spans[0].end < spans[1].start)
+
+        // Must not mask out OTP code in SmartEntityExtractor
+        val otp = SmartEntityExtractor.extractCode(text, listOf(customRule))
+        assertEquals("654321", otp?.code)
+    }
+
+    @Test
+    fun findUrlSpans_doesNotMergeNoSpaceConjunctionAndSupportsIpv6AndRejectsCodebase() {
+        val noSpace = "对比a.com和b.com哪个更快"
+        val spans = UrlExtractor.findUrlSpans(noSpace)
+        assertEquals(2, spans.size)
+        assertEquals("https://a.com", spans[0].normalizedUrl)
+        assertEquals("https://b.com", spans[1].normalizedUrl)
+
+        assertNull(UrlExtractor.extractShareCode("check the codebase for details"))
+        assertEquals("1234", UrlExtractor.extractShareCode("code 1234"))
+
+        assertEquals("http://[::1]:8080/api", UrlExtractor.extractFirstUrl("本地服务 http://[::1]:8080/api 调试"))
+        assertEquals("https://[2001:db8::1]/status", UrlExtractor.extractFirstUrl("监控 https://[2001:db8::1]/status"))
+    }
 }

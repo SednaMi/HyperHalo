@@ -24,6 +24,7 @@ object Gif89Encoder {
     private const val MAX_TABLE_SIZE = 1 shl MAX_CODE_SIZE // 4096
     private const val HASH_SIZE = 8192
     private const val HASH_MASK = HASH_SIZE - 1
+    private const val MAX_BITMAP_PIXELS = 4_194_304L // 2048 x 2048 safe pixel ceiling
 
     data class Frame(
         val argbPixels: IntArray,
@@ -134,12 +135,21 @@ object Gif89Encoder {
         val indexedPixels = ByteArray(maxFramePixels)
         val lzwEncoder = LzwEncoder()
 
-        val gcePacked = if (hasTransparency) {
-            // Disposal = 2 (restore to background), User Input = 0, Transparent Flag = 1
-            (2 shl 2) or 1
-        } else {
-            // Disposal = 1 (do not dispose), User Input = 0, Transparent Flag = 0
-            1 shl 2
+        val hasVariedDimensions = validFrames.any { it.width != canvasWidth || it.height != canvasHeight }
+        val gcePacked = when {
+            hasTransparency -> {
+                // Disposal = 2 (restore to background), User Input = 0, Transparent Flag = 1
+                (2 shl 2) or 1
+            }
+            hasVariedDimensions -> {
+                // Disposal = 2 (restore to background), User Input = 0, Transparent Flag = 0
+                // Prevents smaller subsequent frames from smearing over larger previous frames.
+                2 shl 2
+            }
+            else -> {
+                // Disposal = 1 (do not dispose), User Input = 0, Transparent Flag = 0
+                1 shl 2
+            }
         }
         val transparentIdxByte = if (hasTransparency) TRANSPARENT_INDEX else 0
 
@@ -196,23 +206,8 @@ object Gif89Encoder {
         }
         if (valid.isEmpty()) return ByteArray(0)
 
-        val limit = maxSide.coerceIn(1, 65535)
         val firstBmp = valid[0].first
-        val srcW = firstBmp.width
-        val srcH = firstBmp.height
-        val longest = if (srcW >= srcH) srcW else srcH
-
-        val targetW: Int
-        val targetH: Int
-        if (longest > limit) {
-            val scale = limit.toFloat() / longest.toFloat()
-            targetW = (srcW * scale).toInt().coerceIn(1, 65535)
-            targetH = (srcH * scale).toInt().coerceIn(1, 65535)
-        } else {
-            targetW = srcW.coerceIn(1, 65535)
-            targetH = srcH.coerceIn(1, 65535)
-        }
-
+        val (targetW, targetH) = computeSafeTargetDimensions(firstBmp.width, firstBmp.height, maxSide)
         val pixelCount = targetW * targetH
         val encodedFrames = ArrayList<Frame>(valid.size)
 
@@ -251,6 +246,28 @@ object Gif89Encoder {
 
         if (encodedFrames.isEmpty()) return ByteArray(0)
         return encode(encodedFrames, loopCount = 0)
+    }
+
+    internal fun computeSafeTargetDimensions(srcW: Int, srcH: Int, maxSide: Int): Pair<Int, Int> {
+        val limit = maxSide.coerceIn(1, 65535)
+        val longest = maxOf(srcW, srcH).coerceAtLeast(1)
+        var targetW: Int
+        var targetH: Int
+        if (longest > limit) {
+            val scale = limit.toDouble() / longest.toDouble()
+            targetW = (srcW * scale).toInt().coerceIn(1, 65535)
+            targetH = (srcH * scale).toInt().coerceIn(1, 65535)
+        } else {
+            targetW = srcW.coerceIn(1, 65535)
+            targetH = srcH.coerceIn(1, 65535)
+        }
+        val pixels = targetW.toLong() * targetH.toLong()
+        if (pixels > MAX_BITMAP_PIXELS) {
+            val downscale = kotlin.math.sqrt(MAX_BITMAP_PIXELS.toDouble() / pixels.toDouble())
+            targetW = (targetW * downscale).toInt().coerceIn(1, 65535)
+            targetH = (targetH * downscale).toInt().coerceIn(1, 65535)
+        }
+        return targetW to targetH
     }
 
     private class QuantizedPalette(

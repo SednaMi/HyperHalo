@@ -281,4 +281,40 @@ class BigBangTokenizerTest {
         )
         assertEquals(TokenKind.PUNCT, tokens.last().kind)
     }
+
+    @Test
+    fun doesNotMergeBracketsOrSpacedPunctuationAndTracksZeroWidthCjkOffsets() {
+        val brackets = BigBangTokenizer.tokenize("「你好」（世界）")
+        val punctTexts = brackets.filter { it.kind == TokenKind.PUNCT }.map { it.text }
+        assertTrue("Must keep closing and opening brackets separate: $punctTexts", "」（" !in punctTexts)
+        assertTrue("」" in punctTexts)
+        assertTrue("（" in punctTexts)
+
+        val spaced = BigBangTokenizer.tokenize("真的吗 ! ?")
+        val spacedPunct = spaced.filter { it.kind == TokenKind.PUNCT }.map { it.text }
+        assertEquals(listOf("!", "?"), spacedPunct)
+
+        // Zero-width char inside long CJK sequence must not drift token offsets
+        val raw = "前缀测试明天去深圳\u200B万象城的苹果店买新手机"
+        val tokens = BigBangTokenizer.tokenize(raw)
+        assertTrue(tokens.size >= 3)
+        for (token in tokens) {
+            val sliced = raw.substring(token.startOffset, token.endOffset).replace("\u200B", "")
+            assertEquals("Offset drift for token=$token", token.text, sliced)
+        }
+    }
+
+    @Test
+    fun customUrlCleanRuleDoesNotSwallowWholeLineInWordOrSentenceMode() {
+        val rule = UrlCleanRule(id = "star", name = "star", pattern = """\*+""", replacement = "")
+        val raw = "第一句 https://a.com/***1。第二句 https://b.com/***2！"
+        val words = BigBangTokenizer.tokenize(raw, listOf(rule))
+        val urls = words.filter { it.kind == TokenKind.URL }.map { it.text }
+        assertEquals(listOf("https://a.com/1", "https://b.com/2"), urls)
+        assertTrue(words.any { it.text.contains("第一") || it.text == "第一句" })
+        assertTrue(words.any { it.text.contains("第二") || it.text == "第二句" })
+
+        val sentences = BigBangTokenizer.tokenizeBySentence(raw, listOf(rule))
+        assertEquals(2, sentences.size)
+    }
 }

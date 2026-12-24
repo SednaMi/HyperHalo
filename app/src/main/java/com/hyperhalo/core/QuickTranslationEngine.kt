@@ -49,13 +49,39 @@ object QuickTranslationEngine {
     private val camelCaseRegex = Regex("""^[a-z]+[A-Z][A-Za-z0-9]*$""")
     private val bilibiliBvRegex = Regex("""^BV[0-9A-Za-z]{10}$""")
     private val unixOrWinPathRegex = Regex("""^(?:/[\w.\-]+)+/?$|^[A-Za-z]:\\""")
-    private val youdaoResultRegex = Regex(
-        """<ul\s+id=["']translateResult["'][^>]*>\s*<li>(.*?)</li>""",
+    private val youdaoUlRegex = Regex(
+        """<ul\s+id=["']translateResult["'][^>]*>(.*?)</ul>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val youdaoLiRegex = Regex(
+        """<li[^>]*>(.*?)</li>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
     private val htmlTagRegex = Regex("""<[^>]+>""")
-    private val numericEntityRegex = Regex("""&#(\d+);""")
-    private val hexEntityRegex = Regex("""&#x([0-9a-fA-F]+);""")
+    private val htmlEntityRegex = Regex(
+        """&(?:#(\d+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp));""",
+        RegexOption.IGNORE_CASE
+    )
+    private val youdaoBlockedMarkers = listOf(
+        "请求过于频繁",
+        "访问过于频繁",
+        "翻译失败",
+        "系统繁忙",
+        "服务异常",
+        "请输入要翻译的内容"
+    )
+    private val myMemoryErrorMarkers = listOf(
+        "MYMEMORY WARNING",
+        "PLEASE SELECT TWO DISTINCT LANGUAGES",
+        "INVALID LANGUAGE PAIR",
+        "QUERY LENGTH LIMIT EXCEEDED"
+    )
+    private val latinWordRegex = Regex("""\p{L}+""")
+    private val frenchWords = setOf("bonjour", "merci", "avec", "pour", "dans", "vous", "nous", "mais", "très", "cette", "sont", "être", "avoir", "une", "les", "des")
+    private val germanWords = setOf("hallo", "danke", "nicht", "und", "oder", "aber", "bitte", "ich", "wir", "sie", "der", "die", "das", "ein", "eine", "ist", "sind", "mit", "für", "auf")
+    private val spanishWords = setOf("hola", "gracias", "buenos", "buenas", "para", "como", "está", "están", "pero", "porque", "también", "los", "las", "una", "unos", "muy", "con", "por")
+    private val portugueseWords = setOf("olá", "obrigado", "obrigada", "você", "não", "muito", "para", "uma", "isso", "também", "estou", "com")
+    private val italianWords = setOf("ciao", "grazie", "perché", "buongiorno", "sono", "questo", "questa", "degli", "della", "molto", "anche", "tutto")
 
     private val cacheLock = Any()
     private val memoryCache = object : LinkedHashMap<String, String>(MAX_CACHE_ENTRIES, 0.75f, true) {
@@ -81,14 +107,45 @@ object QuickTranslationEngine {
         val thai: Int,
         val latin: Int
     ) {
-        fun preferredSourceLang(): String = when {
+        fun preferredSourceLang(text: String): String = when {
             kana >= 2 -> "ja"
             hangul >= 2 -> "ko"
             cyrillic >= 2 -> "ru"
             arabic >= 2 -> "ar"
             thai >= 2 -> "th"
-            else -> "en"
+            else -> detectLatinSourceLang(text)
         }
+    }
+
+    internal fun detectSourceLang(text: String): String =
+        countScripts(text).preferredSourceLang(text)
+
+    private fun detectLatinSourceLang(text: String): String {
+        if (text.any { it in "ăâđêôơưĂÂĐÊÔƠƯảạấầẩẫậắằẳẵặẻẽẹếềểễệỉĩịỏọốồổỗộớờởỡợủũụứừửữựỷỹỵ" }) {
+            return "vi"
+        }
+        val lower = text.lowercase()
+        val words = latinWordRegex.findAll(lower).map { it.value }.toList()
+        var deScore = if (lower.any { it == 'ß' }) 3 else 0
+        var esScore = if (lower.any { it == 'ñ' || it == '¿' || it == '¡' }) 3 else 0
+        var ptScore = if (lower.any { it == 'ã' || it == 'õ' }) 3 else 0
+        var frScore = if (lower.any { it == 'œ' || it == 'ê' || it == 'è' || it == 'à' }) 1 else 0
+        var itScore = 0
+        if (lower.any { it == 'ä' || it == 'ö' || it == 'ü' }) deScore += 1
+        if (lower.any { it == 'ç' }) {
+            frScore += 1
+            ptScore += 1
+        }
+        for (w in words) {
+            if (w in frenchWords) frScore += 2
+            if (w in germanWords) deScore += 2
+            if (w in spanishWords) esScore += 2
+            if (w in portugueseWords) ptScore += 2
+            if (w in italianWords) itScore += 2
+        }
+        val best = listOf("fr" to frScore, "de" to deScore, "es" to esScore, "pt" to ptScore, "it" to itScore)
+            .maxByOrNull { it.second }
+        return if (best != null && best.second >= 2) best.first else "en"
     }
 
     private fun countScripts(text: String): ScriptCounts {
@@ -208,7 +265,7 @@ object QuickTranslationEngine {
                 first
             }
             firstResult ?: try {
-                val srcLang = countScripts(normalized).preferredSourceLang()
+                val srcLang = detectSourceLang(normalized)
                 fetchMyMemory(normalized, srcLang)?.let { sanitizeResult(it, normalized) }
             } catch (e: CancellationException) {
                 throw e
@@ -313,9 +370,20 @@ object QuickTranslationEngine {
 
     internal fun parseYoudaoMobileHtml(html: String): String? {
         if (html.isBlank()) return null
-        val raw = youdaoResultRegex.find(html)?.groupValues?.getOrNull(1) ?: return null
-        val stripped = htmlTagRegex.replace(raw, "")
-        return decodeHtmlEntities(stripped).trim().takeIf { it.isNotEmpty() }
+        val ulBody = youdaoUlRegex.find(html)?.groupValues?.getOrNull(1) ?: return null
+        val parts = youdaoLiRegex.findAll(ulBody)
+            .map { m ->
+                val stripped = htmlTagRegex.replace(m.groupValues[1], "")
+                decodeHtmlEntities(stripped).trim()
+            }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (parts.isEmpty()) return null
+        val joined = parts.joinToString("\n").trim()
+        if (youdaoBlockedMarkers.any { joined.contains(it, ignoreCase = true) }) {
+            return null
+        }
+        return joined
     }
 
     internal fun parseMyMemoryResponse(body: String): String? {
@@ -324,15 +392,19 @@ object QuickTranslationEngine {
             val root = json.parseToJsonElement(body) as? JsonObject ?: return null
             val status = root["responseStatus"]?.jsonPrimitive?.intOrNull ?: 200
             if (status != 200) return null
+            if (root["quotaFinished"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true) {
+                return null
+            }
             val data = root["responseData"]?.jsonObject ?: return null
             val text = data["translatedText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             if (text.isEmpty() || text.equals("null", ignoreCase = true)) return null
+            if (myMemoryErrorMarkers.any { text.contains(it, ignoreCase = true) }) return null
             decodeHtmlEntities(text).takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 
     private fun sanitizeResult(raw: String, sourceNormalized: String): String? {
-        val clean = normalizeWhitespace(decodeHtmlEntities(raw).trim())
+        val clean = normalizeWhitespace(raw.trim())
         if (clean.isEmpty()) return null
         if (clean.equals(sourceNormalized, ignoreCase = true)) return null
         return clean
@@ -341,23 +413,28 @@ object QuickTranslationEngine {
     private fun normalizeWhitespace(text: String): String =
         whitespaceRegex.replace(text, " ").trim()
 
-    private fun decodeHtmlEntities(input: String): String {
-        var out = input
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-        out = numericEntityRegex.replace(out) { m ->
-            val code = m.groupValues[1].toIntOrNull()
-            if (code != null && code in 1..0xFFFF) code.toChar().toString() else m.value
+    internal fun decodeHtmlEntities(input: String): String {
+        if (!input.contains('&')) return input
+        return htmlEntityRegex.replace(input) { m ->
+            val dec = m.groupValues[1]
+            if (dec.isNotEmpty()) {
+                val code = dec.toIntOrNull()
+                return@replace if (code != null && code in 1..0xFFFF) code.toChar().toString() else m.value
+            }
+            val hex = m.groupValues[2]
+            if (hex.isNotEmpty()) {
+                val code = hex.toIntOrNull(16)
+                return@replace if (code != null && code in 1..0xFFFF) code.toChar().toString() else m.value
+            }
+            when (m.groupValues[3].lowercase()) {
+                "amp" -> "&"
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                "nbsp" -> " "
+                else -> m.value
+            }
         }
-        out = hexEntityRegex.replace(out) { m ->
-            val code = m.groupValues[1].toIntOrNull(16)
-            if (code != null && code in 1..0xFFFF) code.toChar().toString() else m.value
-        }
-        return out
     }
 }

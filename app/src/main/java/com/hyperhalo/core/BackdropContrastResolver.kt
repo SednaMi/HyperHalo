@@ -19,7 +19,13 @@ object BackdropContrastResolver {
 
     private const val HEADER_SIZE_BYTES = 16
     private const val MAX_DIMENSION_PX = 8192
+    private const val FORMAT_RGBA_8888 = 1
+    private const val FORMAT_RGBX_8888 = 2
+    private const val FORMAT_RGB_888 = 3
+    private const val FORMAT_RGB_565 = 4
     private const val FORMAT_BGRA_8888 = 5
+    private const val FORMAT_RGBA_FP16 = 22
+    private const val FORMAT_RGBA_1010102 = 43
 
     data class LumaGrid(
         val width: Int,
@@ -69,14 +75,23 @@ object BackdropContrastResolver {
             return null
         }
 
+        val bytesPerPixel = when (format) {
+            FORMAT_RGBA_8888, FORMAT_RGBX_8888, FORMAT_BGRA_8888, FORMAT_RGBA_1010102 -> 4
+            FORMAT_RGB_888 -> 3
+            FORMAT_RGB_565 -> 2
+            FORMAT_RGBA_FP16 -> 8
+            else -> return null
+        }
+
         val gridW = (width + step - 1) / step
         val gridH = (height + step - 1) / step
         if (gridW <= 0 || gridH <= 0) return null
 
         val out = ByteArray(gridW * gridH)
-        val rowBytes = width * 4
+        val rowBytesLong = width.toLong() * bytesPerPixel.toLong()
+        if (rowBytesLong <= 0L || rowBytesLong > Int.MAX_VALUE) return null
+        val rowBytes = rowBytesLong.toInt()
         val rowBuf = ByteArray(rowBytes)
-        val isBgra = format == FORMAT_BGRA_8888
 
         for (y in 0 until height) {
             if (!readFully(input, rowBuf, rowBytes)) {
@@ -88,18 +103,45 @@ object BackdropContrastResolver {
             var gx = 0
             var x = 0
             while (x < width) {
-                val off = x * 4
+                val off = x * bytesPerPixel
                 val r: Int
                 val g: Int
                 val b: Int
-                if (isBgra) {
-                    b = rowBuf[off].toInt() and 0xFF
-                    g = rowBuf[off + 1].toInt() and 0xFF
-                    r = rowBuf[off + 2].toInt() and 0xFF
-                } else {
-                    r = rowBuf[off].toInt() and 0xFF
-                    g = rowBuf[off + 1].toInt() and 0xFF
-                    b = rowBuf[off + 2].toInt() and 0xFF
+                when (format) {
+                    FORMAT_BGRA_8888 -> {
+                        b = rowBuf[off].toInt() and 0xFF
+                        g = rowBuf[off + 1].toInt() and 0xFF
+                        r = rowBuf[off + 2].toInt() and 0xFF
+                    }
+                    FORMAT_RGBA_8888, FORMAT_RGBX_8888, FORMAT_RGB_888 -> {
+                        r = rowBuf[off].toInt() and 0xFF
+                        g = rowBuf[off + 1].toInt() and 0xFF
+                        b = rowBuf[off + 2].toInt() and 0xFF
+                    }
+                    FORMAT_RGB_565 -> {
+                        val v = (rowBuf[off].toInt() and 0xFF) or ((rowBuf[off + 1].toInt() and 0xFF) shl 8)
+                        r = (((v ushr 11) and 0x1F) * 255 + 15) / 31
+                        g = (((v ushr 5) and 0x3F) * 255 + 31) / 63
+                        b = ((v and 0x1F) * 255 + 15) / 31
+                    }
+                    FORMAT_RGBA_1010102 -> {
+                        val v = (rowBuf[off].toInt() and 0xFF) or
+                            ((rowBuf[off + 1].toInt() and 0xFF) shl 8) or
+                            ((rowBuf[off + 2].toInt() and 0xFF) shl 16) or
+                            ((rowBuf[off + 3].toInt() and 0xFF) shl 24)
+                        r = ((v and 0x3FF) * 255 + 511) / 1023
+                        g = (((v ushr 10) and 0x3FF) * 255 + 511) / 1023
+                        b = (((v ushr 20) and 0x3FF) * 255 + 511) / 1023
+                    }
+                    FORMAT_RGBA_FP16 -> {
+                        val rh = (rowBuf[off].toInt() and 0xFF) or ((rowBuf[off + 1].toInt() and 0xFF) shl 8)
+                        val gh = (rowBuf[off + 2].toInt() and 0xFF) or ((rowBuf[off + 3].toInt() and 0xFF) shl 8)
+                        val bh = (rowBuf[off + 4].toInt() and 0xFF) or ((rowBuf[off + 5].toInt() and 0xFF) shl 8)
+                        r = halfFloatToByte(rh)
+                        g = halfFloatToByte(gh)
+                        b = halfFloatToByte(bh)
+                    }
+                    else -> return null
                 }
                 out[rowOffset + gx] = rgbToLumaByte(r, g, b)
                 gx++
@@ -114,6 +156,24 @@ object BackdropContrastResolver {
             screenHeight = height,
             luma = out
         )
+    }
+
+    private fun halfFloatToByte(bits: Int): Int {
+        val sign = (bits ushr 15) and 0x1
+        val exp = (bits ushr 10) and 0x1F
+        val mant = bits and 0x3FF
+        if (sign != 0) return 0
+        val value = when (exp) {
+            0 -> {
+                if (mant == 0) 0f else (mant / 1024f) * (1f / 16384f)
+            }
+            31 -> if (mant == 0) Float.POSITIVE_INFINITY else 0f
+            else -> {
+                val floatBits = ((exp + 112) shl 23) or (mant shl 13)
+                java.lang.Float.intBitsToFloat(floatBits)
+            }
+        }
+        return (value.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
     }
 
     fun bitmapToLumaGrid(bitmap: Bitmap, screenWidth: Int, screenHeight: Int): LumaGrid? {

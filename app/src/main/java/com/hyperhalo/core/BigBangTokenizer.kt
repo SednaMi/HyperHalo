@@ -547,6 +547,17 @@ object BigBangTokenizer {
         }
     }
 
+    private val wordBreakIterator = ThreadLocal.withInitial {
+        BreakIterator.getWordInstance(Locale.CHINA)
+    }
+    private val mergeableExpressivePunct = setOf('!', '?', '！', '？', '…', '.', '。', '-', '—', '~', '～')
+
+    private fun isInvisibleOrSpace(ch: Char): Boolean {
+        return ch.isWhitespace() ||
+            ch in '\u202A'..'\u202E' ||
+            ch in "\u200B\u200C\u200E\u200F\u2060\uFEFF"
+    }
+
     private fun appendBreakIteratorSegment(
         segment: String,
         baseOffset: Int,
@@ -555,7 +566,7 @@ object BigBangTokenizer {
     ) {
         if (segment.isBlank()) return
 
-        val iterator = BreakIterator.getWordInstance(Locale.CHINA)
+        val iterator = wordBreakIterator.get() ?: BreakIterator.getWordInstance(Locale.CHINA)
         iterator.setText(segment)
         var start = iterator.first()
         var end = iterator.next()
@@ -572,28 +583,33 @@ object BigBangTokenizer {
                         endOffset = baseOffset + end
                     )
                 } else if (piece.length > 6 && isPureCjk(piece)) {
-                    var subOffset = start
-                    while (subOffset < end) {
-                        val ch = segment[subOffset]
-                        if (ch.isWhitespace() || ch in '\u202A'..'\u202E' || ch in "\u200B\u200C\u200E\u200F\u2060\uFEFF") {
-                            subOffset++
-                        } else {
-                            break
-                        }
-                    }
+                    var segPos = start
                     for (sub in refineLongCjkToken(piece)) {
                         val cleanSub = cleanVisibleToken(sub)
                         if (cleanSub.isNotEmpty()) {
+                            while (segPos < end && isInvisibleOrSpace(segment[segPos])) {
+                                segPos++
+                            }
+                            val subStart = segPos
+                            var matched = 0
+                            while (segPos < end && matched < cleanSub.length) {
+                                if (isInvisibleOrSpace(segment[segPos])) {
+                                    segPos++
+                                } else {
+                                    segPos++
+                                    matched++
+                                }
+                            }
+                            val subEnd = segPos.coerceAtLeast(subStart)
                             out += BigBangToken(
                                 index = out.size,
                                 text = cleanSub,
                                 kind = TokenKind.WORD,
                                 paragraphIndex = paragraphIndex,
-                                startOffset = baseOffset + subOffset,
-                                endOffset = baseOffset + subOffset + cleanSub.length
+                                startOffset = baseOffset + subStart,
+                                endOffset = baseOffset + subEnd
                             )
                         }
-                        subOffset += sub.length
                     }
                 } else {
                     out += BigBangToken(
@@ -611,9 +627,23 @@ object BigBangTokenizer {
         }
     }
 
+    private fun canMergePunctPair(prevText: String, nextText: String): Boolean {
+        if (prevText.isEmpty() || nextText.isEmpty()) return false
+        val allSameChar = prevText.all { it == prevText[0] } && nextText.all { it == prevText[0] }
+        if (allSameChar) {
+            val ch = prevText[0]
+            return ch in mergeableExpressivePunct
+        }
+        return prevText.all { it in mergeableExpressivePunct } &&
+            nextText.all { it in mergeableExpressivePunct } &&
+            prevText.all { it == '!' || it == '?' || it == '！' || it == '？' } &&
+            nextText.all { it == '!' || it == '?' || it == '！' || it == '？' }
+    }
+
     /**
-     * Merges consecutive punctuation tokens in the same paragraph (e.g. "……", "?!", "---", "——")
-     * when they are adjacent in the original string, and re-indexes sequentially without gaps.
+     * Merges consecutive expressive punctuation tokens in the same paragraph (e.g. "……", "?!", "---", "——")
+     * when they are strictly adjacent in the original string without merging brackets/quotes,
+     * and re-indexes sequentially without gaps.
      */
     private fun mergeConsecutivePunctuation(rawTokens: List<BigBangToken>): List<BigBangToken> {
         if (rawTokens.isEmpty()) return emptyList()
@@ -626,8 +656,9 @@ object BigBangTokenizer {
                 prev.kind == TokenKind.PUNCT &&
                 token.kind == TokenKind.PUNCT &&
                 prev.paragraphIndex == token.paragraphIndex &&
-                token.startOffset <= prev.endOffset + 1 &&
-                prev.text.length + clean.length <= 6
+                token.startOffset == prev.endOffset &&
+                prev.text.length + clean.length <= 6 &&
+                canMergePunctPair(prev.text, clean)
             ) {
                 merged[merged.lastIndex] = prev.copy(
                     text = prev.text + clean,

@@ -6,8 +6,8 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
-import com.google.zxing.NotFoundException
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.ReaderException
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 
@@ -43,7 +43,7 @@ object QrCodeDecoder {
             path,
             BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
         ) ?: return null
         var scaled: Bitmap? = null
@@ -59,42 +59,64 @@ object QrCodeDecoder {
             } else {
                 rawBitmap
             }
-            val source = buildLuminanceSource(working)
-            val reader = MultiFormatReader().apply {
-                setHints(
-                    mapOf(
-                        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                        DecodeHintType.TRY_HARDER to true,
-                        DecodeHintType.ALSO_INVERTED to true,
-                        DecodeHintType.CHARACTER_SET to "UTF-8"
-                    )
-                )
-            }
-            val attempts = listOf(
-                { BinaryBitmap(HybridBinarizer(source)) },
-                { BinaryBitmap(GlobalHistogramBinarizer(source)) }
-            )
-            for (makeBitmap in attempts) {
-                try {
-                    reader.reset()
-                    val decoded = reader.decodeWithState(makeBitmap()).text
-                    if (!decoded.isNullOrBlank()) return decoded
-                } catch (_: NotFoundException) {
-                    // Try next binarizer.
-                }
-            }
-            return null
+            val w = working.width
+            val h = working.height
+            val pixels = IntArray(w * h)
+            working.getPixels(pixels, 0, w, 0, 0, w, h)
+            return decodePixels(w, h, pixels)
         } finally {
             scaled?.let { if (!it.isRecycled) it.recycle() }
             if (!rawBitmap.isRecycled) rawBitmap.recycle()
         }
     }
 
-    private fun buildLuminanceSource(bitmap: Bitmap): RGBLuminanceSource {
-        val w = bitmap.width
-        val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        return RGBLuminanceSource(w, h, pixels)
+    internal fun decodePixels(width: Int, height: Int, argbPixels: IntArray): String? {
+        if (width <= 0 || height <= 0 || argbPixels.size < width * height) return null
+        val flattened = flattenAlphaOnWhite(argbPixels, width * height)
+        val source = RGBLuminanceSource(width, height, flattened)
+        val reader = MultiFormatReader().apply {
+            setHints(
+                mapOf(
+                    DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                    DecodeHintType.TRY_HARDER to true,
+                    DecodeHintType.ALSO_INVERTED to true,
+                    DecodeHintType.CHARACTER_SET to "UTF-8"
+                )
+            )
+        }
+        val attempts = listOf(
+            { BinaryBitmap(HybridBinarizer(source)) },
+            { BinaryBitmap(GlobalHistogramBinarizer(source)) }
+        )
+        for (makeBitmap in attempts) {
+            try {
+                reader.reset()
+                val decoded = reader.decodeWithState(makeBitmap()).text
+                if (!decoded.isNullOrBlank()) return decoded
+            } catch (_: ReaderException) {
+                // Retry next binarizer on NotFoundException / ChecksumException / FormatException.
+            }
+        }
+        return null
+    }
+
+    internal fun flattenAlphaOnWhite(pixels: IntArray, count: Int = pixels.size): IntArray {
+        val out = IntArray(count)
+        for (i in 0 until count) {
+            val p = pixels[i]
+            val a = (p ushr 24) and 0xFF
+            if (a == 0xFF) {
+                out[i] = p
+            } else if (a == 0) {
+                out[i] = 0xFFFFFFFF.toInt()
+            } else {
+                val invA = 255 - a
+                val r = (((p ushr 16) and 0xFF) * a + 255 * invA + 127) / 255
+                val g = (((p ushr 8) and 0xFF) * a + 255 * invA + 127) / 255
+                val b = ((p and 0xFF) * a + 255 * invA + 127) / 255
+                out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return out
     }
 }

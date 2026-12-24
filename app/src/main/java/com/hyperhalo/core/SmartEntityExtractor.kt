@@ -22,6 +22,7 @@ object SmartEntityExtractor {
 
     private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
     private val isoDateRegex = Regex("""^(?:19|20)\d{2}-\d{1,2}-\d{1,2}$""")
+    private val monthDayHyphenDateRegex = Regex("""^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$""")
     private val cnMobileRawRegex = Regex("""^1[3-9]\d{9}$""")
     private val hotlineLikeRegex = Regex("""^(?:400\d{7}|800\d{7}|95\d{3,4}|100\d{2}|123\d{2})$""")
 
@@ -113,14 +114,15 @@ object SmartEntityExtractor {
                 return candidate
             }
         }
-        for (match in pickupStandaloneHyphenRegex.findAll(masked)) {
+        for (match in pickupPingRegex.findAll(masked)) {
             val candidate = match.groupValues[1].trim()
             if (isValidPickupCandidate(candidate, expressNo)) {
                 return candidate
             }
         }
-        for (match in pickupPingRegex.findAll(masked)) {
+        for (match in pickupStandaloneHyphenRegex.findAll(masked)) {
             val candidate = match.groupValues[1].trim()
+            if (monthDayHyphenDateRegex.matches(candidate)) continue
             if (isValidPickupCandidate(candidate, expressNo)) {
                 return candidate
             }
@@ -164,15 +166,27 @@ object SmartEntityExtractor {
         return true
     }
 
+    private fun isValidOtpMatch(masked: String, group: MatchGroup): Boolean {
+        val candidate = group.value
+        if (cnMobileRawRegex.matches(candidate)) return false
+        val prevIdx = group.range.first - 1
+        if (prevIdx >= 0 && masked[prevIdx] in otpBadPrefixChars) return false
+        val after = masked.substring((group.range.last + 1).coerceAtMost(masked.length))
+        if (otpBadSuffixRegex.containsMatchIn(after)) return false
+        return true
+    }
+
     private fun extractOtpCode(masked: String): String? {
-        otpAfterKeywordRegex.find(masked)?.groupValues?.getOrNull(1)?.let { candidate ->
-            if (!cnMobileRawRegex.matches(candidate)) {
-                return candidate
+        for (match in otpAfterKeywordRegex.findAll(masked)) {
+            val group = match.groups[1] ?: continue
+            if (isValidOtpMatch(masked, group)) {
+                return group.value
             }
         }
-        otpBeforeKeywordRegex.find(masked)?.groupValues?.getOrNull(1)?.let { candidate ->
-            if (!cnMobileRawRegex.matches(candidate)) {
-                return candidate
+        for (match in otpBeforeKeywordRegex.findAll(masked)) {
+            val group = match.groups[1] ?: continue
+            if (isValidOtpMatch(masked, group)) {
+                return group.value
             }
         }
         if (masked.length <= 180) {

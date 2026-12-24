@@ -146,4 +146,84 @@ class QuickConversionEngineTest {
         assertNotNull(single)
         assertTrue(single!!.displayLine.contains("¥3,620"))
     }
+
+    @Test
+    fun convert_handlesThousandsDecimalsKbUnitAndRejectsFalsePositives() {
+        val prefix = QuickConversionEngine.convert(
+            rawText = "\$1,299.99",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(prefix)
+        assertTrue("Expected ¥9,411.93, got ${prefix!!.displayLine}", prefix.displayLine.contains("¥9,411.93"))
+
+        val suffix = QuickConversionEngine.convert(
+            rawText = "1,299.99 USD",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(suffix)
+        assertTrue("Expected ¥9,411.93, got ${suffix!!.displayLine}", suffix.displayLine.contains("¥9,411.93"))
+
+        val km = QuickConversionEngine.convert("1,500 km", nowMillis = freshNow)
+        assertNotNull(km)
+        assertTrue("Expected ~932.1 mi, got ${km!!.displayLine}", km.displayLine.contains("932.1 mi"))
+
+        val kmAfterZhComma = QuickConversionEngine.convert("距离，1,500 km", nowMillis = freshNow)
+        assertNotNull(kmAfterZhComma)
+        assertTrue("Expected ~932.1 mi, got ${kmAfterZhComma!!.displayLine}", kmAfterZhComma.displayLine.contains("932.1 mi"))
+
+        val kb = QuickConversionEngine.convert("2048 KB", nowMillis = freshNow)
+        assertNotNull(kb)
+        assertEquals(QuickConversionEngine.Kind.UNIT, kb!!.kind)
+        assertTrue("Expected 2 MB, got ${kb.displayLine}", kb.displayLine.contains("2 MB"))
+
+        // False positives must stay silent
+        assertNull(QuickConversionEngine.convert("2 in 1", nowMillis = freshNow))
+        assertNull(QuickConversionEngine.convert("3 in stock", nowMillis = freshNow))
+        assertNull(QuickConversionEngine.convert("3块电池", nowMillis = freshNow))
+        assertNull(QuickConversionEngine.convert("1元二次方程", nowMillis = freshNow))
+        assertNull(QuickConversionEngine.convert("3刀流", nowMillis = freshNow))
+
+        // "10x $50" must NOT be blocked by hex literal guard
+        val tenX = QuickConversionEngine.convert(
+            rawText = "10x \$50",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(tenX)
+        assertTrue(tenX!!.displayLine.contains("¥362"))
+
+        // Non-range dual amount must NOT fabricate "~"
+        val sumExpr = QuickConversionEngine.convert(
+            rawText = "\$10 + \$20",
+            targetCurrencies = listOf("CNY"),
+            ratesUpdatedAtMs = freshUpdated,
+            nowMillis = freshNow
+        )
+        assertNotNull(sumExpr)
+        assertFalse("Must not format '+' as range '~': ${sumExpr!!.displayLine}", sumExpr.displayLine.contains("~"))
+    }
+
+    @Test
+    fun convert_timezoneValidatesCstClockHoursAndOffsetBounds() {
+        val now = ZonedDateTime.of(2026, 6, 10, 12, 0, 0, 0, ZoneOffset.ofHours(8))
+            .toInstant()
+            .toEpochMilli()
+
+        // CST is China Standard Time (UTC+8): same as UTC+8 local -> null; vs UTC+0 -> 02:00
+        assertNull(
+            QuickConversionEngine.convert("10:00 CST", nowMillis = now, localZoneId = ZoneOffset.ofHours(8))
+        )
+        val cstToUtc = QuickConversionEngine.convert("10:00 CST", nowMillis = now, localZoneId = ZoneOffset.UTC)
+        assertNotNull(cstToUtc)
+        assertEquals("本地 02:00", cstToUtc!!.displayLine)
+
+        // Invalid 12-hour clock and out-of-range UTC offset must be rejected
+        assertNull(QuickConversionEngine.convert("15am EST", nowMillis = now, localZoneId = ZoneOffset.ofHours(8)))
+        assertNull(QuickConversionEngine.convert("10:00 UTC+99", nowMillis = now, localZoneId = ZoneOffset.ofHours(8)))
+    }
 }

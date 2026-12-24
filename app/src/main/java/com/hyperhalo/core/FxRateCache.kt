@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import android.os.Looper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -15,6 +16,7 @@ import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
@@ -30,16 +32,21 @@ object FxRateCache {
     private const val FX_ENDPOINT = "https://open.er-api.com/v6/latest/USD"
     private const val MAX_RESPONSE_BYTES = 256L * 1024L
 
+    private data class RatesSnapshot(
+        val rates: Map<String, Double>,
+        val updatedAtMs: Long,
+        val initialized: Boolean
+    )
+
     private val refreshMutex = Mutex()
+    private val warmupScheduled = AtomicBoolean(false)
 
     @Volatile
-    private var cachedRates: Map<String, Double> = QuickConversionEngine.BASELINE_RATES_PER_USD
-
-    @Volatile
-    private var updatedAtMs: Long = 0L
-
-    @Volatile
-    private var initialized = false
+    private var snapshot = RatesSnapshot(
+        rates = QuickConversionEngine.BASELINE_RATES_PER_USD,
+        updatedAtMs = 0L,
+        initialized = false
+    )
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -52,31 +59,59 @@ object FxRateCache {
 
     @Synchronized
     fun init(context: Context) {
-        if (initialized) return
+        if (snapshot.initialized) return
         val appCtx = context.applicationContext ?: context
         val prefs = runCatching {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull() ?: return
-        updatedAtMs = prefs.getLong(KEY_UPDATED_AT, 0L)
+        val ts = prefs.getLong(KEY_UPDATED_AT, 0L)
         val raw = prefs.getString(KEY_RATES_JSON, null)
-        if (!raw.isNullOrBlank()) {
-            val parsed = parseRatesJson(raw)
-            if (parsed.isNotEmpty()) {
-                cachedRates = QuickConversionEngine.BASELINE_RATES_PER_USD + parsed
-            }
+        val parsed = if (!raw.isNullOrBlank()) parseRatesJson(raw) else emptyMap()
+        val rates = if (parsed.isNotEmpty()) {
+            QuickConversionEngine.BASELINE_RATES_PER_USD + parsed
+        } else {
+            QuickConversionEngine.BASELINE_RATES_PER_USD
         }
-        initialized = true
+        snapshot = RatesSnapshot(rates = rates, updatedAtMs = ts, initialized = true)
+    }
+
+    private fun triggerAsyncWarmup(context: Context) {
+        if (!warmupScheduled.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext ?: context
+        Thread({
+            try {
+                init(appCtx)
+            } finally {
+                if (!snapshot.initialized) {
+                    warmupScheduled.set(false)
+                }
+            }
+        }, "HyperHalo-FxWarmup").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     fun getRatesSnapshot(context: Context): Pair<Map<String, Double>, Long> {
-        if (!initialized) {
+        val current = snapshot
+        if (!current.initialized) {
+            val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+            val onMainThread = mainLooper != null &&
+                runCatching { Looper.myLooper() === mainLooper }.getOrDefault(false)
+            if (onMainThread) {
+                triggerAsyncWarmup(context)
+                return current.rates to current.updatedAtMs
+            }
             init(context)
+            val loaded = snapshot
+            return loaded.rates to loaded.updatedAtMs
         }
-        return cachedRates to updatedAtMs
+        return current.rates to current.updatedAtMs
     }
 
     fun isStale(nowMillis: Long = System.currentTimeMillis()): Boolean {
-        return updatedAtMs <= 0L || (nowMillis - updatedAtMs) > QuickConversionEngine.STALE_THRESHOLD_MS
+        val ts = snapshot.updatedAtMs
+        return ts <= 0L || nowMillis < ts || (nowMillis - ts) > QuickConversionEngine.STALE_THRESHOLD_MS
     }
 
     /**
@@ -87,8 +122,10 @@ object FxRateCache {
             refreshMutex.withLock {
                 init(context)
                 val now = System.currentTimeMillis()
-                if (!force && updatedAtMs > 0L && (now - updatedAtMs) < REFRESH_MIN_INTERVAL_MS) {
-                    return@withLock Result.success(updatedAtMs)
+                val currentUpdatedAt = snapshot.updatedAtMs
+                val ageMs = now - currentUpdatedAt
+                if (!force && currentUpdatedAt > 0L && ageMs in 0L until REFRESH_MIN_INTERVAL_MS) {
+                    return@withLock Result.success(currentUpdatedAt)
                 }
                 try {
                     val request = Request.Builder()
@@ -116,8 +153,7 @@ object FxRateCache {
                         .putString(KEY_RATES_JSON, outJson)
                         .putLong(KEY_UPDATED_AT, now)
                         .apply()
-                    cachedRates = merged
-                    updatedAtMs = now
+                    snapshot = RatesSnapshot(rates = merged, updatedAtMs = now, initialized = true)
                     Result.success(now)
                 } catch (e: CancellationException) {
                     throw e

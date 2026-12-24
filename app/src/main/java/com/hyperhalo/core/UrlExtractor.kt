@@ -32,7 +32,7 @@ object UrlExtractor {
     private val cleanRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
     private val SHARE_CODE_REGEX = Regex(
-        """(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|分享码|(?<![A-Za-z])(?:pwd|passcode|code))(?:[ \t]*[:：=][ \t]*|[ \t]+)?[\[\(（【「『]?([0-9A-Za-z]{4,8})(?![0-9A-Za-z])""",
+        """(?:(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|分享码)(?:[ \t]*[:：=][ \t]*|[ \t]+)?|(?<![A-Za-z])(?:pwd|passcode|code)(?:[ \t]*[:：=][ \t]*|[ \t]+))[\[\(（【「『]?([0-9A-Za-z]{4,8})(?![0-9A-Za-z])""",
         RegexOption.IGNORE_CASE
     )
     private val BAIDU_PAN_PATH_REGEX = Regex("""(?i)pan\.baidu\.com/s/""")
@@ -76,6 +76,8 @@ object UrlExtractor {
         '字', '中', '文', '汉', '符', '号', '加', '插', '入', '无', '视', '忽', '略', '剔', '除'
     )
 
+    private val CONJUNCTION_CJK_SLICES = setOf("和", "与", "或", "及")
+
     fun findUrlSpans(
         rawText: String,
         customCleanRules: List<UrlCleanRule> = emptyList()
@@ -84,19 +86,27 @@ object UrlExtractor {
         val text = if (rawText.length > MAX_SCAN_CHARS) rawText.substring(0, MAX_SCAN_CHARS) else rawText
 
         // If the user explicitly configured custom clean rules and they modify the text,
-        // extract from the cleaned text first so custom rules can strip even ASCII noise chars.
+        // extract from the cleaned text while preserving exact original character offsets.
         if (customCleanRules.any { it.enabled && it.pattern.isNotBlank() }) {
-            val customCleaned = applyCustomCleanRules(text, customCleanRules)
-            if (customCleaned != text && customCleaned.isNotBlank()) {
-                val customView = buildDeobfuscatedView(customCleaned)
+            val customTrack = applyCustomCleanRulesWithOffsets(text, customCleanRules)
+            if (customTrack.cleaned != text && customTrack.cleaned.isNotBlank()) {
+                val customView = buildDeobfuscatedView(customTrack.cleaned)
                 val customSpans = mutableListOf<UrlSpan>()
                 for (match in URL_REGEX.findAll(customView.cleaned)) {
                     val cleaned = trimTrailingDelimiters(match.value)
                     if (cleaned.isEmpty() || !isValidCandidate(cleaned)) continue
+                    val cStart = match.range.first
+                    val cEndInclusive = cStart + cleaned.length - 1
+                    val trackStartIdx = customView.origStarts[cStart]
+                        .coerceIn(0, customTrack.origStarts.lastIndex)
+                    val trackEndIdx = (customView.origEnds[cEndInclusive] - 1)
+                        .coerceIn(trackStartIdx, customTrack.origEnds.lastIndex)
+                    val origStart = customTrack.origStarts[trackStartIdx].coerceIn(0, text.length)
+                    val origEnd = customTrack.origEnds[trackEndIdx].coerceIn(origStart, text.length)
                     val repaired = repairMissingSchemeColon(cleaned)
                     customSpans += UrlSpan(
-                        start = 0,
-                        end = text.length,
+                        start = origStart,
+                        end = origEnd,
                         rawText = repaired,
                         normalizedUrl = normalizeUrl(repaired)
                     )
@@ -236,19 +246,88 @@ object UrlExtractor {
         }
     }
 
-    private fun applyCustomCleanRules(text: String, rules: List<UrlCleanRule>): String {
-        var current = text
+    private fun applyCustomCleanRulesWithOffsets(
+        text: String,
+        rules: List<UrlCleanRule>
+    ): DeobfuscatedText {
+        var curText = text
+        var curStarts = IntArray(text.length) { it }
+        var curEnds = IntArray(text.length) { it + 1 }
+
         for (rule in rules) {
             if (!rule.enabled || rule.pattern.isBlank()) continue
-            current = runCatching {
+            val next = runCatching {
                 val regex = cleanRegexCache[rule.pattern] ?: Regex(rule.pattern).also { compiled ->
                     if (cleanRegexCache.size >= MAX_CLEAN_REGEX_CACHE) cleanRegexCache.clear()
                     cleanRegexCache[rule.pattern] = compiled
                 }
-                regex.replace(current, rule.replacement)
-            }.getOrDefault(current)
+                val matcher = regex.toPattern().matcher(curText)
+                if (!matcher.find()) return@runCatching null
+
+                val nextSb = StringBuilder(curText.length)
+                val startsList = ArrayList<Int>(curText.length)
+                val endsList = ArrayList<Int>(curText.length)
+                val expandBuf = StringBuffer()
+                var lastEnd = 0
+
+                do {
+                    val mStart = matcher.start()
+                    val mEnd = matcher.end()
+                    for (idx in lastEnd until mStart) {
+                        nextSb.append(curText[idx])
+                        startsList.add(curStarts[idx])
+                        endsList.add(curEnds[idx])
+                    }
+                    expandBuf.setLength(0)
+                    matcher.appendReplacement(expandBuf, rule.replacement)
+                    val unmatchedLen = mStart - lastEnd
+                    val replacementText = if (expandBuf.length > unmatchedLen) {
+                        expandBuf.substring(unmatchedLen)
+                    } else {
+                        ""
+                    }
+                    if (replacementText.isNotEmpty()) {
+                        val repOrigStart = if (mStart < mEnd && mStart < curStarts.size) {
+                            curStarts[mStart]
+                        } else if (mStart < curStarts.size) {
+                            curStarts[mStart]
+                        } else {
+                            text.length
+                        }
+                        val repOrigEnd = if (mStart < mEnd && mEnd - 1 < curEnds.size) {
+                            curEnds[mEnd - 1]
+                        } else {
+                            repOrigStart
+                        }
+                        for (c in replacementText) {
+                            nextSb.append(c)
+                            startsList.add(repOrigStart)
+                            endsList.add(repOrigEnd)
+                        }
+                    }
+                    lastEnd = mEnd
+                } while (matcher.find())
+
+                for (idx in lastEnd until curText.length) {
+                    nextSb.append(curText[idx])
+                    startsList.add(curStarts[idx])
+                    endsList.add(curEnds[idx])
+                }
+
+                DeobfuscatedText(
+                    cleaned = nextSb.toString(),
+                    origStarts = startsList.toIntArray(),
+                    origEnds = endsList.toIntArray()
+                )
+            }.getOrNull()
+
+            if (next != null) {
+                curText = next.cleaned
+                curStarts = next.origStarts
+                curEnds = next.origEnds
+            }
         }
-        return current
+        return DeobfuscatedText(curText, curStarts, curEnds)
     }
 
     private fun repairMissingSchemeColon(raw: String): String {
@@ -514,13 +593,10 @@ object UrlExtractor {
         }
 
         val slice = text.substring(pos, cur)
-        // Protect normal Chinese conjunction "a.com 和 b.com" — single '和' is not treated as
-        // a noise character on its own (only "和谐" is).
-        val hasStrongNoiseChar = if (slice == "和") {
-            false
-        } else {
-            slice.any { it in NOISE_CJK_CHARS && (it != '和' || slice == "和谐") }
-        }
+        // Protect normal Chinese conjunctions (e.g. "a.com和b.com", "a.com 和 b.com") —
+        // single '和' is not treated as a noise character on its own (only "和谐" is).
+        if (slice in CONJUNCTION_CJK_SLICES) return null
+        val hasStrongNoiseChar = slice.any { it in NOISE_CJK_CHARS && (it != '和' || slice == "和谐") }
         val adjacentStructural = isUrlStructuralChar(leftChar) || isUrlStructuralChar(rightChar)
         val hasWhitespace = wsLeftCount > 0 || wsRightCount > 0
 
@@ -610,19 +686,32 @@ object UrlExtractor {
 
     private fun isUrlStructuralChar(c: Char): Boolean = c in "/.?&=#:-_"
 
+    private fun extractAuthorityHost(authority: String): String {
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.startsWith("[")) {
+            val closeIdx = hostPort.indexOf(']')
+            if (closeIdx <= 1) return ""
+            val ipv6 = hostPort.substring(1, closeIdx)
+            val validIpv6 = ipv6.contains(':') &&
+                ipv6.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+            return if (validIpv6) ipv6 else ""
+        }
+        return hostPort.substringBefore(':')
+    }
+
     private fun isValidCandidate(candidate: String): Boolean {
         val lower = candidate.lowercase()
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
             val withoutScheme = candidate.substringAfter("://")
             val authority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-            val host = authority.substringAfterLast('@').substringBefore(':')
+            val host = extractAuthorityHost(authority)
             return host.isNotEmpty() && host.any { it.isLetterOrDigit() }
         }
         if (lower.startsWith("http//") || lower.startsWith("https//")) {
             val withoutScheme = candidate.substringAfter("//")
             val authority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-            val host = authority.substringAfterLast('@').substringBefore(':')
-            return host.contains('.') && host.any { it.isLetterOrDigit() }
+            val host = extractAuthorityHost(authority)
+            return (host.contains('.') || host.contains(':')) && host.any { it.isLetterOrDigit() }
         }
         return candidate.contains('.')
     }

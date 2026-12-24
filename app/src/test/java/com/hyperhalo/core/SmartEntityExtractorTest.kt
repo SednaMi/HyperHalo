@@ -86,4 +86,19 @@ class SmartEntityExtractorTest {
         assertNotNull(before)
         assertEquals("889900", before!!.code)
     }
+
+    @Test
+    fun extractCode_avoidsMonthDayPickupFalsePositiveAndOtpDurationFalsePositive() {
+        val pickup = SmartEntityExtractor.extractCode("05-12 包裹到菜鸟驿站，凭 889900 取件")
+        assertNotNull(pickup)
+        assertEquals(SmartEntityExtractor.CodeKind.PICKUP_CODE, pickup!!.kind)
+        assertEquals("889900", pickup.code)
+
+        assertNull(SmartEntityExtractor.extractCode("菜鸟驿站通知 05-12 包裹已签收"))
+
+        val otp = SmartEntityExtractor.extractCode("验证码有效期1000秒，码：654321")
+        assertNotNull(otp)
+        assertEquals(SmartEntityExtractor.CodeKind.VERIFICATION_CODE, otp!!.kind)
+        assertEquals("654321", otp.code)
+    }
 }

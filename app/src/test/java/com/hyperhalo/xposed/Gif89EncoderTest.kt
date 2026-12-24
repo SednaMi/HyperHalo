@@ -239,6 +239,21 @@ class Gif89EncoderTest {
         assertEquals(w * h, parsed.frames[0].indices.size)
     }
 
+    @Test
+    fun `varied opaque frame dimensions use disposal 2 and safe target dimensions prevent int overflow`() {
+        val f1 = Gif89Encoder.Frame(IntArray(16 * 16) { 0xFFFF0000.toInt() }, 16, 16, 100)
+        val f2 = Gif89Encoder.Frame(IntArray(8 * 8) { 0xFF00FF00.toInt() }, 8, 8, 100)
+        val gif = Gif89Encoder.encode(listOf(f1, f2))
+        val parsed = parseGif89a(gif)
+        assertEquals(2, parsed.frames.size)
+        assertEquals(2, parsed.frames[0].disposalMethod)
+        assertEquals(2, parsed.frames[1].disposalMethod)
+
+        val (tw, th) = Gif89Encoder.computeSafeTargetDimensions(50_000, 50_000, 65_535)
+        assertTrue("Expected positive dims, got ${tw}x${th}", tw > 0 && th > 0)
+        assertTrue("Expected safe pixel count, got ${tw.toLong() * th.toLong()}", tw.toLong() * th.toLong() <= 4_194_304L)
+    }
+
     // ---- Minimal spec-compliant GIF89a parser + LZW decoder for round-trip verification ----
 
     private class DecodedFrame(
