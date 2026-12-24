@@ -278,14 +278,6 @@ fun SettingsScreen(
                         PortalPrefs.update { it.copy(bypassAppLongPressBlock = checked) }
                     }
                 )
-                SwitchPreference(
-                    title = "QQ / TIM 进程内抓动图（防登出建议关闭）",
-                    summary = "关闭后完全不注入 QQ / TIM 进程（彻底避免风控反复登出）；日常文字、图片和扫码仍可通过小米传送门正常使用。建议同时在 LSPosed 作用域中取消勾选 QQ / TIM",
-                    checked = settings.qqInProcessHookEnabled,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(qqInProcessHookEnabled = checked) }
-                    }
-                )
             }
         }
 

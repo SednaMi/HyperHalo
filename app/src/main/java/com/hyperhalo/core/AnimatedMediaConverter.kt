@@ -73,12 +73,7 @@ object AnimatedMediaConverter {
             return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
         }
 
-        val mimeType = if (payloadType == PayloadType.GIF && !format.isAnimated) {
-            "image/gif"
-        } else {
-            format.mimeType
-        }
-        return PreparedMedia(file = sourceFile, mimeType = mimeType)
+        return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
     }
 
     private fun copyAsGifFile(context: Context, sourceFile: File): File? {

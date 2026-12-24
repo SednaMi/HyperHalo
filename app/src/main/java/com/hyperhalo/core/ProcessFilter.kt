@@ -13,6 +13,8 @@ object ProcessFilter {
 
     private val HYPER_HALO_PKGS = setOf("io.github.sednami.hyperhalo", "com.hyperhalo")
     private const val MIUI_CONTENT_EXT_PKG = "com.miui.contentextension"
+    private const val MIUI_SECURITY_CENTER_PKG = "com.miui.securitycenter"
+    private const val MIUI_SECURITY_CENTER_UI_PROC = "com.miui.securitycenter:ui"
     private val STRICT_MAIN_PROCESS_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
 
     private val IRRELEVANT_PACKAGE_PREFIXES = listOf(
@@ -70,7 +72,10 @@ object ProcessFilter {
         if (proc.isEmpty()) return pkg !in STRICT_MAIN_PROCESS_PKGS
 
         // Strictly skip child processes (:push, :miniapp, :sandboxed_process, :wxa_container, etc.)
-        // and isolated/unrelated process names that do not match the app's main packageName.
+        // except com.miui.securitycenter:ui which hosts HyperOS 4's native sidebar windows.
+        if (pkg == MIUI_SECURITY_CENTER_PKG && proc == MIUI_SECURITY_CENTER_UI_PROC) {
+            return true
+        }
         return proc == pkg && !proc.contains(':')
     }
 

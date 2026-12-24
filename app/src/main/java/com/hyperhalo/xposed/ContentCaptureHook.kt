@@ -50,6 +50,31 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
+    if (srcW <= 0 || srcH <= 0) return srcW.coerceAtLeast(1) to srcH.coerceAtLeast(1)
+    val longest = max(srcW, srcH)
+    val shortest = min(srcW, srcH).coerceAtLeast(1)
+    val aspect = longest.toFloat() / shortest.toFloat()
+    val scale = if (aspect >= 2.5f) {
+        val sideScale = 16384f / longest.toFloat()
+        val pixels = srcW.toLong() * srcH.toLong()
+        val pixelScale = if (pixels > 16_000_000L) {
+            sqrt(16_000_000.0 / pixels.toDouble()).toFloat()
+        } else {
+            1f
+        }
+        min(1f, min(sideScale, pixelScale))
+    } else if (longest > 2048) {
+        2048f / longest.toFloat()
+    } else {
+        1f
+    }
+    val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+    val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+    return outW to outH
+}
 
 /**
  * Hooks View long-press + edge drag inside third-party apps (e.g. WeChat, Xiaohongshu, NetEase Music).
@@ -275,13 +300,6 @@ object ContentCaptureHook {
         pkgName: String,
         prefs: SharedPreferences?
     ) {
-        val allowQqHook = runCatching {
-            prefs?.getBoolean("qq_in_process_hook_enabled", false) == true
-        }.getOrDefault(false)
-        if (!allowQqHook) {
-            XposedReflect.logInfo(xposed, TAG, "minimal-footprint skipped for $pkgName (QQ safe mode)")
-            return
-        }
         val hookContentExt = runCatching {
             prefs?.getBoolean("hook_content_extension", true) != false
         }.getOrDefault(true)
@@ -986,14 +1004,15 @@ object ContentCaptureHook {
 
     private fun writeViewSnapshotViaBridge(context: Context, view: View): String? {
         return runCatching {
-            val w = view.width.coerceAtMost(MAX_IMAGE_SIDE)
-            val h = view.height.coerceAtMost(MAX_IMAGE_SIDE)
-            if (w <= 0 || h <= 0) return null
+            val vw = view.width
+            val vh = view.height
+            if (vw <= 0 || vh <= 0) return null
+            val (w, h) = computeCaptureTargetSize(vw, vh)
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             try {
                 val canvas = Canvas(bmp)
-                if (w != view.width || h != view.height) {
-                    canvas.scale(w.toFloat() / view.width.toFloat(), h.toFloat() / view.height.toFloat())
+                if (w != vw || h != vh) {
+                    canvas.scale(w.toFloat() / vw.toFloat(), h.toFloat() / vh.toFloat())
                 }
                 view.draw(canvas)
                 writeRawBitmapViaBridge(context, bmp)
@@ -1035,10 +1054,7 @@ object ContentCaptureHook {
             if (view is ImageView) {
                 unwrapBitmapDrawable(view.drawable)?.let { raw ->
                     if (raw.isRecycled) return@let
-                    val maxSide = max(raw.width, raw.height)
-                    val ratio = if (maxSide > MAX_IMAGE_SIDE) MAX_IMAGE_SIDE.toFloat() / maxSide.toFloat() else 1f
-                    val outW = (raw.width * ratio).roundToInt().coerceAtLeast(1)
-                    val outH = (raw.height * ratio).roundToInt().coerceAtLeast(1)
+                    val (outW, outH) = computeCaptureTargetSize(raw.width, raw.height)
                     val safeCopy = if (raw.config == Bitmap.Config.HARDWARE) {
                         val sw = raw.copy(Bitmap.Config.ARGB_8888, false) ?: return@let
                         if (outW != sw.width || outH != sw.height) {
@@ -1059,14 +1075,12 @@ object ContentCaptureHook {
             val vw = view.width
             val vh = view.height
             if (vw <= 1 || vh <= 1) return@runCatching null
-            val scale = min(1f, MAX_IMAGE_SIDE.toFloat() / max(vw, vh).toFloat())
-            val outW = (vw * scale).roundToInt().coerceAtLeast(1)
-            val outH = (vh * scale).roundToInt().coerceAtLeast(1)
+            val (outW, outH) = computeCaptureTargetSize(vw, vh)
             val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             try {
                 val canvas = Canvas(bmp)
-                if (scale < 1f) {
-                    canvas.scale(scale, scale)
+                if (outW != vw || outH != vh) {
+                    canvas.scale(outW.toFloat() / vw.toFloat(), outH.toFloat() / vh.toFloat())
                 }
                 view.draw(canvas)
                 bmp to true
@@ -1093,8 +1107,7 @@ object ContentCaptureHook {
                     val intrinsicW = drawable.intrinsicWidth
                     val intrinsicH = drawable.intrinsicHeight
                     if (intrinsicW <= 1 || intrinsicH <= 1) return null
-                    val w = intrinsicW.coerceAtMost(MAX_IMAGE_SIDE)
-                    val h = intrinsicH.coerceAtMost(MAX_IMAGE_SIDE)
+                    val (w, h) = computeCaptureTargetSize(intrinsicW, intrinsicH)
                     Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
                         tempBitmap = bmp
                         val canvas = Canvas(bmp)
@@ -1120,15 +1133,9 @@ object ContentCaptureHook {
     internal fun writeRawBitmapViaBridge(context: Context, rawBitmap: Bitmap): String? {
         if (rawBitmap.isRecycled) return null
         return runCatching {
-            val maxSide = max(rawBitmap.width, rawBitmap.height)
-            val finalBitmap = if (maxSide > MAX_IMAGE_SIDE) {
-                val ratio = MAX_IMAGE_SIDE.toFloat() / maxSide.toFloat()
-                Bitmap.createScaledBitmap(
-                    rawBitmap,
-                    (rawBitmap.width * ratio).roundToInt().coerceAtLeast(1),
-                    (rawBitmap.height * ratio).roundToInt().coerceAtLeast(1),
-                    true
-                )
+            val (outW, outH) = computeCaptureTargetSize(rawBitmap.width, rawBitmap.height)
+            val finalBitmap = if (outW != rawBitmap.width || outH != rawBitmap.height) {
+                Bitmap.createScaledBitmap(rawBitmap, outW, outH, true)
             } else {
                 rawBitmap
             }

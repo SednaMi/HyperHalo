@@ -232,6 +232,9 @@ object SystemServerHook {
     private var wmsContext: Context? = null
 
     @Volatile
+    private var cachedDisplayWidthPx: Int = 0
+
+    @Volatile
     private var lastMoveDispatchMs: Long = 0L
 
     @Volatile
@@ -1054,22 +1057,20 @@ object SystemServerHook {
                 } else {
                     triggerTapDown = false
                 }
-                if (stashActiveHint) {
-                    val ctx = wmsContext ?: resolveSystemContext()
-                    val screenW = ctx?.resources?.displayMetrics?.widthPixels ?: 0
-                    if (screenW > 0) {
-                        val edgePx = (screenW * 0.055f).coerceIn(42f, 66f)
-                        when {
-                            event.rawX <= edgePx -> {
-                                lastEdgeTouchSide = -1
-                                lastEdgeTouchY = event.rawY.roundToInt()
-                                lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
-                            }
-                            event.rawX >= screenW - edgePx -> {
-                                lastEdgeTouchSide = 1
-                                lastEdgeTouchY = event.rawY.roundToInt()
-                                lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
-                            }
+                val screenW = cachedDisplayWidthPx.takeIf { it > 0 }
+                    ?: (wmsContext?.resources?.displayMetrics?.widthPixels ?: 0)
+                if (screenW > 0) {
+                    val edgePx = (screenW * 0.11f).coerceIn(72f, 140f)
+                    when {
+                        event.rawX <= edgePx -> {
+                            lastEdgeTouchSide = -1
+                            lastEdgeTouchY = event.rawY.roundToInt()
+                            lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
+                        }
+                        event.rawX >= screenW - edgePx -> {
+                            lastEdgeTouchSide = 1
+                            lastEdgeTouchY = event.rawY.roundToInt()
+                            lastEdgeTouchUptimeMs = SystemClock.uptimeMillis()
                         }
                     }
                 }
@@ -1480,9 +1481,11 @@ object SystemServerHook {
         val windows = snapshotWindows(wms)
         var bestWin: Any? = null
         var bestId: WindowIdentity? = null
-        var bestIsExact = false
+        var bestRank = -1
         var bestWidthDelta = Int.MAX_VALUE
         val targetPillW = (66f * density).toInt()
+        val minW = (44f * density).toInt()
+        val minH = (120f * density).toInt()
         for (winState in windows) {
             val id = readWindowIdentity(winState, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
             if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) continue
@@ -1490,18 +1493,23 @@ object SystemServerHook {
             if (vis != 0) continue
             if (!isWindowAttrAlphaVisible(winState)) continue
             val frame = readWindowFrame(winState)
-            val touchable = readWindowTouchableRect(winState)
+            val touchable = readWindowTouchableRect(winState, frame)
             val exactCandidate = when {
                 touchable != null && NativeSidebarGeometry.isExpandedSidebarRect(touchable, screenW, screenH, density) -> touchable
                 frame != null && NativeSidebarGeometry.isExpandedSidebarRect(frame, screenW, screenH, density) -> frame
                 else -> null
             }
-            val isExact = exactCandidate != null
+            val isLargeContainer = frame != null && frame.width >= minW && frame.height >= minH
+            val rank = when {
+                exactCandidate != null -> 2
+                isLargeContainer -> 1
+                else -> 0
+            }
             val widthDelta = if (exactCandidate != null) kotlin.math.abs(exactCandidate.width - targetPillW) else Int.MAX_VALUE
-            if (bestWin == null || (isExact && !bestIsExact) || (isExact == bestIsExact && widthDelta < bestWidthDelta)) {
+            if (bestWin == null || rank > bestRank || (rank == bestRank && widthDelta < bestWidthDelta)) {
                 bestWin = winState
                 bestId = id
-                bestIsExact = isExact
+                bestRank = rank
                 bestWidthDelta = widthDelta
             }
         }
@@ -1517,6 +1525,7 @@ object SystemServerHook {
             if (dc != null) {
                 val bounds = runCatching { XposedReflect.callMethod(dc, "getBounds") as? Rect }.getOrNull()
                 if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    cachedDisplayWidthPx = bounds.width()
                     return Triple(bounds.width(), bounds.height(), density)
                 }
                 val info = runCatching { XposedReflect.getObjectField(dc, "mDisplayInfo") }.getOrNull()
@@ -1524,6 +1533,7 @@ object SystemServerHook {
                     val lw = runCatching { XposedReflect.getIntField(info, "logicalWidth") }.getOrDefault(0)
                     val lh = runCatching { XposedReflect.getIntField(info, "logicalHeight") }.getOrDefault(0)
                     if (lw > 0 && lh > 0) {
+                        cachedDisplayWidthPx = lw
                         return Triple(lw, lh, density)
                     }
                 }
@@ -1532,13 +1542,18 @@ object SystemServerHook {
         val wm = runCatching { ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
         val maxBounds = runCatching { wm?.maximumWindowMetrics?.bounds }.getOrNull()
         if (maxBounds != null && maxBounds.width() > 0 && maxBounds.height() > 0) {
+            cachedDisplayWidthPx = maxBounds.width()
             return Triple(maxBounds.width(), maxBounds.height(), density)
         }
         val dm = ctx.resources.displayMetrics
+        if (dm.widthPixels > 0) cachedDisplayWidthPx = dm.widthPixels
         return Triple(dm.widthPixels, dm.heightPixels, density)
     }
 
-    private fun readWindowTouchableRect(winState: Any): NativeSidebarGeometry.ScreenRect? {
+    private fun readWindowTouchableRect(
+        winState: Any,
+        windowFrame: NativeSidebarGeometry.ScreenRect? = null
+    ): NativeSidebarGeometry.ScreenRect? {
         val region = Region()
         val gotViaMethod = runCatching {
             val m = winState.javaClass.methods.firstOrNull {
@@ -1553,6 +1568,9 @@ object SystemServerHook {
             }.getOrNull()
             if (fieldRegion != null && !fieldRegion.isEmpty) {
                 region.set(fieldRegion)
+                if (windowFrame != null) {
+                    region.translate(windowFrame.left, windowFrame.top)
+                }
             }
         }
         if (region.isEmpty) return null
@@ -1804,16 +1822,23 @@ object SystemServerHook {
         var targetWin = winState
         var targetId = id
         var frameRect = readWindowFrame(targetWin)
-        var touchableRect = readWindowTouchableRect(targetWin)
+        var touchableRect = readWindowTouchableRect(targetWin, frameRect)
         val wms = wmsInstanceRef?.get()
         if (!fromScan && wms != null) {
             val targetPillW = (66f * density).toInt()
-            var bestExact: NativeSidebarGeometry.ScreenRect? = when {
+            val minW = (44f * density).toInt()
+            val minH = (120f * density).toInt()
+            val selfExact = when {
                 touchableRect != null && NativeSidebarGeometry.isExpandedSidebarRect(touchableRect, screenW, screenH, density) -> touchableRect
                 frameRect != null && NativeSidebarGeometry.isExpandedSidebarRect(frameRect, screenW, screenH, density) -> frameRect
                 else -> null
             }
-            if (bestExact == null) {
+            var bestRank = when {
+                selfExact != null -> 2
+                frameRect != null && frameRect.width >= minW && frameRect.height >= minH -> 1
+                else -> 0
+            }
+            if (bestRank < 2) {
                 val windows = snapshotWindows(wms)
                 var bestWidthDelta = Int.MAX_VALUE
                 for (ws in windows) {
@@ -1822,15 +1847,20 @@ object SystemServerHook {
                     if (!NativeSidebarGeometry.isNativeSidebarWindow(candId.pkg, candId.title, candId.windowType)) continue
                     if (readWindowVisibility(ws, emptyList()) != 0) continue
                     val candFrame = readWindowFrame(ws)
-                    val candTouch = readWindowTouchableRect(ws)
+                    val candTouch = readWindowTouchableRect(ws, candFrame)
                     val candExact = when {
                         candTouch != null && NativeSidebarGeometry.isExpandedSidebarRect(candTouch, screenW, screenH, density) -> candTouch
                         candFrame != null && NativeSidebarGeometry.isExpandedSidebarRect(candFrame, screenW, screenH, density) -> candFrame
                         else -> null
-                    } ?: continue
-                    val delta = kotlin.math.abs(candExact.width - targetPillW)
-                    if (bestExact == null || delta < bestWidthDelta) {
-                        bestExact = candExact
+                    }
+                    val candRank = when {
+                        candExact != null -> 2
+                        candFrame != null && candFrame.width >= minW && candFrame.height >= minH -> 1
+                        else -> 0
+                    }
+                    val delta = if (candExact != null) kotlin.math.abs(candExact.width - targetPillW) else Int.MAX_VALUE
+                    if (candRank > bestRank || (candRank == bestRank && candRank == 2 && delta < bestWidthDelta)) {
+                        bestRank = candRank
                         bestWidthDelta = delta
                         targetWin = ws
                         targetId = candId
@@ -1844,13 +1874,12 @@ object SystemServerHook {
         val rawBounds = runCatching {
             Settings.Secure.getString(ctx.contentResolver, "sidebar_bounds")
         }.getOrNull()
-        val handleBounds = NativeSidebarGeometry.parseSidebarBounds(rawBounds)
         val dockLineLocation = runCatching {
             Settings.Global.getInt(ctx.contentResolver, "dock_line_location", 0)
         }.getOrDefault(0)
 
         val now = SystemClock.uptimeMillis()
-        val recentEdgeSide = if (now - lastEdgeTouchUptimeMs <= 1500L) {
+        val recentEdgeSide = if (now - lastEdgeTouchUptimeMs <= 3000L) {
             when (lastEdgeTouchSide) {
                 -1 -> com.hyperhalo.core.PortalSide.LEFT
                 1 -> com.hyperhalo.core.PortalSide.RIGHT
@@ -1859,11 +1888,18 @@ object SystemServerHook {
         } else {
             null
         }
-        val recentEdgeTouchY = if (now - lastEdgeTouchUptimeMs <= 1500L && lastEdgeTouchY > 0) {
+        val recentEdgeTouchY = if (now - lastEdgeTouchUptimeMs <= 3000L && lastEdgeTouchY > 0) {
             lastEdgeTouchY
         } else {
             null
         }
+        val handleBounds = NativeSidebarGeometry.selectHandleBounds(
+            raw = rawBounds,
+            screenW = screenW,
+            preferredSide = recentEdgeSide,
+            preferredY = recentEdgeTouchY,
+            dockLineLocation = dockLineLocation
+        )
         val visualRect = NativeSidebarGeometry.resolveVisualSidebarRect(
             windowFrame = frameRect,
             windowType = targetId.windowType,

@@ -2,8 +2,11 @@ package com.hyperhalo.core
 
 import android.app.ActivityOptions
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -13,10 +16,12 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -28,8 +33,13 @@ import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Launches target apps via DeepLink / ACTION_SEND inside HyperOS 4 Freeform (小窗).
@@ -55,6 +65,19 @@ object HyperFreeformLauncher {
         "md.obsidian"
     )
     private val shareStageSeq = AtomicLong(0L)
+    private val lastSharedPruneMs = AtomicLong(0L)
+    private const val SHARED_MEDIA_SUBDIR = "HyperHalo/Shared"
+    private const val SHARED_MEDIA_KEEP_COUNT = 20
+    private const val SHARED_MEDIA_MIN_AGE_SEC = 120L
+    private const val SHARED_MEDIA_PRUNE_INTERVAL_MS = 30_000L
+    private const val MEDIA_STORE_CACHE_MAX = 24
+    private val mediaStoreUriCache = object : LinkedHashMap<String, Uri>(MEDIA_STORE_CACHE_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Uri>?): Boolean =
+            size > MEDIA_STORE_CACHE_MAX
+    }
+    private val sharedPruneExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HyperHalo-SharedPrune").apply { isDaemon = true }
+    }
 
     private val SAFE_DIRECT_SCHEMES = setOf(
         "http", "https", "tel", "androidamap", "amapuri", "baidumap", "ctrip", "fliggy",
@@ -303,7 +326,8 @@ object HyperFreeformLauncher {
             payloadType = payloadType
         ) ?: return false
         val uri = uriPair.first
-        val clip = ClipData.newUri(appCtx.contentResolver, "HyperHaloImage", uri)
+        val mime = uriPair.second
+        val clip = buildUriClipData("HyperHaloImage", listOf(uri), listOf(mime))
 
         runCatching {
             val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -399,33 +423,48 @@ object HyperFreeformLauncher {
             }
         }
 
-        // Confine paths before exposing via FileProvider or staging copy.
+        // Confine paths before exposing via MediaStore / FileProvider or staging copy.
         if (!PortalBridgeProvider.isAllowedImagePath(context, effectiveFile.absolutePath)) {
             Log.w(TAG, "prepareShareableUri rejected disallowed path: ${effectiveFile.absolutePath}")
             return null
         }
 
-        // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
-        // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
-        if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
-            val staged = stageFileIntoPortalImages(context, effectiveFile, format.ext)
-            if (staged != null) {
-                effectiveFile = staged
+        val normalizedMime = effectiveMime.takeIf { it.startsWith("image/", ignoreCase = true) }
+            ?: format.mimeType.takeIf { it.startsWith("image/", ignoreCase = true) }
+            ?: "image/jpeg"
+        effectiveMime = normalizedMime
+        val safeExt = effectiveFile.extension.lowercase().ifBlank { format.ext.ifBlank { "jpg" } }
+
+        // Prefer MediaStore URI (content://media/...) so receivers like WhatsApp, WeChat, QQ
+        // get a stock Gallery-style URI supporting OpenableColumns (DISPLAY_NAME, SIZE).
+        var uri = publishToMediaStoreForShare(context, effectiveFile, effectiveMime, safeExt)
+        if (uri == null) {
+            // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
+            // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
+            if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
+                val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt)
+                if (staged != null) {
+                    effectiveFile = staged
+                }
+            }
+
+            val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
+            uri = runCatching {
+                FileProvider.getUriForFile(context, authority, effectiveFile)
+            }.getOrElse { err ->
+                runCatching {
+                    val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt)
+                        ?: throw IllegalStateException("staging failed")
+                    FileProvider.getUriForFile(context, authority, staged)
+                }.onFailure { fallbackErr ->
+                    Log.w(TAG, "FileProvider URI failed for ${effectiveFile.absolutePath}: ${err.message}; fallback failed: ${fallbackErr.message}")
+                    DiagnosticLogger.w(TAG, "prepareShareableUri failed target=$targetPkg err=${err.message}")
+                }.getOrNull()
             }
         }
+        if (uri == null) return null
 
-        val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
-        val uri = runCatching {
-            FileProvider.getUriForFile(context, authority, effectiveFile)
-        }.getOrElse { err ->
-            runCatching {
-                val staged = stageFileIntoPortalImages(context, effectiveFile, format.ext)
-                    ?: throw IllegalStateException("staging failed")
-                FileProvider.getUriForFile(context, authority, staged)
-            }.onFailure { fallbackErr ->
-                Log.w(TAG, "FileProvider URI failed for ${effectiveFile.absolutePath}: ${err.message}; fallback failed: ${fallbackErr.message}")
-            }.getOrNull()
-        } ?: return null
+        DiagnosticLogger.i(TAG, "image share uri prepared target=$targetPkg mime=$effectiveMime uriAuthority=${uri.authority}")
 
         if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
             runCatching {
@@ -452,6 +491,127 @@ object HyperFreeformLauncher {
         return uri to effectiveMime
     }
 
+    internal fun buildUriClipData(
+        label: String,
+        uris: List<Uri>,
+        mimeTypes: List<String>
+    ): ClipData {
+        val normalizedMimes = mimeTypes
+            .map { it.trim() }
+            .filter { it.startsWith("image/", ignoreCase = true) }
+            .distinct()
+            .ifEmpty { listOf("image/jpeg") }
+        val desc = ClipDescription(label, normalizedMimes.toTypedArray())
+        val clip = ClipData(desc, ClipData.Item(uris.first()))
+        for (i in 1 until uris.size) {
+            clip.addItem(ClipData.Item(uris[i]))
+        }
+        return clip
+    }
+
+    private fun publishToMediaStoreForShare(
+        context: Context,
+        file: File,
+        mimeType: String,
+        ext: String
+    ): Uri? {
+        val appCtx = context.applicationContext ?: context
+        val resolver = appCtx.contentResolver
+        val cacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}|$mimeType"
+        val cached = synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] }
+        if (cached != null) {
+            val readable = runCatching {
+                resolver.openAssetFileDescriptor(cached, "r")?.use { true } == true
+            }.getOrDefault(false)
+            if (readable) {
+                return cached
+            }
+            synchronized(mediaStoreUriCache) { mediaStoreUriCache.remove(cacheKey, cached) }
+        }
+        val safeExt = ext.lowercase().ifBlank { "jpg" }
+        val relPath = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR"
+        val displayName = "HyperHalo_share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$safeExt"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Images.Media.RELATIVE_PATH, relPath)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        }.onFailure { err ->
+            Log.w(TAG, "MediaStore insert failed: ${err.message}")
+            DiagnosticLogger.w(TAG, "MediaStore insert failed: ${err.message}")
+        }.getOrNull() ?: return null
+
+        return try {
+            val wrote = resolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+            } ?: error("MediaStore openOutputStream returned null")
+            if (wrote <= 0L) error("MediaStore wrote 0 bytes")
+
+            val done = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+            synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] = uri }
+            schedulePruneSharedMediaStore(appCtx)
+            uri
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaStore write failed: ${t.message}")
+            DiagnosticLogger.w(TAG, "MediaStore write failed: ${t.message}")
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    private fun schedulePruneSharedMediaStore(context: Context) {
+        val now = System.currentTimeMillis()
+        val prev = lastSharedPruneMs.get()
+        if (now - prev < SHARED_MEDIA_PRUNE_INTERVAL_MS) return
+        if (!lastSharedPruneMs.compareAndSet(prev, now)) return
+        val appCtx = context.applicationContext ?: context
+        sharedPruneExecutor.execute {
+            runCatching {
+                val resolver = appCtx.contentResolver
+                val relPrefix = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR/"
+                val projection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DATE_ADDED
+                )
+                val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+                val selectionArgs = arrayOf("$relPrefix%")
+                val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                val nowSec = System.currentTimeMillis() / 1000L
+                val toDelete = ArrayList<Uri>()
+                var seen = 0
+                resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    while (cursor.moveToNext()) {
+                        seen++
+                        if (seen <= SHARED_MEDIA_KEEP_COUNT) continue
+                        val addedSec = cursor.getLong(dateCol)
+                        if (addedSec > 0L && (nowSec - addedSec) < SHARED_MEDIA_MIN_AGE_SEC) continue
+                        val id = cursor.getLong(idCol)
+                        toDelete += ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    }
+                }
+                for (delUri in toDelete) {
+                    runCatching { resolver.delete(delUri, null, null) }
+                }
+            }
+        }
+    }
+
     internal fun prestageStashFile(
         context: Context,
         src: File,
@@ -473,29 +633,61 @@ object HyperFreeformLauncher {
         Log.w(TAG, "stageFileIntoPortalImages failed for ${src.absolutePath}: ${err.message}")
     }.getOrNull()
 
+    private fun computeJpegTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
+        if (srcW <= 0 || srcH <= 0) return srcW.coerceAtLeast(1) to srcH.coerceAtLeast(1)
+        val longest = max(srcW, srcH)
+        val shortest = min(srcW, srcH).coerceAtLeast(1)
+        val aspect = longest.toFloat() / shortest.toFloat()
+        val scale = if (aspect >= 2.5f) {
+            val sideScale = 16384f / longest.toFloat()
+            val pixels = srcW.toLong() * srcH.toLong()
+            val pixelScale = if (pixels > 16_000_000L) {
+                sqrt(16_000_000.0 / pixels.toDouble()).toFloat()
+            } else {
+                1f
+            }
+            min(1f, min(sideScale, pixelScale))
+        } else if (longest > 2560) {
+            2560f / longest.toFloat()
+        } else {
+            1f
+        }
+        return (srcW * scale).roundToInt().coerceAtLeast(1) to (srcH * scale).roundToInt().coerceAtLeast(1)
+    }
+
     private fun transcodeToStaticJpeg(context: Context, src: File): File? = runCatching {
-        val maxShareSide = 2560
         val bmp: Bitmap? = runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(src.absolutePath, bounds)
+            val (targetW, targetH) = if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                computeJpegTargetSize(bounds.outWidth, bounds.outHeight)
+            } else {
+                2560 to 2560
+            }
+            val targetMax = max(targetW, targetH)
             var sample = 1
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim > 0 && maxDim / (sample * 2) >= maxShareSide) {
+            val maxDim = max(bounds.outWidth, bounds.outHeight)
+            while (maxDim > 0 && targetMax > 0 && maxDim / (sample * 2) >= targetMax) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeFile(src.absolutePath, opts)
+            BitmapFactory.decodeFile(src.absolutePath, opts)?.let { decoded ->
+                val (dw, dh) = computeJpegTargetSize(decoded.width, decoded.height)
+                if (dw != decoded.width || dh != decoded.height) {
+                    Bitmap.createScaledBitmap(decoded, dw, dh, true).also { scaled ->
+                        if (scaled !== decoded && !decoded.isRecycled) decoded.recycle()
+                    }
+                } else {
+                    decoded
+                }
+            }
         }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
                 ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val maxDim = maxOf(info.size.width, info.size.height)
-                    if (maxDim > maxShareSide) {
-                        val ratio = maxShareSide.toFloat() / maxDim.toFloat()
-                        decoder.setTargetSize(
-                            (info.size.width * ratio).toInt().coerceAtLeast(1),
-                            (info.size.height * ratio).toInt().coerceAtLeast(1)
-                        )
+                    val (tw, th) = computeJpegTargetSize(info.size.width, info.size.height)
+                    if (tw != info.size.width || th != info.size.height) {
+                        decoder.setTargetSize(tw, th)
                     }
                 }
             }.getOrNull()
@@ -896,11 +1088,7 @@ object HyperFreeformLauncher {
             }
         }
         val mime = if (mimeTypes.size == 1) mimeTypes.first() else "image/*"
-        val clip = ClipData.newUri(context.contentResolver, "HyperHaloStash", uris.first()).apply {
-            for (i in 1 until uris.size) {
-                addItem(ClipData.Item(uris[i]))
-            }
-        }
+        val clip = buildUriClipData("HyperHaloStash", uris, mimeTypes.toList())
         fun buildSingleSendIntent(): Intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uris.first())
@@ -1025,7 +1213,20 @@ object HyperFreeformLauncher {
         fallbackQuery: String,
         freeform: Boolean
     ): Boolean {
-        return runCatching {
+        val streamAuthority = runCatching {
+            @Suppress("DEPRECATION")
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+            }
+            single?.authority
+        }.getOrNull()
+        DiagnosticLogger.i(
+            TAG,
+            "launch target=$targetPackage action=${intent.action} type=${intent.type} freeform=$freeform uriAuthority=${streamAuthority ?: "none"}"
+        )
+        return try {
             val options = if (freeform) {
                 createFreeformOptions(context, targetPackage)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1039,8 +1240,34 @@ object HyperFreeformLauncher {
                 context.startActivity(intent)
             }
             true
-        }.onFailure { err ->
+        } catch (err: Throwable) {
             Log.w(TAG, "Primary launch failed ($targetPackage): ${err.message}")
+            DiagnosticLogger.w(TAG, "Primary launch failed target=$targetPackage freeform=$freeform err=${err.message}")
+            // Fallback 0: if freeform launch failed, retry the exact same Intent in a normal window.
+            val launchedNormal = if (freeform) {
+                runCatching {
+                    val normalIntent = Intent(intent).apply {
+                        removeExtra(EXTRA_HYPER_HALO_FREEFORM)
+                    }
+                    val normalOptions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ActivityOptions.makeBasic().also { allowBackgroundStart(it) }
+                    } else {
+                        null
+                    }
+                    if (normalOptions != null) {
+                        context.startActivity(normalIntent, normalOptions.toBundle())
+                    } else {
+                        context.startActivity(normalIntent)
+                    }
+                    DiagnosticLogger.i(TAG, "Normal-window retry succeeded target=$targetPackage action=${normalIntent.action}")
+                    true
+                }.onFailure { retryErr ->
+                    DiagnosticLogger.w(TAG, "Normal-window retry failed target=$targetPackage err=${retryErr.message}")
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (launchedNormal) return true
             // Fallback 1: launch target app main activity directly (text is already in clipboard)
             val launchedMain = if (targetPackage.isNotBlank()) {
                 runCatching {
@@ -1062,7 +1289,8 @@ object HyperFreeformLauncher {
             } else {
                 false
             }
-            if (!launchedMain && fallbackQuery.isNotBlank()) {
+            if (launchedMain) return true
+            if (fallbackQuery.isNotBlank()) {
                 // Fallback 2: generic web search
                 runCatching {
                     val fallback = Intent(
@@ -1072,7 +1300,8 @@ object HyperFreeformLauncher {
                     context.startActivity(fallback)
                 }
             }
-        }.getOrDefault(false)
+            false
+        }
     }
 
     private fun buildIntent(
@@ -1106,7 +1335,7 @@ object HyperFreeformLauncher {
                     return Intent(Intent.ACTION_SEND).apply {
                         type = mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
-                        clipData = ClipData.newUri(context.contentResolver, "HyperHalo", uri)
+                        clipData = buildUriClipData("HyperHalo", listOf(uri), listOf(mimeType))
                         if (match.queryText.isNotBlank()) {
                             putExtra(Intent.EXTRA_TEXT, match.queryText)
                         }

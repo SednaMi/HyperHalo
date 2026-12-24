@@ -347,4 +347,105 @@ class NativeSidebarGeometryTest {
         assertTrue("Expected trigger to flip above when sidebar is near bottom", placement.placedAbove)
         assertEquals(aboveGapPx, resolved.top - (placement.y + placement.height))
     }
+
+    @Test
+    fun resolveVisualSidebarRect_defaultStartGravityDoesNotOverrideRightHandleOrDockLoc() {
+        val screenW = 1120
+        val screenH = 2436
+        val density = 2.85f
+        val fullContainer = NativeSidebarGeometry.ScreenRect(0, 0, screenW, screenH)
+        val rightHandle = NativeSidebarGeometry.ScreenRect(1110, 260, 1120, 480)
+
+        for (gravity in listOf(0x00800033, 0x33)) {
+            val viaHandle = NativeSidebarGeometry.resolveVisualSidebarRect(
+                windowFrame = fullContainer,
+                windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
+                windowGravity = gravity,
+                handleBounds = rightHandle,
+                dockLineLocation = 0,
+                screenW = screenW,
+                screenH = screenH,
+                density = density,
+                recentEdgeSide = null
+            )
+            assertNotNull(viaHandle)
+            assertTrue("Expected RIGHT for gravity=$gravity with right handle, got $viaHandle", viaHandle!!.centerX > screenW / 2)
+
+            val viaDock = NativeSidebarGeometry.resolveVisualSidebarRect(
+                windowFrame = fullContainer,
+                windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
+                windowGravity = gravity,
+                handleBounds = null,
+                dockLineLocation = 1,
+                screenW = screenW,
+                screenH = screenH,
+                density = density,
+                recentEdgeSide = null
+            )
+            assertNotNull(viaDock)
+            assertTrue("Expected RIGHT for gravity=$gravity with dockLineLocation=1, got $viaDock", viaDock!!.centerX > screenW / 2)
+        }
+    }
+
+    @Test
+    fun parseAllAndSelectHandleBounds_picksMatchingSideAndClosestY() {
+        val screenW = 1120
+        val raw = """[{"l":0,"t":860,"r":10,"b":1080},{"l":1110,"t":240,"r":1120,"b":460},{"l":1110,"t":1200,"r":1120,"b":1420}]"""
+        val all = NativeSidebarGeometry.parseAllSidebarBounds(raw)
+        assertEquals(3, all.size)
+
+        val pickedRightTop = NativeSidebarGeometry.selectHandleBounds(
+            raw = raw,
+            screenW = screenW,
+            preferredSide = PortalSide.RIGHT,
+            preferredY = 300,
+            dockLineLocation = 0
+        )
+        assertEquals(NativeSidebarGeometry.ScreenRect(1110, 240, 1120, 460), pickedRightTop)
+
+        val pickedByDockRight = NativeSidebarGeometry.selectHandleBounds(
+            raw = raw,
+            screenW = screenW,
+            preferredSide = null,
+            preferredY = null,
+            dockLineLocation = 1
+        )
+        assertNotNull(pickedByDockRight)
+        assertTrue(pickedByDockRight!!.centerX > screenW / 2)
+
+        val pickedLeft = NativeSidebarGeometry.selectHandleBounds(
+            raw = raw,
+            screenW = screenW,
+            preferredSide = PortalSide.LEFT,
+            preferredY = null,
+            dockLineLocation = 1
+        )
+        assertEquals(NativeSidebarGeometry.ScreenRect(0, 860, 10, 1080), pickedLeft)
+    }
+
+    @Test
+    fun resolveVisualSidebarRect_collapsedLeftHandleDoesNotOverrideRightSwipe() {
+        val screenW = 1120
+        val screenH = 2436
+        val density = 3.0f
+        val collapsedLeftHandle = NativeSidebarGeometry.ScreenRect(0, 798, 91, 1117)
+
+        val resolved = NativeSidebarGeometry.resolveVisualSidebarRect(
+            windowFrame = collapsedLeftHandle,
+            windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
+            windowGravity = 0,
+            handleBounds = null,
+            dockLineLocation = 0,
+            screenW = screenW,
+            screenH = screenH,
+            density = density,
+            recentEdgeSide = PortalSide.RIGHT,
+            recentEdgeTouchY = 500
+        )
+        assertNotNull(resolved)
+        assertTrue(
+            "Expected RIGHT when right-swiped despite collapsed left handle $collapsedLeftHandle, got $resolved",
+            resolved!!.centerX > screenW / 2
+        )
+    }
 }

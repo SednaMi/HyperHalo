@@ -87,6 +87,57 @@ object NativeSidebarGeometry {
         return ScreenRect(l, t, r, b)
     }
 
+    fun parseAllSidebarBounds(raw: String?): List<ScreenRect> {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return emptyList()
+        val jsonMatches = jsonBoundsRegex.findAll(text).mapNotNull { match ->
+            val l = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+            val t = match.groupValues[2].toIntOrNull() ?: return@mapNotNull null
+            val r = match.groupValues[3].toIntOrNull() ?: return@mapNotNull null
+            val b = match.groupValues[4].toIntOrNull() ?: return@mapNotNull null
+            if (r <= l || b <= t) null else ScreenRect(l, t, r, b)
+        }.toList()
+        if (jsonMatches.isNotEmpty()) return jsonMatches
+        return listOfNotNull(parseSidebarBounds(text))
+    }
+
+    fun selectHandleBounds(
+        raw: String?,
+        screenW: Int,
+        preferredSide: PortalSide? = null,
+        preferredY: Int? = null,
+        dockLineLocation: Int = 0
+    ): ScreenRect? {
+        val rects = parseAllSidebarBounds(raw)
+        if (rects.isEmpty()) return null
+        if (rects.size == 1) return rects.first()
+        if (preferredSide != null && screenW > 0) {
+            val sideMatches = rects.filter { rect ->
+                val isLeft = rect.centerX < screenW / 2
+                if (preferredSide == PortalSide.LEFT) isLeft else !isLeft
+            }
+            if (sideMatches.isNotEmpty()) {
+                return if (preferredY != null) {
+                    sideMatches.minByOrNull { kotlin.math.abs(it.centerY - preferredY) }
+                } else {
+                    sideMatches.first()
+                }
+            }
+        }
+        if (preferredY != null) {
+            return rects.minByOrNull { kotlin.math.abs(it.centerY - preferredY) }
+        }
+        if (screenW > 0) {
+            val wantRight = dockLineLocation == 1
+            val dockMatches = rects.filter { rect ->
+                val isRight = rect.centerX >= screenW / 2
+                isRight == wantRight
+            }
+            if (dockMatches.isNotEmpty()) return dockMatches.first()
+        }
+        return rects.first()
+    }
+
     fun selectBestSidebarRect(
         candidates: List<ScreenRect>,
         screenW: Int,
@@ -129,18 +180,21 @@ object NativeSidebarGeometry {
             return windowFrame
         }
 
+        val minNarrowW = (44f * density).toInt()
         val maxNarrowW = (screenW * 0.65f).toInt()
+        val minNarrowH = (120f * density).toInt()
         val side = when {
-            touchableRect != null && touchableRect.width <= maxNarrowW ->
+            touchableRect != null && touchableRect.width in minNarrowW..maxNarrowW && touchableRect.height >= minNarrowH ->
                 if (touchableRect.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
-            windowFrame != null && windowFrame.width <= maxNarrowW ->
+            windowFrame != null && windowFrame.width in minNarrowW..maxNarrowW && windowFrame.height >= minNarrowH ->
                 if (windowFrame.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
             recentEdgeSide != null -> recentEdgeSide
             (windowGravity and 0x07) == 0x05 -> PortalSide.RIGHT
-            (windowGravity and 0x07) == 0x03 -> PortalSide.LEFT
             handleBounds != null ->
                 if (handleBounds.centerX < screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
-            else -> if (dockLineLocation == 1) PortalSide.RIGHT else PortalSide.LEFT
+            dockLineLocation == 1 -> PortalSide.RIGHT
+            (windowGravity and 0x07) == 0x03 -> PortalSide.LEFT
+            else -> PortalSide.LEFT
         }
 
         val pillW = (69f * density).toInt().coerceIn(1, (screenW / 3).coerceAtLeast(1))

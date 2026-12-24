@@ -3385,7 +3385,8 @@ internal class TransferStationController(
 
         val mimeTypes = mutableListOf<String>()
         if (mergedText.isNotBlank()) mimeTypes += ClipDescription.MIMETYPE_TEXT_PLAIN
-        uris.forEach { (_, mime) ->
+        uris.forEach { (_, rawMime) ->
+            val mime = rawMime.trim().takeIf { it.startsWith("image/", ignoreCase = true) } ?: "image/jpeg"
             if (mime !in mimeTypes) mimeTypes += mime
         }
         val desc = ClipDescription("HyperHaloStash", mimeTypes.toTypedArray())
@@ -3399,6 +3400,11 @@ internal class TransferStationController(
         for (i in uriStart until uris.size) {
             clip.addItem(ClipData.Item(uris[i].first))
         }
+        val authorities = uris.mapNotNull { it.first.authority }.distinct().joinToString(",")
+        DiagnosticLogger.i(
+            "TransferStation",
+            "drag ClipData built items=${clip.itemCount} target=$targetPkg mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities"
+        )
         return clip
     }
 

@@ -41,4 +41,13 @@ class ProcessFilterTest {
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", null))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", ""))
     }
+
+    @Test
+    fun allowsSecurityCenterMainAndUiProcessOnly() {
+        assertTrue(ProcessFilter.shouldHookProcess("com.miui.securitycenter", "com.miui.securitycenter"))
+        assertTrue(ProcessFilter.shouldHookProcess("com.miui.securitycenter", "com.miui.securitycenter:ui"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.miui.securitycenter", "com.miui.securitycenter.remote"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.miui.securitycenter", "com.miui.securitycenter.power"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.miui.securitycenter", "com.miui.securitycenter:other"))
+    }
 }

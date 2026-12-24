@@ -20,7 +20,6 @@ data class PortalSettings(
     val hookMiuiContentExtension: Boolean = true,
     val takeoverTaplusPopup: Boolean = true,
     val bypassTaplusCloudBlacklist: Boolean = true,
-    val qqInProcessHookEnabled: Boolean = false,
     val autoCopyOnLaunch: Boolean = true,
     val useHyperLightSfg: Boolean = true,
     val targetCurrencies: List<String> = listOf("CNY"),
@@ -49,7 +48,6 @@ object PortalPrefs {
     private const val KEY_HOOK_CONTENT_EXT = "hook_content_extension"
     private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
     private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
-    private const val KEY_QQ_IN_PROCESS_HOOK = "qq_in_process_hook_enabled"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_USE_HYPERLIGHT_SFG = "use_hyperlight_sfg"
     private const val KEY_TARGET_CURRENCIES_JSON = "target_currencies_json"
@@ -189,7 +187,6 @@ object PortalPrefs {
             hookMiuiContentExtension = source.getBoolean(KEY_HOOK_CONTENT_EXT, true),
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
             bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
-            qqInProcessHookEnabled = source.getBoolean(KEY_QQ_IN_PROCESS_HOOK, false),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
             targetCurrencies = readTargetCurrenciesFrom(source),
@@ -238,7 +235,6 @@ object PortalPrefs {
                 .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
                 .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
-                .putBoolean(KEY_QQ_IN_PROCESS_HOOK, next.qqInProcessHookEnabled)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
                 .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)
                 .putString(KEY_TARGET_CURRENCIES_JSON, json.encodeToString(next.targetCurrencies.take(2)))

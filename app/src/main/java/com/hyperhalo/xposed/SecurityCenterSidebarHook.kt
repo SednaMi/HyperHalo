@@ -27,6 +27,7 @@ object SecurityCenterSidebarHook {
 
     private const val TAG = "HyperHalo.SecSidebar"
     private const val DEBOUNCE_MS = 50L
+    private const val SETTLE_MS = 220L
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val ipcExecutor = Executors.newSingleThreadExecutor()
@@ -49,6 +50,8 @@ object SecurityCenterSidebarHook {
 
     private val installed = AtomicBoolean(false)
     private val pendingReportRunnables: MutableMap<View, Runnable> =
+        Collections.synchronizedMap(WeakHashMap())
+    private val pendingSettleRunnables: MutableMap<View, Runnable> =
         Collections.synchronizedMap(WeakHashMap())
 
     @Volatile
@@ -86,22 +89,26 @@ object SecurityCenterSidebarHook {
             XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.addView hook failed: ${err.message}")
         }.getOrDefault(false)
 
-        val removeHooked = runCatching {
-            val handler: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
-                runCatching {
-                    val view = chain.args.firstOrNull() as? View
-                    if (view != null) {
-                        untrackSidebarRoot(view)
-                    }
+        val removeHandler: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
+            runCatching {
+                val view = chain.args.firstOrNull() as? View
+                if (view != null) {
+                    untrackSidebarRoot(view)
                 }
-                chain.proceed()
             }
-            XposedReflect.hookAllMethods(xposed, wmgClass, "removeView", handler)
-            XposedReflect.hookAllMethods(xposed, wmgClass, "removeViewImmediate", handler)
+            chain.proceed()
+        }
+        val removeViewHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, wmgClass, "removeView", removeHandler)
             true
         }.onFailure { err ->
             XposedReflect.logWarn(xposed, TAG, "WindowManagerGlobal.removeView hook failed: ${err.message}")
         }.getOrDefault(false)
+        val removeImmediateHooked = runCatching {
+            XposedReflect.hookAllMethods(xposed, wmgClass, "removeViewImmediate", removeHandler)
+            true
+        }.getOrDefault(false)
+        val removeHooked = removeViewHooked || removeImmediateHooked
 
         XposedReflect.logInfo(xposed, TAG, "SecurityCenterSidebarHook installed (add=$addHooked, remove=$removeHooked)")
     }
@@ -133,6 +140,7 @@ object SecurityCenterSidebarHook {
         runCatching { root.removeOnLayoutChangeListener(tracked.layoutListener) }
         runCatching { root.removeOnAttachStateChangeListener(tracked.attachListener) }
         pendingReportRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
+        pendingSettleRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
         if (activeRootRef?.get() === root) {
             reportHidden(root.context)
         }
@@ -140,14 +148,22 @@ object SecurityCenterSidebarHook {
 
     private fun scheduleReport(root: View) {
         pendingReportRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
+        pendingSettleRunnables.remove(root)?.let { mainHandler.removeCallbacks(it) }
         val rootRef = WeakReference(root)
         val r = Runnable {
             val v = rootRef.get() ?: return@Runnable
             pendingReportRunnables.remove(v)
             inspectAndReport(v)
         }
+        val settle = Runnable {
+            val v = rootRef.get() ?: return@Runnable
+            pendingSettleRunnables.remove(v)
+            inspectAndReport(v)
+        }
         pendingReportRunnables[root] = r
+        pendingSettleRunnables[root] = settle
         mainHandler.postDelayed(r, DEBOUNCE_MS)
+        mainHandler.postDelayed(settle, SETTLE_MS)
     }
 
     private fun isNativeToolBoxShowing(ctx: Context): Boolean = runCatching {
@@ -251,49 +267,70 @@ object SecurityCenterSidebarHook {
         density: Float
     ): NativeSidebarGeometry.ScreenRect? {
         val minW = (44f * density).toInt()
-        val maxW = (140f * density).toInt()
+        val maxW = minOf((220f * density).toInt(), (screenW * 0.55f).toInt())
         val minH = (120f * density).toInt()
         val maxH = (screenH * 0.88f).toInt()
         val maxEdgeDist = (40f * density).toInt()
         val loc = IntArray(2)
+        val visRect = Rect()
+        val rootLp = root.layoutParams as? WindowManager.LayoutParams
+        val rootForcesRight = rootLp != null &&
+            (((rootLp.gravity and 0x07) == 0x05) || rootLp.x > screenW / 2)
 
         val candidates = ArrayList<NativeSidebarGeometry.ScreenRect>()
         val extraParts = ArrayList<NativeSidebarGeometry.ScreenRect>()
         val minPartW = (36f * density).toInt()
+
+        fun hasVisibleContent(view: View): Boolean {
+            if (!view.isShown || view.alpha <= 0.15f) return false
+            if (view.background != null) return true
+            if (view !is ViewGroup) return true
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (hasVisibleContent(child)) return true
+            }
+            return false
+        }
 
         fun visit(v: View) {
             if (!v.isShown || v.alpha <= 0.15f) return
             val w = v.width
             val h = v.height
             if (w in minPartW..maxW && h > 0) {
-                v.getLocationOnScreen(loc)
-                val left = loc[0]
-                var top = loc[1]
-                val right = left + w
-                var bottom = top + h
-                // Inset transparent outer padding so the trigger hugs the real glass edge closely.
-                if (v.background == null && (v.paddingTop > 0 || v.paddingBottom > 0)) {
-                    val insetTop = top + v.paddingTop
-                    val insetBottom = bottom - v.paddingBottom
-                    if (insetBottom > insetTop) {
-                        top = insetTop
-                        bottom = insetBottom
+                val hasVisible = v.getGlobalVisibleRect(visRect) &&
+                    visRect.width() >= (minPartW / 2) &&
+                    visRect.height() > 0
+                if (hasVisible && hasVisibleContent(v)) {
+                    v.getLocationOnScreen(loc)
+                    val left = loc[0]
+                    var top = loc[1]
+                    val right = left + w
+                    var bottom = top + h
+                    // Inset transparent outer padding so the trigger hugs the real glass edge closely.
+                    if (v.background == null && (v.paddingTop > 0 || v.paddingBottom > 0)) {
+                        val insetTop = top + v.paddingTop
+                        val insetBottom = bottom - v.paddingBottom
+                        if (insetBottom > insetTop) {
+                            top = insetTop
+                            bottom = insetBottom
+                        }
                     }
-                }
-                val nearLeft = left in -maxEdgeDist..maxEdgeDist
-                val nearRight = (screenW - right) in -maxEdgeDist..maxEdgeDist
-                if ((nearLeft || nearRight) && top >= 0 && bottom <= screenH + maxEdgeDist) {
-                    val clamped = NativeSidebarGeometry.ScreenRect(
-                        left = left.coerceIn(0, screenW),
-                        top = top.coerceIn(0, screenH),
-                        right = right.coerceIn(0, screenW),
-                        bottom = bottom.coerceIn(0, screenH)
-                    )
-                    if (clamped.width > 0 && clamped.height > 0) {
-                        if (w in minW..maxW && h in minH..maxH) {
-                            candidates.add(clamped)
-                        } else if (h < minH) {
-                            extraParts.add(clamped)
+                    val nearLeft = left in -maxEdgeDist..maxEdgeDist
+                    val nearRight = (screenW - right) in -maxEdgeDist..maxEdgeDist
+                    val skipTransientLeft = rootForcesRight && left < screenW / 2
+                    if (!skipTransientLeft && (nearLeft || nearRight) && top >= 0 && bottom <= screenH + maxEdgeDist) {
+                        val clamped = NativeSidebarGeometry.ScreenRect(
+                            left = left.coerceIn(0, screenW),
+                            top = top.coerceIn(0, screenH),
+                            right = right.coerceIn(0, screenW),
+                            bottom = bottom.coerceIn(0, screenH)
+                        )
+                        if (clamped.width > 0 && clamped.height > 0) {
+                            if (w in minW..maxW && h in minH..maxH) {
+                                candidates.add(clamped)
+                            } else if (h < minH) {
+                                extraParts.add(clamped)
+                            }
                         }
                     }
                 }

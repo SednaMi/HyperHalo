@@ -541,13 +541,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val rawBounds = runCatching {
                 Settings.Secure.getString(appContext.contentResolver, "sidebar_bounds")
             }.getOrNull()
-            val handleBounds = NativeSidebarGeometry.parseSidebarBounds(rawBounds)
-            if (handleBounds == null && HyperHaloApp.isModuleActivated()) {
-                return@Runnable
-            }
             val dockLoc = runCatching {
                 Settings.Global.getInt(appContext.contentResolver, "dock_line_location", 0)
             }.getOrDefault(0)
+            val handleBounds = NativeSidebarGeometry.selectHandleBounds(
+                raw = rawBounds,
+                screenW = screenW,
+                preferredSide = null,
+                preferredY = null,
+                dockLineLocation = dockLoc
+            )
+            if (handleBounds == null && HyperHaloApp.isModuleActivated()) {
+                return@Runnable
+            }
             val resolved = NativeSidebarGeometry.resolveVisualSidebarRect(
                 windowFrame = null,
                 windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
@@ -2690,6 +2696,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         target.view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                         activePointerCallback = null
                         setPointerSessionActive(false)
+                        updateBackdropTouchable(touchable = true)
 
                         val activeSide = currentDockSide ?: side
                         currentDockSide = activeSide
@@ -3894,7 +3901,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         var secSwiping = false
         val secSwipeSlopPx = dp(10).toFloat()
         backdrop.setOnTouchListener { _, ev ->
-            if (dragController.isHoldingCard || pointerSessionActive) {
+            if (bigBangController == null && (dragController.isHoldingCard || pointerSessionActive)) {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         secDownX = ev.rawX
@@ -3948,7 +3955,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             false
         }
         backdrop.setOnClickListener {
-            if ((dragController.isHoldingCard || pointerSessionActive) && lastBackdropTapX >= 0f && lastBackdropTapY >= 0f) {
+            if (bigBangController == null && (dragController.isHoldingCard || pointerSessionActive) && lastBackdropTapX >= 0f && lastBackdropTapY >= 0f) {
                 requestTapCaptureAt(lastBackdropTapX, lastBackdropTapY)
             } else {
                 animateAndDismiss(dragCard, backdrop)
@@ -4514,6 +4521,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             pointerSessionActive = false
                             pointerSessionPilfered = false
                             activePointerCallback = null
+                            updateBackdropTouchable(touchable = true)
                             if (action == MotionEvent.ACTION_UP && continuousMoved) {
                                 dragController.updateHover(lastContinuousRawX, lastContinuousRawY, fromAutoScroll = true)
                             }
@@ -5639,10 +5647,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         requireFingerDown: Boolean = false,
         force: Boolean = false
     ) {
+        updateBackdropTouchable(touchable = !active)
         if (!force && active == pointerSessionActive && (!active || pilfer == pointerSessionPilfered)) return
         pointerSessionActive = active
         pointerSessionPilfered = active && pilfer
-        updateBackdropTouchable(touchable = !active)
         runCatching {
             val intent = Intent(SystemServerHook.ACTION_POINTER_SESSION).apply {
                 setPackage(appContext.packageName)
