@@ -3,6 +3,7 @@ package com.hyperhalo
 import android.app.Application
 import android.app.NotificationManager
 import com.hyperhalo.core.FxRateCache
+import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.TransferStationStore
@@ -18,6 +19,7 @@ class HyperHaloApp : Application() {
         super.onCreate()
         PortalPrefs.init(this)
         TransferStationStore.init(this)
+        HyperFreeformLauncher.scheduleStartupTempMediaSweep(this)
         if (!TransferStationStore.isEmpty()) {
             PortalOverlayController.getInstance(this)
         }

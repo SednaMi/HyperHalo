@@ -84,6 +84,7 @@ object SystemServerHook {
     const val ACTION_INJECT_BACK = "com.hyperhalo.INTERNAL_INJECT_BACK"
     const val ACTION_INJECT_SCROLL = "com.hyperhalo.INTERNAL_INJECT_SCROLL"
     const val ACTION_READ_HYPERHALO_LOGCAT = "com.hyperhalo.INTERNAL_READ_HYPERHALO_LOGCAT"
+    const val ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP = "com.hyperhalo.INTERNAL_SCHEDULE_TEMP_MEDIA_CLEANUP"
 
     const val MSG_SIDEBAR_SHOWN = 101
     const val MSG_SIDEBAR_HIDDEN = 102
@@ -121,6 +122,7 @@ object SystemServerHook {
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val activeLumaWatches = HashMap<Int, LumaWatchEntry>()
     private val lumaWatchSeq = ConcurrentHashMap<Int, Int>()
+    private val pendingTempMediaCleanups = ConcurrentHashMap<String, Runnable>()
     private val logcatInFlight = AtomicBoolean(false)
 
     @Volatile
@@ -825,7 +827,8 @@ object SystemServerHook {
                             action != ACTION_LUMA_WATCH &&
                             action != ACTION_INJECT_BACK &&
                             action != ACTION_INJECT_SCROLL &&
-                            action != ACTION_READ_HYPERHALO_LOGCAT
+                            action != ACTION_READ_HYPERHALO_LOGCAT &&
+                            action != ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP
                         ) {
                             return@intercept chain.proceed()
                         }
@@ -902,6 +905,36 @@ object SystemServerHook {
                         if (action == ACTION_DISMISS_NATIVE_SIDEBAR) {
                             executeSafe(bridgeIpcExecutor, "dismissNativeSidebar") {
                                 dismissFocusedNativeSidebar(xposed)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP) {
+                            val uriStr = runCatching { intent.getStringExtra("uri")?.trim() }.getOrNull().orEmpty()
+                            val delayMs = runCatching { intent.getLongExtra("delay_ms", 45_000L) }
+                                .getOrDefault(45_000L)
+                                .coerceIn(1_000L, 180_000L)
+                            if (uriStr.startsWith("content://media/external/images/media/")) {
+                                pendingTempMediaCleanups.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+                                val r = Runnable {
+                                    pendingTempMediaCleanups.remove(uriStr)
+                                    executeSafe(bridgeIpcExecutor, "cleanupTempMedia") {
+                                        val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
+                                        val identity = Binder.clearCallingIdentity()
+                                        try {
+                                            ctx.contentResolver.call(
+                                                com.hyperhalo.core.PortalBridgeProvider.CONTENT_URI,
+                                                com.hyperhalo.core.PortalBridgeProvider.METHOD_CLEANUP_TEMP_MEDIA,
+                                                uriStr,
+                                                null
+                                            )
+                                        } finally {
+                                            Binder.restoreCallingIdentity(identity)
+                                        }
+                                    }
+                                }
+                                pendingTempMediaCleanups[uriStr] = r
+                                mainHandler.postDelayed(r, delayMs)
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }

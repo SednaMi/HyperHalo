@@ -144,6 +144,7 @@ internal class TransferStationController(
     private var nativeDragInFlight: Boolean = false
     private var dropConsumedByDock: Boolean = false
     private var activeDragSession: NativeDragSession? = null
+    private var activeDragMediaUris: List<Uri> = emptyList()
     private var activeDragForegroundPkg: String = ""
     private var onPanelDismissAll: (() -> Unit)? = null
     private var onPrepareBeforeDrag: (() -> Unit)? = null
@@ -3325,6 +3326,8 @@ internal class TransferStationController(
             if (nativeResultAccepted) {
                 val hasText = session.items.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
                 val imageItems = session.items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+                val dragUris = activeDragMediaUris
+                activeDragMediaUris = emptyList()
                 if (hasText && imageItems.isNotEmpty() && fgPkg !in RICH_MIXED_DROP_PACKAGES) {
                     HyperFreeformLauncher.deliverImagesToForegroundApp(
                         context = appContext,
@@ -3333,6 +3336,9 @@ internal class TransferStationController(
                         toastMessage = "文字已填入，请发送图片"
                     )
                 }
+                if (dragUris.isNotEmpty()) {
+                    HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, dragUris, 15_000L)
+                }
                 TransferStationStore.removeByIds(appContext, session.itemIds)
                 animateLiveDragCardAcceptedExit {
                     completeCallback?.invoke()
@@ -3340,6 +3346,11 @@ internal class TransferStationController(
                 return
             }
             // Empty drop: keep items in Transfer Station with a distinct settle-back fade & light tick
+            val canceledUris = activeDragMediaUris
+            activeDragMediaUris = emptyList()
+            if (canceledUris.isNotEmpty()) {
+                HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, canceledUris, 2_000L)
+            }
             nativeDragInFlight = false
             activeDragSession = null
             dropConsumedByDock = false
@@ -3349,6 +3360,11 @@ internal class TransferStationController(
             return
         }
 
+        val leftoverUris = activeDragMediaUris
+        activeDragMediaUris = emptyList()
+        if (leftoverUris.isNotEmpty()) {
+            HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, leftoverUris, 2_000L)
+        }
         dismissPanelImmediate()
         completeCallback?.invoke()
     }
@@ -3401,6 +3417,7 @@ internal class TransferStationController(
             clip.addItem(ClipData.Item(uris[i].first))
         }
         val authorities = uris.mapNotNull { it.first.authority }.distinct().joinToString(",")
+        activeDragMediaUris = uris.map { it.first }.filter { com.hyperhalo.core.isTempMediaStoreUri(it.toString()) }
         DiagnosticLogger.i(
             "TransferStation",
             "drag ClipData built items=${clip.itemCount} target=$targetPkg mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities"

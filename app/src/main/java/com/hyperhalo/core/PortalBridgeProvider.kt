@@ -55,6 +55,7 @@ class PortalBridgeProvider : ContentProvider() {
             PortalPrefs.init(it)
             TransferStationStore.init(it)
             HyperMaterialHelper.init(it)
+            HyperFreeformLauncher.scheduleStartupTempMediaSweep(it)
         }
         return true
     }
@@ -367,6 +368,15 @@ class PortalBridgeProvider : ContentProvider() {
                 }
             }
 
+            METHOD_CLEANUP_TEMP_MEDIA -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                HyperFreeformLauncher.cleanupTempMediaUri(appCtx, arg, force = false)
+                Bundle().apply { putBoolean("ok", true) }
+            }
+
             METHOD_REGISTER_HOST_MESSENGER -> {
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val hostPkg = bundle.getString(KEY_HOST_PKG).orEmpty().trim()
@@ -499,6 +509,7 @@ class PortalBridgeProvider : ContentProvider() {
         const val METHOD_NATIVE_SIDEBAR_SHOWN = "native_sidebar_shown"
         const val METHOD_NATIVE_SIDEBAR_HIDDEN = "native_sidebar_hidden"
         const val METHOD_OPEN_TRANSFER_STATION = "open_transfer_station"
+        const val METHOD_CLEANUP_TEMP_MEDIA = "cleanup_temp_media"
         const val METHOD_COLLECT_ITEM = "collect_item"
         const val METHOD_REGISTER_HOST_MESSENGER = "register_host_messenger"
 

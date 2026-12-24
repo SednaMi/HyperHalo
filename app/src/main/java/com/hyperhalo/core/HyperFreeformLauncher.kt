@@ -33,6 +33,7 @@ import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -40,6 +41,11 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+private val TEMP_MEDIA_URI_REGEX = Regex("""^content://media/external/images/media/\d+$""")
+
+internal fun isTempMediaStoreUri(uriString: String?): Boolean =
+    !uriString.isNullOrBlank() && TEMP_MEDIA_URI_REGEX.matches(uriString)
 
 /**
  * Launches target apps via DeepLink / ACTION_SEND inside HyperOS 4 Freeform (小窗).
@@ -65,16 +71,20 @@ object HyperFreeformLauncher {
         "md.obsidian"
     )
     private val shareStageSeq = AtomicLong(0L)
-    private val lastSharedPruneMs = AtomicLong(0L)
+    private val lastSharedSweepMs = AtomicLong(0L)
     private const val SHARED_MEDIA_SUBDIR = "HyperHalo/Shared"
-    private const val SHARED_MEDIA_KEEP_COUNT = 20
-    private const val SHARED_MEDIA_MIN_AGE_SEC = 120L
-    private const val SHARED_MEDIA_PRUNE_INTERVAL_MS = 30_000L
+    private const val SHARED_MEDIA_MIN_AGE_SEC = 45L
+    private const val SHARED_MEDIA_SWEEP_INTERVAL_MS = 10_000L
+    const val DEFAULT_TEMP_MEDIA_TTL_MS = 45_000L
+    const val CLIPBOARD_TEMP_MEDIA_TTL_MS = 90_000L
     private const val MEDIA_STORE_CACHE_MAX = 24
     private val mediaStoreUriCache = object : LinkedHashMap<String, Uri>(MEDIA_STORE_CACHE_MAX, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Uri>?): Boolean =
             size > MEDIA_STORE_CACHE_MAX
     }
+    private val tempMediaDeadlines = ConcurrentHashMap<String, Long>()
+    private val tempMediaRunnables = ConcurrentHashMap<String, Runnable>()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val sharedPruneExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "HyperHalo-SharedPrune").apply { isDaemon = true }
     }
@@ -323,7 +333,8 @@ object HyperFreeformLauncher {
             file = file,
             format = format,
             targetPkg = "",
-            payloadType = payloadType
+            payloadType = payloadType,
+            tempMediaTtlMs = CLIPBOARD_TEMP_MEDIA_TTL_MS
         ) ?: return false
         val uri = uriPair.first
         val mime = uriPair.second
@@ -401,7 +412,8 @@ object HyperFreeformLauncher {
         format: GallerySaver.ImageFormat,
         targetPkg: String,
         payloadType: PayloadType,
-        forceJpegForCompatibility: Boolean = false
+        forceJpegForCompatibility: Boolean = false,
+        tempMediaTtlMs: Long = DEFAULT_TEMP_MEDIA_TTL_MS
     ): Pair<Uri, String>? {
         val prepared = AnimatedMediaConverter.prepareForShare(
             context = context,
@@ -437,7 +449,9 @@ object HyperFreeformLauncher {
 
         // Prefer MediaStore URI (content://media/...) so receivers like WhatsApp, WeChat, QQ
         // get a stock Gallery-style URI supporting OpenableColumns (DISPLAY_NAME, SIZE).
-        var uri = publishToMediaStoreForShare(context, effectiveFile, effectiveMime, safeExt)
+        // Every temporary MediaStore entry is auto-deleted after tempMediaTtlMs (with system_server
+        // wake-up so MIUI SmartPower freezing never leaves stale images in the Gallery).
+        var uri = publishToMediaStoreForShare(context, effectiveFile, effectiveMime, safeExt, tempMediaTtlMs)
         if (uri == null) {
             // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
             // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
@@ -513,7 +527,8 @@ object HyperFreeformLauncher {
         context: Context,
         file: File,
         mimeType: String,
-        ext: String
+        ext: String,
+        ttlMs: Long
     ): Uri? {
         val appCtx = context.applicationContext ?: context
         val resolver = appCtx.contentResolver
@@ -524,6 +539,7 @@ object HyperFreeformLauncher {
                 resolver.openAssetFileDescriptor(cached, "r")?.use { true } == true
             }.getOrDefault(false)
             if (readable) {
+                scheduleTempMediaCleanup(appCtx, cached, ttlMs, allowShorten = false)
                 return cached
             }
             synchronized(mediaStoreUriCache) { mediaStoreUriCache.remove(cacheKey, cached) }
@@ -557,7 +573,7 @@ object HyperFreeformLauncher {
             }
             resolver.update(uri, done, null, null)
             synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] = uri }
-            schedulePruneSharedMediaStore(appCtx)
+            scheduleTempMediaCleanup(appCtx, uri, ttlMs, allowShorten = false)
             uri
         } catch (t: Throwable) {
             Log.w(TAG, "MediaStore write failed: ${t.message}")
@@ -567,47 +583,146 @@ object HyperFreeformLauncher {
         }
     }
 
-    private fun schedulePruneSharedMediaStore(context: Context) {
-        val now = System.currentTimeMillis()
-        val prev = lastSharedPruneMs.get()
-        if (now - prev < SHARED_MEDIA_PRUNE_INTERVAL_MS) return
-        if (!lastSharedPruneMs.compareAndSet(prev, now)) return
+    private fun scheduleTempMediaCleanup(
+        context: Context,
+        uri: Uri,
+        ttlMs: Long,
+        allowShorten: Boolean
+    ) {
+        val uriStr = uri.toString()
+        if (!isTempMediaStoreUri(uriStr)) return
+        val appCtx = context.applicationContext ?: context
+        val safeDelayMs = ttlMs.coerceIn(1_000L, 180_000L)
+        val newDeadline = System.currentTimeMillis() + safeDelayMs
+        val effectiveDeadline = tempMediaDeadlines.compute(uriStr) { _, existing ->
+            when {
+                existing == null -> newDeadline
+                allowShorten -> newDeadline
+                else -> max(existing, newDeadline)
+            }
+        } ?: newDeadline
+        val effectiveDelayMs = (effectiveDeadline - System.currentTimeMillis()).coerceIn(1_000L, 180_000L)
+
+        tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+        val cleanupRun = Runnable {
+            tempMediaRunnables.remove(uriStr)
+            cleanupTempMediaUri(appCtx, uriStr, force = false)
+        }
+        tempMediaRunnables[uriStr] = cleanupRun
+        mainHandler.postDelayed(cleanupRun, effectiveDelayMs)
+
+        runCatching {
+            val intent = Intent(SystemServerHook.ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP).apply {
+                setPackage(appCtx.packageName)
+                putExtra("uri", uriStr)
+                putExtra("delay_ms", effectiveDelayMs)
+            }
+            appCtx.sendBroadcast(intent)
+        }
+    }
+
+    fun rescheduleTempMediaCleanup(context: Context, uris: List<Uri>, delayMs: Long) {
+        if (uris.isEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        for (uri in uris) {
+            scheduleTempMediaCleanup(appCtx, uri, delayMs, allowShorten = true)
+        }
+    }
+
+    fun scheduleStartupTempMediaSweep(context: Context) {
         val appCtx = context.applicationContext ?: context
         sharedPruneExecutor.execute {
-            runCatching {
-                val resolver = appCtx.contentResolver
-                val relPrefix = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR/"
-                val projection = arrayOf(
-                    MediaStore.Images.Media._ID,
-                    MediaStore.Images.Media.DATE_ADDED
-                )
-                val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
-                val selectionArgs = arrayOf("$relPrefix%")
-                val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-                val nowSec = System.currentTimeMillis() / 1000L
-                val toDelete = ArrayList<Uri>()
-                var seen = 0
-                resolver.query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    projection,
-                    selection,
-                    selectionArgs,
-                    sortOrder
-                )?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-                    while (cursor.moveToNext()) {
-                        seen++
-                        if (seen <= SHARED_MEDIA_KEEP_COUNT) continue
-                        val addedSec = cursor.getLong(dateCol)
-                        if (addedSec > 0L && (nowSec - addedSec) < SHARED_MEDIA_MIN_AGE_SEC) continue
-                        val id = cursor.getLong(idCol)
-                        toDelete += ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            sweepStaleSharedMediaStore(appCtx, force = true)
+        }
+    }
+
+    fun cleanupTempMediaUri(context: Context, uriString: String? = null, force: Boolean = false) {
+        val appCtx = context.applicationContext ?: context
+        sharedPruneExecutor.execute {
+            val resolver = appCtx.contentResolver
+            if (isTempMediaStoreUri(uriString)) {
+                val key = uriString!!
+                val deadline = tempMediaDeadlines[key]
+                val isDue = force || deadline == null || System.currentTimeMillis() >= deadline - 500L
+                if (isDue) {
+                    val uri = Uri.parse(key)
+                    runCatching {
+                        val deleted = resolver.delete(uri, null, null)
+                        if (deleted > 0) {
+                            DiagnosticLogger.i(TAG, "temp MediaStore image deleted uri=$key")
+                        }
+                    }.onFailure { err ->
+                        DiagnosticLogger.w(TAG, "temp MediaStore delete failed uri=$key err=${err.message}")
+                    }
+                    tempMediaDeadlines.remove(key)
+                    tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
+                    synchronized(mediaStoreUriCache) {
+                        mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
                     }
                 }
-                for (delUri in toDelete) {
-                    runCatching { resolver.delete(delUri, null, null) }
+            }
+            sweepStaleSharedMediaStore(appCtx, force = false)
+        }
+    }
+
+    private fun sweepStaleSharedMediaStore(context: Context, force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!force) {
+            val prev = lastSharedSweepMs.get()
+            if (nowMs - prev < SHARED_MEDIA_SWEEP_INTERVAL_MS) return
+            if (!lastSharedSweepMs.compareAndSet(prev, nowMs)) return
+        } else {
+            lastSharedSweepMs.set(nowMs)
+        }
+        runCatching {
+            val resolver = context.contentResolver
+            val relPrefix = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR/"
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DATE_ADDED
+            )
+            val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("$relPrefix%")
+            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} ASC"
+            val nowSec = nowMs / 1000L
+            val toDelete = ArrayList<Uri>()
+            resolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val uriStr = uri.toString()
+                    val activeDeadline = tempMediaDeadlines[uriStr]
+                    if (activeDeadline != null && nowMs < activeDeadline - 500L) {
+                        continue
+                    }
+                    val addedSec = cursor.getLong(dateCol)
+                    if (addedSec > 0L && (nowSec - addedSec) < SHARED_MEDIA_MIN_AGE_SEC) {
+                        continue
+                    }
+                    toDelete += uri
                 }
+            }
+            var deletedCount = 0
+            for (delUri in toDelete) {
+                val delStr = delUri.toString()
+                val removed = runCatching { resolver.delete(delUri, null, null) }.getOrDefault(0)
+                if (removed > 0) deletedCount++
+                tempMediaDeadlines.remove(delStr)
+                tempMediaRunnables.remove(delStr)?.let { mainHandler.removeCallbacks(it) }
+                synchronized(mediaStoreUriCache) {
+                    mediaStoreUriCache.entries.removeAll { it.value.toString() == delStr }
+                }
+            }
+            if (deletedCount > 0) {
+                DiagnosticLogger.i(TAG, "swept $deletedCount stale temp MediaStore images")
             }
         }
     }
