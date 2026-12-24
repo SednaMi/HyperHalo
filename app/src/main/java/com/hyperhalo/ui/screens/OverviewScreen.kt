@@ -117,6 +117,7 @@ fun OverviewScreen(
             RootScreenCapture.ensureMiuiAutoStartAllowed(context.packageName)
             RootScreenCapture.ensureMiuiAutoStartAllowed("com.kiminonawa.HyperLight")
             RootScreenCapture.ensureUsageStatsAllowed(context.packageName)
+            RootScreenCapture.ensureMiuiBackgroundPopupAllowed(context.packageName)
         }
     }
 

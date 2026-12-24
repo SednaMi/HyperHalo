@@ -1,6 +1,7 @@
 package com.hyperhalo.core
 
 import android.app.ActivityOptions
+import android.app.AppOpsManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -19,6 +20,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.MediaStore
@@ -153,6 +155,7 @@ object HyperFreeformLauncher {
     )
     private val shareStageSeq = AtomicLong(0L)
     private val lastSharedSweepMs = AtomicLong(0L)
+    private val bgPopupGrantAttempted = AtomicBoolean(false)
     private const val SHARED_MEDIA_SUBDIR = "HyperHalo/Shared"
     private const val SHARED_MEDIA_MIN_AGE_SEC = 5L
     private const val SHARED_MEDIA_SWEEP_INTERVAL_MS = 3_000L
@@ -350,12 +353,19 @@ object HyperFreeformLauncher {
                 var removed = false
                 var probeView: View? = null
                 val handler = Handler(Looper.getMainLooper())
-                val cleanup = Runnable {
+                val removeProbe = Runnable {
                     if (!removed) {
                         removed = true
                         probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
                     }
+                }
+                val commitAndScheduleRemoval = Runnable {
                     notifyCommitted()
+                    if (onCommitted != null) {
+                        handler.postDelayed(removeProbe, 180L)
+                    } else {
+                        removeProbe.run()
+                    }
                 }
                 probeView = object : View(appCtx) {
                     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -365,8 +375,8 @@ object HyperFreeformLauncher {
                                 val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(clip)
                             }
-                            handler.removeCallbacks(cleanup)
-                            handler.post(cleanup)
+                            handler.removeCallbacks(commitAndScheduleRemoval)
+                            handler.post(commitAndScheduleRemoval)
                         }
                     }
                 }
@@ -386,7 +396,7 @@ object HyperFreeformLauncher {
                     true
                 }.getOrDefault(false)
                 if (added) {
-                    handler.postDelayed(cleanup, if (onCommitted != null) 180L else 600L)
+                    handler.postDelayed(commitAndScheduleRemoval, if (onCommitted != null) 180L else 600L)
                 } else {
                     notifyCommitted()
                 }
@@ -1473,6 +1483,30 @@ object HyperFreeformLauncher {
         return launched
     }
 
+    fun isMiuiBackgroundPopupAllowed(context: Context): Boolean {
+        return runCatching {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return true
+            val method = AppOpsManager::class.java.getMethod(
+                "checkOpNoThrow",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+            val mode = method.invoke(appOps, 10021, Process.myUid(), context.packageName) as? Int
+            mode == null || mode == AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(true)
+    }
+
+    fun ensureMiuiBackgroundPopupAllowedAsync(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        if (isMiuiBackgroundPopupAllowed(appCtx)) return
+        if (!bgPopupGrantAttempted.compareAndSet(false, true)) return
+        sharedPruneExecutor.execute {
+            val ok = RootScreenCapture.ensureMiuiBackgroundPopupAllowedSync(appCtx.packageName)
+            DiagnosticLogger.i(TAG, "MIUIOP(10021) auto-grant ok=$ok")
+        }
+    }
+
     private fun startWithFreeform(
         context: Context,
         intent: Intent,
@@ -1489,9 +1523,13 @@ object HyperFreeformLauncher {
             }
             single?.authority
         }.getOrNull()
+        val bgPopupAllowed = isMiuiBackgroundPopupAllowed(context)
+        if (!bgPopupAllowed) {
+            ensureMiuiBackgroundPopupAllowedAsync(context)
+        }
         DiagnosticLogger.i(
             TAG,
-            "launch target=$targetPackage action=${intent.action} type=${intent.type} freeform=$freeform uriAuthority=${streamAuthority ?: "none"}"
+            "launch target=$targetPackage action=${intent.action} type=${intent.type} freeform=$freeform bgPopupAllowed=$bgPopupAllowed uriAuthority=${streamAuthority ?: "none"}"
         )
         return try {
             val options = if (freeform) {

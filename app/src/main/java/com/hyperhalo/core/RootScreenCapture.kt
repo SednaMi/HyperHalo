@@ -95,6 +95,15 @@ object RootScreenCapture {
         runSuAppOps("appops set $packageName GET_USAGE_STATS allow")
     }
 
+    fun ensureMiuiBackgroundPopupAllowedSync(packageName: String): Boolean {
+        if (!SAFE_PKG_REGEX.matches(packageName)) return false
+        return runSuAppOps("appops set $packageName 10021 allow")
+    }
+
+    suspend fun ensureMiuiBackgroundPopupAllowed(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        ensureMiuiBackgroundPopupAllowedSync(packageName)
+    }
+
     private fun runSuAppOps(cmd: String): Boolean {
         var process: Process? = null
         return try {

@@ -726,6 +726,27 @@ object SystemServerHook {
         } else {
             XposedReflect.logWarn(xposed, TAG, "BAL hook skipped: no target methods matched")
         }
+
+        val miuiAllowedHooked = runCatching {
+            val miuiStarterClass = XposedReflect.findClass(
+                "com.android.server.wm.ActivityStarterImpl",
+                classLoader
+            )
+            XposedReflect.hookAllMethods(xposed, miuiStarterClass, "isAllowedStartActivity") { chain ->
+                try {
+                    if (chain.args.any { it is String && it == HYPER_HALO_PKG }) {
+                        return@hookAllMethods true
+                    }
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "ActivityStarterImpl.isAllowedStartActivity error: ${t.message}")
+                }
+                chain.proceed()
+            }
+            true
+        }.onFailure {
+            XposedReflect.logWarn(xposed, TAG, "ActivityStarterImpl.isAllowedStartActivity hook skipped (${it.message})")
+        }.getOrDefault(false)
+        XposedReflect.logInfo(xposed, TAG, "ActivityStarterImpl.isAllowedStartActivity hook installed=$miuiAllowedHooked")
     }
 
     private fun hookAppsFilter(xposed: XposedInterface, classLoader: ClassLoader) {

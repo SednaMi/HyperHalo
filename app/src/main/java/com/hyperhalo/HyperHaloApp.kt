@@ -20,6 +20,7 @@ class HyperHaloApp : Application() {
         PortalPrefs.init(this)
         TransferStationStore.init(this)
         HyperFreeformLauncher.scheduleStartupTempMediaSweep(this)
+        HyperFreeformLauncher.ensureMiuiBackgroundPopupAllowedAsync(this)
         if (!TransferStationStore.isEmpty()) {
             PortalOverlayController.getInstance(this)
         }
