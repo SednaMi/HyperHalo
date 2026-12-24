@@ -363,4 +363,63 @@ class IntentRouterTest {
         )
         assertTrue(plainMatches.none { it.rule.id == "dial" || it.rule.id == "save_contact" })
     }
+
+    // ---- B02 / T08 regressions ----
+
+    @Test
+    fun extractExpressNumber_masksUrlsAndIgnoresTextBeyondBound() {
+        assertEquals(null, IntentRouter.extractExpressNumber("快递 https://example.com/t?id=SF1234567890123"))
+        val longText = "https://example.com/t?no=JT0000000000000 " + "x".repeat(5000) + " 快递单号 SF9999999999999"
+        assertEquals(null, IntentRouter.extractExpressNumber(longText))
+        val withUrl = "快递单号 SF1234567890123 详情 https://example.com/t?no=YT0000000000000 " + "y".repeat(5000)
+        assertEquals("SF1234567890123", IntentRouter.extractExpressNumber(withUrl))
+    }
+
+    private fun <T> withDisabledRules(vararg ids: String, block: () -> T): T {
+        val before = PortalPrefs.settings.value
+        PortalPrefs.update { it.copy(disabledRuleIds = it.disabledRuleIds + ids.toSet()) }
+        try {
+            return block()
+        } finally {
+            PortalPrefs.update { before }
+        }
+    }
+
+    @Test
+    fun matchLocal_disabledCloudDriveRuleIsNotResurrectedByDynamicCandidate() {
+        val installed = setOf("com.quark.browser", "com.baidu.netdisk", "com.alicloud.databox")
+        val quarkUrl = PortalPayload(type = PayloadType.TEXT, text = "https://pan.quark.cn/s/abcdef123456")
+        val baiduUrl = PortalPayload(type = PayloadType.TEXT, text = "https://pan.baidu.com/s/1AbCdEfG")
+
+        assertTrue(IntentRouter.matchLocal(quarkUrl, installedPackages = installed).any { it.rule.id == "quark" })
+        assertTrue(IntentRouter.matchLocal(baiduUrl, installedPackages = installed).any { it.rule.id == "baidunetdisk" })
+
+        withDisabledRules("quark", "baidunetdisk") {
+            assertTrue(IntentRouter.matchLocal(quarkUrl, installedPackages = installed).none { it.rule.id == "quark" })
+            assertTrue(IntentRouter.matchLocal(baiduUrl, installedPackages = installed).none { it.rule.id == "baidunetdisk" })
+        }
+    }
+
+    @Test
+    fun buildTargetUri_bareGroupTemplatesPickTheirOwnGroup() {
+        val rule = RouteRule(
+            id = "t", name = "t", packageName = "", category = IntentCategory.SEARCH,
+            schemeTemplate = "{1}", matchRegex = """id=(\w+)""", extractGroup = 0
+        )
+        assertEquals(UrlExtractor.normalizeUrl("abc"), IntentRouter.buildTargetUri(rule, "id=abc"))
+        val zero = rule.copy(schemeTemplate = "{0}")
+        assertEquals(UrlExtractor.normalizeUrl("id=abc"), IntentRouter.buildTargetUri(zero, "id=abc"))
+    }
+
+    @Test
+    fun buildTargetUri_templatePlaceholdersAreSinglePassAndEncoded() {
+        val rule = RouteRule(
+            id = "t", name = "t", packageName = "", category = IntentCategory.SEARCH,
+            schemeTemplate = "app://x?a={1}&b={2}&q={match}", matchRegex = """(\S+) (\S+)""", extractGroup = 2
+        )
+        // Group 1 looks like a placeholder: it must stay literal (encoded), never re-expanded.
+        assertEquals("app://x?a=%7B2%7D&b=real&q=real", IntentRouter.buildTargetUri(rule, "{2} real"))
+        // Regex-replacement metacharacters in captured text must not break substitution.
+        assertEquals("app://x?a=%241&b=%5C0&q=%5C0", IntentRouter.buildTargetUri(rule, "\$1 \\0"))
+    }
 }

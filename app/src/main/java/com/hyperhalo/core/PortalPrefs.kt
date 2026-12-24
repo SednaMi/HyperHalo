@@ -91,9 +91,28 @@ object PortalPrefs {
     @Volatile
     private var usingDeviceProtectedPrefs: Boolean = false
 
-    @Synchronized
-    fun init(context: Context) {
-        if (::prefs.isInitialized && !usingDeviceProtectedPrefs) return
+    // In-memory caches for the hot read paths; always guarded by prefsLock for writes and
+    // invalidated on every write / reload / remote attach+detach.
+    @Volatile
+    private var customRulesCache: List<RouteRule>? = null
+
+    @Volatile
+    private var urlCleanRulesCache: List<UrlCleanRule>? = null
+
+    private val remoteChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == KEY_CUSTOM_RULES_JSON || key == KEY_URL_CLEAN_RULES_JSON) {
+            invalidateRuleCaches()
+        }
+    }
+
+    private fun invalidateRuleCaches() {
+        customRulesCache = null
+        urlCleanRulesCache = null
+    }
+
+    // Everything below uses the single prefsLock (JVM monitors are reentrant, so nested calls are safe).
+    fun init(context: Context) = synchronized(prefsLock) {
+        if (::prefs.isInitialized && !usingDeviceProtectedPrefs) return@synchronized
         val appCtx = context.applicationContext ?: context
         val cePrefs = runCatching {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -102,7 +121,7 @@ object PortalPrefs {
             prefs = cePrefs
             usingDeviceProtectedPrefs = false
             reload()
-            return
+            return@synchronized
         }
         // Direct Boot (before user unlocks device): avoid IllegalStateException crash on startup.
         if (!::prefs.isInitialized) {
@@ -113,11 +132,17 @@ object PortalPrefs {
         }
     }
 
-    @Synchronized
     fun attachXposedService(service: XposedService) {
         if ((service.frameworkProperties and XposedService.PROP_CAP_REMOTE) == 0L) return
         val remote = runCatching { service.getRemotePreferences(PREFS_NAME) }.getOrNull() ?: return
+        synchronized(prefsLock) { attachRemoteLocked(remote) }
+    }
+
+    private fun attachRemoteLocked(remote: SharedPreferences) {
+        remotePrefs?.let { old -> runCatching { old.unregisterOnSharedPreferenceChangeListener(remoteChangeListener) } }
         remotePrefs = remote
+        invalidateRuleCaches()
+        runCatching { remote.registerOnSharedPreferenceChangeListener(remoteChangeListener) }
         val remoteEmpty = runCatching { remote.all.isEmpty() }.getOrDefault(true)
         if (remoteEmpty) {
             writeSettingsTo(remote, _settings.value)
@@ -158,13 +183,17 @@ object PortalPrefs {
         }
     }
 
-    @Synchronized
     fun detachXposedService() {
-        remotePrefs = null
+        synchronized(prefsLock) {
+            remotePrefs?.let { old -> runCatching { old.unregisterOnSharedPreferenceChangeListener(remoteChangeListener) } }
+            remotePrefs = null
+            invalidateRuleCaches()
+        }
     }
 
     fun reload() {
         synchronized(prefsLock) {
+            invalidateRuleCaches()
             val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return
             _settings.value = runCatching { readSettingsFrom(source) }.getOrDefault(_settings.value)
             _customRules.value = runCatching { readCustomRulesFrom(source) }.getOrDefault(_customRules.value)
@@ -301,17 +330,26 @@ object PortalPrefs {
     }
 
     fun getCustomRules(): List<RouteRule> {
-        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return _customRules.value
-        return readCustomRulesFrom(source)
+        customRulesCache?.let { return it }
+        return synchronized(prefsLock) {
+            customRulesCache ?: run {
+                val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return@synchronized _customRules.value
+                val loaded = runCatching { readCustomRulesFrom(source) }.getOrNull()
+                    ?: return@synchronized _customRules.value
+                customRulesCache = loaded
+                loaded
+            }
+        }
     }
 
     private fun readCustomRulesFrom(source: SharedPreferences): List<RouteRule> {
-        val raw = source.getString(KEY_CUSTOM_RULES_JSON, null) ?: return emptyList()
+        val raw = runCatching { source.getString(KEY_CUSTOM_RULES_JSON, null) }.getOrNull() ?: return emptyList()
         return runCatching { json.decodeFromString<List<RouteRule>>(raw) }.getOrDefault(emptyList())
     }
 
     fun saveCustomRules(rules: List<RouteRule>) {
         synchronized(prefsLock) {
+            customRulesCache = null
             _customRules.value = rules
             val encoded = json.encodeToString(rules)
             if (::prefs.isInitialized) {
@@ -324,8 +362,16 @@ object PortalPrefs {
     }
 
     fun getUrlCleanRules(): List<UrlCleanRule> {
-        val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return _urlCleanRules.value
-        return readUrlCleanRulesFrom(source)
+        urlCleanRulesCache?.let { return it }
+        return synchronized(prefsLock) {
+            urlCleanRulesCache ?: run {
+                val source = remotePrefs ?: if (::prefs.isInitialized) prefs else return@synchronized _urlCleanRules.value
+                val loaded = runCatching { readUrlCleanRulesFrom(source) }.getOrNull()
+                    ?: return@synchronized _urlCleanRules.value
+                urlCleanRulesCache = loaded
+                loaded
+            }
+        }
     }
 
     private fun readUrlCleanRulesFrom(source: SharedPreferences): List<UrlCleanRule> {
@@ -335,6 +381,7 @@ object PortalPrefs {
 
     fun saveUrlCleanRules(rules: List<UrlCleanRule>) {
         synchronized(prefsLock) {
+            urlCleanRulesCache = null
             _urlCleanRules.value = rules
             val encoded = json.encodeToString(rules)
             if (::prefs.isInitialized) {

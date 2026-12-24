@@ -94,6 +94,7 @@ import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.SelectablePillChip
 import com.hyperhalo.ui.theme.AppIcons
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -270,7 +271,44 @@ fun RoutesScreen(
     var listTopWindowY by remember { mutableFloatStateOf(0f) }
     var listBottomWindowY by remember { mutableFloatStateOf(0f) }
 
+    // Holds the in-flight drop-settle animation so tab switches / disposal can cancel it.
+    val settleJobHolder = remember { arrayOfNulls<Job>(1) }
+    val fallbackRowHeightPx = with(density) { 60.dp.toPx() }
+
+    // Swaps the dragged row with its neighbours once it crosses half of their height.
+    // Shared by finger drags and edge auto-scroll so both keep the order in sync.
+    fun reorderDraggedRow(ruleId: String) {
+        var currentIndex = localOrder.indexOfFirst { it.id == ruleId }
+        while (currentIndex in 0 until localOrder.lastIndex) {
+            val nextHeight = rowHeights[localOrder[currentIndex + 1].id]?.takeIf { it > 1f } ?: fallbackRowHeightPx
+            if (dragOffsetY > nextHeight * 0.5f) {
+                val item = localOrder.removeAt(currentIndex)
+                localOrder.add(currentIndex + 1, item)
+                dragOffsetY -= nextHeight
+                currentIndex += 1
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            } else {
+                break
+            }
+        }
+        while (currentIndex > 0) {
+            val prevHeight = rowHeights[localOrder[currentIndex - 1].id]?.takeIf { it > 1f } ?: fallbackRowHeightPx
+            if (dragOffsetY < -prevHeight * 0.5f) {
+                val item = localOrder.removeAt(currentIndex)
+                localOrder.add(currentIndex - 1, item)
+                dragOffsetY += prevHeight
+                currentIndex -= 1
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            } else {
+                break
+            }
+        }
+    }
+
     LaunchedEffect(activeTab) {
+        settleJobHolder[0]?.cancel()
+        settleJobHolder[0] = null
+        settleAnim.snapTo(0f)
         draggingRuleId = null
         dragOffsetY = 0f
         dragSettling = false
@@ -278,6 +316,8 @@ fun RoutesScreen(
     }
     DisposableEffect(Unit) {
         onDispose {
+            settleJobHolder[0]?.cancel()
+            settleJobHolder[0] = null
             draggingRuleId = null
             dragOffsetY = 0f
             dragSettling = false
@@ -300,6 +340,7 @@ fun RoutesScreen(
                     val consumed = listState.scrollBy(delta)
                     if (consumed != 0f) {
                         dragOffsetY += consumed
+                        draggingRuleId?.let { reorderDraggedRow(it) }
                     }
                 }
             }
@@ -333,7 +374,6 @@ fun RoutesScreen(
     }
 
     val latestAllRuleIds = rememberUpdatedState(orderedAllRules.map { it.id })
-    val defaultRowHeightPx = with(density) { 60.dp.toPx() }
     val nestedEditorInsideMargin = remember { PaddingValues(horizontal = 0.dp, vertical = 12.dp) }
 
     WindowDialog(
@@ -528,22 +568,30 @@ fun RoutesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .zIndex(if (isDragging) 2f else 0f)
+                            // The dragged row is positioned by dragOffsetY; a placement animation on top
+                            // of it would double-apply the swap displacement.
                             .animateItem(
                                 fadeInSpec = tween(160),
-                                placementSpec = spring(
-                                    dampingRatio = 0.85f,
-                                    stiffness = Spring.StiffnessMediumLow
-                                ),
+                                placementSpec = if (isDragging) {
+                                    null
+                                } else {
+                                    spring(
+                                        dampingRatio = 0.85f,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                },
                                 fadeOutSpec = tween(120)
                             )
+                            // Must precede graphicsLayer so it measures the untranslated layout position;
+                            // otherwise dragOffsetY is counted twice in rowTopWindowY.
+                            .onGloballyPositioned { coords ->
+                                rowHeights[rule.id] = coords.size.height.toFloat()
+                                rowTopWindowY = coords.boundsInWindow().top
+                            }
                             .graphicsLayer {
                                 translationY = activeTranslationY
                                 scaleX = dragScale
                                 scaleY = dragScale
-                            }
-                            .onGloballyPositioned { coords ->
-                                rowHeights[rule.id] = coords.size.height.toFloat()
-                                rowTopWindowY = coords.boundsInWindow().top
                             }
                             .shadow(elevation = dragElevation, shape = sliceShape)
                             .clip(sliceShape)
@@ -661,7 +709,8 @@ fun RoutesScreen(
                                                         localOrder.map { it.id },
                                                         latestAllRuleIds.value
                                                     )
-                                                    scope.launch {
+                                                    settleJobHolder[0]?.cancel()
+                                                    settleJobHolder[0] = scope.launch {
                                                         settleAnim.snapTo(fromY)
                                                         settleAnim.animateTo(
                                                             targetValue = 0f,
@@ -693,33 +742,7 @@ fun RoutesScreen(
                                                 if (draggingRuleId != rule.id || dragSettling) return@detectDragGestures
                                                 dragOffsetY += dragAmount.y
                                                 dragPointerWindowY = rowTopWindowY + dragOffsetY + change.position.y
-                                                var currentIndex = localOrder.indexOfFirst { it.id == rule.id }
-                                                while (currentIndex in 0 until localOrder.lastIndex) {
-                                                    val nextId = localOrder[currentIndex + 1].id
-                                                    val nextHeight = rowHeights[nextId]?.takeIf { it > 1f } ?: defaultRowHeightPx
-                                                    if (dragOffsetY > nextHeight * 0.5f) {
-                                                        val item = localOrder.removeAt(currentIndex)
-                                                        localOrder.add(currentIndex + 1, item)
-                                                        dragOffsetY -= nextHeight
-                                                        currentIndex += 1
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    } else {
-                                                        break
-                                                    }
-                                                }
-                                                while (currentIndex > 0) {
-                                                    val prevId = localOrder[currentIndex - 1].id
-                                                    val prevHeight = rowHeights[prevId]?.takeIf { it > 1f } ?: defaultRowHeightPx
-                                                    if (dragOffsetY < -prevHeight * 0.5f) {
-                                                        val item = localOrder.removeAt(currentIndex)
-                                                        localOrder.add(currentIndex - 1, item)
-                                                        dragOffsetY += prevHeight
-                                                        currentIndex -= 1
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    } else {
-                                                        break
-                                                    }
-                                                }
+                                                reorderDraggedRow(rule.id)
                                             }
                                         )
                                     },

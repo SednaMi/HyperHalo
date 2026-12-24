@@ -13,6 +13,8 @@
 -keep class com.hyperhalo.core.PortalBridgeProvider { *; }
 -keep class com.hyperhalo.core.PayloadType { *; }
 -keep class com.hyperhalo.core.PortalSide { *; }
+-keep class com.hyperhalo.core.TargetKind { *; }
+-keep class com.hyperhalo.core.IntentCategory { *; }
 -keep class com.hyperhalo.core.PortalPrefs { *; }
 -keep class com.hyperhalo.core.PortalContentFilter { *; }
 -keep class com.hyperhalo.core.HyperMaterialHelper { *; }

@@ -26,6 +26,8 @@ class BootWarmupReceiver : BroadcastReceiver() {
                 if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
                     HyperMaterialHelper.refreshSfgSnapshot(appCtx)
                 }
+            } catch (t: Throwable) {
+                DiagnosticLogger.w("BootWarmup", "warmup failed: ${t.message}")
             } finally {
                 runCatching { pendingResult.finish() }
             }

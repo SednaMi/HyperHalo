@@ -635,9 +635,11 @@ object IntentRouter {
 
         val candidates = mutableListOf<RankedCandidate>()
         val activeRuleIds = activeRules.map { it.id }.toSet()
+        // A rule the user explicitly disabled must not be resurrected by the dynamic candidates below.
+        val disabledRuleIds = PortalPrefs.settings.value.disabledRuleIds
 
         if (matchedPhone != null) {
-            if ("dial" !in activeRuleIds) {
+            if ("dial" !in activeRuleIds && "dial" !in disabledRuleIds) {
                 candidates += RankedCandidate(
                     rule = RouteRule(
                         id = "dial",
@@ -654,7 +656,7 @@ object IntentRouter {
                     queryOverride = matchedPhone
                 )
             }
-            if ("save_contact" !in activeRuleIds) {
+            if ("save_contact" !in activeRuleIds && "save_contact" !in disabledRuleIds) {
                 candidates += RankedCandidate(
                     rule = RouteRule(
                         id = "save_contact",
@@ -673,7 +675,9 @@ object IntentRouter {
             }
         }
 
-        if (installedCloudSpec != null && cleanedUrl != null && installedCloudSpec.id !in activeRuleIds) {
+        if (installedCloudSpec != null && cleanedUrl != null &&
+            installedCloudSpec.id !in activeRuleIds && installedCloudSpec.id !in disabledRuleIds
+        ) {
             candidates += RankedCandidate(
                 rule = RouteRule(
                     id = installedCloudSpec.id,
@@ -691,7 +695,9 @@ object IntentRouter {
             )
         }
 
-        if (installedExpressSpec != null && matchedExpressNo != null && installedExpressSpec.id !in activeRuleIds) {
+        if (installedExpressSpec != null && matchedExpressNo != null &&
+            installedExpressSpec.id !in activeRuleIds && installedExpressSpec.id !in disabledRuleIds
+        ) {
             candidates += RankedCandidate(
                 rule = RouteRule(
                     id = installedExpressSpec.id,
@@ -906,23 +912,30 @@ object IntentRouter {
                 ?: effectiveGroups.firstOrNull().orEmpty()
             val tpl = rule.schemeTemplate.trim()
             if (tpl == "{0}" || tpl == "{1}" || tpl == "{match}" || tpl == "{q}") {
-                return if (primaryVal.startsWith("http://", ignoreCase = true) ||
-                    primaryVal.startsWith("https://", ignoreCase = true) ||
-                    primaryVal.contains("://")
+                // Bare {0}/{1} mean that exact capture group; {match}/{q} mean the configured extractGroup.
+                val direct = when (tpl) {
+                    "{0}" -> effectiveGroups.getOrNull(0)
+                    "{1}" -> effectiveGroups.getOrNull(1)
+                    else -> null
+                } ?: primaryVal
+                return if (direct.startsWith("http://", ignoreCase = true) ||
+                    direct.startsWith("https://", ignoreCase = true) ||
+                    direct.contains("://")
                 ) {
-                    primaryVal
+                    direct
                 } else {
-                    UrlExtractor.normalizeUrl(primaryVal)
+                    UrlExtractor.normalizeUrl(direct)
                 }
             }
-            var resolved = tpl
-                .replace("{match}", encodeQueryParam(primaryVal))
-                .replace("{q}", encodeQueryParam(primaryVal))
-            for (i in effectiveGroups.indices) {
-                val rawGroup = effectiveGroups[i]
-                resolved = resolved.replace("{$i}", encodeQueryParam(rawGroup))
+            // Single pass so that substituted (user-controlled) text is never re-scanned for placeholders.
+            return templatePlaceholderRegex.replace(tpl) { m ->
+                val key = m.groupValues[1]
+                val value = when {
+                    key == "match" || key == "q" -> primaryVal
+                    else -> key.toIntOrNull()?.let { effectiveGroups.getOrNull(it) } ?: return@replace m.value
+                }
+                encodeQueryParam(value)
             }
-            return resolved
         }
 
         if (isUrlAwareBrowser(rule)) {
@@ -942,6 +955,7 @@ object IntentRouter {
     }
 
     private const val MAX_LOCAL_MATCH_CHARS = 4096
+    private val templatePlaceholderRegex = Regex("""\{(match|q|\d+)\}""")
     private const val MAX_REGEX_CACHE_SIZE = 64
     private val whitespaceCollapseRegex = Regex("""\s+""")
     private val compiledRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
@@ -974,7 +988,7 @@ object IntentRouter {
         val maskedText = if (urlSpans.isEmpty()) {
             bounded
         } else {
-            val chars = text.toCharArray()
+            val chars = bounded.toCharArray()
             for (span in urlSpans) {
                 val s = span.start.coerceIn(0, chars.size)
                 val e = span.end.coerceIn(s, chars.size)

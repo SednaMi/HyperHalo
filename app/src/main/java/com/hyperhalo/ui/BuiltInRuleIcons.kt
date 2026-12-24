@@ -330,7 +330,7 @@ object BuiltInRuleIcons {
     private fun loadAppIconDrawable(context: Context, packageName: String): Drawable? {
         return runCatching {
             context.packageManager.getApplicationIcon(packageName)
-        }.getOrNull()
+        }.getOrNull()?.let { d -> d.constantState?.newDrawable()?.mutate() ?: d.mutate() }
     }
 
     private fun renderDrawableAsSquircle(drawable: Drawable, sizePx: Int, cornerPx: Float): Bitmap {
