@@ -911,9 +911,14 @@ object SystemServerHook {
 
                         if (action == ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP) {
                             val uriStr = runCatching { intent.getStringExtra("uri")?.trim() }.getOrNull().orEmpty()
-                            val delayMs = runCatching { intent.getLongExtra("delay_ms", 45_000L) }
-                                .getOrDefault(45_000L)
-                                .coerceIn(1_000L, 180_000L)
+                            val cancel = runCatching { intent.getBooleanExtra("cancel", false) }.getOrDefault(false)
+                            if (cancel && uriStr.isNotEmpty()) {
+                                pendingTempMediaCleanups.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+                                return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                            }
+                            val delayMs = runCatching { intent.getLongExtra("delay_ms", 4_500L) }
+                                .getOrDefault(4_500L)
+                                .coerceIn(200L, 180_000L)
                             if (uriStr.startsWith("content://media/external/images/media/")) {
                                 pendingTempMediaCleanups.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
                                 val r = Runnable {
@@ -2470,6 +2475,7 @@ object SystemServerHook {
         val windows = snapshotWindows(wms)
         var exactMatch: Any? = null
         var backdropMatch: Any? = null
+        var dockMatch: Any? = null
         var fallbackMatch: Any? = null
         for (winState in windows) {
             val id = readWindowIdentity(winState, onlyPkg = HYPER_HALO_PKG)
@@ -2484,11 +2490,18 @@ object SystemServerHook {
             if (backdropMatch == null && title.contains("HyperHaloBackdrop")) {
                 backdropMatch = winState
             }
+            if (dockMatch == null && title.contains("HyperHaloDock")) {
+                dockMatch = winState
+            }
             if (fallbackMatch == null) {
                 fallbackMatch = winState
             }
         }
-        val chosen = exactMatch ?: backdropMatch ?: fallbackMatch ?: return null
+        val chosen = if (stopTitle.contains("HyperHaloBackdrop") || stopTitle.contains("HyperHaloDock")) {
+            exactMatch ?: backdropMatch ?: dockMatch
+        } else {
+            exactMatch ?: backdropMatch ?: fallbackMatch
+        } ?: return null
         return runCatching {
             val sc = XposedReflect.callMethod(chosen, "getSurfaceControl") as? SurfaceControl
             sc?.takeIf { it.isValid }

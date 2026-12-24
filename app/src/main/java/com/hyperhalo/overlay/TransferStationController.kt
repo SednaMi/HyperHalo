@@ -3312,32 +3312,52 @@ internal class TransferStationController(
         val fgPkg = activeDragForegroundPkg
         val completeCallback = onNativeDragComplete
         val pendingDockResolver = onResolvePendingDockDrop
+        val dragUris = activeDragMediaUris
+        activeDragMediaUris = emptyList()
 
         // If already dropped on a Dock icon, let the Dock drop suction animation own teardown.
         if (consumedByDock) {
+            if (dragUris.isNotEmpty()) {
+                HyperFreeformLauncher.rescheduleTempMediaCleanup(
+                    appContext,
+                    dragUris,
+                    HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
+                )
+            }
             return
         }
 
         if (session != null) {
             val handledByPendingDock = pendingDockResolver?.invoke(session) == true
             if (handledByPendingDock) {
+                if (dragUris.isNotEmpty()) {
+                    HyperFreeformLauncher.rescheduleTempMediaCleanup(
+                        appContext,
+                        dragUris,
+                        HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
+                    )
+                }
                 return
             }
             if (nativeResultAccepted) {
                 val hasText = session.items.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
                 val imageItems = session.items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
-                val dragUris = activeDragMediaUris
-                activeDragMediaUris = emptyList()
-                if (hasText && imageItems.isNotEmpty() && fgPkg !in RICH_MIXED_DROP_PACKAGES) {
+                val usedShareIntent = hasText &&
+                    imageItems.isNotEmpty() &&
+                    fgPkg !in RICH_MIXED_DROP_PACKAGES &&
                     HyperFreeformLauncher.deliverImagesToForegroundApp(
                         context = appContext,
                         imageItems = imageItems,
                         foregroundPackage = fgPkg,
                         toastMessage = "文字已填入，请发送图片"
                     )
-                }
                 if (dragUris.isNotEmpty()) {
-                    HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, dragUris, 15_000L)
+                    val nextTtl = if (usedShareIntent) {
+                        HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
+                    } else {
+                        HyperFreeformLauncher.ACCEPTED_DROP_TEMP_MEDIA_TTL_MS
+                    }
+                    HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, dragUris, nextTtl)
                 }
                 TransferStationStore.removeByIds(appContext, session.itemIds)
                 animateLiveDragCardAcceptedExit {
@@ -3346,10 +3366,12 @@ internal class TransferStationController(
                 return
             }
             // Empty drop: keep items in Transfer Station with a distinct settle-back fade & light tick
-            val canceledUris = activeDragMediaUris
-            activeDragMediaUris = emptyList()
-            if (canceledUris.isNotEmpty()) {
-                HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, canceledUris, 2_000L)
+            if (dragUris.isNotEmpty()) {
+                HyperFreeformLauncher.rescheduleTempMediaCleanup(
+                    appContext,
+                    dragUris,
+                    HyperFreeformLauncher.CANCELED_DROP_TEMP_MEDIA_TTL_MS
+                )
             }
             nativeDragInFlight = false
             activeDragSession = null
@@ -3360,10 +3382,12 @@ internal class TransferStationController(
             return
         }
 
-        val leftoverUris = activeDragMediaUris
-        activeDragMediaUris = emptyList()
-        if (leftoverUris.isNotEmpty()) {
-            HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, leftoverUris, 2_000L)
+        if (dragUris.isNotEmpty()) {
+            HyperFreeformLauncher.rescheduleTempMediaCleanup(
+                appContext,
+                dragUris,
+                HyperFreeformLauncher.CANCELED_DROP_TEMP_MEDIA_TTL_MS
+            )
         }
         dismissPanelImmediate()
         completeCallback?.invoke()

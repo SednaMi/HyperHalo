@@ -33,6 +33,9 @@ import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,6 +49,84 @@ private val TEMP_MEDIA_URI_REGEX = Regex("""^content://media/external/images/med
 
 internal fun isTempMediaStoreUri(uriString: String?): Boolean =
     !uriString.isNullOrBlank() && TEMP_MEDIA_URI_REGEX.matches(uriString)
+
+private const val FINGERPRINT_HEAD_BYTES = 8192
+private const val FINGERPRINT_MID_BYTES = 4096
+private const val FINGERPRINT_TAIL_BYTES = 8192
+
+internal fun computeFileFingerprint(file: File, mimeType: String): String {
+    val len = runCatching { file.length() }.getOrDefault(0L)
+    val normMime = mimeType.trim().lowercase()
+    return runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        RandomAccessFile(file, "r").use { raf ->
+            val buf = ByteArray(FINGERPRINT_HEAD_BYTES)
+            val headLen = min(len, FINGERPRINT_HEAD_BYTES.toLong()).toInt()
+            if (headLen > 0) {
+                raf.seek(0L)
+                raf.readFully(buf, 0, headLen)
+                digest.update(buf, 0, headLen)
+            }
+            if (len > 16384L) {
+                val midPos = (len / 2L) - (FINGERPRINT_MID_BYTES / 2L)
+                raf.seek(midPos)
+                raf.readFully(buf, 0, FINGERPRINT_MID_BYTES)
+                digest.update(buf, 0, FINGERPRINT_MID_BYTES)
+            }
+            if (len > FINGERPRINT_HEAD_BYTES.toLong()) {
+                val tailPos = len - FINGERPRINT_TAIL_BYTES.toLong()
+                raf.seek(tailPos)
+                raf.readFully(buf, 0, FINGERPRINT_TAIL_BYTES)
+                digest.update(buf, 0, FINGERPRINT_TAIL_BYTES)
+            }
+        }
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        "$len|$hex|$normMime"
+    }.getOrElse {
+        "${file.absolutePath}|${file.lastModified()}|$len|$normMime"
+    }
+}
+
+private val PREFERRED_PRIMARY_SHARE_ACTIVITIES = mapOf(
+    "com.tencent.mobileqq" to "com.tencent.mobileqq.activity.JumpActivity",
+    "com.tencent.tim" to "com.tencent.mobileqq.activity.JumpActivity",
+    "com.tencent.mm" to "com.tencent.mm.ui.tools.ShareImgUI",
+    "com.google.android.apps.bard" to "com.google.android.apps.bard.shellapp.BardEntryPointActivity"
+)
+
+private val SECONDARY_SHARE_ACTIVITY_KEYWORDS = listOf(
+    "qzone",
+    "qfav",
+    "qlink",
+    "flashtransfer",
+    "favorite",
+    "collect",
+    "moment",
+    "timeline",
+    "story",
+    "status",
+    "circle",
+    "addto"
+)
+
+internal fun pickPrimaryShareActivity(
+    targetPkg: String,
+    candidateActivities: List<String>
+): String? {
+    if (candidateActivities.isEmpty()) return null
+    val preferred = PREFERRED_PRIMARY_SHARE_ACTIVITIES[targetPkg]
+    if (preferred != null && preferred in candidateActivities) {
+        return preferred
+    }
+    if (candidateActivities.size == 1) {
+        return candidateActivities.first()
+    }
+    val primary = candidateActivities.firstOrNull { fullName ->
+        val simpleName = fullName.substringAfterLast('.').lowercase()
+        SECONDARY_SHARE_ACTIVITY_KEYWORDS.none { kw -> simpleName.contains(kw) }
+    }
+    return primary ?: candidateActivities.first()
+}
 
 /**
  * Launches target apps via DeepLink / ACTION_SEND inside HyperOS 4 Freeform (小窗).
@@ -73,10 +154,12 @@ object HyperFreeformLauncher {
     private val shareStageSeq = AtomicLong(0L)
     private val lastSharedSweepMs = AtomicLong(0L)
     private const val SHARED_MEDIA_SUBDIR = "HyperHalo/Shared"
-    private const val SHARED_MEDIA_MIN_AGE_SEC = 45L
-    private const val SHARED_MEDIA_SWEEP_INTERVAL_MS = 10_000L
-    const val DEFAULT_TEMP_MEDIA_TTL_MS = 45_000L
-    const val CLIPBOARD_TEMP_MEDIA_TTL_MS = 90_000L
+    private const val SHARED_MEDIA_MIN_AGE_SEC = 5L
+    private const val SHARED_MEDIA_SWEEP_INTERVAL_MS = 3_000L
+    const val DEFAULT_TEMP_MEDIA_TTL_MS = 4_500L
+    const val ACCEPTED_DROP_TEMP_MEDIA_TTL_MS = 2_000L
+    const val CANCELED_DROP_TEMP_MEDIA_TTL_MS = 0L
+    const val CLIPBOARD_TEMP_MEDIA_TTL_MS = 20_000L
     private const val MEDIA_STORE_CACHE_MAX = 24
     private val mediaStoreUriCache = object : LinkedHashMap<String, Uri>(MEDIA_STORE_CACHE_MAX, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Uri>?): Boolean =
@@ -84,6 +167,8 @@ object HyperFreeformLauncher {
     }
     private val tempMediaDeadlines = ConcurrentHashMap<String, Long>()
     private val tempMediaRunnables = ConcurrentHashMap<String, Runnable>()
+    private val deletingMediaUris = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val recentDeletedMediaUris = ConcurrentHashMap<String, Long>()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val sharedPruneExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "HyperHalo-SharedPrune").apply { isDaemon = true }
@@ -532,7 +617,7 @@ object HyperFreeformLauncher {
     ): Uri? {
         val appCtx = context.applicationContext ?: context
         val resolver = appCtx.contentResolver
-        val cacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}|$mimeType"
+        val cacheKey = computeFileFingerprint(file, mimeType)
         val cached = synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] }
         if (cached != null) {
             val readable = runCatching {
@@ -592,7 +677,7 @@ object HyperFreeformLauncher {
         val uriStr = uri.toString()
         if (!isTempMediaStoreUri(uriStr)) return
         val appCtx = context.applicationContext ?: context
-        val safeDelayMs = ttlMs.coerceIn(1_000L, 180_000L)
+        val safeDelayMs = ttlMs.coerceIn(200L, 180_000L)
         val newDeadline = System.currentTimeMillis() + safeDelayMs
         val effectiveDeadline = tempMediaDeadlines.compute(uriStr) { _, existing ->
             when {
@@ -601,7 +686,7 @@ object HyperFreeformLauncher {
                 else -> max(existing, newDeadline)
             }
         } ?: newDeadline
-        val effectiveDelayMs = (effectiveDeadline - System.currentTimeMillis()).coerceIn(1_000L, 180_000L)
+        val effectiveDelayMs = (effectiveDeadline - System.currentTimeMillis()).coerceIn(200L, 180_000L)
 
         tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
         val cleanupRun = Runnable {
@@ -624,6 +709,23 @@ object HyperFreeformLauncher {
     fun rescheduleTempMediaCleanup(context: Context, uris: List<Uri>, delayMs: Long) {
         if (uris.isEmpty()) return
         val appCtx = context.applicationContext ?: context
+        if (delayMs <= 0L) {
+            for (uri in uris) {
+                val uriStr = uri.toString()
+                if (!isTempMediaStoreUri(uriStr)) continue
+                tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+                runCatching {
+                    val intent = Intent(SystemServerHook.ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP).apply {
+                        setPackage(appCtx.packageName)
+                        putExtra("uri", uriStr)
+                        putExtra("cancel", true)
+                    }
+                    appCtx.sendBroadcast(intent)
+                }
+                cleanupTempMediaUri(appCtx, uriStr, force = true)
+            }
+            return
+        }
         for (uri in uris) {
             scheduleTempMediaCleanup(appCtx, uri, delayMs, allowShorten = true)
         }
@@ -645,19 +747,40 @@ object HyperFreeformLauncher {
                 val deadline = tempMediaDeadlines[key]
                 val isDue = force || deadline == null || System.currentTimeMillis() >= deadline - 500L
                 if (isDue) {
-                    val uri = Uri.parse(key)
-                    runCatching {
-                        val deleted = resolver.delete(uri, null, null)
-                        if (deleted > 0) {
-                            DiagnosticLogger.i(TAG, "temp MediaStore image deleted uri=$key")
+                    if (recentDeletedMediaUris.containsKey(key) || !deletingMediaUris.add(key)) {
+                        tempMediaDeadlines.remove(key)
+                        tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
+                        synchronized(mediaStoreUriCache) {
+                            mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
                         }
-                    }.onFailure { err ->
-                        DiagnosticLogger.w(TAG, "temp MediaStore delete failed uri=$key err=${err.message}")
-                    }
-                    tempMediaDeadlines.remove(key)
-                    tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
-                    synchronized(mediaStoreUriCache) {
-                        mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
+                    } else {
+                        try {
+                            val uri = Uri.parse(key)
+                            runCatching {
+                                val deleted = resolver.delete(uri, null, null)
+                                recentDeletedMediaUris[key] = System.currentTimeMillis()
+                                if (deleted > 0) {
+                                    DiagnosticLogger.i(TAG, "temp MediaStore image deleted uri=$key")
+                                }
+                            }.onFailure { err ->
+                                if (err is SecurityException) {
+                                    recentDeletedMediaUris[key] = System.currentTimeMillis()
+                                } else {
+                                    DiagnosticLogger.w(TAG, "temp MediaStore delete failed uri=$key err=${err.message}")
+                                }
+                            }
+                            if (recentDeletedMediaUris.size > 64) {
+                                val cutoff = System.currentTimeMillis() - 60_000L
+                                recentDeletedMediaUris.entries.removeAll { it.value < cutoff }
+                            }
+                        } finally {
+                            deletingMediaUris.remove(key)
+                        }
+                        tempMediaDeadlines.remove(key)
+                        tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
+                        synchronized(mediaStoreUriCache) {
+                            mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
+                        }
                     }
                 }
             }
@@ -955,7 +1078,19 @@ object HyperFreeformLauncher {
         if (!canResolveShare && imageItems.isNotEmpty()) {
             val firstImg = imageItems.first()
             copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
-            val launched = startWithFreeform(context, shareIntent, resolvedPkg, "", freeform)
+            val fallbackLaunch = if (resolvedPkg.isNotBlank()) {
+                context.packageManager.getLaunchIntentForPackage(resolvedPkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (freeform) putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
+                }
+            } else {
+                null
+            }
+            val launched = if (fallbackLaunch != null) {
+                startWithFreeform(context, fallbackLaunch, resolvedPkg, "", freeform)
+            } else {
+                false
+            }
             if (launched) {
                 SystemToastHelper.show(context, "该应用不支持直接发图，已复制首张图片并打开应用")
             }
@@ -1053,8 +1188,22 @@ object HyperFreeformLauncher {
             putExtra(Intent.EXTRA_TEXT, text)
             clipData = ClipData.newPlainText("HyperHalo", text)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            applyDirectShareComponent(context, this, targetPkg)
         }
         return resolvable(sendIntent)
+    }
+
+    private fun applyDirectShareComponent(context: Context, intent: Intent, targetPkg: String) {
+        if (intent.component != null || targetPkg.isBlank() || targetPkg == context.packageName) return
+        val resolved = runCatching {
+            context.packageManager.queryIntentActivities(intent, 0)
+        }.getOrDefault(emptyList())
+        val candidates = resolved.mapNotNull { ri ->
+            val ai = ri.activityInfo ?: return@mapNotNull null
+            if (ai.packageName == targetPkg && ai.exported && ai.enabled) ai.name else null
+        }.distinct()
+        val chosen = pickPrimaryShareActivity(targetPkg, candidates) ?: return
+        intent.component = ComponentName(targetPkg, chosen)
     }
 
     fun deliverFallbackToForegroundApp(
@@ -1204,11 +1353,12 @@ object HyperFreeformLauncher {
         }
         val mime = if (mimeTypes.size == 1) mimeTypes.first() else "image/*"
         val clip = buildUriClipData("HyperHaloStash", uris, mimeTypes.toList())
+        val isQqFamily = targetPkg in setOf("com.tencent.mobileqq", "com.tencent.tim")
         fun buildSingleSendIntent(): Intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uris.first())
             clipData = clip
-            if (extraText.isNotBlank()) putExtra(Intent.EXTRA_TEXT, extraText)
+            if (extraText.isNotBlank() && !isQqFamily) putExtra(Intent.EXTRA_TEXT, extraText)
             if (targetPkg == "com.tencent.mm") {
                 if (extraText.isNotBlank()) {
                     putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
@@ -1226,6 +1376,7 @@ object HyperFreeformLauncher {
                 }
             } else if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
                 setPackage(targetPkg)
+                applyDirectShareComponent(context, this, targetPkg)
             }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -1255,9 +1406,10 @@ object HyperFreeformLauncher {
                     }
                 } else {
                     type = mime
-                    if (extraText.isNotBlank()) putExtra(Intent.EXTRA_TEXT, extraText)
+                    if (extraText.isNotBlank() && !isQqFamily) putExtra(Intent.EXTRA_TEXT, extraText)
                     if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
                         setPackage(targetPkg)
+                        applyDirectShareComponent(context, this, targetPkg)
                     }
                 }
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
@@ -1462,6 +1614,7 @@ object HyperFreeformLauncher {
                             }
                         } else if (targetPkg.isNotBlank() && targetPkg != context.packageName) {
                             setPackage(targetPkg)
+                            applyDirectShareComponent(context, this, targetPkg)
                         }
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
@@ -1601,6 +1754,7 @@ object HyperFreeformLauncher {
                 clipData = ClipData.newPlainText("HyperHalo", match.queryText)
                 if (match.rule.packageName.isNotBlank()) {
                     setPackage(match.rule.packageName)
+                    applyDirectShareComponent(context, this, match.rule.packageName)
                 }
             }
         }

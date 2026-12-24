@@ -255,6 +255,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private val pinnedIconViews = mutableMapOf<String, ImageView>()
     private val pinnedSlotLumas = mutableMapOf<String, Float>()
     private var pinnedFooterUseLight: Boolean? = null
+    private var pinnedLumaLocked: Boolean = false
+    private var pinnedLumaSettleRunnable: Runnable? = null
     private var dockIsDarkTheme: Boolean = false
     private var pinnedFooterCurrentTint: Int = BackdropContrastResolver.DARK_ICON_COLOR
     private var pinnedDividerCurrentColor: Int = OverlayDesignTokens.LIGHT_DIVIDER
@@ -1489,12 +1491,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             interpolator = enterInterpolator
                         ) {
                             if (!dismissing && dockDialog === dDialog) {
-                                startDockPinnedLumaWatches()
-                            }
-                        }
-                        dockCard.post {
-                            if (!dismissing && dockDialog === dDialog) {
-                                startDockPinnedLumaWatches()
+                                startDockPinnedLumaWatches(resetCache = true)
                             }
                         }
                     }
@@ -3420,7 +3417,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (dockExpanded && dDialog.isShowing && showPinned) {
                 dockCard.post {
                     if (!dismissing && dockDialog === dDialog) {
-                        startDockPinnedLumaWatches()
+                        startDockPinnedLumaWatches(resetCache = true)
                     }
                 }
             }
@@ -3988,12 +3985,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     interpolator = DecelerateInterpolator(1.6f)
                 ) {
                     if (!dismissing && dockDialog === dDialog) {
-                        startDockPinnedLumaWatches()
+                        startDockPinnedLumaWatches(resetCache = true)
                     }
                 }
                 dockCard.post {
                     if (!dismissing && dockDialog === dDialog) {
-                        startDockPinnedLumaWatches()
                         if (directBigBangMode && bigBangController == null) {
                             val bbTarget = dockTargets.firstOrNull { isBigBangTarget(it) }
                                 ?: pinnedMatches.firstOrNull { it.rule.id == "bigbang" }?.let {
@@ -4217,12 +4213,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             interpolator = DecelerateInterpolator(1.6f)
                         ) {
                             if (!dismissing && dockDialog === dDialog) {
-                                startDockPinnedLumaWatches()
-                            }
-                        }
-                        dockCard.post {
-                            if (!dismissing && dockDialog === dDialog) {
-                                startDockPinnedLumaWatches()
+                                startDockPinnedLumaWatches(resetCache = true)
                             }
                         }
                     }
@@ -4273,7 +4264,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 interpolator = DecelerateInterpolator(1.6f)
                             ) {
                                 if (!dismissing && dockDialog === dDialog) {
-                                    startDockPinnedLumaWatches()
+                                    startDockPinnedLumaWatches(resetCache = true)
                                 }
                             }
                         }
@@ -4729,10 +4720,22 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
+    private fun lockAndStopPinnedWatches() {
+        pinnedLumaLocked = true
+        pinnedLumaSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        pinnedLumaSettleRunnable = null
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DOCK_BIGBANG)
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DOCK_COPY)
+    }
+
     private fun startDockPinnedLumaWatches(resetCache: Boolean = false) {
         if (resetCache) {
+            pinnedLumaLocked = false
             pinnedSlotLumas.clear()
+            pinnedLumaSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+            pinnedLumaSettleRunnable = null
         }
+        if (pinnedLumaLocked) return
         val loc = IntArray(2)
         val watchedSlots = mutableListOf<Triple<String, Int, View>>()
         for ((ruleId, watchId) in listOf(
@@ -4749,6 +4752,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val expectedCount = watchedSlots.size
         if (expectedCount == 0) return
 
+        pinnedLumaSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        pinnedLumaSettleRunnable = Runnable {
+            lockAndStopPinnedWatches()
+        }.also { mainHandler.postDelayed(it, 220L) }
+
         for ((ruleId, watchId, slotView) in watchedSlots) {
             slotView.getLocationOnScreen(loc)
             val rect = Rect(loc[0], loc[1], loc[0] + slotView.width, loc[1] + slotView.height)
@@ -4759,7 +4767,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 stopWindowTitle = "HyperHaloBackdrop",
                 minIntervalMs = 20L
             ) { luma ->
-                if (pinnedIconViews.isEmpty()) return@watch
+                if (pinnedLumaLocked || pinnedIconViews.isEmpty()) return@watch
                 pinnedSlotLumas[ruleId] = luma
                 val minLuma = pinnedSlotLumas.values.minOrNull() ?: return@watch
                 if (pinnedFooterUseLight == null && pinnedSlotLumas.size < expectedCount && minLuma >= 0.55f) {
@@ -4776,41 +4784,45 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     currentlyLight = pinnedFooterUseLight,
                     surface = surface
                 )
-                if (useLight == pinnedFooterUseLight) return@watch
-                pinnedFooterUseLight = useLight
-                val targetColor = if (useLight) {
-                    BackdropContrastResolver.LIGHT_ICON_COLOR
-                } else {
-                    BackdropContrastResolver.DARK_ICON_COLOR
-                }
-                val targetDivider = if (useLight) OverlayDesignTokens.DARK_DIVIDER else OverlayDesignTokens.LIGHT_DIVIDER
-                pinnedFooterTintAnimator?.cancel()
-                pinnedFooterTintAnimator = null
-                if (pinnedFooterCurrentTint == targetColor && pinnedDividerCurrentColor == targetDivider) {
-                    pinnedIconViews.values.forEach {
-                        it.colorFilter = null
-                        it.drawable?.mutate()?.setTint(targetColor)
+                if (useLight != pinnedFooterUseLight) {
+                    pinnedFooterUseLight = useLight
+                    val targetColor = if (useLight) {
+                        BackdropContrastResolver.LIGHT_ICON_COLOR
+                    } else {
+                        BackdropContrastResolver.DARK_ICON_COLOR
                     }
-                    (pinnedDividerTopView?.background as? GradientDrawable)?.setColor(targetDivider)
-                } else {
-                    val startColor = pinnedFooterCurrentTint
-                    val startDivider = pinnedDividerCurrentColor
-                    pinnedFooterTintAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = OverlayDesignTokens.CONTRAST_FADE_MS
-                        addUpdateListener { a ->
-                            val f = a.animatedFraction
-                            val c = argbEvaluator.evaluate(f, startColor, targetColor) as Int
-                            val div = argbEvaluator.evaluate(f, startDivider, targetDivider) as Int
-                            pinnedFooterCurrentTint = c
-                            pinnedDividerCurrentColor = div
-                            pinnedIconViews.values.forEach {
-                                it.colorFilter = null
-                                it.drawable?.mutate()?.setTint(c)
-                            }
-                            (pinnedDividerTopView?.background as? GradientDrawable)?.setColor(div)
+                    val targetDivider = if (useLight) OverlayDesignTokens.DARK_DIVIDER else OverlayDesignTokens.LIGHT_DIVIDER
+                    pinnedFooterTintAnimator?.cancel()
+                    pinnedFooterTintAnimator = null
+                    if (pinnedFooterCurrentTint == targetColor && pinnedDividerCurrentColor == targetDivider) {
+                        pinnedIconViews.values.forEach {
+                            it.drawable?.mutate()?.setTintList(null)
+                            it.colorFilter = PorterDuffColorFilter(targetColor, PorterDuff.Mode.SRC_IN)
                         }
-                        start()
+                        (pinnedDividerTopView?.background as? GradientDrawable)?.setColor(targetDivider)
+                    } else {
+                        val startColor = pinnedFooterCurrentTint
+                        val startDivider = pinnedDividerCurrentColor
+                        pinnedFooterTintAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                            duration = OverlayDesignTokens.CONTRAST_FADE_MS
+                            addUpdateListener { a ->
+                                val f = a.animatedFraction
+                                val c = argbEvaluator.evaluate(f, startColor, targetColor) as Int
+                                val div = argbEvaluator.evaluate(f, startDivider, targetDivider) as Int
+                                pinnedFooterCurrentTint = c
+                                pinnedDividerCurrentColor = div
+                                pinnedIconViews.values.forEach {
+                                    it.drawable?.mutate()?.setTintList(null)
+                                    it.colorFilter = PorterDuffColorFilter(c, PorterDuff.Mode.SRC_IN)
+                                }
+                                (pinnedDividerTopView?.background as? GradientDrawable)?.setColor(div)
+                            }
+                            start()
+                        }
                     }
+                }
+                if (pinnedSlotLumas.size >= expectedCount) {
+                    lockAndStopPinnedWatches()
                 }
             }
         }
@@ -4819,6 +4831,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private fun clearPinnedIconState() {
         pinnedFooterTintAnimator?.cancel()
         pinnedFooterTintAnimator = null
+        pinnedLumaSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        pinnedLumaSettleRunnable = null
+        pinnedLumaLocked = false
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DOCK_BIGBANG)
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DOCK_COPY)
         pinnedSlotLumas.clear()
         pinnedFooterUseLight = null
         pinnedSlotViews.clear()
