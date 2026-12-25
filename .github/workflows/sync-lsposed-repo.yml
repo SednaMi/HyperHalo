@@ -1,0 +1,141 @@
+name: Sync Release to LSPosed Module Repo
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag from SednaMi/HyperHalo to sync (leave empty for latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check LSPOSED_REPO_TOKEN secret
+        env:
+          TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Missing repository secret LSPOSED_REPO_TOKEN. Add a GitHub PAT with repo scope in Settings -> Secrets and variables -> Actions so this workflow can push releases to Xposed-Modules-Repo/io.github.sednami.hyperhalo."
+            exit 1
+          fi
+
+      - name: Checkout SednaMi/HyperHalo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref }}
+
+      - name: Resolve versionCode, versionName, and release metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_TAG"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')"
+          fi
+          VERSION_CODE="$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+          VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$TAG" ] || [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::Failed to parse release metadata (TAG=$TAG VERSION_CODE=$VERSION_CODE VERSION_NAME=$VERSION_NAME)"
+            exit 1
+          fi
+          LSP_TAG="${VERSION_CODE}-${VERSION_NAME}"
+          echo "source_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "lsp_tag=$LSP_TAG" >> "$GITHUB_OUTPUT"
+          echo "Syncing $TAG -> Xposed-Modules-Repo/io.github.sednami.hyperhalo ($LSP_TAG)"
+
+      - name: Download release APK and notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ steps.meta.outputs.source_tag }}
+        run: |
+          mkdir -p /tmp/lsp_sync
+          gh release download "$SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.apk" \
+            --dir /tmp/lsp_sync
+          gh release view "$SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json body \
+            --jq '.body' > /tmp/lsp_sync/notes.md
+          ls -la /tmp/lsp_sync
+
+      - name: Sync README.md to Xposed-Modules-Repo
+        env:
+          GH_TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, pathlib, subprocess
+
+          repo = "Xposed-Modules-Repo/io.github.sednami.hyperhalo"
+          raw_base = "https://raw.githubusercontent.com/SednaMi/HyperHalo/main/"
+          blob_base = "https://github.com/SednaMi/HyperHalo/blob/main/"
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          readme = readme.replace('srcset="docs/assets/', f'srcset="{raw_base}docs/assets/')
+          readme = readme.replace('src="docs/assets/', f'src="{raw_base}docs/assets/')
+          for rel in [
+              "CHANGELOG.md",
+              "docs/TODO.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "LICENSE",
+              "app/src/main/resources/META-INF/xposed/scope.list",
+          ]:
+              readme = readme.replace(f"({rel})", f"({blob_base}{rel})")
+              readme = readme.replace(f'href="{rel}"', f'href="{blob_base}{rel}"')
+
+          cur_raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/README.md"], text=True
+          )
+          cur = json.loads(cur_raw)
+          cur_text = base64.b64decode(cur["content"]).decode("utf-8")
+          if cur_text == readme:
+              print("README.md already up to date.")
+          else:
+              payload = {
+                  "message": "docs: sync README from SednaMi/HyperHalo",
+                  "content": base64.b64encode(readme.encode("utf-8")).decode("ascii"),
+                  "sha": cur["sha"],
+              }
+              payload_path = pathlib.Path("/tmp/lsp_sync/readme_payload.json")
+              payload_path.write_text(json.dumps(payload), encoding="utf-8")
+              subprocess.check_call([
+                  "gh", "api", "-X", "PUT",
+                  f"repos/{repo}/contents/README.md",
+                  "--input", str(payload_path),
+              ])
+              print("Synced README.md.")
+          PY
+
+      - name: Publish or update Release on Xposed-Modules-Repo
+        env:
+          GH_TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
+          LSP_TAG: ${{ steps.meta.outputs.lsp_tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          TARGET_REPO="Xposed-Modules-Repo/io.github.sednami.hyperhalo"
+          APK_FILE="$(ls /tmp/lsp_sync/*.apk | head -n1)"
+          if gh release view "$LSP_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            gh release upload "$LSP_TAG" "$APK_FILE" --repo "$TARGET_REPO" --clobber
+            gh release edit "$LSP_TAG" --repo "$TARGET_REPO" --title "$VERSION_NAME" --notes-file /tmp/lsp_sync/notes.md
+          else
+            gh release create "$LSP_TAG" "$APK_FILE" \
+              --repo "$TARGET_REPO" \
+              --title "$VERSION_NAME" \
+              --notes-file /tmp/lsp_sync/notes.md
+          fi
