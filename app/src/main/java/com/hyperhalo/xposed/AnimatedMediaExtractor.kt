@@ -21,6 +21,7 @@ import android.graphics.drawable.LayerDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.util.SparseArray
 import android.view.View
 import android.widget.ImageView
@@ -84,21 +85,67 @@ object AnimatedMediaExtractor {
 
     private fun isQqFamilyPackage(pkgName: String): Boolean =
         pkgName == PKG_QQ || pkgName == PKG_TIM
+    internal class ByteBoundedLruCache<K>(
+        private val maxEntries: Int,
+        private val maxTotalBytes: Int
+    ) {
+        private val map = LinkedHashMap<K, ByteArray>(maxEntries + 4, 0.75f, true)
+        var totalBytes: Int = 0
+            private set
+
+        val size: Int
+            get() = map.size
+
+        operator fun get(key: K): ByteArray? = map[key]
+
+        fun containsKey(key: K): Boolean = map.containsKey(key)
+
+        operator fun set(key: K, value: ByteArray) {
+            if (value.size > maxTotalBytes) return
+            val prev = map.put(key, value)
+            if (prev != null) {
+                totalBytes -= prev.size
+            }
+            totalBytes += value.size
+            evictIfNeeded()
+        }
+
+        fun remove(key: K): ByteArray? {
+            val removed = map.remove(key)
+            if (removed != null) {
+                totalBytes -= removed.size
+            }
+            return removed
+        }
+
+        private fun evictIfNeeded() {
+            val iter = map.entries.iterator()
+            while (iter.hasNext() && (map.size > maxEntries || totalBytes > maxTotalBytes)) {
+                val eldest = iter.next()
+                totalBytes -= eldest.value.size
+                iter.remove()
+            }
+        }
+    }
+
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
-    private const val MAX_CACHED_BYTES = 8 * 1024 * 1024
+    private const val MAX_CACHED_BYTES = 2 * 1024 * 1024
+    private const val WECHAT_SINGLE_CACHE_TOTAL_BYTES = 4 * 1024 * 1024
     private const val CACHE_ROOT_TTL_MS = 120_000L
     private const val CLASS_CACHE_MAX = 512
     private const val SCAN_VISITED_LIMIT = 450
     private const val MAX_ENCODE_FRAMES = 28
     private const val MAX_ENCODE_SIDE = 300
+    private const val MAX_DECODE_SIDE = 512
     private const val DEFAULT_FRAME_DELAY_MS = 80
-    private const val WECHAT_CACHE_MAX = 24
+    private const val WECHAT_CACHE_MAX = 12
 
     private val frescoRootsCache = ConcurrentHashMap<String, CachedRoots>()
     private val runtimeHooksInstalled = AtomicBoolean(false)
-    private val animatedViewClassCache = ConcurrentHashMap<Class<*>, Boolean>()
-    private val animatedDrawableClassCache = ConcurrentHashMap<Class<*>, Boolean>()
-    private val loadingOrPlaceholderClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+    private val classCacheLock = Any()
+    private val animatedViewClassCache = WeakHashMap<Class<*>, Boolean>()
+    private val animatedDrawableClassCache = WeakHashMap<Class<*>, Boolean>()
+    private val loadingOrPlaceholderClassCache = WeakHashMap<Class<*>, Boolean>()
     private val drawableSourceFiles: MutableMap<Any, File> =
         Collections.synchronizedMap(WeakHashMap<Any, File>())
     private val encodedDrawableGifCache: MutableMap<Drawable, ByteArray> =
@@ -112,27 +159,15 @@ object AnimatedMediaExtractor {
     private val wechatViewFiles: MutableMap<View, File> =
         Collections.synchronizedMap(WeakHashMap<View, File>())
     private val wechatCacheKeyLock = Any()
-    private val wechatCacheKeyBytes = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > WECHAT_CACHE_MAX
-        }
-    }
+    private val wechatCacheKeyBytes = ByteBoundedLruCache<String>(WECHAT_CACHE_MAX, WECHAT_SINGLE_CACHE_TOTAL_BYTES)
     private val wechatHandleBytesLock = Any()
-    private val wechatHandleBytes = object : LinkedHashMap<Long, ByteArray>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean {
-            return size > WECHAT_CACHE_MAX
-        }
-    }
-    private val wechatHandleFiles = object : LinkedHashMap<Long, String>(32, 0.75f, true) {
+    private val wechatHandleBytes = ByteBoundedLruCache<Long>(WECHAT_CACHE_MAX, WECHAT_SINGLE_CACHE_TOTAL_BYTES)
+    private val wechatHandleFiles = object : LinkedHashMap<Long, String>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, String>?): Boolean {
             return size > WECHAT_CACHE_MAX
         }
     }
-    private val wechatDecFileBytes = object : LinkedHashMap<String, ByteArray>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > 24
-        }
-    }
+    private val wechatDecFileBytes = ByteBoundedLruCache<String>(WECHAT_CACHE_MAX, WECHAT_SINGLE_CACHE_TOTAL_BYTES)
     @Volatile
     private var xposedRef: XposedInterface? = null
     private val hookedWeChatClassesLock = Any()
@@ -149,13 +184,18 @@ object AnimatedMediaExtractor {
         classLoader: ClassLoader,
         stage: String
     ) {
-        val added = synchronized(hookedWeChatClassesLock) { hookedWeChatLoaders.add(classLoader) }
-        if (!added) return
+        val alreadyFullyHooked = synchronized(hookedWeChatClassesLock) { classLoader in hookedWeChatLoaders }
+        if (alreadyFullyHooked) return
         val wcK = hookWeChatAnimatedDrawableConstructors(xposed, classLoader, "com.tencent.mm.plugin.gif.k")
         val wcU = hookWeChatAnimatedDrawableConstructors(xposed, classLoader, "com.tencent.mm.plugin.gif.u")
         val wcD = hookWeChatGifFactory(xposed, classLoader)
         val wcJni = hookWeChatGifJni(xposed, classLoader)
         val wcView = hookWeChatAnimateView(xposed, classLoader)
+        // Only mark the ClassLoader as fully hooked once all core classes are resolved so
+        // cold-start attempts before WeChat Tinker mounts patched DEXes can retry on onCreate.
+        if (wcK && wcU && wcD && wcJni && wcView) {
+            synchronized(hookedWeChatClassesLock) { hookedWeChatLoaders.add(classLoader) }
+        }
         XposedReflect.logInfo(
             xposed,
             TAG,
@@ -220,15 +260,16 @@ object AnimatedMediaExtractor {
         classLoader: ClassLoader,
         className: String
     ): Boolean {
-        return runCatching {
-            val cls = XposedReflect.findClass(className, classLoader)
-            if (!shouldHookClassOnce(cls)) return false
-            var hookedAny = false
-            for (ctor in cls.declaredConstructors) {
-                val pTypes = ctor.parameterTypes
-                val hasBytes = pTypes.any { it == ByteArray::class.java }
-                val hasString = pTypes.any { it == String::class.java }
-                if (!hasBytes && !hasString) continue
+        val cls = runCatching { XposedReflect.findClass(className, classLoader) }.getOrNull() ?: return false
+        if (!shouldHookClassOnce(cls)) return true
+        var hookedAny = false
+        for (ctor in cls.declaredConstructors) {
+            if (ctor.isSynthetic) continue
+            val pTypes = ctor.parameterTypes
+            val hasBytes = pTypes.any { it == ByteArray::class.java }
+            val hasString = pTypes.any { it == String::class.java }
+            if (!hasBytes && !hasString) continue
+            runCatching {
                 xposed.hook(ctor).intercept { chain ->
                     val res = chain.proceed()
                     runCatching {
@@ -261,27 +302,30 @@ object AnimatedMediaExtractor {
                 }
                 hookedAny = true
             }
-            hookedAny
-        }.getOrDefault(false)
+        }
+        return hookedAny
     }
 
     private fun hookWeChatAnimateView(xposed: XposedInterface, classLoader: ClassLoader): Boolean {
-        return runCatching {
-            val viewCls = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMAnimateView", classLoader)
-            if (!shouldHookClassOnce(viewCls)) return false
-            var hookedAny = false
-            for (method in viewCls.declaredMethods) {
-                val pTypes = method.parameterTypes
-                val isBytesSetter = pTypes.size == 2 &&
-                    pTypes[0] == ByteArray::class.java &&
-                    pTypes[1] == String::class.java
-                val isFileSetter = (method.name == "setImageFilePath" && pTypes.size == 1 && pTypes[0] == String::class.java) ||
-                    (pTypes.size == 3 &&
-                        pTypes[0] == String::class.java &&
-                        pTypes[1] == java.lang.Boolean.TYPE &&
-                        pTypes[2] == String::class.java)
-                if (!isBytesSetter && !isFileSetter) continue
+        val viewCls = runCatching {
+            XposedReflect.findClass("com.tencent.mm.plugin.gif.MMAnimateView", classLoader)
+        }.getOrNull() ?: return false
+        if (!shouldHookClassOnce(viewCls)) return true
+        var hookedAny = false
+        for (method in viewCls.declaredMethods) {
+            if (Modifier.isAbstract(method.modifiers) || method.isSynthetic || method.isBridge) continue
+            val pTypes = method.parameterTypes
+            val isBytesSetter = pTypes.size == 2 &&
+                pTypes[0] == ByteArray::class.java &&
+                pTypes[1] == String::class.java
+            val isFileSetter = (method.name == "setImageFilePath" && pTypes.size == 1 && pTypes[0] == String::class.java) ||
+                (pTypes.size == 3 &&
+                    pTypes[0] == String::class.java &&
+                    pTypes[1] == java.lang.Boolean.TYPE &&
+                    pTypes[2] == String::class.java)
+            if (!isBytesSetter && !isFileSetter) continue
 
+            runCatching {
                 xposed.hook(method).intercept { chain ->
                     val res = chain.proceed()
                     runCatching {
@@ -307,18 +351,21 @@ object AnimatedMediaExtractor {
                 }
                 hookedAny = true
             }
-            hookedAny
-        }.getOrDefault(false)
+        }
+        return hookedAny
     }
 
     private fun hookWeChatGifFactory(xposed: XposedInterface, classLoader: ClassLoader): Boolean {
-        return runCatching {
-            val dCls = XposedReflect.findClass("com.tencent.mm.plugin.gif.d", classLoader)
-            if (!shouldHookClassOnce(dCls)) return false
-            var hookedAny = false
-            for (method in dCls.declaredMethods) {
-                val pTypes = method.parameterTypes
-                if (pTypes.size == 2 && pTypes[0] == String::class.java && pTypes[1] == ByteArray::class.java) {
+        val dCls = runCatching {
+            XposedReflect.findClass("com.tencent.mm.plugin.gif.d", classLoader)
+        }.getOrNull() ?: return false
+        if (!shouldHookClassOnce(dCls)) return true
+        var hookedAny = false
+        for (method in dCls.declaredMethods) {
+            if (Modifier.isAbstract(method.modifiers) || method.isSynthetic || method.isBridge) continue
+            val pTypes = method.parameterTypes
+            if (pTypes.size == 2 && pTypes[0] == String::class.java && pTypes[1] == ByteArray::class.java) {
+                runCatching {
                     xposed.hook(method).intercept { chain ->
                         val res = chain.proceed()
                         runCatching {
@@ -334,7 +381,9 @@ object AnimatedMediaExtractor {
                         res
                     }
                     hookedAny = true
-                } else if (pTypes.size == 2 && pTypes[0] == String::class.java && pTypes[1] == String::class.java) {
+                }
+            } else if (pTypes.size == 2 && pTypes[0] == String::class.java && pTypes[1] == String::class.java) {
+                runCatching {
                     xposed.hook(method).intercept { chain ->
                         val res = chain.proceed()
                         runCatching {
@@ -352,137 +401,161 @@ object AnimatedMediaExtractor {
                     hookedAny = true
                 }
             }
-            hookedAny
-        }.getOrDefault(false)
+        }
+        return hookedAny
     }
 
     private fun hookWeChatGifJni(xposed: XposedInterface, classLoader: ClassLoader): Boolean {
         var anyHooked = false
-        runCatching {
-            val gifJni = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMGIFJNI", classLoader)
-            if (!shouldHookClassOnce(gifJni)) return@runCatching
-            for (method in gifJni.declaredMethods) {
-                val pTypes = method.parameterTypes
-                when {
-                    method.name == "openByByteArray" &&
-                        pTypes.size == 2 &&
-                        pTypes[0] == ByteArray::class.java -> {
-                        xposed.hook(method).intercept { chain ->
-                            val res = chain.proceed()
+        val gifJni = runCatching {
+            XposedReflect.findClass("com.tencent.mm.plugin.gif.MMGIFJNI", classLoader)
+        }.getOrNull()
+        if (gifJni != null) {
+            if (!shouldHookClassOnce(gifJni)) {
+                anyHooked = true
+            } else {
+                for (method in gifJni.declaredMethods) {
+                    if (Modifier.isAbstract(method.modifiers) || method.isSynthetic || method.isBridge) continue
+                    val pTypes = method.parameterTypes
+                    when {
+                        method.name == "openByByteArray" &&
+                            pTypes.size == 2 &&
+                            pTypes[0] == ByteArray::class.java -> {
                             runCatching {
-                                val handle = (res as? Number)?.toLong() ?: 0L
-                                val bytes = chain.getArg(0) as? ByteArray
-                                if (handle != 0L && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
-                                    synchronized(wechatHandleBytesLock) {
-                                        wechatHandleBytes[handle] = bytes
+                                xposed.hook(method).intercept { chain ->
+                                    val res = chain.proceed()
+                                    runCatching {
+                                        val handle = (res as? Number)?.toLong() ?: 0L
+                                        val bytes = chain.getArg(0) as? ByteArray
+                                        if (handle != 0L && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
+                                            synchronized(wechatHandleBytesLock) {
+                                                wechatHandleBytes[handle] = bytes
+                                            }
+                                        }
                                     }
+                                    res
                                 }
+                                anyHooked = true
                             }
-                            res
                         }
-                        anyHooked = true
-                    }
 
-                    method.name == "openByFilePath" &&
-                        pTypes.size == 2 &&
-                        pTypes[0] == String::class.java -> {
-                        xposed.hook(method).intercept { chain ->
-                            val res = chain.proceed()
+                        method.name == "openByFilePath" &&
+                            pTypes.size == 2 &&
+                            pTypes[0] == String::class.java -> {
                             runCatching {
-                                val handle = (res as? Number)?.toLong() ?: 0L
-                                val path = chain.getArg(0) as? String
-                                if (handle != 0L && !path.isNullOrBlank()) {
-                                    synchronized(wechatHandleBytesLock) {
-                                        wechatHandleFiles[handle] = path
+                                xposed.hook(method).intercept { chain ->
+                                    val res = chain.proceed()
+                                    runCatching {
+                                        val handle = (res as? Number)?.toLong() ?: 0L
+                                        val path = chain.getArg(0) as? String
+                                        if (handle != 0L && !path.isNullOrBlank()) {
+                                            synchronized(wechatHandleBytesLock) {
+                                                wechatHandleFiles[handle] = path
+                                            }
+                                        }
                                     }
+                                    res
                                 }
+                                anyHooked = true
                             }
-                            res
                         }
-                        anyHooked = true
-                    }
 
-                    method.name == "decFile" &&
-                        pTypes.size == 2 &&
-                        pTypes[0] == String::class.java -> {
-                        xposed.hook(method).intercept { chain ->
-                            val res = chain.proceed()
+                        method.name == "decFile" &&
+                            pTypes.size == 2 &&
+                            pTypes[0] == String::class.java -> {
                             runCatching {
-                                val path = chain.getArg(0) as? String
-                                val bytes = res as? ByteArray
-                                if (!path.isNullOrBlank() && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
-                                    synchronized(wechatHandleBytesLock) {
-                                        wechatDecFileBytes[path] = bytes
+                                xposed.hook(method).intercept { chain ->
+                                    val res = chain.proceed()
+                                    runCatching {
+                                        val path = chain.getArg(0) as? String
+                                        val bytes = res as? ByteArray
+                                        if (!path.isNullOrBlank() && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
+                                            synchronized(wechatHandleBytesLock) {
+                                                wechatDecFileBytes[path] = bytes
+                                            }
+                                        }
                                     }
+                                    res
                                 }
+                                anyHooked = true
                             }
-                            res
                         }
-                        anyHooked = true
-                    }
 
-                    (method.name == "free" || method.name == "recycle" || method.name == "release") &&
-                        pTypes.size == 1 &&
-                        pTypes[0] == java.lang.Long.TYPE -> {
-                        xposed.hook(method).intercept { chain ->
+                        (method.name == "free" || method.name == "recycle" || method.name == "release") &&
+                            pTypes.size == 1 &&
+                            pTypes[0] == java.lang.Long.TYPE -> {
                             runCatching {
-                                val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
-                                if (handle != 0L) {
-                                    synchronized(wechatHandleBytesLock) {
-                                        wechatHandleBytes.remove(handle)
-                                        wechatHandleFiles.remove(handle)
+                                xposed.hook(method).intercept { chain ->
+                                    runCatching {
+                                        val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
+                                        if (handle != 0L) {
+                                            synchronized(wechatHandleBytesLock) {
+                                                wechatHandleBytes.remove(handle)
+                                                wechatHandleFiles.remove(handle)
+                                            }
+                                        }
                                     }
+                                    chain.proceed()
                                 }
+                                anyHooked = true
                             }
-                            chain.proceed()
                         }
-                        anyHooked = true
                     }
                 }
             }
         }
 
-        runCatching {
-            val wxgfJni = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMWXGFJNI", classLoader)
-            if (!shouldHookClassOnce(wxgfJni)) return@runCatching
-            for (method in wxgfJni.declaredMethods) {
-                val pTypes = method.parameterTypes
-                if (method.name == "nativeDecodeBufferHeader" &&
-                    pTypes.size >= 2 &&
-                    pTypes[0] == java.lang.Long.TYPE &&
-                    pTypes[1] == ByteArray::class.java
-                ) {
-                    xposed.hook(method).intercept { chain ->
-                        val res = chain.proceed()
+        val wxgfJni = runCatching {
+            XposedReflect.findClass("com.tencent.mm.plugin.gif.MMWXGFJNI", classLoader)
+        }.getOrNull()
+        if (wxgfJni != null) {
+            if (!shouldHookClassOnce(wxgfJni)) {
+                anyHooked = true
+            } else {
+                for (method in wxgfJni.declaredMethods) {
+                    if (Modifier.isAbstract(method.modifiers) || method.isSynthetic || method.isBridge) continue
+                    val pTypes = method.parameterTypes
+                    if (method.name == "nativeDecodeBufferHeader" &&
+                        pTypes.size >= 2 &&
+                        pTypes[0] == java.lang.Long.TYPE &&
+                        pTypes[1] == ByteArray::class.java
+                    ) {
                         runCatching {
-                            val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
-                            val bytes = chain.getArg(1) as? ByteArray
-                            if (handle != 0L && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
-                                synchronized(wechatHandleBytesLock) {
-                                    wechatHandleBytes[handle] = bytes
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                runCatching {
+                                    val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
+                                    val bytes = chain.getArg(1) as? ByteArray
+                                    if (handle != 0L && bytes != null && bytes.size in 16..MAX_CACHED_BYTES) {
+                                        synchronized(wechatHandleBytesLock) {
+                                            wechatHandleBytes[handle] = bytes
+                                        }
+                                    }
                                 }
+                                res
                             }
+                            anyHooked = true
                         }
-                        res
-                    }
-                    anyHooked = true
-                } else if (method.name == "nativeUninit" &&
-                    pTypes.size == 1 &&
-                    pTypes[0] == java.lang.Long.TYPE
-                ) {
-                    xposed.hook(method).intercept { chain ->
+                    } else if (method.name == "nativeUninit" &&
+                        pTypes.size == 1 &&
+                        pTypes[0] == java.lang.Long.TYPE
+                    ) {
                         runCatching {
-                            val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
-                            if (handle != 0L) {
-                                synchronized(wechatHandleBytesLock) {
-                                    wechatHandleBytes.remove(handle)
-                                    wechatHandleFiles.remove(handle)
+                            xposed.hook(method).intercept { chain ->
+                                runCatching {
+                                    val handle = (chain.getArg(0) as? Number)?.toLong() ?: 0L
+                                    if (handle != 0L) {
+                                        synchronized(wechatHandleBytesLock) {
+                                            wechatHandleBytes.remove(handle)
+                                            wechatHandleFiles.remove(handle)
+                                        }
+                                    }
                                 }
+                                chain.proceed()
                             }
+                            anyHooked = true
                         }
-                        chain.proceed()
                     }
-                    anyHooked = true
                 }
             }
         }
@@ -677,26 +750,32 @@ object AnimatedMediaExtractor {
     }
 
     internal fun isLikelyAnimatedViewClass(clazz: Class<*>): Boolean {
-        animatedViewClassCache[clazz]?.let { return it }
+        synchronized(classCacheLock) { animatedViewClassCache[clazz] }?.let { return it }
         val result = isLikelyAnimatedViewClassName(clazz.name)
-        if (animatedViewClassCache.size >= CLASS_CACHE_MAX) animatedViewClassCache.clear()
-        animatedViewClassCache[clazz] = result
+        synchronized(classCacheLock) {
+            if (animatedViewClassCache.size >= CLASS_CACHE_MAX) animatedViewClassCache.clear()
+            animatedViewClassCache[clazz] = result
+        }
         return result
     }
 
     private fun isLikelyAnimatedDrawableClass(clazz: Class<*>): Boolean {
-        animatedDrawableClassCache[clazz]?.let { return it }
+        synchronized(classCacheLock) { animatedDrawableClassCache[clazz] }?.let { return it }
         val result = isLikelyAnimatedDrawableClassName(clazz.name)
-        if (animatedDrawableClassCache.size >= CLASS_CACHE_MAX) animatedDrawableClassCache.clear()
-        animatedDrawableClassCache[clazz] = result
+        synchronized(classCacheLock) {
+            if (animatedDrawableClassCache.size >= CLASS_CACHE_MAX) animatedDrawableClassCache.clear()
+            animatedDrawableClassCache[clazz] = result
+        }
         return result
     }
 
     private fun isLikelyLoadingOrPlaceholderClass(clazz: Class<*>): Boolean {
-        loadingOrPlaceholderClassCache[clazz]?.let { return it }
+        synchronized(classCacheLock) { loadingOrPlaceholderClassCache[clazz] }?.let { return it }
         val result = isLikelyLoadingOrPlaceholderClassName(clazz.name)
-        if (loadingOrPlaceholderClassCache.size >= CLASS_CACHE_MAX) loadingOrPlaceholderClassCache.clear()
-        loadingOrPlaceholderClassCache[clazz] = result
+        synchronized(classCacheLock) {
+            if (loadingOrPlaceholderClassCache.size >= CLASS_CACHE_MAX) loadingOrPlaceholderClassCache.clear()
+            loadingOrPlaceholderClassCache[clazz] = result
+        }
         return result
     }
 
@@ -780,7 +859,7 @@ object AnimatedMediaExtractor {
         }
 
         // Fast O(1) direct WeChat & drawable extractors
-        extractFromWeChatMedia(view, drawables, wcDiagBuilder)?.let { hit ->
+        extractFromWeChatMedia(view, drawables, wcDiagBuilder, isCancelled)?.let { hit ->
             handleHit(hit)?.let { return it }
         }
         if (isCancelled()) return ExtractionResult(null, "cancelled")
@@ -800,7 +879,7 @@ object AnimatedMediaExtractor {
             }
         }
 
-        if (isFrescoControllerHoldingStaticImage(controllers, controllerDrawables)) {
+        if (isFrescoControllerHoldingStaticImage(controllers, controllerDrawables, drawables)) {
             return ExtractionResult(null, "fresco-static-actual")
         }
 
@@ -944,7 +1023,7 @@ object AnimatedMediaExtractor {
 
             // Tier 2b: Decode frames from matched disk file (heif-seq via MediaMetadataRetriever) -> GIF89a
             if (diskHit != null && !isCancelled()) {
-                transcodeContainerHitToGif(diskHit)?.let { (gifBytes, source) ->
+                transcodeContainerHitToGif(diskHit, isCancelled)?.let { (gifBytes, source) ->
                     return ExtractionResult(ExtractedMedia("gif", gifBytes), source)
                 }
                 // If animated WebP transcode failed, fall back to returning raw WebP bytes
@@ -994,8 +1073,10 @@ object AnimatedMediaExtractor {
     private fun extractFromWeChatMedia(
         view: View,
         drawables: Set<Drawable>,
-        diagOut: StringBuilder
+        diagOut: StringBuilder,
+        isCancelled: () -> Boolean = { false }
     ): DiskContainerHit? {
+        if (isCancelled()) return null
         val isWeChatView = view.javaClass.name.contains("Emoji", ignoreCase = true) ||
             view.javaClass.name.contains("MMAnimateView") ||
             drawables.any { it.javaClass.name.startsWith("com.tencent.mm.plugin.gif.") }
@@ -1009,13 +1090,15 @@ object AnimatedMediaExtractor {
         val cl = drawables.firstOrNull()?.javaClass?.classLoader ?: view.javaClass.classLoader
 
         for (d in drawables) {
+            if (isCancelled()) return null
             wechatDrawableBytes[d]?.let { bytes ->
-                tryResolveWeChatBytes(bytes, cl, "wc-drawable:${d.javaClass.simpleName}", d, diagOut)?.let { return it }
+                tryResolveWeChatBytes(bytes, cl, "wc-drawable:${d.javaClass.simpleName}", d, diagOut, isCancelled)?.let { return it }
             }
         }
 
         // Check native handle field `f: Long` on com.tencent.mm.plugin.gif.k / u
         for (d in drawables) {
+            if (isCancelled()) return null
             if (!d.javaClass.name.startsWith("com.tencent.mm.plugin.gif.")) continue
             val handle = runCatching {
                 (XposedReflect.getObjectField(d, "f") as? Number)?.toLong()
@@ -1023,11 +1106,11 @@ object AnimatedMediaExtractor {
             if (handle != 0L) {
                 val hBytes = synchronized(wechatHandleBytesLock) { wechatHandleBytes[handle] }
                 if (hBytes != null) {
-                    tryResolveWeChatBytes(hBytes, cl, "wc-handlebytes:${d.javaClass.simpleName}", d, diagOut)?.let { return it }
+                    tryResolveWeChatBytes(hBytes, cl, "wc-handlebytes:${d.javaClass.simpleName}", d, diagOut, isCancelled)?.let { return it }
                 }
                 val hFile = synchronized(wechatHandleBytesLock) { wechatHandleFiles[handle] }
                 if (!hFile.isNullOrBlank()) {
-                    tryResolveWeChatPath(hFile, cl, "wc-handlefile", d, diagOut = diagOut)?.let { return it }
+                    tryResolveWeChatPath(hFile, cl, "wc-handlefile", d, diagOut = diagOut, isCancelled = isCancelled)?.let { return it }
                 }
             }
         }
@@ -1039,7 +1122,7 @@ object AnimatedMediaExtractor {
             wechatViewFiles.remove(view)
         } else {
             wechatViewBytes[view]?.let { bytes ->
-                tryResolveWeChatBytes(bytes, cl, "wc-view:${view.javaClass.simpleName}", drawables.firstOrNull(), diagOut)?.let {
+                tryResolveWeChatBytes(bytes, cl, "wc-view:${view.javaClass.simpleName}", drawables.firstOrNull(), diagOut, isCancelled)?.let {
                     return it
                 }
             }
@@ -1049,23 +1132,24 @@ object AnimatedMediaExtractor {
         if (!cacheKey.isNullOrBlank()) {
             val cachedBytes = synchronized(wechatCacheKeyLock) { wechatCacheKeyBytes[cacheKey] }
             if (cachedBytes != null) {
-                tryResolveWeChatBytes(cachedBytes, cl, "wc-cachekey", drawables.firstOrNull(), diagOut)?.let { return it }
+                tryResolveWeChatBytes(cachedBytes, cl, "wc-cachekey", drawables.firstOrNull(), diagOut, isCancelled)?.let { return it }
             }
         }
 
         if (!isStaticRecycledBitmap) {
             wechatViewFiles[view]?.let { file ->
-                tryResolveWeChatPath(file.path, cl, "wc-viewfile", drawables.firstOrNull(), diagOut = diagOut)?.let { return it }
+                tryResolveWeChatPath(file.path, cl, "wc-viewfile", drawables.firstOrNull(), diagOut = diagOut, isCancelled = isCancelled)?.let { return it }
             }
         }
 
         for (d in drawables) {
+            if (isCancelled()) return null
             wechatDrawablePaths[d]?.let { path ->
-                tryResolveWeChatPath(path, cl, "wc-dpath:${d.javaClass.simpleName}", d, diagOut = diagOut)?.let { return it }
+                tryResolveWeChatPath(path, cl, "wc-dpath:${d.javaClass.simpleName}", d, diagOut = diagOut, isCancelled = isCancelled)?.let { return it }
             }
             val hookedFile = drawableSourceFiles[d]
             if (hookedFile != null && d.javaClass.name.startsWith("com.tencent.mm.plugin.gif.")) {
-                tryResolveWeChatPath(hookedFile.path, cl, "wc-drawablefile:${d.javaClass.simpleName}", d, diagOut = diagOut)?.let {
+                tryResolveWeChatPath(hookedFile.path, cl, "wc-drawablefile:${d.javaClass.simpleName}", d, diagOut = diagOut, isCancelled = isCancelled)?.let {
                     return it
                 }
             }
@@ -1082,7 +1166,7 @@ object AnimatedMediaExtractor {
             val md5 = runCatching { XposedReflect.callMethod(emojiInfo, "getMd5") as? String }.getOrNull()
                 ?: runCatching { XposedReflect.getObjectField(emojiInfo, "field_md5") as? String }.getOrNull()
             if (!emojiPath.isNullOrBlank()) {
-                tryResolveWeChatPath(emojiPath, cl, "wc-emojiinfo", drawables.firstOrNull(), aesKey, md5, diagOut)?.let {
+                tryResolveWeChatPath(emojiPath, cl, "wc-emojiinfo", drawables.firstOrNull(), aesKey, md5, diagOut, isCancelled)?.let {
                     return it
                 }
             }
@@ -1092,17 +1176,19 @@ object AnimatedMediaExtractor {
         }
 
         for (d in drawables) {
+            if (isCancelled()) return null
             if (!d.javaClass.name.startsWith("com.tencent.mm.plugin.gif.")) continue
             var cur: Class<*>? = d.javaClass
             var steps = 0
             while (cur != null && cur != Any::class.java && steps < 3) {
                 for (field in cur.declaredFields) {
+                    if (isCancelled()) return null
                     if (Modifier.isStatic(field.modifiers) || field.type != ByteArray::class.java) continue
                     val bytes = runCatching {
                         field.isAccessible = true
                         field.get(d) as? ByteArray
                     }.getOrNull() ?: continue
-                    tryResolveWeChatBytes(bytes, cl, "wc-field:${d.javaClass.simpleName}.${field.name}", d, diagOut)?.let {
+                    tryResolveWeChatBytes(bytes, cl, "wc-field:${d.javaClass.simpleName}.${field.name}", d, diagOut, isCancelled)?.let {
                         return it
                     }
                 }
@@ -1132,38 +1218,46 @@ object AnimatedMediaExtractor {
         drawableHint: Drawable? = null,
         aesKey: String? = null,
         md5: String? = null,
-        diagOut: StringBuilder? = null
+        diagOut: StringBuilder? = null,
+        isCancelled: () -> Boolean = { false }
     ): DiskContainerHit? {
+        if (isCancelled()) return null
         synchronized(wechatHandleBytesLock) { wechatDecFileBytes[path] }?.let { decBytes ->
-            tryResolveWeChatBytes(decBytes, classLoader, "$sourceTag:dec", drawableHint, diagOut)?.let { return it }
+            tryResolveWeChatBytes(decBytes, classLoader, "$sourceTag:dec", drawableHint, diagOut, isCancelled)?.let { return it }
         }
         val file = File(path)
         if (!file.isFile || file.length() !in 16L..MAX_MEDIA_BYTES) return null
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        tryResolveWeChatBytes(bytes, classLoader, "$sourceTag:file", drawableHint, diagOut)?.let { return it }
+        tryResolveWeChatBytes(bytes, classLoader, "$sourceTag:file", drawableHint, diagOut, isCancelled)?.let { return it }
 
-        if (classLoader != null) {
+        if (classLoader != null && !isCancelled()) {
             val keyCandidates = listOfNotNull(aesKey?.takeIf { it.isNotBlank() }, md5?.takeIf { it.isNotBlank() }, "")
             for (k in keyCandidates) {
+                if (isCancelled()) return null
                 val dec = runCatching {
                     val gifJni = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMGIFJNI", classLoader)
                     XposedReflect.callStaticMethod(gifJni, "decFile", path, k) as? ByteArray
                 }.getOrNull()
                 if (dec != null && dec.size >= 16) {
-                    tryResolveWeChatBytes(dec, classLoader, "$sourceTag:decfile", drawableHint, diagOut)?.let { return it }
+                    tryResolveWeChatBytes(dec, classLoader, "$sourceTag:decfile", drawableHint, diagOut, isCancelled)?.let { return it }
                 }
             }
         }
         return null
     }
 
+    internal fun isWeChatWxamMagic(bytes: ByteArray): Boolean =
+        bytes.size >= 16 && matchesAscii4(bytes, 0, 'w', 'x', 'g', 'f')
+
     private fun tryResolveWeChatBytes(
         bytes: ByteArray,
         classLoader: ClassLoader?,
         sourceTag: String,
         drawableHint: Drawable? = null,
-        diagOut: StringBuilder? = null
+        diagOut: StringBuilder? = null,
+        isCancelled: () -> Boolean = { false }
     ): DiskContainerHit? {
+        if (isCancelled()) return null
         if (bytes.size < 16 || bytes.size > MAX_MEDIA_BYTES) return null
         val format = detectContainerFormat(bytes)
         if (format == "gif") {
@@ -1172,11 +1266,14 @@ object AnimatedMediaExtractor {
         if (format == "webp") {
             return DiskContainerHit("webp", null, bytes, "$sourceTag:webp")
         }
+        if (!isWeChatWxamMagic(bytes)) {
+            return null
+        }
         val gifBytes = convertWeChatWxamToGif(classLoader, bytes)
         if (gifBytes != null && detectContainerFormat(gifBytes) == "gif") {
             return DiskContainerHit("gif", null, gifBytes, "$sourceTag:wxam2gif")
         }
-        val decodedGif = decodeWeChatWxamFramesToGif(classLoader, bytes, drawableHint)
+        val decodedGif = decodeWeChatWxamFramesToGif(classLoader, bytes, drawableHint, isCancelled)
         if (decodedGif != null && detectContainerFormat(decodedGif) == "gif") {
             return DiskContainerHit("gif", null, decodedGif, "$sourceTag:wxamframes")
         }
@@ -1185,7 +1282,7 @@ object AnimatedMediaExtractor {
     }
 
     private fun convertWeChatWxamToGif(classLoader: ClassLoader?, wxamBytes: ByteArray): ByteArray? {
-        if (classLoader == null) return null
+        if (classLoader == null || !isWeChatWxamMagic(wxamBytes)) return null
         return runCatching {
             val jniCls = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMWXGFJNI", classLoader)
             val result = XposedReflect.callStaticMethod(jniCls, "nativeWxamToGif", wxamBytes) as? ByteArray
@@ -1193,12 +1290,34 @@ object AnimatedMediaExtractor {
         }.getOrNull()
     }
 
+    private fun scaleBitmapAndRecycleSource(src: Bitmap, maxSide: Int): Bitmap? {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) {
+            if (!src.isRecycled) src.recycle()
+            return null
+        }
+        val (outW, outH) = computeScaledDimensions(src.width, src.height, maxSide)
+        if (outW == src.width && outH == src.height) {
+            return src
+        }
+        return try {
+            val scaled = Bitmap.createScaledBitmap(src, outW, outH, true)
+            if (scaled !== src && !src.isRecycled) {
+                src.recycle()
+            }
+            scaled
+        } catch (_: Throwable) {
+            if (!src.isRecycled) src.recycle()
+            null
+        }
+    }
+
     private fun decodeWeChatWxamFramesToGif(
         classLoader: ClassLoader?,
         wxamBytes: ByteArray,
-        drawableHint: Drawable?
+        drawableHint: Drawable?,
+        isCancelled: () -> Boolean = { false }
     ): ByteArray? {
-        if (classLoader == null) return null
+        if (classLoader == null || !isWeChatWxamMagic(wxamBytes) || isCancelled()) return null
         return runCatching {
             val jniCls = XposedReflect.findClass("com.tencent.mm.plugin.gif.MMWXGFJNI", classLoader)
             val handle = (XposedReflect.callStaticMethod(jniCls, "nativeInitWxAMDecoder") as? Number)?.toLong()
@@ -1210,31 +1329,46 @@ object AnimatedMediaExtractor {
                 XposedReflect.callStaticMethod(jniCls, "nativeDecodeBufferHeader", handle, wxamBytes, wxamBytes.size)
                 val opts = IntArray(6)
                 XposedReflect.callStaticMethod(jniCls, "nativeGetOption", handle, wxamBytes, wxamBytes.size, opts)
-                val w = (opts.getOrNull(1)?.takeIf { it > 0 } ?: drawableHint?.intrinsicWidth ?: 0).coerceIn(0, 1024)
-                val h = (opts.getOrNull(2)?.takeIf { it > 0 } ?: drawableHint?.intrinsicHeight ?: 0).coerceIn(0, 1024)
-                if (w <= 0 || h <= 0) return@runCatching null
+                val rawW = opts.getOrNull(1)?.takeIf { it > 0 } ?: drawableHint?.intrinsicWidth ?: 0
+                val rawH = opts.getOrNull(2)?.takeIf { it > 0 } ?: drawableHint?.intrinsicHeight ?: 0
+                if (rawW <= 0 || rawH <= 0) return@runCatching null
+                // MMWXGFJNI.nativeDecodeBufferFrame writes raw bitstream dimensions directly into
+                // the target Bitmap; never pass a smaller Bitmap (breaks >512px WXAM or SIGSEGV).
+                // Enforce a hard ceiling instead, then scale each decoded frame down immediately.
+                if (rawW > 1024 || rawH > 1024 || rawW.toLong() * rawH.toLong() > 1_048_576L) {
+                    return@runCatching null
+                }
 
                 val total = (opts.getOrNull(0)?.takeIf { it > 1 } ?: MAX_ENCODE_FRAMES).coerceAtMost(MAX_ENCODE_FRAMES)
                 val meta = IntArray(4)
                 for (i in 0 until total) {
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    val rc = (XposedReflect.callStaticMethod(
-                        jniCls,
-                        "nativeDecodeBufferFrame",
-                        handle,
-                        wxamBytes,
-                        wxamBytes.size,
-                        bmp,
-                        meta
-                    ) as? Number)?.toInt() ?: -1
-                    if (rc < 0 || !bitmapHasVisiblePixels(bmp)) {
-                        bmp.recycle()
-                        break
+                    if (isCancelled()) return@runCatching null
+                    val rawBmp = Bitmap.createBitmap(rawW, rawH, Bitmap.Config.ARGB_8888)
+                    var retained: Bitmap? = null
+                    try {
+                        val rc = (XposedReflect.callStaticMethod(
+                            jniCls,
+                            "nativeDecodeBufferFrame",
+                            handle,
+                            wxamBytes,
+                            wxamBytes.size,
+                            rawBmp,
+                            meta
+                        ) as? Number)?.toInt() ?: -1
+                        if (rc < 0 || !bitmapHasVisiblePixels(rawBmp)) {
+                            break
+                        }
+                        val scaled = scaleBitmapAndRecycleSource(rawBmp, MAX_ENCODE_SIDE) ?: continue
+                        retained = scaled
+                        val delayMs = meta[0].takeIf { it in 20..2000 } ?: DEFAULT_FRAME_DELAY_MS
+                        frames += scaled to delayMs
+                    } finally {
+                        if (retained !== rawBmp && !rawBmp.isRecycled) {
+                            rawBmp.recycle()
+                        }
                     }
-                    val delayMs = meta[0].takeIf { it in 20..2000 } ?: DEFAULT_FRAME_DELAY_MS
-                    frames += bmp to delayMs
                 }
-                if (frames.size < 2) return@runCatching null
+                if (frames.size < 2 || isCancelled()) return@runCatching null
                 val gifBytes = Gif89Encoder.encodeBitmaps(frames, maxSide = MAX_ENCODE_SIDE)
                 gifBytes.takeIf { it.size >= 32 && detectContainerFormat(it) == "gif" }
             } finally {
@@ -1589,14 +1723,14 @@ object AnimatedMediaExtractor {
                 controllerDrawables.addAll(collectUnwrappedDrawables(extra, isFrescoHierarchy = true))
             }
         }
-        if (isFrescoControllerHoldingStaticImage(controllerPair.controllers, controllerDrawables)) {
-            return true
-        }
         val unwrapped = collectUnwrappedDrawables(rootDrawable, isFrescoHierarchy = isFresco)
-        if (unwrapped.isEmpty()) return false
         if (unwrapped.any { isAnimatedMultiFrameCandidate(it) || (it is Animatable && !isLikelyLoadingOrPlaceholderClass(it.javaClass)) }) {
             return false
         }
+        if (isFrescoControllerHoldingStaticImage(controllerPair.controllers, controllerDrawables, unwrapped)) {
+            return true
+        }
+        if (unwrapped.isEmpty()) return false
         return unwrapped.any { d ->
             d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled && d.alpha > 0 && d.isVisible
         }
@@ -1604,8 +1738,17 @@ object AnimatedMediaExtractor {
 
     private fun isFrescoControllerHoldingStaticImage(
         controllers: List<Any>,
-        controllerDrawables: List<Drawable>
+        controllerDrawables: List<Drawable>,
+        viewDrawables: Collection<Drawable> = emptyList()
     ): Boolean {
+        val hasAnimatedDrawable = controllerDrawables.any {
+            isAnimatedMultiFrameCandidate(it) || (it is Animatable && !isLikelyLoadingOrPlaceholderClass(it.javaClass))
+        } || viewDrawables.any {
+            isAnimatedMultiFrameCandidate(it) || (it is Animatable && !isLikelyLoadingOrPlaceholderClass(it.javaClass))
+        }
+        if (hasAnimatedDrawable) return false
+
+        var foundStaticBitmapField = false
         for (ctrl in controllers) {
             var cur: Class<*>? = ctrl.javaClass
             var steps = 0
@@ -1617,15 +1760,22 @@ object AnimatedMediaExtractor {
                         field.get(ctrl)
                     }.getOrNull() ?: continue
                     val clsName = value.javaClass.name
+                    if (isAnimatedControllerValueClassName(clsName)) {
+                        return false
+                    }
                     if (clsName.contains("StaticBitmap")) {
-                        return true
+                        foundStaticBitmapField = true
                     }
                     if (clsName.contains("CloseableReference")) {
                         val refTarget = runCatching {
                             XposedReflect.callMethod(value, "get")
                         }.getOrNull()
-                        if (refTarget != null && refTarget.javaClass.name.contains("StaticBitmap")) {
-                            return true
+                        val targetClsName = refTarget?.javaClass?.name.orEmpty()
+                        if (isAnimatedControllerValueClassName(targetClsName)) {
+                            return false
+                        }
+                        if (targetClsName.contains("StaticBitmap")) {
+                            foundStaticBitmapField = true
                         }
                     }
                 }
@@ -1633,13 +1783,21 @@ object AnimatedMediaExtractor {
                 steps++
             }
         }
+        if (foundStaticBitmapField) return true
         if (controllerDrawables.isEmpty()) return false
         val hasStaticBitmap = controllerDrawables.any { d ->
             d is BitmapDrawable && d !is Animatable && d.bitmap != null && !d.bitmap.isRecycled
         }
-        if (!hasStaticBitmap) return false
-        val hasAnimated = controllerDrawables.any { isAnimatedMultiFrameCandidate(it) }
-        return !hasAnimated
+        return hasStaticBitmap
+    }
+
+    internal fun isAnimatedControllerValueClassName(clsName: String): Boolean {
+        if (clsName.isBlank()) return false
+        return clsName.contains("AnimatedImage", ignoreCase = true) ||
+            clsName.contains("AnimatedDrawable", ignoreCase = true) ||
+            clsName.contains("GifDrawable", ignoreCase = true) ||
+            clsName.contains("WebPImage", ignoreCase = true) ||
+            clsName.contains("Heif", ignoreCase = true)
     }
 
     private fun collectUnwrappedDrawables(
@@ -1979,10 +2137,16 @@ object AnimatedMediaExtractor {
             ?: runCatching { XposedReflect.getObjectField(drawable, "mAnimationBackend") }.getOrNull()
     }
 
+    private fun isRunningOnMainThread(): Boolean {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return false
+        return Looper.myLooper() === mainLooper
+    }
+
     private fun extractGifFromLiveAnimatedDrawables(
         drawables: List<Drawable>,
         isCancelled: () -> Boolean = { false }
     ): Pair<ByteArray, String>? {
+        val onMainThread = isRunningOnMainThread()
         // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
         for (d in drawables) {
             if (isCancelled()) return null
@@ -1996,6 +2160,7 @@ object AnimatedMediaExtractor {
                     return cached to "live-cache:${d.javaClass.simpleName}"
                 }
             }
+            if (!onMainThread) continue
             extractGifFromFrescoBackend(d, backend, isCancelled)?.let { gifBytes ->
                 encodedDrawableGifCache[d] = gifBytes
                 return gifBytes to "live-backend:${d.javaClass.simpleName}"
@@ -2015,6 +2180,7 @@ object AnimatedMediaExtractor {
                         return cached to "live-cache:${d.javaClass.simpleName}"
                     }
                 }
+                if (!onMainThread) continue
                 extractGifFromSeekableGifDrawable(d, isCancelled)?.let { gifBytes ->
                     encodedDrawableGifCache[d] = gifBytes
                     return gifBytes to "live-gifdrawable:${d.javaClass.simpleName}"
@@ -2178,21 +2344,28 @@ object AnimatedMediaExtractor {
 
     // ---- Tier 2b: Disk File Frame Decoding (ftypmsf1 HEIF Sequence via MediaMetadataRetriever) ----
 
-    private fun transcodeContainerHitToGif(hit: DiskContainerHit): Pair<ByteArray, String>? {
+    private fun transcodeContainerHitToGif(
+        hit: DiskContainerHit,
+        isCancelled: () -> Boolean = { false }
+    ): Pair<ByteArray, String>? {
         val file = hit.file ?: return null
-        if (!file.exists() || !file.isFile) return null
+        if (!file.exists() || !file.isFile || isCancelled()) return null
         if (hit.format == "heif-seq") {
-            decodeHeifSequenceWithMmr(file)?.let { gifBytes ->
+            decodeHeifSequenceWithMmr(file, isCancelled)?.let { gifBytes ->
                 return gifBytes to "${hit.source}:mmr-gif"
             }
         }
         return null
     }
 
-    private fun decodeHeifSequenceWithMmr(file: File): ByteArray? {
+    private fun decodeHeifSequenceWithMmr(
+        file: File,
+        isCancelled: () -> Boolean = { false }
+    ): ByteArray? {
         val retriever = MediaMetadataRetriever()
         val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_ENCODE_FRAMES)
         try {
+            if (isCancelled()) return null
             retriever.setDataSource(file.absolutePath)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
@@ -2209,14 +2382,14 @@ object AnimatedMediaExtractor {
                 }
                 val schedule = buildSampledFrameSchedule(frameCount, MAX_ENCODE_FRAMES) { perFrameMs }
                 for ((frameIdx, delayMs) in schedule) {
-                    val bmp = runCatching { retriever.getFrameAtIndex(frameIdx) }.getOrNull() ?: continue
-                    if (!bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                        bitmaps += bmp to delayMs
-                    }
+                    if (isCancelled()) return null
+                    val rawBmp = runCatching { retriever.getFrameAtIndex(frameIdx) }.getOrNull() ?: continue
+                    val scaled = scaleBitmapAndRecycleSource(rawBmp, MAX_ENCODE_SIDE) ?: continue
+                    bitmaps += scaled to delayMs
                 }
             }
 
-            if (bitmaps.size < 2 && durationMs >= 100L) {
+            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
                 for ((bmp, _) in bitmaps) {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
@@ -2225,8 +2398,9 @@ object AnimatedMediaExtractor {
                 val sampleCount = min(24, max(2, (durationMs / 80L).toInt()))
                 val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(40f)
                 for (i in 0 until sampleCount) {
+                    if (isCancelled()) return null
                     val timeUs = (i * stepMs * 1000f).toLong()
-                    val bmp = runCatching {
+                    val rawBmp = runCatching {
                         retriever.getScaledFrameAtTime(
                             timeUs,
                             MediaMetadataRetriever.OPTION_CLOSEST,
@@ -2234,13 +2408,12 @@ object AnimatedMediaExtractor {
                             MAX_ENCODE_SIDE
                         )
                     }.getOrNull() ?: continue
-                    if (!bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                        bitmaps += bmp to stepMs.roundToInt().coerceIn(20, 2000)
-                    }
+                    val scaled = scaleBitmapAndRecycleSource(rawBmp, MAX_ENCODE_SIDE) ?: continue
+                    bitmaps += scaled to stepMs.roundToInt().coerceIn(20, 2000)
                 }
             }
 
-            if (bitmaps.size < 2) return null
+            if (bitmaps.size < 2 || isCancelled()) return null
             val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_ENCODE_SIDE)
             return gifBytes.takeIf { it.size >= 32 && detectContainerFormat(it) == "gif" }
         } catch (_: Throwable) {
@@ -2547,6 +2720,14 @@ object AnimatedMediaExtractor {
         }.getOrNull()
     }
 
+    internal fun hasPotentialAnimatedMagic(header: ByteArray, length: Int = header.size): Boolean {
+        if (length < 12) return false
+        if (matchesAscii4(header, 0, 'G', 'I', 'F', '8')) return true
+        if (matchesAscii4(header, 0, 'R', 'I', 'F', 'F') && matchesAscii4(header, 8, 'W', 'E', 'B', 'P')) return true
+        if (matchesAscii4(header, 4, 'f', 't', 'y', 'p')) return true
+        return false
+    }
+
     private fun inspectContainerBuffer(buffer: ByteBuffer?, source: String): DiskContainerHit? {
         if (buffer == null) return null
         return runCatching {
@@ -2554,9 +2735,27 @@ object AnimatedMediaExtractor {
             dup.rewind()
             val remaining = dup.remaining()
             if (remaining < 16 || remaining > MAX_MEDIA_BYTES) return null
+
+            // Peek only the first 32 bytes for magic pre-check before allocating larger buffers
+            val peekLen = min(remaining, 32)
+            val peek = ByteArray(peekLen)
+            dup.get(peek)
+            if (!hasPotentialAnimatedMagic(peek, peekLen)) return@runCatching null
+
+            val headerLen = min(remaining, 512)
+            val header = if (headerLen <= peekLen) {
+                peek
+            } else {
+                ByteArray(headerLen).also {
+                    peek.copyInto(it, 0, 0, peekLen)
+                    dup.get(it, peekLen, headerLen - peekLen)
+                }
+            }
+            val format = detectContainerFormat(header) ?: return@runCatching null
+
+            dup.rewind()
             val bytes = ByteArray(remaining)
             dup.get(bytes)
-            val format = detectContainerFormat(bytes) ?: return@runCatching null
             DiskContainerHit(format = format, file = null, bytes = bytes, source = source)
         }.getOrNull()
     }

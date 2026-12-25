@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
@@ -17,6 +18,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Optional precision booster inside `com.miui.securitycenter`.
@@ -28,9 +30,12 @@ object SecurityCenterSidebarHook {
     private const val TAG = "HyperHalo.SecSidebar"
     private const val DEBOUNCE_MS = 50L
     private const val SETTLE_MS = 220L
+    private const val EMPTY_STASH_BACKOFF_MS = 3_000L
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-    private val ipcExecutor = Executors.newSingleThreadExecutor()
+    private val ipcExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "HyperHalo-SecSidebar").apply { isDaemon = true }
+    }
 
     private class TrackedRoot(
         val viewRef: WeakReference<View>,
@@ -47,6 +52,14 @@ object SecurityCenterSidebarHook {
 
     @Volatile
     private var lastReportedVisible: Boolean = false
+
+    @Volatile
+    private var desiredVisible: Boolean = false
+
+    @Volatile
+    private var stashEmptyUntilMs: Long = 0L
+
+    private val reportSeq = AtomicLong(0L)
 
     private val installed = AtomicBoolean(false)
     private val pendingReportRunnables: MutableMap<View, Runnable> =
@@ -179,7 +192,7 @@ object SecurityCenterSidebarHook {
             return
         }
         val (screenW, screenH, density) = readRealScreenMetrics(root, ctx)
-        if (screenW <= 0 || screenH <= 0 || screenW > screenH) {
+        if (screenW <= 0 || screenH <= 0 || NativeSidebarGeometry.isCompactLandscape(screenW, screenH, density)) {
             if (activeRootRef?.get() === root) {
                 reportHidden(ctx)
             }
@@ -194,10 +207,17 @@ object SecurityCenterSidebarHook {
             return
         }
         activeRootRef = WeakReference(root)
+        val now = SystemClock.uptimeMillis()
+        if (!lastReportedVisible && now < stashEmptyUntilMs) {
+            return
+        }
         if (lastReportedVisible && lastReportedRect == pillRect) return
         val trackedTitle = trackedRoots[root]?.title.orEmpty()
+        desiredVisible = true
+        val seq = reportSeq.incrementAndGet()
         ipcExecutor.execute {
             runCatching {
+                if (reportSeq.get() != seq) return@runCatching
                 if (!isNativeToolBoxShowing(ctx)) {
                     if (lastReportedVisible) {
                         lastReportedVisible = false
@@ -211,8 +231,9 @@ object SecurityCenterSidebarHook {
                     }
                     return@runCatching
                 }
-                lastReportedVisible = true
-                lastReportedRect = pillRect
+                if (lastReportedVisible && lastReportedRect == pillRect) {
+                    return@runCatching
+                }
                 val extras = Bundle().apply {
                     putInt("left", pillRect.left)
                     putInt("top", pillRect.top)
@@ -221,24 +242,59 @@ object SecurityCenterSidebarHook {
                     putString("title", trackedTitle)
                     putBoolean("exact", true)
                 }
-                ctx.contentResolver.call(
+                val reply = ctx.contentResolver.call(
                     PortalBridgeProvider.CONTENT_URI,
                     PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_SHOWN,
                     null,
                     extras
                 )
+                val ok = reply?.getBoolean("ok", false) ?: false
+                if (!ok) {
+                    return@runCatching
+                }
+                val hasStash = reply.getBoolean(PortalBridgeProvider.KEY_HAS_STASH, true)
+                if (!hasStash) {
+                    stashEmptyUntilMs = SystemClock.uptimeMillis() + EMPTY_STASH_BACKOFF_MS
+                    lastReportedVisible = false
+                    lastReportedRect = null
+                    return@runCatching
+                }
+                stashEmptyUntilMs = 0L
+                if (reportSeq.get() != seq) {
+                    // Only send compensating HIDDEN if superseded by a hide; a newer Show supersedes directly.
+                    if (!desiredVisible) {
+                        ctx.contentResolver.call(
+                            PortalBridgeProvider.CONTENT_URI,
+                            PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,
+                            null,
+                            null
+                        )
+                        lastReportedVisible = false
+                        lastReportedRect = null
+                    }
+                    return@runCatching
+                }
+                lastReportedVisible = true
+                lastReportedRect = pillRect
             }
         }
     }
 
     private fun reportHidden(context: Context) {
         activeRootRef = null
-        if (!lastReportedVisible) return
-        lastReportedVisible = false
-        lastReportedRect = null
+        stashEmptyUntilMs = 0L
+        desiredVisible = false
+        val seq = reportSeq.incrementAndGet()
         val appCtx = context.applicationContext ?: context
         ipcExecutor.execute {
             runCatching {
+                if (reportSeq.get() != seq) return@runCatching
+                if (!lastReportedVisible) {
+                    lastReportedRect = null
+                    return@runCatching
+                }
+                lastReportedVisible = false
+                lastReportedRect = null
                 appCtx.contentResolver.call(
                     PortalBridgeProvider.CONTENT_URI,
                     PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,

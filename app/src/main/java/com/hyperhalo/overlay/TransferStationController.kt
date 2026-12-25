@@ -56,6 +56,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.hyperhalo.core.AnimatedMediaConverter
 import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.DiagnosticLogger
 import com.hyperhalo.core.GallerySaver
@@ -66,6 +67,7 @@ import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PortalSide
 import com.hyperhalo.core.StashItem
 import com.hyperhalo.core.StashItemKind
+import com.hyperhalo.core.TempMediaLeaseManager
 import com.hyperhalo.core.TransferStationStore
 import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.ui.BuiltInRuleIcons
@@ -144,7 +146,7 @@ internal class TransferStationController(
     private var nativeDragInFlight: Boolean = false
     private var dropConsumedByDock: Boolean = false
     private var activeDragSession: NativeDragSession? = null
-    private var activeDragMediaUris: List<Uri> = emptyList()
+    private var activeDragLeaseTokens: List<TempMediaLeaseManager.LeaseToken> = emptyList()
     private var activeDragForegroundPkg: String = ""
     private var onPanelDismissAll: (() -> Unit)? = null
     private var onPrepareBeforeDrag: (() -> Unit)? = null
@@ -152,6 +154,7 @@ internal class TransferStationController(
     private var onNativeDragComplete: (() -> Unit)? = null
     private var onResolvePendingDockDrop: ((NativeDragSession) -> Boolean)? = null
     private var onEmptyDropRestore: (() -> Unit)? = null
+    private var onSelectionChanged: ((List<StashItem>) -> Unit)? = null
 
     // --- Live real-glass drag card (aligned with normal HyperHalo drag cards) ---
     private var stashDragDialog: Dialog? = null
@@ -168,7 +171,10 @@ internal class TransferStationController(
     private var stashDragHoveringDock: Boolean = false
     private val stashDragFannedStack = FannedBackStack("HyperHaloStashDragCardBack")
     private var stashDragRevealed: Boolean = false
+    private var liveDragCardExiting: Boolean = false
     private var pendingStashDragRevealRunnable: Runnable? = null
+    private var pendingNativeDragWatchdog: Runnable? = null
+    private val nativeDragWatchdogMs: Long = 60_000L
     private var pendingClearRunnable: Runnable? = null
     private var pendingFirstSampleCallback: (() -> Unit)? = null
     private var liveDragExitAnimator: ValueAnimator? = null
@@ -213,6 +219,11 @@ internal class TransferStationController(
     fun activeNativeDragSession(): NativeDragSession? = if (nativeDragInFlight) activeDragSession else null
     fun currentTargetItems(): List<StashItem> =
         resolveTargetItemsForClick(TransferStationStore.items(), selectedIds)
+    fun onLowMemory() {
+        thumbCache.evictAll()
+        blurredBackThumbCache.evictAll()
+    }
+
     fun pruneThumbCache(activeItems: List<StashItem>) {
         if (activeItems.isEmpty()) {
             thumbCache.evictAll()
@@ -287,8 +298,9 @@ internal class TransferStationController(
         val bounds = realScreenBounds()
         val screenW = bounds.width()
         val screenH = bounds.height()
-        // Landscape game/video mode: avoid showing the trigger button over game/video toolbox.
-        if (screenW > screenH) {
+        // Compact phone landscape game/video mode: avoid showing trigger over game/video toolbox.
+        // Unfolded foldables and landscape tablets remain enabled.
+        if (NativeSidebarGeometry.isCompactLandscape(screenW, screenH, appContext.resources.displayMetrics.density)) {
             hideTriggerButton(animate = false)
             return
         }
@@ -645,7 +657,8 @@ internal class TransferStationController(
         onNativeDragFinished: () -> Unit,
         onResolvePendingDockDrop: (NativeDragSession) -> Boolean,
         onEmptyDropRestore: () -> Unit,
-        onRequestDismissAll: () -> Unit
+        onRequestDismissAll: () -> Unit,
+        onSelectionChanged: ((List<StashItem>) -> Unit)? = null
     ) {
         val currentItems = TransferStationStore.items()
         if (currentItems.isEmpty()) {
@@ -666,6 +679,7 @@ internal class TransferStationController(
         this.onResolvePendingDockDrop = onResolvePendingDockDrop
         this.onEmptyDropRestore = onEmptyDropRestore
         onPanelDismissAll = onRequestDismissAll
+        this.onSelectionChanged = onSelectionChanged
         selectedIds.clear()
 
         val bounds = realScreenBounds()
@@ -1067,6 +1081,7 @@ internal class TransferStationController(
     }
 
     fun dismissPanelImmediate() {
+        cancelNativeDragWatchdog()
         pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingClearRunnable = null
         clearInProgress = false
@@ -1075,9 +1090,21 @@ internal class TransferStationController(
         nativeDragInFlight = false
         dropConsumedByDock = false
         activeDragSession = null
+        if (activeDragLeaseTokens.isNotEmpty()) {
+            HyperFreeformLauncher.releaseTempMediaLeases(
+                appContext,
+                activeDragLeaseTokens,
+                extendTtlMs = TempMediaLeaseManager.CANCELED_DROP_TTL_MS
+            )
+            activeDragLeaseTokens = emptyList()
+        }
+        onPanelDismissAll = null
         onPrepareBeforeDrag = null
+        onNativeDragBegin = null
+        onNativeDragComplete = null
         this.onResolvePendingDockDrop = null
         this.onEmptyDropRestore = null
+        this.onSelectionChanged = null
         panelRoot?.animate()?.cancel()
         itemRowViews.values.forEach { it.animate().cancel() }
         panelWindowAnimator?.cancel()
@@ -1149,11 +1176,13 @@ internal class TransferStationController(
                 setTextColor(if (panelIsDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK)
                 maxLines = 1
             }
+            val captionText = item.text.trim().replace('\n', ' ')
             val sub = TextView(appContext).apply {
-                text = item.mimeType.substringAfter('/').uppercase()
+                text = if (captionText.isNotBlank()) captionText else item.mimeType.substringAfter('/').uppercase()
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(if (panelIsDark) OverlayDesignTokens.DARK_SECONDARY_INK else OverlayDesignTokens.LIGHT_SECONDARY_INK)
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             labelCol.addView(title)
             labelCol.addView(sub)
@@ -1314,18 +1343,18 @@ internal class TransferStationController(
         row.isEnabled = false
         row.setOnTouchListener(null)
         row.animate().cancel()
-        row.animate()
-            .setStartDelay(0L)
-            .translationX(swipeDir * dp(120).toFloat())
-            .scaleY(0.86f)
-            .alpha(0f)
-            .setDuration(140L)
-            .setInterpolator(OverlayDesignTokens.exitInterpolator())
-            .withEndAction {
-                selectedIds.remove(itemId)
-                TransferStationStore.removeByIds(appContext, setOf(itemId))
-            }
-            .start()
+        selectedIds.remove(itemId)
+        TransferStationStore.removeByIds(appContext, setOf(itemId))
+        if (row.parent != null) {
+            row.animate()
+                .setStartDelay(0L)
+                .translationX(swipeDir * dp(120).toFloat())
+                .scaleY(0.86f)
+                .alpha(0f)
+                .setDuration(140L)
+                .setInterpolator(OverlayDesignTokens.exitInterpolator())
+                .start()
+        }
     }
 
     private fun refreshSelectionVisuals() {
@@ -1352,6 +1381,7 @@ internal class TransferStationController(
                     .start()
             }
         }
+        onSelectionChanged?.invoke(currentTargetItems())
     }
 
     private fun applyItemCardStyle(view: View, selected: Boolean) {
@@ -1388,10 +1418,11 @@ internal class TransferStationController(
         rawY: Float
     ) {
         val all = TransferStationStore.items()
+        val freshPressed = all.firstOrNull { it.id == pressedItem.id } ?: pressedItem
         val itemsToDrag = if (selectedIds.isNotEmpty()) {
-            all.filter { it.id in selectedIds }.ifEmpty { listOf(pressedItem) }
+            all.filter { it.id in selectedIds }.ifEmpty { listOf(freshPressed) }
         } else {
-            listOf(pressedItem)
+            listOf(freshPressed)
         }
         if (itemsToDrag.isEmpty()) return
 
@@ -1439,8 +1470,17 @@ internal class TransferStationController(
         }.getOrDefault(false)
 
         if (!started) {
+            cancelNativeDragWatchdog()
             nativeDragInFlight = false
             activeDragSession = null
+            if (activeDragLeaseTokens.isNotEmpty()) {
+                HyperFreeformLauncher.releaseTempMediaLeases(
+                    appContext,
+                    activeDragLeaseTokens,
+                    extendTtlMs = TempMediaLeaseManager.CANCELED_DROP_TTL_MS
+                )
+                activeDragLeaseTokens = emptyList()
+            }
             for (rowView in itemRowViews.values) {
                 rowView.animate().cancel()
                 rowView.translationX = 0f
@@ -1453,11 +1493,13 @@ internal class TransferStationController(
             if (restoreCb != null) {
                 restoreCb.invoke()
             } else {
+                val dismissAllCb = onPanelDismissAll
                 dismissPanelImmediate()
-                onPanelDismissAll?.invoke()
+                dismissAllCb?.invoke()
             }
             return
         }
+        armNativeDragWatchdog()
 
         // Shrink the panel host to 1x1 off-screen while keeping it attached as the ACTION_DRAG_ENDED receiver.
         panelDialog?.window?.let { win ->
@@ -1712,7 +1754,7 @@ internal class TransferStationController(
 
         if (isWindowGlass) {
             HyperMaterialHelper.runWhenMaterialReady(dlg) {
-                if (stashDragDialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+                if (stashDragDialog !== dlg || !dlg.isShowing || liveDragCardExiting) return@runWhenMaterialReady
                 val win = dlg.window ?: return@runWhenMaterialReady
                 val actualW = rootView.width.takeIf { it > 0 } ?: estW
                 val actualH = rootView.height.takeIf { it > 0 } ?: estH
@@ -1723,7 +1765,7 @@ internal class TransferStationController(
                 scaleTarget.scaleX = 0.86f
                 scaleTarget.scaleY = 0.86f
                 val revealFrontAndBack = {
-                    if (stashDragDialog === dlg && dlg.isShowing && !stashDragRevealed) {
+                    if (stashDragDialog === dlg && dlg.isShowing && !stashDragRevealed && !liveDragCardExiting) {
                         stashDragRevealed = true
                         pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
                         pendingStashDragRevealRunnable = null
@@ -2955,6 +2997,9 @@ internal class TransferStationController(
     }
 
     fun updateLiveDragCardPosition(rawX: Float, rawY: Float, hoveringDock: Boolean) {
+        if (nativeDragInFlight) {
+            armNativeDragWatchdog()
+        }
         pendingDragRawX = rawX
         pendingDragRawY = rawY
         pendingDragHoverDock = hoveringDock
@@ -2965,6 +3010,7 @@ internal class TransferStationController(
     }
 
     private fun applyLiveDragCardPosition(rawX: Float, rawY: Float, hoveringDock: Boolean) {
+        if (liveDragCardExiting) return
         lastLiveDragRawX = rawX
         lastLiveDragRawY = rawY
         val dlg = stashDragDialog ?: return
@@ -3022,6 +3068,12 @@ internal class TransferStationController(
         durationMs: Long = 125L,
         onEnd: () -> Unit
     ) {
+        liveDragCardExiting = true
+        stashDragRevealed = true
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        pendingFirstSampleCallback = null
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD)
         val dlg = stashDragDialog
         val win = dlg?.window
         if (dlg == null || win == null || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
@@ -3032,8 +3084,6 @@ internal class TransferStationController(
             choreographer.removeFrameCallback(dragFrameCallback)
             dragFrameScheduled = false
         }
-        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingStashDragRevealRunnable = null
         liveDragExitAnimator?.cancel()
 
         val frontW = win.decorView.width.takeIf { it > 0 } ?: stashDragW
@@ -3090,6 +3140,16 @@ internal class TransferStationController(
     }
 
     private fun animateLiveDragCardAcceptedExit(onEnd: () -> Unit) {
+        liveDragCardExiting = true
+        stashDragRevealed = true
+        if (dragFrameScheduled) {
+            choreographer.removeFrameCallback(dragFrameCallback)
+            dragFrameScheduled = false
+        }
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        pendingFirstSampleCallback = null
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD)
         val dlg = stashDragDialog
         val win = dlg?.window
         if (dlg == null || win == null || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
@@ -3210,6 +3270,12 @@ internal class TransferStationController(
         }
 
         // Fly the live drag card + collapsed back stack smoothly back into the restored panel center.
+        liveDragCardExiting = true
+        stashDragRevealed = true
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        pendingFirstSampleCallback = null
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD)
         val dragDlg = stashDragDialog
         val dragWin = dragDlg?.window
         if (dragDlg == null || dragWin == null || !dragDlg.isShowing || !dragWin.decorView.isAttachedToWindow) {
@@ -3220,8 +3286,6 @@ internal class TransferStationController(
             choreographer.removeFrameCallback(dragFrameCallback)
             dragFrameScheduled = false
         }
-        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingStashDragRevealRunnable = null
         liveDragExitAnimator?.cancel()
 
         val destCX = panelTargetX + panelTargetW / 2
@@ -3283,6 +3347,7 @@ internal class TransferStationController(
         liveDragExitAnimator = null
         prevExit?.cancel()
         stashDragRevealed = false
+        liveDragCardExiting = false
         if (dragFrameScheduled) {
             choreographer.removeFrameCallback(dragFrameCallback)
             dragFrameScheduled = false
@@ -3306,22 +3371,40 @@ internal class TransferStationController(
         stashDragHoveringDock = false
     }
 
+    private fun armNativeDragWatchdog() {
+        cancelNativeDragWatchdog()
+        val watchdog = Runnable {
+            pendingNativeDragWatchdog = null
+            if (nativeDragInFlight) {
+                DiagnosticLogger.w("TransferStation", "nativeDragInFlight watchdog timeout; forcing drag end recovery")
+                handleNativeDragEnded(nativeResultAccepted = false)
+            }
+        }
+        pendingNativeDragWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, nativeDragWatchdogMs)
+    }
+
+    private fun cancelNativeDragWatchdog() {
+        pendingNativeDragWatchdog?.let { mainHandler.removeCallbacks(it) }
+        pendingNativeDragWatchdog = null
+    }
+
     private fun handleNativeDragEnded(nativeResultAccepted: Boolean) {
+        cancelNativeDragWatchdog()
         val session = activeDragSession
         val consumedByDock = dropConsumedByDock
-        val fgPkg = activeDragForegroundPkg
         val completeCallback = onNativeDragComplete
         val pendingDockResolver = onResolvePendingDockDrop
-        val dragUris = activeDragMediaUris
-        activeDragMediaUris = emptyList()
+        val dragTokens = activeDragLeaseTokens
+        activeDragLeaseTokens = emptyList()
 
         // If already dropped on a Dock icon, let the Dock drop suction animation own teardown.
         if (consumedByDock) {
-            if (dragUris.isNotEmpty()) {
-                HyperFreeformLauncher.rescheduleTempMediaCleanup(
+            if (dragTokens.isNotEmpty()) {
+                HyperFreeformLauncher.releaseTempMediaLeases(
                     appContext,
-                    dragUris,
-                    HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
+                    dragTokens,
+                    extendTtlMs = TempMediaLeaseManager.DRAG_POST_DROP_TTL_MS
                 )
             }
             return
@@ -3330,34 +3413,22 @@ internal class TransferStationController(
         if (session != null) {
             val handledByPendingDock = pendingDockResolver?.invoke(session) == true
             if (handledByPendingDock) {
-                if (dragUris.isNotEmpty()) {
-                    HyperFreeformLauncher.rescheduleTempMediaCleanup(
+                if (dragTokens.isNotEmpty()) {
+                    HyperFreeformLauncher.releaseTempMediaLeases(
                         appContext,
-                        dragUris,
-                        HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
+                        dragTokens,
+                        extendTtlMs = TempMediaLeaseManager.DRAG_POST_DROP_TTL_MS
                     )
                 }
                 return
             }
             if (nativeResultAccepted) {
-                val hasText = session.items.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
-                val imageItems = session.items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
-                val usedShareIntent = hasText &&
-                    imageItems.isNotEmpty() &&
-                    fgPkg !in RICH_MIXED_DROP_PACKAGES &&
-                    HyperFreeformLauncher.deliverImagesToForegroundApp(
-                        context = appContext,
-                        imageItems = imageItems,
-                        foregroundPackage = fgPkg,
-                        toastMessage = "文字已填入，请发送图片"
+                if (dragTokens.isNotEmpty()) {
+                    HyperFreeformLauncher.releaseTempMediaLeases(
+                        appContext,
+                        dragTokens,
+                        extendTtlMs = TempMediaLeaseManager.DRAG_POST_DROP_TTL_MS
                     )
-                if (dragUris.isNotEmpty()) {
-                    val nextTtl = if (usedShareIntent) {
-                        HyperFreeformLauncher.DEFAULT_TEMP_MEDIA_TTL_MS
-                    } else {
-                        HyperFreeformLauncher.ACCEPTED_DROP_TEMP_MEDIA_TTL_MS
-                    }
-                    HyperFreeformLauncher.rescheduleTempMediaCleanup(appContext, dragUris, nextTtl)
                 }
                 TransferStationStore.removeByIds(appContext, session.itemIds)
                 animateLiveDragCardAcceptedExit {
@@ -3366,11 +3437,11 @@ internal class TransferStationController(
                 return
             }
             // Empty drop: keep items in Transfer Station with a distinct settle-back fade & light tick
-            if (dragUris.isNotEmpty()) {
-                HyperFreeformLauncher.rescheduleTempMediaCleanup(
+            if (dragTokens.isNotEmpty()) {
+                HyperFreeformLauncher.releaseTempMediaLeases(
                     appContext,
-                    dragUris,
-                    HyperFreeformLauncher.CANCELED_DROP_TEMP_MEDIA_TTL_MS
+                    dragTokens,
+                    extendTtlMs = TempMediaLeaseManager.CANCELED_DROP_TTL_MS
                 )
             }
             nativeDragInFlight = false
@@ -3382,11 +3453,11 @@ internal class TransferStationController(
             return
         }
 
-        if (dragUris.isNotEmpty()) {
-            HyperFreeformLauncher.rescheduleTempMediaCleanup(
+        if (dragTokens.isNotEmpty()) {
+            HyperFreeformLauncher.releaseTempMediaLeases(
                 appContext,
-                dragUris,
-                HyperFreeformLauncher.CANCELED_DROP_TEMP_MEDIA_TTL_MS
+                dragTokens,
+                extendTtlMs = TempMediaLeaseManager.CANCELED_DROP_TTL_MS
             )
         }
         dismissPanelImmediate()
@@ -3394,9 +3465,8 @@ internal class TransferStationController(
     }
 
     private fun buildDragClipData(items: List<StashItem>, targetPkg: String): ClipData? {
-        val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
         val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
-        val mergedText = TransferStationStore.mergeTexts(textItems)
+        val mergedText = TransferStationStore.mergeTexts(items)
 
         if (imageItems.isEmpty()) {
             if (mergedText.isBlank()) return null
@@ -3404,20 +3474,25 @@ internal class TransferStationController(
         }
 
         val uris = mutableListOf<Pair<Uri, String>>()
+        val tokens = mutableListOf<TempMediaLeaseManager.LeaseToken>()
         for (img in imageItems) {
             val originalPath = img.imagePath!!
             val staged = stagedDragFiles[originalPath]?.takeIf { it.exists() && it.length() > 0L }
             val file = staged ?: File(originalPath)
             if (!file.exists() || file.length() <= 0L) continue
             val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
-            val pair = HyperFreeformLauncher.prepareShareableUri(
+            val triple = HyperFreeformLauncher.prepareShareableUriWithLease(
                 context = appContext,
                 file = file,
                 format = fmt,
                 targetPkg = targetPkg,
-                payloadType = img.payloadType
+                payloadType = img.payloadType,
+                leasePurpose = TempMediaLeaseManager.LeasePurpose.DRAG_ACTIVE,
+                preferFileProviderOnly = true,
+                allowBlockingTranscode = false
             ) ?: continue
-            uris += pair
+            uris += (triple.first to triple.second)
+            triple.third?.let { tokens += it }
         }
         if (uris.isEmpty()) {
             return if (mergedText.isNotBlank()) ClipData.newPlainText("HyperHaloStash", mergedText) else null
@@ -3431,20 +3506,19 @@ internal class TransferStationController(
         }
         val desc = ClipDescription("HyperHaloStash", mimeTypes.toTypedArray())
         val firstClipItem = if (mergedText.isNotBlank()) {
-            ClipData.Item(mergedText)
+            ClipData.Item(mergedText, null, uris.first().first)
         } else {
             ClipData.Item(uris.first().first)
         }
         val clip = ClipData(desc, firstClipItem)
-        val uriStart = if (mergedText.isNotBlank()) 0 else 1
-        for (i in uriStart until uris.size) {
+        for (i in 1 until uris.size) {
             clip.addItem(ClipData.Item(uris[i].first))
         }
         val authorities = uris.mapNotNull { it.first.authority }.distinct().joinToString(",")
-        activeDragMediaUris = uris.map { it.first }.filter { com.hyperhalo.core.isTempMediaStoreUri(it.toString()) }
+        activeDragLeaseTokens = tokens
         DiagnosticLogger.i(
             "TransferStation",
-            "drag ClipData built items=${clip.itemCount} target=$targetPkg mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities"
+            "drag ClipData built items=${clip.itemCount} target=$targetPkg mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities leases=${tokens.size}"
         )
         return clip
     }
@@ -3563,6 +3637,16 @@ internal class TransferStationController(
     }
 
     private fun animateLiveDragCardCanceledExit(onEnd: () -> Unit) {
+        liveDragCardExiting = true
+        stashDragRevealed = true
+        if (dragFrameScheduled) {
+            choreographer.removeFrameCallback(dragFrameCallback)
+            dragFrameScheduled = false
+        }
+        pendingStashDragRevealRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStashDragRevealRunnable = null
+        pendingFirstSampleCallback = null
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD)
         val dlg = stashDragDialog
         val win = dlg?.window
         if (dlg == null || win == null || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
@@ -3675,23 +3759,33 @@ internal class TransferStationController(
             val path = item.imagePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val existing = stagedDragFiles[path]
             if (existing != null && existing.exists() && existing.length() > 0L) return@mapNotNull null
-            path
+            path to item.payloadType
         }
         if (toStage.isEmpty()) return
         runCatching {
             workerExecutor.execute {
-                for (path in toStage) {
+                for ((path, payloadType) in toStage) {
                     runCatching {
                         val cur = stagedDragFiles[path]
                         if (cur != null && cur.exists() && cur.length() > 0L) return@runCatching
                         val src = File(path)
                         if (!src.exists() || src.length() <= 0L) return@runCatching
-                        if (!src.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) return@runCatching
+                        val isManagedStash = src.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)
+                        val isManagedPortal = src.absolutePath.contains("portal_images")
+                        if (!isManagedStash && !isManagedPortal) return@runCatching
                         val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(src), src.extension)
-                        val staged = HyperFreeformLauncher.prestageStashFile(appContext, src, fmt.ext)
-                        if (staged != null && staged.exists() && staged.length() > 0L) {
-                            stagedDragFiles[path] = staged
+                        val staged = if (isManagedStash) {
+                            HyperFreeformLauncher.prestageStashFile(appContext, src, fmt.ext)
+                        } else {
+                            src
                         }
+                        val effectiveFile = if (staged != null && staged.exists() && staged.length() > 0L) {
+                            stagedDragFiles[path] = staged
+                            staged
+                        } else {
+                            src
+                        }
+                        AnimatedMediaConverter.prewarmForShare(appContext, effectiveFile, fmt, payloadType)
                         if (lookupCachedThumbnail(path, dp(140)) == null) {
                             loadThumbnail(path, dp(140))?.let { bmp ->
                                 putCachedThumbnail("$path@${dp(140)}", bmp)

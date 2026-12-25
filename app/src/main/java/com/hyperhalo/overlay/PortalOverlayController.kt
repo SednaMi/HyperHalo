@@ -172,6 +172,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var activeAnimatedDrawable: AnimatedImageDrawable? = null
     private var dragIsWindowGlass = false
     private var activeAutoScrollStop: (() -> Unit)? = null
+    private var activeSecondarySwipeRouter: SecondarySwipeRouter? = null
     private var activeCapsule: SecondaryCapsule? = null
     private var observedSystemServerSignal = false
     private val transferStationController by lazy {
@@ -363,20 +364,50 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private var lastNightModeMask: Int =
         appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    private var lastOrientation: Int = appContext.resources.configuration.orientation
+    private var lastScreenWidthDp: Int = appContext.resources.configuration.screenWidthDp
+    private var lastScreenHeightDp: Int = appContext.resources.configuration.screenHeightDp
+    private var lastDensityDpi: Int = appContext.resources.configuration.densityDpi
 
     private val configObserver = object : ComponentCallbacks {
         override fun onConfigurationChanged(newConfig: Configuration) {
             val nextMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
-            if (nextMask != lastNightModeMask) {
+            val nextOrientation = newConfig.orientation
+            val nextWidthDp = newConfig.screenWidthDp
+            val nextHeightDp = newConfig.screenHeightDp
+            val nextDensityDpi = newConfig.densityDpi
+            val densityChanged = nextDensityDpi != lastDensityDpi
+            val geometryOrThemeChanged = nextMask != lastNightModeMask ||
+                nextOrientation != lastOrientation ||
+                nextWidthDp != lastScreenWidthDp ||
+                nextHeightDp != lastScreenHeightDp ||
+                densityChanged
+            if (geometryOrThemeChanged) {
                 lastNightModeMask = nextMask
-                if (dockDialog?.isShowing == true) {
+                lastOrientation = nextOrientation
+                lastScreenWidthDp = nextWidthDp
+                lastScreenHeightDp = nextHeightDp
+                lastDensityDpi = nextDensityDpi
+                if (densityChanged) {
+                    roundedIconCache.clear()
+                }
+                if (dockDialog?.isShowing == true ||
+                    dragDialog?.isShowing == true ||
+                    bigBangController != null ||
+                    transferStationController.isPanelOpen ||
+                    backdropView != null ||
+                    isCharging
+                ) {
                     dismissOverlayImmediate()
                 }
             }
         }
 
         @Deprecated("Deprecated in Java")
-        override fun onLowMemory() = Unit
+        override fun onLowMemory() {
+            roundedIconCache.clear()
+            transferStationController.onLowMemory()
+        }
     }
 
     init {
@@ -392,7 +423,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         transferStationController.pruneThumbCache(items)
         if (transferStationController.isPanelOpen) {
             transferStationController.syncItemsChanged(items)
-            val hasText = items.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
+            val hasText = items.any { it.text.isNotBlank() }
             if (!hasText) {
                 pinnedSlotViews["copy"]?.let { copySlot ->
                     if (copySlot.visibility != View.GONE) {
@@ -538,8 +569,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val bounds = realScreenBounds()
             val screenW = bounds.width()
             val screenH = bounds.height()
-            if (screenW > screenH) return@Runnable
             val density = appContext.resources.displayMetrics.density
+            if (NativeSidebarGeometry.isCompactLandscape(screenW, screenH, density)) return@Runnable
             val rawBounds = runCatching {
                 Settings.Secure.getString(appContext.contentResolver, "sidebar_bounds")
             }.getOrNull()
@@ -661,7 +692,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val excluded = setOf(
             appContext.packageName,
             NativeSidebarGeometry.SECURITY_CENTER_PKG,
-            "com.android.systemui"
+            "com.android.systemui",
+            "com.miui.contentextension"
         )
         val (latestPkg, latestMs) = PortalBridgeProvider.getLatestResumedHost()
         if (latestPkg.isNotBlank() && latestPkg !in excluded && latestMs >= overlayShownAtUptimeMs) {
@@ -843,7 +875,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val excludedFg = setOf(
             appContext.packageName,
             NativeSidebarGeometry.SECURITY_CENTER_PKG,
-            "com.android.systemui"
+            "com.android.systemui",
+            "com.miui.contentextension"
         )
         val foregroundPkg = lastObservedTopAppPkg.takeIf { it.isNotBlank() && it !in excludedFg }
             ?: PortalBridgeProvider.getLatestResumedHost().first
@@ -859,6 +892,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dismissOverlayImmediate()
         dismissing = false
         overlayShownAtUptimeMs = SystemClock.uptimeMillis()
+        installOverlaySystemGuards(foregroundPkg)
 
         val stashItems = TransferStationStore.items()
         val isDark = isSystemDarkMode()
@@ -866,22 +900,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val screenW = screenBounds.width()
         val screenH = screenBounds.height()
 
-        val hasText = stashItems.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
-        val representativePayload = if (hasText) {
-            PortalPayload(
-                type = PayloadType.TEXT,
-                text = TransferStationStore.mergeTexts(stashItems)
-            )
-        } else {
-            val firstImg = stashItems.first()
-            PortalPayload(
-                type = firstImg.payloadType,
-                imagePath = firstImg.imagePath
-            )
-        }
+        val hasText = stashItems.any { it.text.isNotBlank() }
+        val firstImg = stashItems.firstOrNull { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        val representativePayload = PortalPayload(
+            type = if (firstImg != null) firstImg.payloadType else PayloadType.TEXT,
+            text = if (hasText) TransferStationStore.mergeTexts(stashItems) else "",
+            imagePath = firstImg?.imagePath
+        )
         val installedPkgs = getInstalledPackagesCached()
-        val matches = IntentRouter.matchLocal(representativePayload, installedPkgs, onlyInstalled = true)
-            .ifEmpty { IntentRouter.matchLocal(representativePayload, installedPkgs, onlyInstalled = false) }
+        val matches = IntentRouter.matchBatch(stashItems, installedPkgs, onlyInstalled = true)
+            .ifEmpty { IntentRouter.matchBatch(stashItems, installedPkgs, onlyInstalled = false) }
         val pinnedMatches = IntentRouter.pinnedUtilityMatches(representativePayload)
             .filterNot { SecondaryActions.isStashRule(it.rule) }
             .let { list -> if (hasText) list else list.filterNot { SecondaryActions.isCopyRule(it.rule) } }
@@ -893,10 +921,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (existing != null && existing.isAttachedToWindow) {
                 existing.animate().cancel()
                 val lp = existing.layoutParams as? WindowManager.LayoutParams
-                if (lp != null && (lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
-                    lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                val clearFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                if (lp != null && (lp.flags and clearFlags) != 0) {
+                    lp.flags = lp.flags and clearFlags.inv()
                     runCatching { windowManager?.updateViewLayout(existing, lp) }
                 }
+                existing.requestFocus()
                 existing.animate().alpha(1f).setDuration(140L).start()
             } else {
                 val backdrop = BackDismissFrameLayout(
@@ -914,8 +945,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
                     PixelFormat.TRANSLUCENT
                 ).apply {
@@ -1010,7 +1040,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     // Snapshot items and keep them in TransferStationStore until OCR finishes
                     // so images remain on disk during async AICR recognition (and stay safe if OCR fails).
                     val snapshotItems = itemsToSend.toList()
-                    val snapshotIds = idsToRemove.toSet()
                     val progressMsg = when {
                         textItems.isNotEmpty() -> "正在识别图片文字并与文本合并…"
                         imageItems.size > 1 -> "正在识别 ${imageItems.size} 张图片中的文字…"
@@ -1022,25 +1051,31 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     ocrJob?.cancel()
                     ocrJob = controllerScope.launch {
                         val segments = mutableListOf<String>()
+                        val succeededIds = linkedSetOf<Long>()
+                        var failedImageCount = 0
                         var lastError = ""
                         for (item in snapshotItems) {
                             when {
                                 item.kind == StashItemKind.TEXT && item.text.isNotBlank() -> {
                                     segments += item.text.trim()
+                                    succeededIds += item.id
                                 }
                                 item.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank() -> {
                                     val res = AicrOcrClient.recognizeImageFile(appContext, item.imagePath)
                                     if (res.status == AicrOcrClient.Status.OK && res.text.isNotBlank()) {
                                         segments += res.text.trim()
-                                    } else if (res.diagnostic.isNotBlank()) {
-                                        lastError = res.diagnostic
+                                        succeededIds += item.id
+                                    } else {
+                                        failedImageCount++
+                                        if (res.diagnostic.isNotBlank()) {
+                                            lastError = res.diagnostic
+                                        }
                                     }
                                 }
                             }
                         }
                         val combined = segments.joinToString("\n\n").trim()
                         if (combined.isNotBlank()) {
-                            TransferStationStore.removeByIds(appContext, snapshotIds)
                             val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
                             val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                             val canPop = (pm == null || pm.isInteractive) &&
@@ -1050,6 +1085,15 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 bigBangController == null &&
                                 !transferStationController.isPanelOpen
                             if (canPop) {
+                                if (succeededIds.isNotEmpty()) {
+                                    TransferStationStore.removeByIds(appContext, succeededIds)
+                                }
+                                if (failedImageCount > 0) {
+                                    SystemToastHelper.show(
+                                        appContext,
+                                        "另有 $failedImageCount 张图片未识别出文字，已保留在中转站"
+                                    )
+                                }
                                 showPortal(
                                     PortalPayload(
                                         type = PayloadType.TEXT,
@@ -1061,7 +1105,15 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                     openBigBangDirectly = true
                                 )
                             } else {
-                                SystemToastHelper.show(appContext, "文字已识别，请重新打开中转站查看")
+                                TransferStationStore.addFromPayload(
+                                    appContext,
+                                    PortalPayload(
+                                        type = PayloadType.TEXT,
+                                        text = combined,
+                                        sourcePackage = snapshotItems.firstOrNull()?.sourcePackage.orEmpty()
+                                    )
+                                )
+                                SystemToastHelper.show(appContext, "文字已识别并存入中转站，请重新打开查看")
                             }
                         } else {
                             SystemToastHelper.show(
@@ -1074,7 +1126,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
             } else {
                 val snapshotItems = itemsToSend.toList()
-                val snapshotIds = idsToRemove.toSet()
                 val slotLoc = IntArray(2)
                 target.view.getLocationOnScreen(slotLoc)
                 val targetCX = if (target.view.width > 0) slotLoc[0] + target.view.width / 2 else screenW / 2
@@ -1104,10 +1155,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     )
                 }
                 transferStationController.animateLiveDragCardSuctionTo(targetCX, targetCY, 125L) {
-                    val ok = HyperFreeformLauncher.launchStashItems(appContext, target.match, snapshotItems)
-                    if (ok) {
-                        TransferStationStore.removeByIds(appContext, snapshotIds)
-                    } else {
+                    val ok = HyperFreeformLauncher.launchStashItems(
+                        appContext,
+                        target.match,
+                        snapshotItems
+                    ) { consumedIds ->
+                        if (consumedIds.isNotEmpty()) {
+                            TransferStationStore.removeByIds(appContext, consumedIds)
+                        }
+                    }
+                    if (!ok) {
                         DiagnosticLogger.w(
                             "PortalOverlayController",
                             "TransferStation launchStashItems returned false for rule=${target.match.rule.id}"
@@ -1118,54 +1175,64 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
-        matches.forEachIndexed { idx, match ->
-            val slotFrame = FrameLayout(appContext).apply {
-                val size = dp(48)
-                layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    bottomMargin = if (idx == matches.lastIndex) 0 else dp(8)
-                }
-                clipChildren = false
-                clipToPadding = false
-                background = GradientDrawable().apply {
-                    setColor(Color.TRANSPARENT)
-                    cornerRadius = dp(12).toFloat()
-                }
-                setPadding(dp(1), dp(1), dp(1), dp(1))
-                outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(v: View, outline: Outline) {
-                        val pad = dp(1)
-                        val w = v.width - pad * 2
-                        val h = v.height - pad * 2
-                        if (w > 0 && h > 0) {
-                            val r = w * (11f / 46f)
-                            outline.setRoundRect(pad, pad, v.width - pad, v.height - pad, r)
-                            outline.alpha = 0.85f
+        var currentTransferRuleIds = emptyList<String>()
+        val rebuildTransferDockIcons: (List<RouteMatch>) -> Unit = { currentMatches ->
+            val nextRuleIds = currentMatches.map { it.rule.id }
+            if (nextRuleIds != currentTransferRuleIds) {
+                currentTransferRuleIds = nextRuleIds
+                iconListLayout.removeAllViews()
+                dockTargets.removeAll { !it.isPinned }
+                currentMatches.forEachIndexed { idx, match ->
+                    val slotFrame = FrameLayout(appContext).apply {
+                        val size = dp(48)
+                        layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                            bottomMargin = if (idx == currentMatches.lastIndex) 0 else dp(8)
+                        }
+                        clipChildren = false
+                        clipToPadding = false
+                        background = GradientDrawable().apply {
+                            setColor(Color.TRANSPARENT)
+                            cornerRadius = dp(12).toFloat()
+                        }
+                        setPadding(dp(1), dp(1), dp(1), dp(1))
+                        outlineProvider = object : ViewOutlineProvider() {
+                            override fun getOutline(v: View, outline: Outline) {
+                                val pad = dp(1)
+                                val w = v.width - pad * 2
+                                val h = v.height - pad * 2
+                                if (w > 0 && h > 0) {
+                                    val r = w * (11f / 46f)
+                                    outline.setRoundRect(pad, pad, v.width - pad, v.height - pad, r)
+                                    outline.alpha = 0.85f
+                                }
+                            }
+                        }
+                        outlineAmbientShadowColor = Color.parseColor(if (isDark) "#29000000" else "#16000000")
+                        outlineSpotShadowColor = Color.parseColor(if (isDark) "#4D000000" else "#26000000")
+                    }
+                    val iconView = ImageView(appContext).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setImageBitmap(loadCachedRuleIconBitmap(match.rule))
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    slotFrame.addView(iconView)
+                    val target = DockTarget(match, slotFrame, slotFrame, isPinned = false)
+                    slotFrame.setOnClickListener { v ->
+                        v.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        val chosenItems = transferStationController.currentTargetItems()
+                        if (chosenItems.isNotEmpty()) {
+                            executeStashTarget(target, chosenItems, chosenItems.map { it.id }.toSet())
                         }
                     }
-                }
-                outlineAmbientShadowColor = Color.parseColor(if (isDark) "#29000000" else "#16000000")
-                outlineSpotShadowColor = Color.parseColor(if (isDark) "#4D000000" else "#26000000")
-            }
-            val iconView = ImageView(appContext).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageBitmap(loadCachedRuleIconBitmap(match.rule))
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            }
-            slotFrame.addView(iconView)
-            val target = DockTarget(match, slotFrame, slotFrame, isPinned = false)
-            slotFrame.setOnClickListener { v ->
-                v.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                val chosenItems = transferStationController.currentTargetItems()
-                if (chosenItems.isNotEmpty()) {
-                    executeStashTarget(target, chosenItems, chosenItems.map { it.id }.toSet())
+                    iconListLayout.addView(slotFrame)
+                    dockTargets += target
                 }
             }
-            iconListLayout.addView(slotFrame)
-            dockTargets += target
         }
+        rebuildTransferDockIcons(matches)
 
         if (hasPinnedZone) {
             clearPinnedIconState()
@@ -1288,15 +1355,34 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
             }
         }
+        val scrollClipLoc = IntArray(2)
         val findDockTargetByScreenY: (Float) -> DockTarget? = { screenY ->
             val loc = reusableDockTargetLoc
+            val hasScrollClip = dockScroll.isAttachedToWindow && dockScroll.height > 0
+            if (hasScrollClip) {
+                dockScroll.getLocationOnScreen(scrollClipLoc)
+            }
+            val scrollTop = scrollClipLoc[1].toFloat()
+            val scrollBottom = (scrollClipLoc[1] + dockScroll.height).toFloat()
             var best: DockTarget? = null
             var bestDist = Float.MAX_VALUE
             for (t in dockTargets) {
+                if (t.view.visibility != View.VISIBLE || !t.view.isAttachedToWindow || t.view.height <= 0) {
+                    continue
+                }
                 t.view.getLocationOnScreen(loc)
-                val cy = loc[1] + t.view.height / 2f
+                val itemTop = loc[1].toFloat()
+                val itemBottom = (loc[1] + t.view.height).toFloat()
+                if (!t.isPinned && hasScrollClip) {
+                    if (itemBottom <= scrollTop || itemTop >= scrollBottom) continue
+                    if (screenY < scrollTop - dp(8) || screenY > scrollBottom + dp(8)) continue
+                }
+                val visibleTop = if (!t.isPinned && hasScrollClip) maxOf(itemTop, scrollTop) else itemTop
+                val visibleBottom = if (!t.isPinned && hasScrollClip) minOf(itemBottom, scrollBottom) else itemBottom
+                val cy = (visibleTop + visibleBottom) / 2f
+                val halfH = (visibleBottom - visibleTop) / 2f
                 val dist = abs(screenY - cy)
-                if (dist < bestDist && dist <= t.view.height / 2f + dp(12)) {
+                if (dist < bestDist && dist <= halfH + dp(12)) {
                     bestDist = dist
                     best = t
                 }
@@ -1528,7 +1614,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 if (bv != null && bv.isAttachedToWindow) {
                     val lp = bv.layoutParams as? WindowManager.LayoutParams
                     if (lp != null) {
-                        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        lp.flags = lp.flags or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         runCatching { windowManager?.updateViewLayout(bv, lp) }
                     }
                     bv.animate().cancel()
@@ -1656,6 +1744,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     },
                     forwardToHost = null
                 )
+                activeSecondarySwipeRouter = transferSwipeRouter
                 activePointerCallback = { action, rawX, rawY ->
                     when (action) {
                         SystemServerHook.MSG_SECONDARY_SWIPE_START -> {
@@ -1784,6 +1873,22 @@ class PortalOverlayController private constructor(private val appContext: Contex
             },
             onRequestDismissAll = {
                 animateAndDismiss(null, backdropView)
+            },
+            onSelectionChanged = { selectedItems ->
+                if (!dismissing && dockDialog === dDialog && selectedItems.isNotEmpty()) {
+                    val updatedMatches = IntentRouter.matchBatch(selectedItems, installedPkgs, onlyInstalled = true)
+                        .ifEmpty { IntentRouter.matchBatch(selectedItems, installedPkgs, onlyInstalled = false) }
+                    rebuildTransferDockIcons(updatedMatches)
+                    dockScroll.scrollTo(0, 0)
+                    val selectedHasText = selectedItems.any { it.text.isNotBlank() }
+                    pinnedSlotViews["copy"]?.let { copySlot ->
+                        val desiredVis = if (selectedHasText) View.VISIBLE else View.GONE
+                        if (copySlot.visibility != desiredVis) {
+                            copySlot.visibility = desiredVis
+                            dDialog.window?.decorView?.invalidateOutline()
+                        }
+                    }
+                }
             }
         )
     }
@@ -1907,6 +2012,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         chargingView = glowView
         isCharging = true
+        installOverlaySystemGuards(payload.sourcePackage)
 
         var chargeStartX = payload.touchX
         var chargeStartY = payload.touchY
@@ -2005,12 +2111,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
         return CardTopHintResolver.fromTranslation(translated)
     }
 
-    private fun removeTopHintDialogImmediate() {
-        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_TOP_HINT)
-        topHintColorAnimator?.cancel()
-        topHintColorAnimator = null
-        topHintTextView = null
-        topHintUseLight = null
+    private fun removeTopHintDialogImmediate(preserveLumaWatch: Boolean = false) {
+        if (!preserveLumaWatch) {
+            LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_TOP_HINT)
+            topHintColorAnimator?.cancel()
+            topHintColorAnimator = null
+            topHintTextView = null
+            topHintUseLight = null
+        }
         topHintJob?.cancel()
         topHintJob = null
         activeTopHint = null
@@ -2274,10 +2382,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 val copyVal = hint.copyValue
                 val toastMsg = hint.copyToast
                 val dlgSnapshot = topHintDialog
+                val clickSessionTok = overlaySessionToken
                 if (dlgSnapshot != null && dlgSnapshot.isShowing) {
                     fadeOutTopHintDialog(95L)
                     mainHandler.postDelayed({
-                        dismissOverlayImmediate()
+                        if (overlaySessionToken == clickSessionTok) {
+                            dismissOverlayImmediate()
+                        }
                         HyperFreeformLauncher.copyTextReliably(appContext, copyVal)
                         SystemToastHelper.show(appContext, toastMsg)
                     }, 95L)
@@ -2370,8 +2481,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         setPointerSessionActive(false)
         chargingAnimator?.cancel()
         chargingAnimator = null
-        val view = chargingView ?: return
+        val view = chargingView
         chargingView = null
+        if (dockDialog?.isShowing != true && !transferStationController.isPanelOpen) {
+            uninstallOverlaySystemGuards()
+        }
+        if (view == null) return
         if (fadeOut) {
             view.animate()
                 .alpha(0f)
@@ -2405,9 +2520,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val settings = PortalPrefs.settings.value
         val smartHoldMode = forceSmartHold ||
             (overrideSide == null && (settings.defaultDockSide == "SMART" || settings.defaultDockSide == "AUTO"))
-        val side = overrideSide ?: when (settings.defaultDockSide) {
-            "LEFT" -> PortalSide.LEFT
-            else -> PortalSide.RIGHT
+        val side = overrideSide ?: when {
+            payload.preferredSide == PortalSide.LEFT -> PortalSide.LEFT
+            settings.defaultDockSide == "LEFT" -> PortalSide.LEFT
+            else -> payload.preferredSide
         }
         val isDark = isSystemDarkMode()
 
@@ -2434,7 +2550,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
             setBackgroundColor(Color.parseColor(if (isDark) "#16000000" else "#0A000000"))
             alpha = 0f
         }
-        val backdropFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        val backdropFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             if (fromLiveCharge || pointerSessionActive) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
@@ -2721,6 +2838,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         }
                         dragController.lockDockSide(activeSide)
 
+                        activeAnimatedDrawable?.stop()
+                        activeAnimatedDrawable = null
                         fadeOutAndDismissDialog(pDialog, dragCard, lifted.isWindowGlass)
 
                         bigBangController?.dismissImmediate()
@@ -2791,7 +2910,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                             outgoingBb.animateOut(95L)
                                         }
                                         backdrop.animate().alpha(0f).setDuration(95L).start()
+                                        val launchSessionTok = overlaySessionToken
                                         mainHandler.postDelayed({
+                                            if (overlaySessionToken != launchSessionTok) return@postDelayed
                                             dismissOverlayImmediate()
                                             HyperFreeformLauncher.launchMatch(appContext, matchToRun, payloadToRun)
                                         }, 95L)
@@ -3172,8 +3293,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             }
                         }
                     }
+                    val exitSessionTok = overlaySessionToken
                     mainHandler.postDelayed({
-                        if (!executed) triggerDockExit()
+                        if (!executed && overlaySessionToken == exitSessionTok && dDialog.isShowing) {
+                            triggerDockExit()
+                        }
                     }, 30L)
 
                     if (lifted.isWindowGlass) {
@@ -3259,7 +3383,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         bigBangController = null
                         activeBigBang.animateOut(95L)
                         backdrop.animate().alpha(0f).setDuration(95L).start()
+                        val clickLaunchTok = overlaySessionToken
                         mainHandler.postDelayed({
+                            if (overlaySessionToken != clickLaunchTok) return@postDelayed
                             dismissOverlayImmediate()
                             HyperFreeformLauncher.launchMatch(appContext, matchToRun, payloadToRun)
                         }, 95L)
@@ -3872,17 +3998,24 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         dragRoot.post { showStackNow() }
                     }
 
+                    val mergedText = TransferStationStore.mergeTexts(collectedItems)
+                    if (mergedText.isNotBlank() && mergedText != activePayload.text) {
+                        activePayload = activePayload.copy(text = mergedText)
+                    }
+                    val refreshedMatches = IntentRouter.matchBatch(collectedItems, installedPkgs, onlyInstalled = true)
+                        .ifEmpty { IntentRouter.matchBatch(collectedItems, installedPkgs, onlyInstalled = false) }
+                    val refreshedPinned = if (!hadTextBefore && !isIncomingImage) {
+                        IntentRouter.pinnedTextMatches(activePayload)
+                    } else {
+                        dockTargets.filter { it.isPinned }.map { it.match }
+                    }
+                    latestMatchesById = (refreshedMatches + refreshedPinned).associateBy { it.rule.id }
                     if (!hadTextBefore && !isIncomingImage) {
-                        val mergedText = TransferStationStore.mergeTexts(
-                            collectedItems.filter { it.kind == StashItemKind.TEXT }
-                        )
-                        activePayload = activePayload.copy(type = PayloadType.TEXT, text = mergedText)
-                        val refreshedMatches = IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = true)
-                            .ifEmpty { IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = false) }
-                        val refreshedPinned = IntentRouter.pinnedTextMatches(activePayload)
-                        latestMatchesById = (refreshedMatches + refreshedPinned).associateBy { it.rule.id }
-                        currentDockRuleIds = refreshedMatches.map { it.rule.id }
                         rebuildPinnedTargets(refreshedPinned, false)
+                    }
+                    val nextRuleIds = refreshedMatches.map { it.rule.id }
+                    if (nextRuleIds != currentDockRuleIds) {
+                        currentDockRuleIds = nextRuleIds
                         rebuildDockTargets(refreshedMatches, false)
                     }
                     if (shouldDirectStashNow()) {
@@ -4173,9 +4306,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
+        var dockSwitchGeneration = 0
         val expandOrSwitchDock: (PortalSide) -> Unit = { newSide ->
             if (!dismissing) {
                 if (!dockExpanded) {
+                    val switchGen = ++dockSwitchGeneration
                     dockExpanded = true
                     currentDockSide = newSide
                     dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -4199,7 +4334,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     }
                     dragController.setDockSide(newSide, expanded = true)
                     HyperMaterialHelper.runWhenMaterialReady(dDialog) {
-                        if (dismissing || dockDialog !== dDialog || !dDialog.isShowing || currentDockSide != newSide) {
+                        if (dismissing || dockDialog !== dDialog || !dDialog.isShowing ||
+                            dockSwitchGeneration != switchGen || currentDockSide != newSide
+                        ) {
                             return@runWhenMaterialReady
                         }
                         animateSlotViewsEntrance(dockTargets.map { it.view }, false)
@@ -4212,12 +4349,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             durationMs = 170L,
                             interpolator = DecelerateInterpolator(1.6f)
                         ) {
-                            if (!dismissing && dockDialog === dDialog) {
+                            if (!dismissing && dockDialog === dDialog && dockSwitchGeneration == switchGen) {
                                 startDockPinnedLumaWatches(resetCache = true)
                             }
                         }
                     }
                 } else if (currentDockSide != newSide) {
+                    val switchGen = ++dockSwitchGeneration
                     currentDockSide = newSide
                     dragController.setDockSide(newSide, expanded = false)
                     dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -4232,7 +4370,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         durationMs = 95L,
                         interpolator = AccelerateInterpolator()
                     ) {
-                        if (dismissing) return@animateDialogWindow
+                        if (dismissing || dockDialog !== dDialog || !dDialog.isShowing ||
+                            dockSwitchGeneration != switchGen
+                        ) {
+                            return@animateDialogWindow
+                        }
                         val targetSide = currentDockSide ?: PortalSide.RIGHT
                         dDialog.window?.let { win ->
                             val lp = win.attributes
@@ -4250,7 +4392,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         prepareSlotViewsForEntrance(dockTargets.map { it.view })
                         dragController.setDockSide(targetSide, expanded = true)
                         HyperMaterialHelper.runWhenMaterialReady(dDialog) {
-                            if (dismissing || dockDialog !== dDialog || !dDialog.isShowing || currentDockSide != targetSide) {
+                            if (dismissing || dockDialog !== dDialog || !dDialog.isShowing ||
+                                dockSwitchGeneration != switchGen || currentDockSide != targetSide
+                            ) {
                                 return@runWhenMaterialReady
                             }
                             animateSlotViewsEntrance(dockTargets.map { it.view }, false)
@@ -4263,7 +4407,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 durationMs = 165L,
                                 interpolator = DecelerateInterpolator(1.6f)
                             ) {
-                                if (!dismissing && dockDialog === dDialog) {
+                                if (!dismissing && dockDialog === dDialog && dockSwitchGeneration == switchGen) {
                                     startDockPinnedLumaWatches(resetCache = true)
                                 }
                             }
@@ -4433,6 +4577,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         )
         secondarySwipeRouter = portalSwipeRouter
+        activeSecondarySwipeRouter = portalSwipeRouter
 
         // Start global continuous single-finger drag bridge when triggered from a live touch
         if (!directBigBangMode && (payload.touchX >= 0f || payload.touchY >= 0f || fromLiveCharge)) {
@@ -5908,12 +6053,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (!file.exists()) return null
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, opts)
-            var sample = 1
-            while (opts.outWidth / sample > reqWidth * 2) {
-                sample *= 2
-            }
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+            val sample = computeThumbnailSampleSize(opts.outWidth, opts.outHeight, reqWidth)
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeFile(path, decodeOpts)
+            val decoded = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
+            val maxEdge = maxOf(decoded.width, decoded.height)
+            if (maxEdge > THUMB_MAX_TEXTURE_DIM_PX) {
+                val scale = THUMB_MAX_TEXTURE_DIM_PX.toFloat() / maxEdge.toFloat()
+                val scaledW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
+                val scaledH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            } else {
+                decoded
+            }
         }.getOrNull()
     }
 
@@ -6009,7 +6163,15 @@ class PortalOverlayController private constructor(private val appContext: Contex
             var baselinePkg = sourcePackage.trim().takeIf { it.isNotEmpty() && it != appContext.packageName }
             var lastEventQueryMs = System.currentTimeMillis()
 
-            while (!dismissing && (dockDialog != null || bigBangController != null || backdropView != null)) {
+            while (!dismissing && (
+                dockDialog != null ||
+                    bigBangController != null ||
+                    backdropView != null ||
+                    transferStationController.isPanelOpen ||
+                    isCharging ||
+                    chargingView != null
+                )
+            ) {
                 delay(280L)
                 if (dismissing) break
 
@@ -6168,6 +6330,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
         cancelChargingSequence(fadeOut = false)
         activeAutoScrollStop?.invoke()
         activeAutoScrollStop = null
+        activeSecondarySwipeRouter?.let { router ->
+            router.onCancel(0f, 0f)
+            router.reset()
+        }
+        activeSecondarySwipeRouter = null
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
         activeAnimators.toList().forEach { it.cancel() }
@@ -6191,7 +6358,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         closingBigBangControllers.clear()
         transferStationController.dismissPanelImmediate()
         transferStationController.hideTriggerButton(animate = false)
-        removeTopHintDialogImmediate()
+        val keepLingeringHintLuma = preserveLingeringHint && lingeringHintDialog != null
+        removeTopHintDialogImmediate(preserveLumaWatch = keepLingeringHintLuma)
         if (!preserveLingeringHint) {
             removeLingeringHintImmediate()
         }
@@ -6419,6 +6587,38 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     allowSettleOvershoot = true
                 )
             }
+        }
+
+        private const val THUMB_MAX_TEXTURE_DIM_PX = 4096
+        private const val THUMB_MAX_SAFE_HEIGHT_PX = 3584
+        private const val THUMB_MAX_PIXELS = 2_000_000L
+
+        internal fun computeThumbnailSampleSize(
+            outWidth: Int,
+            outHeight: Int,
+            reqWidth: Int,
+            maxHeightPx: Int = THUMB_MAX_SAFE_HEIGHT_PX,
+            maxPixels: Long = THUMB_MAX_PIXELS
+        ): Int {
+            if (outWidth <= 0 || outHeight <= 0) return 1
+            val safeReqW = reqWidth.coerceAtLeast(1)
+            val safeMaxH = maxHeightPx.coerceIn(1, THUMB_MAX_TEXTURE_DIM_PX)
+            val safeMaxPixels = maxPixels.coerceAtLeast(1L)
+            var sample = 1
+            while (sample < 1024) {
+                val sampledW = (outWidth / sample).coerceAtLeast(1)
+                val sampledH = (outHeight / sample).coerceAtLeast(1)
+                val pixels = sampledW.toLong() * sampledH.toLong()
+                if (sampledW <= safeReqW * 2 &&
+                    sampledH <= safeMaxH &&
+                    sampledW <= THUMB_MAX_TEXTURE_DIM_PX &&
+                    pixels <= safeMaxPixels
+                ) {
+                    break
+                }
+                sample *= 2
+            }
+            return sample
         }
     }
 }

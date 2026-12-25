@@ -422,4 +422,90 @@ class IntentRouterTest {
         // Regex-replacement metacharacters in captured text must not break substitution.
         assertEquals("app://x?a=%241&b=%5C0&q=%5C0", IntentRouter.buildTargetUri(rule, "\$1 \\0"))
     }
+
+    // ---- B08 / T30 regressions ----
+
+    @Test
+    fun matchBatch_mixedItemsPrioritizeMultimodalAppsAndPreserveGallery() {
+        val mixedItems = listOf(
+            StashItem(
+                id = 1L,
+                kind = StashItemKind.TEXT,
+                text = "周末聚餐照片",
+                imagePath = null,
+                payloadType = PayloadType.TEXT,
+                mimeType = "text/plain",
+                sourcePackage = "com.tencent.mm",
+                createdAtMs = 1_000L
+            ),
+            StashItem(
+                id = 2L,
+                kind = StashItemKind.IMAGE,
+                text = "",
+                imagePath = "/tmp/dinner.jpg",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/jpeg",
+                sourcePackage = "com.tencent.mm",
+                createdAtMs = 2_000L
+            )
+        )
+        val matches = IntentRouter.matchBatch(mixedItems)
+        assertTrue(matches.isNotEmpty())
+        val ids = matches.map { it.rule.id }
+        // Gallery must remain available when batch contains an image
+        assertTrue("gallery" in ids)
+        // Multimodal apps (supporting both text and image) must rank ahead of text-only apps
+        val firstNonMultimodalIdx = matches.indexOfFirst {
+            !(it.rule.supportsText && it.rule.supportsImage) && it.rule.id != "gallery"
+        }
+        val wechatIdx = ids.indexOf("wechat")
+        assertTrue(wechatIdx >= 0)
+        if (firstNonMultimodalIdx >= 0) {
+            assertTrue(wechatIdx < firstNonMultimodalIdx)
+        }
+    }
+
+    @Test
+    fun matchBatch_mixedItemsWithHighSignalUrlStillPinBrowserFirst() {
+        val mixedItems = listOf(
+            StashItem(
+                id = 1L,
+                kind = StashItemKind.TEXT,
+                text = "参考链接 https://example.com/article",
+                imagePath = null,
+                payloadType = PayloadType.TEXT,
+                mimeType = "text/plain",
+                sourcePackage = "com.tencent.mm",
+                createdAtMs = 1_000L
+            ),
+            StashItem(
+                id = 2L,
+                kind = StashItemKind.IMAGE,
+                text = "",
+                imagePath = "/tmp/cover.png",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/png",
+                sourcePackage = "com.tencent.mm",
+                createdAtMs = 2_000L
+            )
+        )
+        val matches = IntentRouter.matchBatch(mixedItems)
+        assertTrue(matches.isNotEmpty())
+        assertEquals("browser", matches.first().rule.id)
+        assertTrue(matches.any { it.rule.id == "gallery" })
+    }
+
+    @Test
+    fun portalPayload_mixedHelpersAndPinnedTextMatchesWorkForImageWithCaption() {
+        val mixed = PortalPayload(
+            type = PayloadType.IMAGE,
+            text = "这是一张配图说明",
+            imagePath = "/tmp/photo.jpg"
+        )
+        assertTrue(mixed.hasText)
+        assertTrue(mixed.hasImage)
+        assertTrue(mixed.isMixed)
+        assertEquals(listOf("bigbang", "copy"), IntentRouter.pinnedTextMatches(mixed).map { it.rule.id })
+        assertTrue(SecondaryActions.isImagePayload(mixed))
+    }
 }

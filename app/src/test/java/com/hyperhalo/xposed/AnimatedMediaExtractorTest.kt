@@ -154,4 +154,66 @@ class AnimatedMediaExtractorTest {
         assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakePlainWidget::class.java))
         assertFalse(AnimatedMediaExtractor.isLikelyAnimatedViewClass(FakePlainWidget::class.java))
     }
+
+    @Test
+    fun `ByteBoundedLruCache enforces total byte cap entry cap and LRU order`() {
+        val cache = AnimatedMediaExtractor.ByteBoundedLruCache<String>(maxEntries = 3, maxTotalBytes = 10)
+        cache["a"] = ByteArray(4)
+        cache["b"] = ByteArray(4)
+        assertEquals(2, cache.size)
+        assertEquals(8, cache.totalBytes)
+
+        // Touch "a" so "b" becomes LRU
+        assertTrue(cache["a"] != null)
+        // Adding "c" (4 bytes) exceeds 10 bytes -> evicts "b"
+        cache["c"] = ByteArray(4)
+        assertTrue(cache.containsKey("a"))
+        assertFalse(cache.containsKey("b"))
+        assertTrue(cache.containsKey("c"))
+        assertEquals(8, cache.totalBytes)
+
+        // Oversized single entry is ignored without corrupting existing entries
+        cache["huge"] = ByteArray(11)
+        assertFalse(cache.containsKey("huge"))
+        assertEquals(2, cache.size)
+        assertEquals(8, cache.totalBytes)
+    }
+
+    @Test
+    fun `isWeChatWxamMagic only accepts wxgf header`() {
+        val wxam = "wxgf\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b".toByteArray(Charsets.US_ASCII)
+        val gif = "GIF89a001122334455".toByteArray(Charsets.US_ASCII)
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0)
+        val shortBytes = "wxgf\u0000\u0001\u0002\u0003".toByteArray(Charsets.US_ASCII)
+
+        assertTrue(AnimatedMediaExtractor.isWeChatWxamMagic(wxam))
+        assertFalse(AnimatedMediaExtractor.isWeChatWxamMagic(gif))
+        assertFalse(AnimatedMediaExtractor.isWeChatWxamMagic(png))
+        assertFalse(AnimatedMediaExtractor.isWeChatWxamMagic(shortBytes))
+    }
+
+    @Test
+    fun `hasPotentialAnimatedMagic fast-filters static headers before full buffer copy`() {
+        val gif = "GIF89a0123456789".toByteArray(Charsets.US_ASCII)
+        val webp = "RIFF1234WEBPVP8X0000".toByteArray(Charsets.US_ASCII)
+        val heif = hexToBytes("00000018667479706d73663100000000")
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0)
+        val jpg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0, 0, 0, 0, 0, 0, 0)
+
+        assertTrue(AnimatedMediaExtractor.hasPotentialAnimatedMagic(gif))
+        assertTrue(AnimatedMediaExtractor.hasPotentialAnimatedMagic(webp))
+        assertTrue(AnimatedMediaExtractor.hasPotentialAnimatedMagic(heif))
+        assertFalse(AnimatedMediaExtractor.hasPotentialAnimatedMagic(png))
+        assertFalse(AnimatedMediaExtractor.hasPotentialAnimatedMagic(jpg))
+        assertFalse(AnimatedMediaExtractor.hasPotentialAnimatedMagic(ByteArray(4)))
+    }
+
+    @Test
+    fun `isAnimatedControllerValueClassName recognizes animated fresco objects`() {
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.imagepipeline.image.CloseableAnimatedImage"))
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.animated.webp.WebPImage"))
+        assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.imagepipeline.image.CloseableStaticBitmap"))
+        assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("android.graphics.drawable.BitmapDrawable"))
+    }
 }

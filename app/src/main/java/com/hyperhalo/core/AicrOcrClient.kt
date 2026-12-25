@@ -16,6 +16,7 @@ import android.os.Messenger
 import android.os.Parcel
 import com.hyperhalo.HyperHaloApp
 import com.hyperhalo.xposed.SystemServerHook
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -24,7 +25,8 @@ import java.io.File
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -47,13 +49,20 @@ object AicrOcrClient {
     private const val CORE_DESCRIPTOR = "com.xiaomi.aicr.IAiCrCoreService"
     private const val CALLBACK_DESCRIPTOR = "com.xiaomi.aicr.ICoreServiceCallback"
     private const val VISION_DESCRIPTOR = "com.xiaomi.aicr.plugin.IVisionService"
-    private val OCR_PLUGIN_CANDIDATES = listOf("OCR_Plugin", "VisionPlugIn", "ocr", "OCR")
+    internal val OCR_PLUGIN_CANDIDATES = listOf(
+        VISION_DESCRIPTOR,
+        "OCR_Plugin",
+        "VisionPlugIn",
+        "ocr",
+        "OCR"
+    )
     private const val MAX_OCR_SIDE = 1600
     private const val BIND_TIMEOUT_MS = 3500L
     private const val SYSTEM_PROXY_TIMEOUT_MS = 6500L
     private const val OCR_TIMEOUT_MS = 10000L
 
-    private val inFlight = AtomicBoolean(false)
+    private val requestSeq = AtomicLong(0L)
+    private val activeRequestId = AtomicLong(0L)
 
     enum class Status {
         OK,
@@ -89,36 +98,99 @@ object AicrOcrClient {
                 )
             }
 
-            if (!inFlight.compareAndSet(false, true)) {
+            val requestId = requestSeq.incrementAndGet()
+            if (!activeRequestId.compareAndSet(0L, requestId)) {
                 return@withContext OcrResult(Status.BIND_FAILED, diagnostic = "正在识字中，请稍候…")
             }
 
             val bitmap = decodeScaledBitmap(file)
                 ?: run {
-                    inFlight.set(false)
+                    activeRequestId.compareAndSet(requestId, 0L)
                     return@withContext OcrResult(Status.INVOKE_FAILED, diagnostic = "无法解码待识别图片")
                 }
+
+            // Reference count guards bitmap.recycle() so a timed-out/cancelled coroutine
+            // can immediately release activeRequestId without recycling a Bitmap still used
+            // by an abandoned blocking Binder worker thread.
+            val bitmapRefs = AtomicInteger(1)
+            fun releaseBitmapRef() {
+                if (bitmapRefs.decrementAndGet() == 0 && !bitmap.isRecycled) {
+                    runCatching { bitmap.recycle() }
+                }
+            }
 
             try {
                 val appCtx = context.applicationContext ?: context
                 // Strategy 1: ALWAYS try system_server (uid=1000) proxy first.
                 // Do NOT gate on HyperHaloApp.isModuleActivated() because XposedServiceHelper
                 // may not be bound yet when HyperHalo is started in background after reboot.
-                val sysResult = recognizeViaSystemServer(appCtx, bitmap)
+                val sysResult = runInterruptibleOcrStage(
+                    label = "HyperHalo-OcrSys-$requestId",
+                    timeoutMs = SYSTEM_PROXY_TIMEOUT_MS + 500L,
+                    acquireRef = { bitmapRefs.incrementAndGet() },
+                    releaseRef = { releaseBitmapRef() }
+                ) {
+                    recognizeViaSystemServer(appCtx, bitmap)
+                }
                 if (sysResult != null) {
                     return@withContext sysResult
                 }
                 // Strategy 2: Direct Binder fallback (only when system_server hook did not reply).
-                withTimeoutOrNull(OCR_TIMEOUT_MS) {
+                runInterruptibleOcrStage(
+                    label = "HyperHalo-OcrDirect-$requestId",
+                    timeoutMs = OCR_TIMEOUT_MS,
+                    acquireRef = { bitmapRefs.incrementAndGet() },
+                    releaseRef = { releaseBitmapRef() }
+                ) {
                     bindAndRecognize(appCtx, bitmap, file)
                 } ?: OcrResult(Status.BIND_FAILED, diagnostic = "调用 AICR 识字超时")
             } finally {
-                if (!bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
-                inFlight.set(false)
+                releaseBitmapRef()
+                activeRequestId.compareAndSet(requestId, 0L)
             }
         }
+
+    /**
+     * Runs a blocking Binder OCR stage on a dedicated abandonable daemon thread so
+     * [withTimeoutOrNull] and coroutine cancellation return promptly without leaving
+     * [activeRequestId] stuck forever.
+     */
+    internal suspend fun <T> runInterruptibleOcrStage(
+        label: String,
+        timeoutMs: Long,
+        acquireRef: () -> Unit = {},
+        releaseRef: () -> Unit = {},
+        block: () -> T
+    ): T? {
+        val deferred = CompletableDeferred<T>()
+        acquireRef()
+        val worker = Thread({
+            try {
+                deferred.complete(block())
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+            } finally {
+                releaseRef()
+            }
+        }, label).apply {
+            isDaemon = true
+        }
+        try {
+            worker.start()
+        } catch (t: Throwable) {
+            releaseRef()
+            throw t
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                deferred.await()
+            }
+        } finally {
+            if (!deferred.isCompleted) {
+                runCatching { worker.interrupt() }
+            }
+        }
+    }
 
     private val sharedReplyThread: HandlerThread by lazy {
         HandlerThread("HyperHaloOcrReply").apply {
@@ -362,22 +434,32 @@ object AicrOcrClient {
                 val supported = runCatching {
                     isSupportMethod?.invoke(coreProxy, pluginName) as? Boolean
                 }.getOrNull()
-                val outBundle = Bundle()
-                val candidate = runCatching {
-                    getPluginMethod.invoke(
-                        coreProxy,
-                        callbackProxy,
-                        clientKey,
-                        pluginName,
-                        "1.0.0",
-                        outBundle
-                    ) as? IBinder
-                }.onFailure { err ->
-                    DiagnosticLogger.w(TAG, "getPluginBinder($pluginName) error: ${err.cause?.message ?: err.message}")
-                }.getOrNull()
+                val minVersions = if (pluginName == VISION_DESCRIPTOR) listOf("", "V2", "1.0.0") else listOf("1.0.0", "")
+                var candidate: IBinder? = null
+                var lastOutBundle = Bundle()
+                for (minVer in minVersions) {
+                    val outBundle = Bundle()
+                    val probed = runCatching {
+                        getPluginMethod.invoke(
+                            coreProxy,
+                            callbackProxy,
+                            clientKey,
+                            pluginName,
+                            minVer,
+                            outBundle
+                        ) as? IBinder
+                    }.onFailure { err ->
+                        DiagnosticLogger.w(TAG, "getPluginBinder($pluginName,$minVer) error: ${err.cause?.message ?: err.message}")
+                    }.getOrNull()
+                    lastOutBundle = outBundle
+                    if (probed != null) {
+                        candidate = probed
+                        break
+                    }
+                }
                 DiagnosticLogger.i(
                     TAG,
-                    "probe plugin=$pluginName supported=$supported binder=${candidate != null} out=$outBundle"
+                    "probe plugin=$pluginName supported=$supported binder=${candidate != null} out=$lastOutBundle"
                 )
                 if (candidate != null) {
                     visionBinder = candidate

@@ -40,6 +40,7 @@ object TransferStationStore {
 
     private val lock = Any()
     private val seq = AtomicLong(1L)
+    private val persistVersion = AtomicLong(0L)
     private val backing = mutableListOf<StashItem>()
     private val initialized = AtomicBoolean(false)
     @Volatile
@@ -183,12 +184,12 @@ object TransferStationStore {
                 if (seq.get() < nextSeqVal) {
                     seq.set(nextSeqVal)
                 }
+                if (trimmed.size != decoded.items.size && (restoredAny || snapshot.isNotEmpty())) {
+                    enqueuePersistLocked(appCtx, snapshot)
+                }
             }
             if (dropped.isNotEmpty()) {
                 runIoAsync { dropped.forEach { deleteTempFile(it) } }
-            }
-            if (trimmed.size != decoded.items.size && (restoredAny || snapshot.isNotEmpty())) {
-                runIoAsync { persistSession(appCtx, snapshot) }
             }
             if (restoredAny) {
                 notifyListeners(snapshot)
@@ -203,7 +204,10 @@ object TransferStationStore {
     private fun sessionIndexFile(context: Context): File =
         File(File(context.cacheDir, STASH_DIR_NAME), SESSION_INDEX_FILE)
 
-    private fun persistSession(context: Context?, snapshot: List<StashItem>) {
+    private fun persistSession(context: Context?, snapshot: List<StashItem>, expectedVersion: Long = Long.MAX_VALUE) {
+        if (expectedVersion != Long.MAX_VALUE && expectedVersion < persistVersion.get()) {
+            return
+        }
         val ctx = context?.applicationContext ?: context ?: appContextRef ?: return
         runCatching {
             val indexFile = sessionIndexFile(ctx)
@@ -245,14 +249,36 @@ object TransferStationStore {
 
     fun isEmpty(): Boolean = synchronized(lock) { backing.isEmpty() }
 
+    private fun enqueuePersistLocked(
+        context: Context?,
+        snapshot: List<StashItem>,
+        evicted: List<StashItem> = emptyList(),
+        cleanIfEmpty: Boolean = false
+    ) {
+        val version = persistVersion.incrementAndGet()
+        val appCtx = context?.applicationContext ?: context ?: appContextRef
+        runIoAsync {
+            evicted.forEach { deleteTempFile(it) }
+            if (cleanIfEmpty && snapshot.isEmpty() && appCtx != null) {
+                if (version >= persistVersion.get()) {
+                    cleanOrphanFiles(appCtx)
+                }
+            } else {
+                persistSession(appCtx, snapshot, expectedVersion = version)
+            }
+        }
+    }
+
     fun addFromPayload(context: Context, payload: PortalPayload): StashItem? {
         init(context)
-        val isImage = payload.type in setOf(
-            PayloadType.IMAGE,
-            PayloadType.SCREENSHOT,
-            PayloadType.GIF,
-            PayloadType.LIVE_PHOTO
-        ) && !payload.imagePath.isNullOrBlank()
+        val isImage = payload.hasImage && (
+            payload.type in setOf(
+                PayloadType.IMAGE,
+                PayloadType.SCREENSHOT,
+                PayloadType.GIF,
+                PayloadType.LIVE_PHOTO
+            ) || payload.isMixed
+        )
 
         if (isImage) {
             val src = File(payload.imagePath!!)
@@ -262,40 +288,59 @@ object TransferStationStore {
                 src.extension
             )
             val id = seq.getAndIncrement()
-            val dir = stashDir(context)
-            val dest = File(dir, "stash_${id}_${System.currentTimeMillis()}.${format.ext}")
-            val copied = runCatching {
-                src.copyTo(dest, overwrite = true)
-                dest.exists() && dest.length() > 0L
-            }.getOrDefault(false)
-            if (!copied) {
-                runCatching { dest.delete() }
-                return null
-            }
+            val nowMs = System.currentTimeMillis()
             val effectiveType = if (format.isAnimated) PayloadType.GIF else payload.type
+            val alreadyInStash = src.absolutePath.contains(STASH_DIR_NAME)
             val item = StashItem(
                 id = id,
                 kind = StashItemKind.IMAGE,
                 text = payload.text.trim(),
-                imagePath = dest.absolutePath,
+                imagePath = src.absolutePath,
                 payloadType = effectiveType,
                 mimeType = format.mimeType,
                 sourcePackage = payload.sourcePackage,
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = nowMs
             )
+            val appCtx = context.applicationContext ?: context
             val snapshot: List<StashItem>
-            val evicted = mutableListOf<StashItem>()
             synchronized(lock) {
                 backing.add(item)
+                val evicted = mutableListOf<StashItem>()
                 while (backing.size > MAX_ITEMS) {
                     evicted.add(backing.removeAt(0))
                 }
                 snapshot = backing.toList()
+                enqueuePersistLocked(appCtx, snapshot, evicted)
             }
-            val appCtx = context.applicationContext ?: context
-            runIoAsync {
-                evicted.forEach { deleteTempFile(it) }
-                persistSession(appCtx, snapshot)
+            if (!alreadyInStash) {
+                runIoAsync {
+                    val dir = stashDir(appCtx)
+                    val dest = File(dir, "stash_${id}_${nowMs}.${format.ext}")
+                    val copied = runCatching {
+                        src.copyTo(dest, overwrite = true)
+                        dest.exists() && dest.length() > 0L
+                    }.getOrDefault(false)
+                    if (!copied) {
+                        runCatching { dest.delete() }
+                        return@runIoAsync
+                    }
+                    var updatedSnapshot: List<StashItem>? = null
+                    var keepDest = false
+                    synchronized(lock) {
+                        val idx = backing.indexOfFirst { it.id == id }
+                        if (idx >= 0) {
+                            backing[idx] = backing[idx].copy(imagePath = dest.absolutePath)
+                            updatedSnapshot = backing.toList()
+                            enqueuePersistLocked(appCtx, updatedSnapshot!!)
+                            keepDest = true
+                        }
+                    }
+                    if (!keepDest) {
+                        runCatching { dest.delete() }
+                    } else if (updatedSnapshot != null) {
+                        notifyListeners(updatedSnapshot!!)
+                    }
+                }
             }
             notifyListeners(snapshot)
             return item
@@ -314,7 +359,6 @@ object TransferStationStore {
 
         val added: StashItem
         val snapshot: List<StashItem>
-        val evicted = mutableListOf<StashItem>()
         synchronized(lock) {
             val last = backing.lastOrNull()
             if (last != null &&
@@ -335,15 +379,12 @@ object TransferStationStore {
                 createdAtMs = nowMs
             )
             backing.add(added)
+            val evicted = mutableListOf<StashItem>()
             while (backing.size > MAX_ITEMS) {
                 evicted.add(backing.removeAt(0))
             }
             snapshot = backing.toList()
-        }
-        val appCtx = appContextRef
-        runIoAsync {
-            evicted.forEach { deleteTempFile(it) }
-            persistSession(appCtx, snapshot)
+            enqueuePersistLocked(appContextRef, snapshot, evicted)
         }
         notifyListeners(snapshot)
         return added
@@ -362,17 +403,9 @@ object TransferStationStore {
                     it.remove()
                 }
             }
+            if (removed.isEmpty()) return
             snapshot = backing.toList()
-        }
-        if (removed.isEmpty()) return
-        val appCtx = context?.applicationContext ?: context ?: appContextRef
-        runIoAsync {
-            removed.forEach { deleteTempFile(it) }
-            if (snapshot.isEmpty() && appCtx != null) {
-                cleanOrphanFiles(appCtx)
-            } else {
-                persistSession(appCtx, snapshot)
-            }
+            enqueuePersistLocked(context, snapshot, removed, cleanIfEmpty = true)
         }
         notifyListeners(snapshot)
     }
@@ -382,23 +415,15 @@ object TransferStationStore {
         synchronized(lock) {
             removed = backing.toList()
             backing.clear()
-        }
-        val appCtx = context?.applicationContext ?: context ?: appContextRef
-        runIoAsync {
-            removed.forEach { deleteTempFile(it) }
-            if (appCtx != null) {
-                cleanOrphanFiles(appCtx)
-            } else {
-                persistSession(null, emptyList())
-            }
+            enqueuePersistLocked(context, emptyList(), removed, cleanIfEmpty = true)
         }
         notifyListeners(emptyList())
     }
 
     fun mergeTexts(items: List<StashItem>, separator: String = "\n"): String {
         return items
-            .filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
-            .joinToString(separator) { it.text.trim() }
+            .mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
+            .joinToString(separator)
     }
 
     private fun deleteTempFile(item: StashItem) {

@@ -515,7 +515,7 @@ object IntentRouter {
      * Fixed bottom utility slots for text payloads ("bigbang", "copy").
      */
     fun pinnedTextMatches(payload: PortalPayload): List<RouteMatch> {
-        if (payload.type != PayloadType.TEXT) return emptyList()
+        if (payload.type != PayloadType.TEXT && !payload.hasText) return emptyList()
         val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val byId = allRules().filter { it.enabled }.associateBy { it.id }
         return listOf("bigbang", "copy").mapNotNull { id ->
@@ -534,19 +534,14 @@ object IntentRouter {
      */
     fun pinnedUtilityMatches(payload: PortalPayload): List<RouteMatch> {
         if (payload.type == PayloadType.TEXT) return pinnedTextMatches(payload)
-        val isImage = payload.type in setOf(
-            PayloadType.IMAGE,
-            PayloadType.SCREENSHOT,
-            PayloadType.GIF,
-            PayloadType.LIVE_PHOTO
-        )
-        if (!isImage) return emptyList()
+        if (!payload.hasImage) return emptyList()
+        val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val byId = allRules().filter { it.enabled }.associateBy { it.id }
         val results = mutableListOf<RouteMatch>()
         byId["bigbang"]?.takeIf { it.supportsImage }?.let { rule ->
             results += RouteMatch(
                 rule = rule,
-                queryText = "",
+                queryText = text,
                 confidence = 1.0f,
                 reason = "图片识字 / 大爆炸"
             )
@@ -554,7 +549,7 @@ object IntentRouter {
         byId["copy"]?.let { rule ->
             results += RouteMatch(
                 rule = rule,
-                queryText = "",
+                queryText = text,
                 confidence = 1.0f,
                 reason = "存入中转站"
             )
@@ -854,6 +849,143 @@ object IntentRouter {
                 reason = item.reason,
                 extractedGroups = item.extractedGroups
             )
+        }
+    }
+
+    /**
+     * Multi-modal batch routing for Transfer Station selections (pure text, pure image, or mixed).
+     * For mixed text + image batches:
+     * - Preserves high-confidence text direct intents (phone, regex, cloud drive, express, URL, calendar)
+     * - Prioritizes multimodal targets supporting both text and image (WeChat, QQ, Notes, AI, etc.)
+     * - Retains "Save to Gallery" for the image subset instead of hiding it behind text routing
+     */
+    fun matchBatch(
+        items: List<StashItem>,
+        installedPackages: Set<String>? = null,
+        onlyInstalled: Boolean = false,
+        customOrderOverride: List<String>? = null
+    ): List<RouteMatch> {
+        if (items.isEmpty()) return emptyList()
+        val mergedText = TransferStationStore.mergeTexts(items)
+        val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
+        val hasText = mergedText.isNotBlank()
+        val hasImage = imageItems.isNotEmpty()
+        val firstSourcePkg = items.firstOrNull { it.sourcePackage.isNotBlank() }?.sourcePackage.orEmpty()
+
+        if (!hasImage) {
+            return matchLocal(
+                payload = PortalPayload(
+                    type = PayloadType.TEXT,
+                    text = mergedText,
+                    sourcePackage = firstSourcePkg
+                ),
+                installedPackages = installedPackages,
+                onlyInstalled = onlyInstalled,
+                customOrderOverride = customOrderOverride
+            )
+        }
+        val firstImg = imageItems.first()
+        if (!hasText) {
+            return matchLocal(
+                payload = PortalPayload(
+                    type = firstImg.payloadType,
+                    text = "",
+                    imagePath = firstImg.imagePath,
+                    sourcePackage = firstImg.sourcePackage
+                ),
+                installedPackages = installedPackages,
+                onlyInstalled = onlyInstalled,
+                customOrderOverride = customOrderOverride
+            )
+        }
+
+        val textMatches = matchLocal(
+            payload = PortalPayload(
+                type = PayloadType.TEXT,
+                text = mergedText,
+                sourcePackage = firstSourcePkg
+            ),
+            installedPackages = installedPackages,
+            onlyInstalled = onlyInstalled,
+            customOrderOverride = customOrderOverride
+        )
+        val imageMatches = matchLocal(
+            payload = PortalPayload(
+                type = firstImg.payloadType,
+                text = mergedText,
+                imagePath = firstImg.imagePath,
+                sourcePackage = firstImg.sourcePackage
+            ),
+            installedPackages = installedPackages,
+            onlyInstalled = onlyInstalled,
+            customOrderOverride = customOrderOverride
+        )
+
+        val highSignalTextReasons = setOf(
+            "正则直达", "拨打电话", "存入通讯录", "网盘直达", "支付宝查快递",
+            "查快递", "识别到淘口令", "识别到京东口令", "打开网盘链接", "打开链接", "创建日程"
+        )
+
+        data class BatchCandidate(
+            val match: RouteMatch,
+            val tier: Int,
+            val orderIndex: Int
+        )
+
+        val mergedById = LinkedHashMap<String, BatchCandidate>()
+        var seqIdx = 0
+
+        fun offer(match: RouteMatch, tier: Int) {
+            val existing = mergedById[match.rule.id]
+            if (existing == null || tier > existing.tier) {
+                mergedById[match.rule.id] = BatchCandidate(
+                    match = match,
+                    tier = tier,
+                    orderIndex = existing?.orderIndex ?: seqIdx++
+                )
+            }
+        }
+
+        for (m in textMatches) {
+            val isUninstalled = m.reason.endsWith("（未安装）")
+            val isHighSignal = !isUninstalled && m.reason in highSignalTextReasons
+            val isMultimodal = !isUninstalled && m.rule.supportsText && m.rule.supportsImage
+            val tier = when {
+                isHighSignal -> 3
+                isMultimodal -> 2
+                isUninstalled -> -1
+                else -> 0
+            }
+            offer(m, tier)
+        }
+
+        for (m in imageMatches) {
+            val isUninstalled = m.reason.endsWith("（未安装）")
+            val isGallery = m.rule.id == "gallery" || m.rule.schemeTemplate == "action://save_gallery"
+            val isMultimodal = !isUninstalled && m.rule.supportsText && m.rule.supportsImage
+            val tier = when {
+                isMultimodal -> 2
+                isGallery && !isUninstalled -> 1
+                isUninstalled -> -1
+                else -> 0
+            }
+            val effectiveMatch = if (m.queryText.isBlank()) m.copy(queryText = mergedText) else m
+            offer(effectiveMatch, tier)
+        }
+
+        val sorted = mergedById.values.sortedWith(
+            compareByDescending<BatchCandidate> { it.tier }
+                .thenBy { it.orderIndex }
+        )
+        val total = sorted.size
+        val step = if (total <= 1) {
+            0f
+        } else {
+            ((0.99f - 0.20f) / (total - 1)).coerceAtMost(0.03f)
+        }
+        return sorted.mapIndexed { idx, item ->
+            val confidence = (0.99f - idx * step).coerceIn(0.20f, 0.99f)
+            item.match.copy(confidence = confidence)
         }
     }
 

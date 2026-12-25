@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="portal_images" path="portal_images/" />
-    <external-cache-path name="portal_ext_images" path="portal_images/" />
     <cache-path name="logs" path="logs/" />
 </paths>

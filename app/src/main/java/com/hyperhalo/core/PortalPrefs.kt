@@ -91,6 +91,12 @@ object PortalPrefs {
     @Volatile
     private var usingDeviceProtectedPrefs: Boolean = false
 
+    // Tracks local writes made while remotePrefs == null so attaching XposedService later
+    // pushes unsynced local changes to remote instead of clobbering them with stale remote data.
+    private var localSettingsDirty: Boolean = false
+    private var localCustomRulesDirty: Boolean = false
+    private var localUrlCleanRulesDirty: Boolean = false
+
     // In-memory caches for the hot read paths; always guarded by prefsLock for writes and
     // invalidated on every write / reload / remote attach+detach.
     @Volatile
@@ -101,7 +107,9 @@ object PortalPrefs {
 
     private val remoteChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == KEY_CUSTOM_RULES_JSON || key == KEY_URL_CLEAN_RULES_JSON) {
-            invalidateRuleCaches()
+            synchronized(prefsLock) {
+                invalidateRuleCaches()
+            }
         }
     }
 
@@ -152,31 +160,60 @@ object PortalPrefs {
                     .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(_urlCleanRules.value))
                     .apply()
             }
+            localSettingsDirty = false
+            localCustomRulesDirty = false
+            localUrlCleanRulesDirty = false
         } else {
-            val loaded = runCatching { readSettingsFrom(remote) }.getOrDefault(_settings.value)
-            val hasOrder = runCatching { remote.contains(KEY_RULE_ORDER_IDS_JSON) }.getOrDefault(true)
-            val mergedLoaded = if (
-                loaded.ruleOrderIds.isEmpty() &&
-                !hasOrder &&
-                _settings.value.ruleOrderIds.isNotEmpty()
-            ) {
-                loaded.copy(ruleOrderIds = _settings.value.ruleOrderIds).also {
-                    writeSettingsTo(remote, it)
-                }
+            val effectiveSettings = if (localSettingsDirty) {
+                writeSettingsTo(remote, _settings.value)
+                localSettingsDirty = false
+                _settings.value
             } else {
-                loaded
+                val loaded = runCatching { readSettingsFrom(remote) }.getOrDefault(_settings.value)
+                val hasOrder = runCatching { remote.contains(KEY_RULE_ORDER_IDS_JSON) }.getOrDefault(true)
+                if (
+                    loaded.ruleOrderIds.isEmpty() &&
+                    !hasOrder &&
+                    _settings.value.ruleOrderIds.isNotEmpty()
+                ) {
+                    loaded.copy(ruleOrderIds = _settings.value.ruleOrderIds).also {
+                        writeSettingsTo(remote, it)
+                    }
+                } else {
+                    loaded
+                }
             }
-            val loadedRules = runCatching { readCustomRulesFrom(remote) }.getOrDefault(_customRules.value)
-            val loadedCleanRules = runCatching { readUrlCleanRulesFrom(remote) }.getOrDefault(_urlCleanRules.value)
-            _settings.value = mergedLoaded
-            _customRules.value = loadedRules
-            _urlCleanRules.value = loadedCleanRules
+            val effectiveRules = if (localCustomRulesDirty) {
+                runCatching {
+                    remote.edit()
+                        .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(_customRules.value))
+                        .apply()
+                }
+                localCustomRulesDirty = false
+                _customRules.value
+            } else {
+                runCatching { readCustomRulesFrom(remote) }.getOrDefault(_customRules.value)
+            }
+            val effectiveCleanRules = if (localUrlCleanRulesDirty) {
+                runCatching {
+                    remote.edit()
+                        .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(_urlCleanRules.value))
+                        .apply()
+                }
+                localUrlCleanRulesDirty = false
+                _urlCleanRules.value
+            } else {
+                runCatching { readUrlCleanRulesFrom(remote) }.getOrDefault(_urlCleanRules.value)
+            }
+            _settings.value = effectiveSettings
+            _customRules.value = effectiveRules
+            _urlCleanRules.value = effectiveCleanRules
             if (::prefs.isInitialized) {
-                writeSettingsTo(prefs, mergedLoaded)
+                writeSettingsTo(prefs, effectiveSettings)
                 runCatching {
                     prefs.edit()
-                        .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(loadedRules))
-                        .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(loadedCleanRules))
+                        .putString(KEY_CUSTOM_RULES_JSON, json.encodeToString(effectiveRules))
+                        .putString(KEY_URL_CLEAN_RULES_JSON, json.encodeToString(effectiveCleanRules))
                         .apply()
                 }
             }
@@ -284,7 +321,13 @@ object PortalPrefs {
             if (::prefs.isInitialized) {
                 writeSettingsTo(prefs, next)
             }
-            remotePrefs?.let { writeSettingsTo(it, next) }
+            val rp = remotePrefs
+            if (rp != null) {
+                writeSettingsTo(rp, next)
+                localSettingsDirty = false
+            } else {
+                localSettingsDirty = true
+            }
         }
     }
 
@@ -355,8 +398,12 @@ object PortalPrefs {
             if (::prefs.isInitialized) {
                 runCatching { prefs.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply() }
             }
-            remotePrefs?.let { rp ->
+            val rp = remotePrefs
+            if (rp != null) {
                 runCatching { rp.edit().putString(KEY_CUSTOM_RULES_JSON, encoded).apply() }
+                localCustomRulesDirty = false
+            } else {
+                localCustomRulesDirty = true
             }
         }
     }
@@ -387,8 +434,12 @@ object PortalPrefs {
             if (::prefs.isInitialized) {
                 runCatching { prefs.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply() }
             }
-            remotePrefs?.let { rp ->
+            val rp = remotePrefs
+            if (rp != null) {
                 runCatching { rp.edit().putString(KEY_URL_CLEAN_RULES_JSON, encoded).apply() }
+                localUrlCleanRulesDirty = false
+            } else {
+                localUrlCleanRulesDirty = true
             }
         }
     }
@@ -438,6 +489,10 @@ object PortalPrefs {
         val valid = parsedRules.take(MAX_IMPORT_RULES).filter {
             it.id.isNotBlank() && it.name.isNotBlank() && it.schemeTemplate.isNotBlank()
         }.mapNotNull {
+            val cleanScheme = it.schemeTemplate.trim()
+            if (!isSafeImportedSchemeTemplate(cleanScheme)) {
+                return@mapNotNull null
+            }
             val pat = it.matchRegex?.trim()?.takeIf { r -> r.isNotEmpty() }
             if (pat != null && runCatching { Regex(pat) }.isFailure) {
                 return@mapNotNull null
@@ -446,7 +501,7 @@ object PortalPrefs {
                 id = it.id.trim(),
                 name = it.name.trim(),
                 packageName = it.packageName.trim(),
-                schemeTemplate = it.schemeTemplate.trim(),
+                schemeTemplate = cleanScheme,
                 matchRegex = pat,
                 activityName = it.activityName?.trim()?.takeIf { a -> a.isNotEmpty() }
             )
@@ -470,6 +525,21 @@ object PortalPrefs {
             }
         }
         valid.size + validClean.size
+    }
+
+    internal fun isSafeImportedSchemeTemplate(template: String): Boolean {
+        val trimmed = template.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.equals("action://process_text", ignoreCase = true) ||
+            trimmed.equals("action://share_text", ignoreCase = true)
+        ) {
+            return true
+        }
+        val colonIdx = trimmed.indexOf(':')
+        if (colonIdx <= 0) return false
+        val scheme = trimmed.substring(0, colonIdx).lowercase()
+        if (scheme == "action") return false
+        return HyperFreeformLauncher.isSafeCustomRuleUri(trimmed, allowTelScheme = false)
     }
 
     private fun stripMarkdownJsonFence(input: String): String {

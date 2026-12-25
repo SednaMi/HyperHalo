@@ -157,24 +157,34 @@ object HyperFreeformLauncher {
     private val lastSharedSweepMs = AtomicLong(0L)
     private val bgPopupGrantAttempted = AtomicBoolean(false)
     private const val SHARED_MEDIA_SUBDIR = "HyperHalo/Shared"
-    private const val SHARED_MEDIA_MIN_AGE_SEC = 5L
+    private const val SHARED_MEDIA_MIN_AGE_SEC = 15L
     private const val SHARED_MEDIA_SWEEP_INTERVAL_MS = 3_000L
-    const val DEFAULT_TEMP_MEDIA_TTL_MS = 4_500L
-    const val ACCEPTED_DROP_TEMP_MEDIA_TTL_MS = 2_000L
-    const val CANCELED_DROP_TEMP_MEDIA_TTL_MS = 0L
-    const val CLIPBOARD_TEMP_MEDIA_TTL_MS = 20_000L
-    private const val MEDIA_STORE_CACHE_MAX = 24
-    private val mediaStoreUriCache = object : LinkedHashMap<String, Uri>(MEDIA_STORE_CACHE_MAX, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Uri>?): Boolean =
-            size > MEDIA_STORE_CACHE_MAX
-    }
-    private val tempMediaDeadlines = ConcurrentHashMap<String, Long>()
+    const val DEFAULT_TEMP_MEDIA_TTL_MS = TempMediaLeaseManager.SHARE_TTL_MS
+    const val ACCEPTED_DROP_TEMP_MEDIA_TTL_MS = TempMediaLeaseManager.DRAG_POST_DROP_TTL_MS
+    const val CANCELED_DROP_TEMP_MEDIA_TTL_MS = TempMediaLeaseManager.CANCELED_DROP_TTL_MS
+    const val CLIPBOARD_TEMP_MEDIA_TTL_MS = TempMediaLeaseManager.CLIPBOARD_TTL_MS
+    internal val leaseManager = TempMediaLeaseManager.default
     private val tempMediaRunnables = ConcurrentHashMap<String, Runnable>()
-    private val deletingMediaUris = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val recentDeletedMediaUris = ConcurrentHashMap<String, Long>()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val sharedPruneExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "HyperHalo-SharedPrune").apply { isDaemon = true }
+    }
+
+    private val BLOCKED_CUSTOM_RULE_SCHEMES = setOf(
+        "file", "content", "intent", "javascript", "data", "vbscript", "android-app",
+        "sms", "smsto", "package", "about", "blob"
+    )
+    private val VALID_SCHEME_REGEX = Regex("^[a-z][a-z0-9+.-]{0,31}$")
+
+    internal fun isSafeCustomRuleUri(uriString: String, allowTelScheme: Boolean = true): Boolean {
+        val trimmed = uriString.trim()
+        if (trimmed.isEmpty()) return false
+        val colonIdx = trimmed.indexOf(':')
+        if (colonIdx <= 0) return false
+        val scheme = trimmed.substring(0, colonIdx).lowercase()
+        if (!VALID_SCHEME_REGEX.matches(scheme)) return false
+        if (!allowTelScheme && scheme == "tel") return false
+        return scheme !in BLOCKED_CUSTOM_RULE_SCHEMES
     }
 
     private val SAFE_DIRECT_SCHEMES = setOf(
@@ -184,28 +194,39 @@ object HyperFreeformLauncher {
         "xhsdiscover", "zhihu", "sinaweibo", "orpheus", "coolmarket", "dianping", "taptap", "alipays"
     )
 
-    fun launchMatch(context: Context, match: RouteMatch, payload: PortalPayload): Boolean {
+    fun launchMatch(
+        context: Context,
+        match: RouteMatch,
+        payload: PortalPayload,
+        skipAutoCopy: Boolean = false,
+        onResult: ((Boolean) -> Unit)? = null
+    ): Boolean {
         if (match.rule.schemeTemplate == "action://save_gallery" || match.rule.id == "gallery") {
-            return GallerySaver.saveToGallery(context, payload.imagePath)
+            return GallerySaver.saveToGallery(context, payload.imagePath, onComplete = onResult)
         }
         if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
-            val isImage = payload.type in setOf(
+            val isImage = payload.hasImage && payload.type in setOf(
                 PayloadType.IMAGE,
                 PayloadType.SCREENSHOT,
                 PayloadType.GIF,
                 PayloadType.LIVE_PHOTO
-            ) && !payload.imagePath.isNullOrBlank()
+            )
             val textToCopy = match.queryText.ifBlank { payload.text }.trim()
             if (isImage && match.queryText.isBlank()) {
                 val ok = copyImageReliably(context, payload.imagePath!!, payload.type)
                 if (ok) {
                     SystemToastHelper.show(context, "图片已复制到剪贴板")
                 }
+                onResult?.invoke(ok)
                 return ok
             }
-            if (textToCopy.isBlank()) return false
+            if (textToCopy.isBlank()) {
+                onResult?.invoke(false)
+                return false
+            }
             copyTextReliably(context, textToCopy)
             SystemToastHelper.show(context, "已复制到剪贴板")
+            onResult?.invoke(true)
             return true
         }
         val settings = PortalPrefs.settings.value
@@ -226,7 +247,9 @@ object HyperFreeformLauncher {
                 val shareCode = UrlExtractor.extractShareCode(match.queryText)
                     ?: UrlExtractor.extractShareCode(payload.text)
                 val fullUrl = UrlExtractor.appendBaiduPanPwdIfNeeded(cleanUrl, shareCode)
-                copyTextReliably(context, fullUrl)
+                if (!skipAutoCopy) {
+                    copyTextReliably(context, fullUrl)
+                }
                 val pkg = resolvedPackage.ifBlank { "com.baidu.netdisk" }
                 val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -244,12 +267,16 @@ object HyperFreeformLauncher {
                         }
                         SystemToastHelper.show(context, toastMsg)
                     }
+                    onResult?.invoke(launched)
                     return launched
                 }
             }
         }
 
-        val intent = buildIntent(context, match, payload, resolvedPackage) ?: return false
+        val intent = buildIntent(context, match, payload, resolvedPackage) ?: run {
+            onResult?.invoke(false)
+            return false
+        }
         val shareCode = maybeApplyShareCodeToLinkIntent(intent, match, payload)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (freeform) {
@@ -257,6 +284,7 @@ object HyperFreeformLauncher {
         }
 
         val textToWrite = when {
+            skipAutoCopy -> null
             shareCode != null -> shareCode
             (settings.autoCopyOnLaunch || match.rule.id in setOf("taobao", "jd", "gemini")) &&
                 textToCopy.isNotBlank() -> textToCopy
@@ -269,11 +297,14 @@ object HyperFreeformLauncher {
                 if (launched && shareCode != null) {
                     SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
                 }
+                onResult?.invoke(launched)
             }
             return true
         }
 
-        return startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+        val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+        onResult?.invoke(launched)
+        return launched
     }
 
     private fun maybeApplyShareCodeToLinkIntent(
@@ -423,13 +454,14 @@ object HyperFreeformLauncher {
             GallerySaver.readFileHeader(file),
             file.extension
         )
-        val uriPair = prepareShareableUri(
+        val uriPair = prepareShareableUriWithLease(
             context = appCtx,
             file = file,
             format = format,
             targetPkg = "",
             payloadType = payloadType,
-            tempMediaTtlMs = CLIPBOARD_TEMP_MEDIA_TTL_MS
+            tempMediaTtlMs = CLIPBOARD_TEMP_MEDIA_TTL_MS,
+            leasePurpose = TempMediaLeaseManager.LeasePurpose.CLIPBOARD
         ) ?: return false
         val uri = uriPair.first
         val mime = uriPair.second
@@ -448,57 +480,60 @@ object HyperFreeformLauncher {
             appCtx.sendBroadcast(intent)
         }
 
-        if (Settings.canDrawOverlays(appCtx)) {
-            val writeWithFocus = Runnable {
-                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@Runnable
-                var removed = false
-                var probeView: View? = null
-                val cleanup = Runnable {
-                    if (!removed) {
-                        removed = true
-                        probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
-                    }
-                }
-                val handler = Handler(Looper.getMainLooper())
-                probeView = object : View(appCtx) {
-                    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-                        super.onWindowFocusChanged(hasWindowFocus)
-                        if (hasWindowFocus && !removed) {
-                            runCatching {
-                                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(clip)
-                            }
-                            handler.removeCallbacks(cleanup)
-                            handler.post(cleanup)
-                        }
-                    }
-                }
-                val lp = WindowManager.LayoutParams(
-                    1,
-                    1,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    alpha = 0.01f
-                }
-                val added = runCatching {
-                    wm.addView(probeView, lp)
-                    true
-                }.getOrDefault(false)
-                if (added) {
-                    handler.postDelayed(cleanup, 600L)
+        writeClipWithFocusFallback(appCtx, clip)
+        return true
+    }
+
+    private fun writeClipWithFocusFallback(appCtx: Context, clip: ClipData) {
+        if (!Settings.canDrawOverlays(appCtx)) return
+        val writeWithFocus = Runnable {
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@Runnable
+            var removed = false
+            var probeView: View? = null
+            val cleanup = Runnable {
+                if (!removed) {
+                    removed = true
+                    probeView?.let { v -> runCatching { wm.removeViewImmediate(v) } }
                 }
             }
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                writeWithFocus.run()
-            } else {
-                Handler(Looper.getMainLooper()).post(writeWithFocus)
+            val handler = Handler(Looper.getMainLooper())
+            probeView = object : View(appCtx) {
+                override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                    super.onWindowFocusChanged(hasWindowFocus)
+                    if (hasWindowFocus && !removed) {
+                        runCatching {
+                            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(clip)
+                        }
+                        handler.removeCallbacks(cleanup)
+                        handler.post(cleanup)
+                    }
+                }
+            }
+            val lp = WindowManager.LayoutParams(
+                1,
+                1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                alpha = 0.01f
+            }
+            val added = runCatching {
+                wm.addView(probeView, lp)
+                true
+            }.getOrDefault(false)
+            if (added) {
+                handler.postDelayed(cleanup, 600L)
             }
         }
-        return true
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeWithFocus.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(writeWithFocus)
+        }
     }
 
     fun prepareShareableUri(
@@ -510,19 +545,45 @@ object HyperFreeformLauncher {
         forceJpegForCompatibility: Boolean = false,
         tempMediaTtlMs: Long = DEFAULT_TEMP_MEDIA_TTL_MS
     ): Pair<Uri, String>? {
+        val result = prepareShareableUriWithLease(
+            context = context,
+            file = file,
+            format = format,
+            targetPkg = targetPkg,
+            payloadType = payloadType,
+            forceJpegForCompatibility = forceJpegForCompatibility,
+            tempMediaTtlMs = tempMediaTtlMs,
+            leasePurpose = TempMediaLeaseManager.LeasePurpose.SHARE
+        ) ?: return null
+        return result.first to result.second
+    }
+
+    fun prepareShareableUriWithLease(
+        context: Context,
+        file: File,
+        format: GallerySaver.ImageFormat,
+        targetPkg: String,
+        payloadType: PayloadType,
+        forceJpegForCompatibility: Boolean = false,
+        tempMediaTtlMs: Long = DEFAULT_TEMP_MEDIA_TTL_MS,
+        leasePurpose: TempMediaLeaseManager.LeasePurpose = TempMediaLeaseManager.LeasePurpose.SHARE,
+        preferFileProviderOnly: Boolean = false,
+        allowBlockingTranscode: Boolean = true
+    ): Triple<Uri, String, TempMediaLeaseManager.LeaseToken?>? {
         val prepared = AnimatedMediaConverter.prepareForShare(
             context = context,
             sourceFile = file,
             format = format,
             targetPkg = targetPkg,
-            payloadType = payloadType
+            payloadType = payloadType,
+            allowBlockingTranscode = allowBlockingTranscode
         )
         var effectiveFile = prepared.file
         var effectiveMime = prepared.mimeType
         val extLower = effectiveFile.extension.lowercase()
         val isStaticCompatExt = extLower in setOf("jpg", "jpeg", "png")
 
-        if (forceJpegForCompatibility && !isStaticCompatExt) {
+        if (forceJpegForCompatibility && !isStaticCompatExt && allowBlockingTranscode) {
             val jpegFile = transcodeToStaticJpeg(context, effectiveFile)
             if (jpegFile != null) {
                 effectiveFile = jpegFile
@@ -542,11 +603,25 @@ object HyperFreeformLauncher {
         effectiveMime = normalizedMime
         val safeExt = effectiveFile.extension.lowercase().ifBlank { format.ext.ifBlank { "jpg" } }
 
-        // Prefer MediaStore URI (content://media/...) so receivers like WhatsApp, WeChat, QQ
-        // get a stock Gallery-style URI supporting OpenableColumns (DISPLAY_NAME, SIZE).
-        // Every temporary MediaStore entry is auto-deleted after tempMediaTtlMs (with system_server
-        // wake-up so MIUI SmartPower freezing never leaves stale images in the Gallery).
-        var uri = publishToMediaStoreForShare(context, effectiveFile, effectiveMime, safeExt, tempMediaTtlMs)
+        // Prefer MediaStore URI (content://media/...) for share intents so receivers like WhatsApp,
+        // WeChat, QQ get a stock Gallery-style URI; for drag-and-drop on main thread, FileProvider
+        // avoids main-thread MediaStore write stalls.
+        var uri: Uri? = null
+        var leaseToken: TempMediaLeaseManager.LeaseToken? = null
+        if (!preferFileProviderOnly) {
+            val published = publishToMediaStoreForShare(
+                context = context,
+                file = effectiveFile,
+                mimeType = effectiveMime,
+                ext = safeExt,
+                ttlMs = tempMediaTtlMs,
+                leasePurpose = leasePurpose
+            )
+            if (published != null) {
+                uri = published.first
+                leaseToken = published.second
+            }
+        }
         if (uri == null) {
             // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
             // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
@@ -597,7 +672,7 @@ object HyperFreeformLauncher {
                 }
             }
         }
-        return uri to effectiveMime
+        return Triple(uri, effectiveMime, leaseToken)
     }
 
     internal fun buildUriClipData(
@@ -623,21 +698,24 @@ object HyperFreeformLauncher {
         file: File,
         mimeType: String,
         ext: String,
-        ttlMs: Long
-    ): Uri? {
+        ttlMs: Long,
+        leasePurpose: TempMediaLeaseManager.LeasePurpose = TempMediaLeaseManager.LeasePurpose.SHARE
+    ): Pair<Uri, TempMediaLeaseManager.LeaseToken>? {
         val appCtx = context.applicationContext ?: context
         val resolver = appCtx.contentResolver
         val cacheKey = computeFileFingerprint(file, mimeType)
-        val cached = synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] }
-        if (cached != null) {
-            val readable = runCatching {
-                resolver.openAssetFileDescriptor(cached, "r")?.use { true } == true
-            }.getOrDefault(false)
-            if (readable) {
-                scheduleTempMediaCleanup(appCtx, cached, ttlMs, allowShorten = false)
-                return cached
-            }
-            synchronized(mediaStoreUriCache) { mediaStoreUriCache.remove(cacheKey, cached) }
+        val cachedHit = leaseManager.lookupCachedAndAcquire(
+            cacheKey = cacheKey,
+            purpose = leasePurpose,
+            ttlMs = ttlMs
+        ) { uriStr ->
+            resolver.openAssetFileDescriptor(Uri.parse(uriStr), "r")?.use { true } == true
+        }
+        if (cachedHit != null) {
+            val (cachedUriStr, token) = cachedHit
+            val cachedUri = Uri.parse(cachedUriStr)
+            scheduleCleanupFromLeaseState(appCtx, cachedUriStr)
+            return cachedUri to token
         }
         val safeExt = ext.lowercase().ifBlank { "jpg" }
         val relPath = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR"
@@ -667,9 +745,15 @@ object HyperFreeformLauncher {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }
             resolver.update(uri, done, null, null)
-            synchronized(mediaStoreUriCache) { mediaStoreUriCache[cacheKey] = uri }
-            scheduleTempMediaCleanup(appCtx, uri, ttlMs, allowShorten = false)
-            uri
+            val uriStr = uri.toString()
+            val token = leaseManager.registerPublishedAndAcquire(
+                cacheKey = cacheKey,
+                uriString = uriStr,
+                purpose = leasePurpose,
+                ttlMs = ttlMs
+            )
+            scheduleCleanupFromLeaseState(appCtx, uriStr)
+            uri to token
         } catch (t: Throwable) {
             Log.w(TAG, "MediaStore write failed: ${t.message}")
             DiagnosticLogger.w(TAG, "MediaStore write failed: ${t.message}")
@@ -678,29 +762,41 @@ object HyperFreeformLauncher {
         }
     }
 
-    private fun scheduleTempMediaCleanup(
-        context: Context,
-        uri: Uri,
-        ttlMs: Long,
-        allowShorten: Boolean
-    ) {
-        val uriStr = uri.toString()
+    private fun scheduleCleanupFromLeaseState(context: Context, uriStr: String) {
         if (!isTempMediaStoreUri(uriStr)) return
         val appCtx = context.applicationContext ?: context
-        val safeDelayMs = ttlMs.coerceIn(200L, 180_000L)
-        val newDeadline = System.currentTimeMillis() + safeDelayMs
-        val effectiveDeadline = tempMediaDeadlines.compute(uriStr) { _, existing ->
-            when {
-                existing == null -> newDeadline
-                allowShorten -> newDeadline
-                else -> max(existing, newDeadline)
+        val remaining = leaseManager.effectiveRemainingMs(uriStr)
+        if (remaining == Long.MAX_VALUE) {
+            // Active drag lease: cancel any pending cleanup timer so drag never loses its URI mid-flight.
+            tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+            runCatching {
+                val intent = Intent(SystemServerHook.ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP).apply {
+                    setPackage(appCtx.packageName)
+                    putExtra("uri", uriStr)
+                    putExtra("cancel", true)
+                }
+                appCtx.sendBroadcast(intent)
             }
-        } ?: newDeadline
-        val effectiveDelayMs = (effectiveDeadline - System.currentTimeMillis()).coerceIn(200L, 180_000L)
-
+            return
+        }
+        if (remaining == null) {
+            tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+            runCatching {
+                val intent = Intent(SystemServerHook.ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP).apply {
+                    setPackage(appCtx.packageName)
+                    putExtra("uri", uriStr)
+                    putExtra("cancel", true)
+                }
+                appCtx.sendBroadcast(intent)
+            }
+            cleanupTempMediaUri(appCtx, uriStr, force = false)
+            return
+        }
+        val effectiveDelayMs = (remaining + 50L).coerceIn(200L, 300_000L)
         tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
-        val cleanupRun = Runnable {
-            tempMediaRunnables.remove(uriStr)
+        lateinit var cleanupRun: Runnable
+        cleanupRun = Runnable {
+            tempMediaRunnables.remove(uriStr, cleanupRun)
             cleanupTempMediaUri(appCtx, uriStr, force = false)
         }
         tempMediaRunnables[uriStr] = cleanupRun
@@ -716,28 +812,33 @@ object HyperFreeformLauncher {
         }
     }
 
+    fun releaseTempMediaLeases(
+        context: Context,
+        tokens: List<TempMediaLeaseManager.LeaseToken>,
+        extendTtlMs: Long = 0L
+    ) {
+        if (tokens.isEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        for (token in tokens) {
+            val decision = leaseManager.releaseLease(token, extendTtlMs = extendTtlMs)
+            if (decision.shouldDeleteNow) {
+                scheduleCleanupFromLeaseState(appCtx, token.uriString)
+            } else if (decision.nextCleanupDelayMs != null) {
+                scheduleCleanupFromLeaseState(appCtx, token.uriString)
+            }
+        }
+    }
+
     fun rescheduleTempMediaCleanup(context: Context, uris: List<Uri>, delayMs: Long) {
         if (uris.isEmpty()) return
         val appCtx = context.applicationContext ?: context
-        if (delayMs <= 0L) {
-            for (uri in uris) {
-                val uriStr = uri.toString()
-                if (!isTempMediaStoreUri(uriStr)) continue
-                tempMediaRunnables.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
-                runCatching {
-                    val intent = Intent(SystemServerHook.ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP).apply {
-                        setPackage(appCtx.packageName)
-                        putExtra("uri", uriStr)
-                        putExtra("cancel", true)
-                    }
-                    appCtx.sendBroadcast(intent)
-                }
-                cleanupTempMediaUri(appCtx, uriStr, force = true)
-            }
-            return
-        }
         for (uri in uris) {
-            scheduleTempMediaCleanup(appCtx, uri, delayMs, allowShorten = true)
+            val uriStr = uri.toString()
+            if (!isTempMediaStoreUri(uriStr)) continue
+            if (delayMs > 0L) {
+                leaseManager.acquireLease(uriStr, TempMediaLeaseManager.LeasePurpose.SHARE, delayMs)
+            }
+            scheduleCleanupFromLeaseState(appCtx, uriStr)
         }
     }
 
@@ -754,43 +855,35 @@ object HyperFreeformLauncher {
             val resolver = appCtx.contentResolver
             if (isTempMediaStoreUri(uriString)) {
                 val key = uriString!!
-                val deadline = tempMediaDeadlines[key]
-                val isDue = force || deadline == null || System.currentTimeMillis() >= deadline - 500L
-                if (isDue) {
-                    if (recentDeletedMediaUris.containsKey(key) || !deletingMediaUris.add(key)) {
-                        tempMediaDeadlines.remove(key)
-                        tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
-                        synchronized(mediaStoreUriCache) {
-                            mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
-                        }
-                    } else {
-                        try {
-                            val uri = Uri.parse(key)
-                            runCatching {
-                                val deleted = resolver.delete(uri, null, null)
-                                recentDeletedMediaUris[key] = System.currentTimeMillis()
-                                if (deleted > 0) {
-                                    DiagnosticLogger.i(TAG, "temp MediaStore image deleted uri=$key")
-                                }
-                            }.onFailure { err ->
-                                if (err is SecurityException) {
-                                    recentDeletedMediaUris[key] = System.currentTimeMillis()
-                                } else {
-                                    DiagnosticLogger.w(TAG, "temp MediaStore delete failed uri=$key err=${err.message}")
-                                }
+                if (leaseManager.tryBeginDelete(key, force = force)) {
+                    var deletedOrGone = false
+                    try {
+                        val uri = Uri.parse(key)
+                        runCatching {
+                            val deleted = resolver.delete(uri, null, null)
+                            deletedOrGone = true
+                            if (deleted > 0) {
+                                DiagnosticLogger.i(TAG, "temp MediaStore image deleted uri=$key")
                             }
-                            if (recentDeletedMediaUris.size > 64) {
-                                val cutoff = System.currentTimeMillis() - 60_000L
-                                recentDeletedMediaUris.entries.removeAll { it.value < cutoff }
+                        }.onFailure { err ->
+                            if (err is SecurityException) {
+                                deletedOrGone = true
+                            } else {
+                                DiagnosticLogger.w(TAG, "temp MediaStore delete failed uri=$key err=${err.message}")
                             }
-                        } finally {
-                            deletingMediaUris.remove(key)
                         }
-                        tempMediaDeadlines.remove(key)
+                    } finally {
+                        leaseManager.finishDelete(key, deletedOrGone = deletedOrGone)
+                    }
+                    if (deletedOrGone) {
                         tempMediaRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
-                        synchronized(mediaStoreUriCache) {
-                            mediaStoreUriCache.entries.removeAll { it.value.toString() == key }
-                        }
+                    }
+                } else if (!force) {
+                    // Guard against early timer wakeup: if bounded lease still has remaining time,
+                    // reschedule cleanup so the temp MediaStore row is never leaked.
+                    val remaining = leaseManager.effectiveRemainingMs(key)
+                    if (remaining != null && remaining != Long.MAX_VALUE) {
+                        mainHandler.post { scheduleCleanupFromLeaseState(appCtx, key) }
                     }
                 }
             }
@@ -832,8 +925,7 @@ object HyperFreeformLauncher {
                     val id = cursor.getLong(idCol)
                     val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                     val uriStr = uri.toString()
-                    val activeDeadline = tempMediaDeadlines[uriStr]
-                    if (activeDeadline != null && nowMs < activeDeadline - 500L) {
+                    if (leaseManager.hasActiveLease(uriStr)) {
                         continue
                     }
                     val addedSec = cursor.getLong(dateCol)
@@ -846,12 +938,17 @@ object HyperFreeformLauncher {
             var deletedCount = 0
             for (delUri in toDelete) {
                 val delStr = delUri.toString()
-                val removed = runCatching { resolver.delete(delUri, null, null) }.getOrDefault(0)
-                if (removed > 0) deletedCount++
-                tempMediaDeadlines.remove(delStr)
-                tempMediaRunnables.remove(delStr)?.let { mainHandler.removeCallbacks(it) }
-                synchronized(mediaStoreUriCache) {
-                    mediaStoreUriCache.entries.removeAll { it.value.toString() == delStr }
+                if (!leaseManager.tryBeginDelete(delStr, force = false)) continue
+                var deletedOrGone = false
+                try {
+                    val removed = runCatching { resolver.delete(delUri, null, null) }.getOrDefault(0)
+                    deletedOrGone = true
+                    if (removed > 0) deletedCount++
+                } finally {
+                    leaseManager.finishDelete(delStr, deletedOrGone = deletedOrGone)
+                }
+                if (deletedOrGone) {
+                    tempMediaRunnables.remove(delStr)?.let { mainHandler.removeCallbacks(it) }
                 }
             }
             if (deletedCount > 0) {
@@ -904,7 +1001,20 @@ object HyperFreeformLauncher {
     }
 
     private fun transcodeToStaticJpeg(context: Context, src: File): File? = runCatching {
-        val bmp: Bitmap? = runCatching {
+        // Prefer ImageDecoder on API 28+ so EXIF orientation is applied automatically.
+        val decodedBmp: Bitmap? = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val (tw, th) = computeJpegTargetSize(info.size.width, info.size.height)
+                    if (tw != info.size.width || th != info.size.height) {
+                        decoder.setTargetSize(tw, th)
+                    }
+                }
+            }.getOrNull()
+        } else {
+            null
+        }) ?: runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(src.absolutePath, bounds)
             val (targetW, targetH) = if (bounds.outWidth > 0 && bounds.outHeight > 0) {
@@ -929,20 +1039,20 @@ object HyperFreeformLauncher {
                     decoded
                 }
             }
-        }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(src)) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val (tw, th) = computeJpegTargetSize(info.size.width, info.size.height)
-                    if (tw != info.size.width || th != info.size.height) {
-                        decoder.setTargetSize(tw, th)
-                    }
-                }
-            }.getOrNull()
+        }.getOrNull()
+        if (decodedBmp == null) return@runCatching null
+        // Composite transparent images onto a white canvas before JPEG compression so alpha
+        // regions never turn solid black.
+        val bmp: Bitmap = if (decodedBmp.hasAlpha()) {
+            val flattened = Bitmap.createBitmap(decodedBmp.width, decodedBmp.height, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(flattened)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            canvas.drawBitmap(decodedBmp, 0f, 0f, null)
+            if (!decodedBmp.isRecycled) decodedBmp.recycle()
+            flattened
         } else {
-            null
+            decodedBmp
         }
-        if (bmp == null) return@runCatching null
         try {
             val dir = PortalBridgeProvider.captureDir(context)
             PortalBridgeProvider.pruneOldCaptures(dir, 28)
@@ -958,44 +1068,72 @@ object HyperFreeformLauncher {
         Log.w(TAG, "transcodeToStaticJpeg failed for ${src.absolutePath}: ${err.message}")
     }.getOrNull()
 
+    private data class MultiImageShareResult(
+        val intent: Intent,
+        val downgradedToSingle: Boolean,
+        val includedImageIds: Set<Long>
+    )
+
     fun launchStashItems(
         context: Context,
         match: RouteMatch,
-        items: List<StashItem>
+        items: List<StashItem>,
+        onComplete: ((Set<Long>) -> Unit)? = null
     ): Boolean {
-        if (items.isEmpty()) return false
+        if (items.isEmpty()) {
+            onComplete?.invoke(emptySet())
+            return false
+        }
+        val allIds = items.map { it.id }.toSet()
         val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
         val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
-        val mergedText = TransferStationStore.mergeTexts(textItems)
+        val mergedText = TransferStationStore.mergeTexts(items)
 
         if (match.rule.schemeTemplate == "action://save_gallery" || match.rule.id == "gallery") {
-            var saved = 0
-            for (img in imageItems) {
-                if (GallerySaver.saveToGallery(context, img.imagePath)) {
-                    saved++
-                }
+            if (imageItems.isEmpty()) {
+                SystemToastHelper.show(context, "未找到可保存的图片")
+                onComplete?.invoke(emptySet())
+                return false
             }
-            return saved > 0
+            val remaining = java.util.concurrent.atomic.AtomicInteger(imageItems.size)
+            val savedIds = Collections.synchronizedSet(HashSet<Long>())
+            var startedAny = false
+            for (img in imageItems) {
+                val started = GallerySaver.saveToGallery(context, img.imagePath) { ok ->
+                    if (ok) savedIds.add(img.id)
+                    if (remaining.decrementAndGet() == 0) {
+                        onComplete?.invoke(savedIds.toSet())
+                    }
+                }
+                if (started) startedAny = true
+            }
+            return startedAny
         }
 
         if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
-            return when {
+            val consumedCopyIds: Set<Long>
+            val ok = when {
                 mergedText.isNotBlank() && imageItems.isEmpty() -> {
                     copyTextReliably(context, mergedText)
                     val msg = if (textItems.size > 1) "已合并复制 ${textItems.size} 条文字" else "已复制到剪贴板"
                     SystemToastHelper.show(context, msg)
+                    consumedCopyIds = allIds
                     true
                 }
                 imageItems.isNotEmpty() && mergedText.isBlank() -> {
                     SystemToastHelper.show(context, "图片不支持复制，请拖入目标应用或相册")
+                    consumedCopyIds = emptySet()
                     false
                 }
                 else -> {
                     copyTextReliably(context, mergedText)
-                    SystemToastHelper.show(context, "已合并复制文字内容")
+                    SystemToastHelper.show(context, "已合并复制文字内容，图片已保留")
+                    consumedCopyIds = textItems.map { it.id }.toSet()
                     true
                 }
             }
+            onComplete?.invoke(if (ok) consumedCopyIds else emptySet())
+            return ok
         }
 
         if (imageItems.isEmpty()) {
@@ -1004,7 +1142,9 @@ object HyperFreeformLauncher {
                 text = mergedText,
                 sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
             )
-            return launchMatch(context, match.copy(queryText = mergedText), payload)
+            return launchMatch(context, match.copy(queryText = mergedText), payload) { ok ->
+                onComplete?.invoke(if (ok) allIds else emptySet())
+            }
         }
 
         if (imageItems.size == 1 && mergedText.isBlank()) {
@@ -1015,7 +1155,9 @@ object HyperFreeformLauncher {
                 imagePath = img.imagePath,
                 sourcePackage = img.sourcePackage
             )
-            return launchMatch(context, match.copy(queryText = ""), payload)
+            return launchMatch(context, match.copy(queryText = ""), payload) { ok ->
+                onComplete?.invoke(if (ok) allIds else emptySet())
+            }
         }
 
         val settings = PortalPrefs.settings.value
@@ -1028,44 +1170,69 @@ object HyperFreeformLauncher {
 
         if (!match.rule.supportsImage && mergedText.isNotBlank()) {
             val firstImg = imageItems.first()
-            copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+            val copiedImg = copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
             val textPayload = PortalPayload(
                 type = PayloadType.TEXT,
                 text = mergedText,
-                sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+                sourcePackage = items.firstOrNull { it.sourcePackage.isNotBlank() }?.sourcePackage.orEmpty()
             )
-            val launchedText = launchMatch(context, match.copy(queryText = mergedText), textPayload)
-            if (launchedText) {
-                SystemToastHelper.show(context, "已传入文字，图片已复制到剪贴板")
+            val consumed = textItems.map { it.id }.toSet() + if (copiedImg) setOf(firstImg.id) else emptySet()
+            return launchMatch(
+                context = context,
+                match = match.copy(queryText = mergedText),
+                payload = textPayload,
+                skipAutoCopy = copiedImg
+            ) { launchedText ->
+                if (launchedText) {
+                    val msg = when {
+                        copiedImg && imageItems.size > 1 -> "已传入文字并复制首张图片，其余图片已保留"
+                        copiedImg -> "已传入文字，图片已复制到剪贴板"
+                        else -> "已传入文字，图片已保留"
+                    }
+                    SystemToastHelper.show(context, msg)
+                }
+                onComplete?.invoke(if (launchedText) consumed else emptySet())
             }
-            return launchedText
         }
 
-        val shareIntent = buildMultiImageShareIntent(
+        val shareResult = buildMultiImageShareIntent(
             context = context,
             imageItems = imageItems,
             targetPkg = resolvedPkg,
             extraText = mergedText
         )
-        if (shareIntent == null) {
+        if (shareResult == null) {
             Log.w(TAG, "buildMultiImageShareIntent returned null for pkg=$resolvedPkg (images=${imageItems.size}, textLen=${mergedText.length})")
             if (mergedText.isNotBlank()) {
                 val textPayload = PortalPayload(
                     type = PayloadType.TEXT,
                     text = mergedText,
-                    sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+                    sourcePackage = items.firstOrNull { it.sourcePackage.isNotBlank() }?.sourcePackage.orEmpty()
                 )
-                return launchMatch(context, match.copy(queryText = mergedText), textPayload)
+                val textOnlyIds = textItems.map { it.id }.toSet()
+                return launchMatch(context, match.copy(queryText = mergedText), textPayload) { ok ->
+                    onComplete?.invoke(if (ok) textOnlyIds else emptySet())
+                }
             }
             if (resolvedPkg.isNotBlank()) {
                 val launchIntent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)
                     ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (launchIntent != null) {
                     if (freeform) launchIntent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
-                    return startWithFreeform(context, launchIntent, resolvedPkg, "", freeform)
+                    val ok = startWithFreeform(context, launchIntent, resolvedPkg, "", freeform)
+                    onComplete?.invoke(if (ok) allIds else emptySet())
+                    return ok
                 }
             }
+            onComplete?.invoke(emptySet())
             return false
+        }
+
+        val shareIntent = shareResult.intent
+        val consumedIds = if (shareResult.downgradedToSingle) {
+            shareResult.includedImageIds + textItems.map { it.id }
+        } else {
+            allIds
         }
 
         val canResolveShare = resolvedPkg.isBlank() ||
@@ -1073,17 +1240,29 @@ object HyperFreeformLauncher {
             context.packageManager.resolveActivity(shareIntent, 0) != null
         if (!canResolveShare && mergedText.isNotBlank()) {
             val firstImg = imageItems.first()
-            copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
+            val copiedImg = copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
             val textPayload = PortalPayload(
                 type = PayloadType.TEXT,
                 text = mergedText,
-                sourcePackage = textItems.firstOrNull()?.sourcePackage.orEmpty()
+                sourcePackage = items.firstOrNull { it.sourcePackage.isNotBlank() }?.sourcePackage.orEmpty()
             )
-            val launchedText = launchMatch(context, match.copy(queryText = mergedText), textPayload)
-            if (launchedText) {
-                SystemToastHelper.show(context, "该应用不支持直接发图，已传入文字并复制图片")
+            val consumed = textItems.map { it.id }.toSet() + if (copiedImg) setOf(firstImg.id) else emptySet()
+            return launchMatch(
+                context = context,
+                match = match.copy(queryText = mergedText),
+                payload = textPayload,
+                skipAutoCopy = copiedImg
+            ) { launchedText ->
+                if (launchedText) {
+                    val msg = when {
+                        copiedImg && imageItems.size > 1 -> "该应用不支持直接发图，已传入文字并复制首张图片，其余图片已保留"
+                        copiedImg -> "该应用不支持直接发图，已传入文字并复制图片"
+                        else -> "该应用不支持直接发图，已传入文字，图片已保留"
+                    }
+                    SystemToastHelper.show(context, msg)
+                }
+                onComplete?.invoke(if (launchedText) consumed else emptySet())
             }
-            return launchedText
         }
         if (!canResolveShare && imageItems.isNotEmpty()) {
             val firstImg = imageItems.first()
@@ -1104,6 +1283,7 @@ object HyperFreeformLauncher {
             if (launched) {
                 SystemToastHelper.show(context, "该应用不支持直接发图，已复制首张图片并打开应用")
             }
+            onComplete?.invoke(if (launched) setOf(firstImg.id) else emptySet())
             return launched
         }
 
@@ -1115,12 +1295,23 @@ object HyperFreeformLauncher {
             copyTextReliably(context, mergedText) {
                 val launched = startWithFreeform(context, shareIntent, resolvedPkg, mergedText, freeform)
                 if (launched) {
-                    SystemToastHelper.show(context, "已发图并同步复制文字")
+                    val msg = if (shareResult.downgradedToSingle) {
+                        "该应用仅支持单图，已发送首张并保留其余图片"
+                    } else {
+                        "已发图并同步复制文字"
+                    }
+                    SystemToastHelper.show(context, msg)
                 }
+                onComplete?.invoke(if (launched) consumedIds else emptySet())
             }
             return true
         }
-        return startWithFreeform(context, shareIntent, resolvedPkg, mergedText, freeform)
+        val launched = startWithFreeform(context, shareIntent, resolvedPkg, mergedText, freeform)
+        if (launched && shareResult.downgradedToSingle) {
+            SystemToastHelper.show(context, "该应用仅支持单图，已发送首张并保留其余图片")
+        }
+        onComplete?.invoke(if (launched) consumedIds else emptySet())
+        return launched
     }
 
     internal fun normalizeForegroundSharePackage(
@@ -1224,7 +1415,7 @@ object HyperFreeformLauncher {
         if (items.isEmpty()) return false
         val textItems = items.filter { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
         val imageItems = items.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
-        val mergedText = TransferStationStore.mergeTexts(textItems)
+        val mergedText = TransferStationStore.mergeTexts(items)
         val validTargetPkg = resolveForegroundTargetPackage(context, foregroundPackage)
 
         return when {
@@ -1249,39 +1440,84 @@ object HyperFreeformLauncher {
                 true
             }
             else -> {
-                if (mergedText.isNotBlank()) {
-                    copyTextReliably(context, mergedText)
-                }
-                val shareIntent = if (validTargetPkg.isNotEmpty()) {
+                val shareResult = if (validTargetPkg.isNotEmpty()) {
                     buildMultiImageShareIntent(
                         context = context,
                         imageItems = imageItems,
                         targetPkg = validTargetPkg,
                         extraText = mergedText
-                    )?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    )
                 } else {
                     null
                 }
+                val shareIntent = shareResult?.intent?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
                 val canShareToFg = shareIntent != null &&
                     context.packageManager.resolveActivity(shareIntent, 0) != null
                 if (canShareToFg && shareIntent != null) {
+                    if (mergedText.isNotBlank()) {
+                        copyTextReliably(context, mergedText) {
+                            val sent = runCatching {
+                                context.startActivity(shareIntent)
+                                true
+                            }.getOrDefault(false)
+                            if (sent) {
+                                SystemToastHelper.show(context, "已发送图片，文字已复制到剪贴板")
+                            }
+                        }
+                        return true
+                    }
                     val sent = runCatching {
                         context.startActivity(shareIntent)
                         true
                     }.getOrDefault(false)
                     if (sent) {
-                        val msg = if (mergedText.isNotBlank()) "已发送图片，文字已复制到剪贴板" else "已发送图片到当前应用"
-                        SystemToastHelper.show(context, msg)
+                        SystemToastHelper.show(context, "已发送图片到当前应用")
                         return true
                     }
                 }
+                // Receiver does not accept direct image share: write a single composite ClipData
+                // (text + first image URI) instead of two conflicting sequential clipboard writes.
                 val firstImg = imageItems.first()
+                if (mergedText.isNotBlank()) {
+                    val file = File(firstImg.imagePath!!)
+                    val uriPair = if (file.exists() && file.length() > 0L) {
+                        val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+                        prepareShareableUriWithLease(
+                            context = context,
+                            file = file,
+                            format = fmt,
+                            targetPkg = "",
+                            payloadType = firstImg.payloadType,
+                            tempMediaTtlMs = CLIPBOARD_TEMP_MEDIA_TTL_MS,
+                            leasePurpose = TempMediaLeaseManager.LeasePurpose.CLIPBOARD
+                        )
+                    } else {
+                        null
+                    }
+                    if (uriPair != null) {
+                        val appCtx = context.applicationContext ?: context
+                        val desc = ClipDescription(
+                            "HyperHaloMixed",
+                            arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN, uriPair.second)
+                        )
+                        val clip = ClipData(desc, ClipData.Item(mergedText, null, uriPair.first))
+                        runCatching {
+                            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(clip)
+                        }
+                        writeClipWithFocusFallback(appCtx, clip)
+                        SystemToastHelper.show(context, "已将文字与首张图片复制到剪贴板")
+                        return true
+                    }
+                    copyTextReliably(context, mergedText)
+                    SystemToastHelper.show(context, "已复制文字到剪贴板")
+                    return true
+                }
                 val copied = copyImageReliably(context, firstImg.imagePath!!, firstImg.payloadType)
                 if (copied) {
-                    val msg = if (mergedText.isNotBlank()) "文字与图片已准备到剪贴板" else "已复制图片到剪贴板"
-                    SystemToastHelper.show(context, msg)
+                    SystemToastHelper.show(context, "已复制图片到剪贴板")
                 }
-                copied || mergedText.isNotBlank()
+                copied
             }
         }
     }
@@ -1300,7 +1536,7 @@ object HyperFreeformLauncher {
                 imageItems = imageItems,
                 targetPkg = validTargetPkg,
                 extraText = ""
-            )?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            )?.intent?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
         } else {
             null
         }
@@ -1329,10 +1565,11 @@ object HyperFreeformLauncher {
         imageItems: List<StashItem>,
         targetPkg: String,
         extraText: String
-    ): Intent? {
+    ): MultiImageShareResult? {
         val needsStaticJpegMulti = imageItems.size > 1 &&
             targetPkg in setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
         val uris = ArrayList<Uri>(imageItems.size)
+        val includedIds = ArrayList<Long>(imageItems.size)
         val mimeTypes = mutableSetOf<String>()
         for (item in imageItems) {
             val file = item.imagePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L } ?: continue
@@ -1346,6 +1583,7 @@ object HyperFreeformLauncher {
                 forceJpegForCompatibility = needsStaticJpegMulti
             ) ?: continue
             uris += pair.first
+            includedIds += item.id
             mimeTypes += pair.second
         }
         if (uris.isEmpty()) return null
@@ -1362,12 +1600,12 @@ object HyperFreeformLauncher {
             }
         }
         val mime = if (mimeTypes.size == 1) mimeTypes.first() else "image/*"
-        val clip = buildUriClipData("HyperHaloStash", uris, mimeTypes.toList())
         val isQqFamily = targetPkg in setOf("com.tencent.mobileqq", "com.tencent.tim")
         fun buildSingleSendIntent(): Intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
+            val singleMime = mimeTypes.firstOrNull() ?: "image/jpeg"
+            type = singleMime
             putExtra(Intent.EXTRA_STREAM, uris.first())
-            clipData = clip
+            clipData = buildUriClipData("HyperHaloStash", listOf(uris.first()), listOf(singleMime))
             if (extraText.isNotBlank() && !isQqFamily) putExtra(Intent.EXTRA_TEXT, extraText)
             if (targetPkg == "com.tencent.mm") {
                 if (extraText.isNotBlank()) {
@@ -1391,8 +1629,13 @@ object HyperFreeformLauncher {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return if (uris.size == 1) {
-            buildSingleSendIntent()
+            MultiImageShareResult(
+                intent = buildSingleSendIntent(),
+                downgradedToSingle = false,
+                includedImageIds = includedIds.toSet()
+            )
         } else {
+            val clip = buildUriClipData("HyperHaloStash", uris, mimeTypes.toList())
             val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 if (targetPkg == "com.tencent.mm") {
                     // WeChat ShareImgUI rejects ACTION_SEND_MULTIPLE containing EXTRA_TEXT or non-image/* MIME.
@@ -1430,10 +1673,19 @@ object HyperFreeformLauncher {
                 targetPkg != context.packageName &&
                 context.packageManager.resolveActivity(multiIntent, 0) == null
             ) {
-                // Gracefully downgrade to single-image + text share if target app lacks ACTION_SEND_MULTIPLE.
-                buildSingleSendIntent()
+                // Gracefully downgrade to single-image + text share if target app lacks ACTION_SEND_MULTIPLE,
+                // keeping remaining images in TransferStationStore instead of silently dropping them.
+                MultiImageShareResult(
+                    intent = buildSingleSendIntent(),
+                    downgradedToSingle = true,
+                    includedImageIds = setOf(includedIds.first())
+                )
             } else {
-                multiIntent
+                MultiImageShareResult(
+                    intent = multiIntent,
+                    downgradedToSingle = false,
+                    includedImageIds = includedIds.toSet()
+                )
             }
         }
     }
@@ -1637,14 +1889,19 @@ object HyperFreeformLauncher {
                 )
                 if (pair != null) {
                     val (uri, mimeType) = pair
+                    val isQqFamily = targetPkg in setOf("com.tencent.mobileqq", "com.tencent.tim")
+                    val captionText = match.queryText.ifBlank { payload.text }.trim()
                     return Intent(Intent.ACTION_SEND).apply {
                         type = mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
                         clipData = buildUriClipData("HyperHalo", listOf(uri), listOf(mimeType))
-                        if (match.queryText.isNotBlank()) {
-                            putExtra(Intent.EXTRA_TEXT, match.queryText)
+                        if (captionText.isNotBlank() && !isQqFamily) {
+                            putExtra(Intent.EXTRA_TEXT, captionText)
                         }
                         if (targetPkg == "com.tencent.mm") {
+                            if (captionText.isNotBlank()) {
+                                putExtra(EXTRA_WECHAT_SHARE_CAPTION, captionText)
+                            }
                             component = ComponentName("com.tencent.mm", "com.tencent.mm.ui.tools.ShareImgUI")
                             if (context.packageManager.resolveActivity(this, 0) == null) {
                                 component = null
@@ -1846,6 +2103,10 @@ object HyperFreeformLauncher {
             extractedGroups = match.extractedGroups,
             manualSelection = match.manualSelection
         )
+        if (!isSafeCustomRuleUri(targetUri)) {
+            Log.w(TAG, "Blocked unsafe URI scheme from rule=${match.rule.id}: $targetUri")
+            return null
+        }
         return Intent(Intent.ACTION_VIEW, Uri.parse(targetUri)).apply {
             if (match.rule.id == "netease") {
                 component = ComponentName(

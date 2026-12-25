@@ -8,10 +8,12 @@ import android.graphics.ImageDecoder
 import android.graphics.Movie
 import android.graphics.drawable.AnimatedImageDrawable
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.hyperhalo.xposed.Gif89Encoder
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
@@ -29,21 +31,63 @@ object AnimatedMediaConverter {
     private const val DEFAULT_FRAME_DELAY_MS = 80
     private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
     private val fileSeq = AtomicLong(0L)
+    private val transcodedGifCache = ConcurrentHashMap<String, File>()
 
     data class PreparedMedia(
         val file: File,
         val mimeType: String
     )
 
+    private fun cacheKeyFor(sourceFile: File): String =
+        "${sourceFile.absolutePath}:${sourceFile.length()}:${sourceFile.lastModified()}"
+
+    private fun isMainThread(): Boolean =
+        runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+
+    /**
+     * Background pre-warmer: transcodes animated WebP to GIF89a off the main thread and caches the
+     * result so drag/share paths consume it instantaneously without main-thread blocking.
+     */
+    fun prewarmForShare(
+        context: Context,
+        sourceFile: File,
+        format: GallerySaver.ImageFormat,
+        payloadType: PayloadType
+    ): PreparedMedia {
+        if (isMainThread()) {
+            return prepareForShare(
+                context = context,
+                sourceFile = sourceFile,
+                format = format,
+                targetPkg = "",
+                payloadType = payloadType,
+                allowBlockingTranscode = false
+            )
+        }
+        return prepareForShare(
+            context = context,
+            sourceFile = sourceFile,
+            format = format,
+            targetPkg = "com.tencent.mm",
+            payloadType = payloadType,
+            allowBlockingTranscode = true
+        )
+    }
+
     fun prepareForShare(
         context: Context,
         sourceFile: File,
         format: GallerySaver.ImageFormat,
         targetPkg: String,
-        payloadType: PayloadType
+        payloadType: PayloadType,
+        allowBlockingTranscode: Boolean = true
     ): PreparedMedia {
         if (format.ext == "gif") {
-            val targetFile = if (!sourceFile.name.endsWith(".gif", ignoreCase = true)) {
+            val targetFile = if (
+                !sourceFile.name.endsWith(".gif", ignoreCase = true) &&
+                allowBlockingTranscode &&
+                !isMainThread()
+            ) {
                 copyAsGifFile(context, sourceFile) ?: sourceFile
             } else {
                 sourceFile
@@ -56,6 +100,13 @@ object AnimatedMediaConverter {
             (targetPkg in GIF_STRICT_PACKAGES || payloadType == PayloadType.GIF)
 
         if (needsGifTranscode) {
+            val key = cacheKeyFor(sourceFile)
+            transcodedGifCache[key]?.takeIf { it.exists() && it.length() >= 32L }?.let { cached ->
+                return PreparedMedia(file = cached, mimeType = "image/gif")
+            }
+            if (!allowBlockingTranscode || isMainThread()) {
+                return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
+            }
             val transcoded = runCatching {
                 val gifBytes = transcodeAnimatedWebpToGif(sourceFile)
                 if (gifBytes != null && gifBytes.size >= 32) {
@@ -68,6 +119,8 @@ object AnimatedMediaConverter {
             }.getOrNull()
 
             if (transcoded != null) {
+                if (transcodedGifCache.size > 32) transcodedGifCache.clear()
+                transcodedGifCache[key] = transcoded
                 return PreparedMedia(file = transcoded, mimeType = "image/gif")
             }
             return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
@@ -157,6 +210,7 @@ object AnimatedMediaConverter {
 
     private fun decodeViaAnimatedImageDrawable(sourceFile: File): ByteArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        if (isMainThread()) return null
         val drawable = runCatching {
             val source = ImageDecoder.createSource(sourceFile)
             ImageDecoder.decodeDrawable(source) { decoder, _, _ ->

@@ -15,7 +15,9 @@ import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableContainer
 import android.graphics.drawable.DrawableWrapper
+import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -81,9 +83,21 @@ internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
  * Uses per-View TouchState with configurable hold threshold, scroll cancellation guard,
  * per-view coordinates, Glide GIF preservation, and PortalBridgeProvider IPC.
  */
+internal fun resolveLongPressDockSide(dockSidePref: String?, dx: Float): PortalSide =
+    when (dockSidePref) {
+        "LEFT" -> PortalSide.LEFT
+        "AUTO", "SMART" -> if (dx < 0f) PortalSide.LEFT else PortalSide.RIGHT
+        else -> PortalSide.RIGHT
+    }
+
+internal fun shouldFallbackAfterBridgeCall(ok: Boolean, rejectedByPolicy: Boolean): Boolean =
+    !ok && !rejectedByPolicy
+
 object ContentCaptureHook {
 
     private const val TAG = "HyperHalo.Capture"
+    private const val PKG_CONTENT_EXTENSION = "com.miui.contentextension"
+    private const val TOUCH_STATE_STALE_TTL_MS = 15_000L
     private const val DEFAULT_HOLD_THRESHOLD_MS = 680
     internal const val PRE_EXTRACT_DELAY_MS = 190L
     private const val PREFS_REFRESH_TTL_MS = 5000L
@@ -211,8 +225,28 @@ object ContentCaptureHook {
         }.getOrNull() ?: "RIGHT"
     }
 
+    private fun pruneStaleTouchStatesLocked(nowUptime: Long) {
+        val currentView = activeViewRef?.get()
+        val currentState = activeTouchState
+        if (currentView == null || currentState == null || nowUptime - currentState.downTime > TOUCH_STATE_STALE_TTL_MS) {
+            activeViewRef = null
+            activeTouchState = null
+        }
+        if (overflowTouchStates.isNotEmpty()) {
+            val iter = overflowTouchStates.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (nowUptime - entry.value.downTime > TOUCH_STATE_STALE_TTL_MS) {
+                    iter.remove()
+                }
+            }
+        }
+        activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
+    }
+
     private fun putTouchState(view: View, state: TouchState) {
         synchronized(touchStatesLock) {
+            pruneStaleTouchStatesLocked(state.downTime)
             val currentView = activeViewRef?.get()
             if (currentView == null || currentView === view) {
                 activeViewRef = WeakReference(view)
@@ -228,6 +262,7 @@ object ContentCaptureHook {
         val active = activeTouchState
         if (active != null && activeViewRef?.get() === view) return active
         return synchronized(touchStatesLock) {
+            pruneStaleTouchStatesLocked(SystemClock.uptimeMillis())
             if (activeViewRef?.get() === view) {
                 activeTouchState
             } else {
@@ -244,7 +279,7 @@ object ContentCaptureHook {
             } else {
                 overflowTouchStates.remove(view)
             }
-            activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
+            pruneStaleTouchStatesLocked(SystemClock.uptimeMillis())
         }
     }
 
@@ -261,7 +296,6 @@ object ContentCaptureHook {
         prefs: SharedPreferences?
     ) {
         xposedRef = xposed
-        if (prefs?.getBoolean("bypass_long_press", true) == false) return
         if (!installedInProcess.compareAndSet(false, true)) {
             XposedReflect.logInfo(xposed, TAG, "skip duplicate install for $pkgName")
             return
@@ -272,6 +306,9 @@ object ContentCaptureHook {
             installMinimalFootprintHooks(xposed, pkgName, prefs)
             return
         }
+        val enableLongPressDrag = runCatching {
+            prefs?.getBoolean("bypass_long_press", true) != false
+        }.getOrDefault(true)
         runCatching {
             runCatching {
                 AnimatedMediaExtractor.installRuntimeHooks(xposed, pkgName, classLoader)
@@ -280,8 +317,10 @@ object ContentCaptureHook {
             }
             hookWindowTouchPreExtract(xposed, pkgName)
             hookActivityResumeForTapCapture(xposed, pkgName)
-            hookLongPressDrag(xposed, pkgName, prefs)
-            XposedReflect.logInfo(xposed, TAG, "installed in $pkgName")
+            if (enableLongPressDrag) {
+                hookLongPressDrag(xposed, pkgName, prefs)
+            }
+            XposedReflect.logInfo(xposed, TAG, "installed in $pkgName (longPressDrag=$enableLongPressDrag)")
         }.onFailure {
             installedInProcess.set(false)
             XposedReflect.logWarn(xposed, TAG, "failed in $pkgName: ${it.message}")
@@ -505,7 +544,7 @@ object ContentCaptureHook {
             if (hasSentRecentMedia.compareAndSet(true, false)) {
                 mediaTokenSeq.incrementAndGet()
                 val appCtx = decor.context?.applicationContext ?: decor.context ?: return
-                mediaSignalExecutor.execute {
+                mediaRelayExecutor.execute {
                     clearRecentMediaOnBridge(appCtx)
                 }
             }
@@ -537,14 +576,16 @@ object ContentCaptureHook {
         val token = "$hostPkg:$seq"
         val candidateRefs = candidates.map { WeakReference(it) }
 
-        mediaSignalExecutor.execute {
-            if (mediaTokenSeq.get() == seq) {
-                beginRecentMediaOnBridge(appCtx, hostPkg, downX, downY, token)
-            }
-        }
-
+        // Execute BEGIN -> extract -> CACHE/ABORT strictly in order on the single serial executor
+        // to eliminate dual-threadpool out-of-order races and orphaned pendingMediaEntry stalls.
         mediaRelayExecutor.execute {
             if (mediaTokenSeq.get() != seq) return@execute
+
+            beginRecentMediaOnBridge(appCtx, hostPkg, downX, downY, token)
+            if (mediaTokenSeq.get() != seq) {
+                runCatching { abortRecentMediaOnBridge(appCtx, hostPkg, token) }
+                return@execute
+            }
 
             var relayed = false
             val diags = ArrayList<String>(3)
@@ -689,11 +730,7 @@ object ContentCaptureHook {
                         val appCtx = view.context?.applicationContext ?: view.context
                         val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
                         if (!PortalContentFilter.isVideoEdgeSpeedZone(hostPkg, state.downX, screenW)) {
-                            val side = when (cachedDockSide) {
-                                "LEFT" -> PortalSide.LEFT
-                                "AUTO" -> if (dx < 0) PortalSide.LEFT else PortalSide.RIGHT
-                                else -> PortalSide.RIGHT
-                            }
+                            val side = resolveLongPressDockSide(cachedDockSide, dx)
                             val dispatched = dispatchCapturedView(
                                 view = view,
                                 pkgName = hostPkg,
@@ -776,14 +813,16 @@ object ContentCaptureHook {
     }
 
     private fun cancelHostGesture(view: View, sourceEvent: MotionEvent) {
-        runCatching {
-            injectingCancel = true
-            val cancelEvent = MotionEvent.obtain(sourceEvent).apply {
+        var cancelEvent: MotionEvent? = null
+        injectingCancel = true
+        try {
+            cancelEvent = MotionEvent.obtain(sourceEvent).apply {
                 action = MotionEvent.ACTION_CANCEL
             }
             view.dispatchTouchEvent(cancelEvent)
-            cancelEvent.recycle()
-        }.also {
+        } catch (_: Throwable) {
+        } finally {
+            cancelEvent?.recycle()
             injectingCancel = false
         }
     }
@@ -796,8 +835,9 @@ object ContentCaptureHook {
         touchY: Float
     ): Boolean {
         val ctx = view.context ?: return false
-        return when (view) {
-            is TextView -> {
+        val appCtx = ctx.applicationContext ?: ctx
+        return when {
+            view is TextView -> {
                 val raw = view.text?.toString().orEmpty()
                 val selStart = view.selectionStart
                 val selEnd = view.selectionEnd
@@ -829,72 +869,62 @@ object ContentCaptureHook {
                     } else {
                         -1f
                     }
-                    sendToPortal(
-                        context = ctx,
-                        type = PayloadType.TEXT,
-                        text = selected,
-                        imagePath = null,
-                        sourcePkg = pkgName,
-                        side = side,
-                        touchX = touchX,
-                        touchY = touchY,
-                        contentRect = rect,
-                        anchorCharOffset = anchorOffset,
-                        anchorParagraphRatio = anchorRatio
-                    )
+                    mediaSignalExecutor.execute {
+                        sendToPortal(
+                            context = appCtx,
+                            type = PayloadType.TEXT,
+                            text = selected,
+                            imagePath = null,
+                            sourcePkg = pkgName,
+                            side = side,
+                            touchX = touchX,
+                            touchY = touchY,
+                            contentRect = rect,
+                            anchorCharOffset = anchorOffset,
+                            anchorParagraphRatio = anchorRatio
+                        )
+                    }
                     true
                 } else {
                     false
                 }
             }
 
-            is ImageView -> {
-                val gifPath = tryWriteAnimatedMediaViaBridge(ctx, view)
-                if (gifPath != null) {
-                    sendToPortal(ctx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
-                    return true
-                }
+            view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view) -> {
                 val snapshot = captureStaticBitmapOnUiThread(view)
-                val imgPath = try {
-                    snapshot?.let { (bmp, _) -> writeRawBitmapViaBridge(ctx, bmp) }
-                } finally {
-                    if (snapshot != null && snapshot.second && !snapshot.first.isRecycled) {
-                        snapshot.first.recycle()
-                    }
-                }
-                if (imgPath != null) {
-                    sendToPortal(ctx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
-                    true
-                } else {
-                    false
-                }
-            }
-
-            else -> {
-                if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
-                    val gifPath = tryWriteAnimatedMediaViaBridge(ctx, view)
-                    if (gifPath != null) {
-                        sendToPortal(ctx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
-                        return true
-                    }
-                    val snapshot = captureStaticBitmapOnUiThread(view)
-                    val imgPath = try {
-                        snapshot?.let { (bmp, _) -> writeRawBitmapViaBridge(ctx, bmp) }
+                val viewRef = WeakReference(view)
+                // Cancel any in-flight pre-extract on this view so we don't decode the same animation twice.
+                mediaTokenSeq.incrementAndGet()
+                mediaRelayExecutor.execute {
+                    try {
+                        val v = viewRef.get()
+                        if (v != null) {
+                            val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v)
+                            if (gifPath != null) {
+                                sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
+                                return@execute
+                            }
+                        }
+                        val imgPath = if (snapshot != null && !snapshot.first.isRecycled) {
+                            writeRawBitmapViaBridge(appCtx, snapshot.first)
+                        } else {
+                            null
+                        }
+                        if (imgPath != null) {
+                            sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
+                        }
+                    } catch (t: Throwable) {
+                        XposedReflect.logWarn(xposedRef, TAG, "dispatchCapturedView async failed: ${t.message}")
                     } finally {
                         if (snapshot != null && snapshot.second && !snapshot.first.isRecycled) {
                             snapshot.first.recycle()
                         }
                     }
-                    if (imgPath != null) {
-                        sendToPortal(ctx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
                 }
+                true
             }
+
+            else -> false
         }
     }
 
@@ -1024,23 +1054,25 @@ object ContentCaptureHook {
         }.getOrNull()
     }
 
-    private fun unwrapBitmapDrawable(drawable: Drawable?): Bitmap? {
-        var cur = drawable
-        var depth = 0
-        while (cur != null && depth < 4) {
-            if (cur is BitmapDrawable) {
-                val bmp = cur.bitmap
-                if (bmp != null && !bmp.isRecycled && bmp.width > 1 && bmp.height > 1) {
-                    return bmp
-                }
-                return null
+    private fun unwrapBitmapDrawable(drawable: Drawable?, depth: Int = 0): Bitmap? {
+        if (drawable == null || depth > 5) return null
+        if (drawable is BitmapDrawable) {
+            val bmp = drawable.bitmap
+            return if (bmp != null && !bmp.isRecycled && bmp.width > 1 && bmp.height > 1) bmp else null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && drawable is DrawableWrapper) {
+            return unwrapBitmapDrawable(drawable.drawable, depth + 1)
+        }
+        if (drawable is LayerDrawable) {
+            for (i in drawable.numberOfLayers - 1 downTo 0) {
+                val layer = drawable.getDrawable(i) ?: continue
+                if (!layer.isVisible || layer.alpha <= 0) continue
+                unwrapBitmapDrawable(layer, depth + 1)?.let { return it }
             }
-            cur = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && cur is DrawableWrapper) {
-                cur.drawable
-            } else {
-                null
-            }
-            depth++
+            return null
+        }
+        if (drawable is DrawableContainer) {
+            return unwrapBitmapDrawable(drawable.current, depth + 1)
         }
         return null
     }
@@ -1257,21 +1289,28 @@ object ContentCaptureHook {
         }
 
         val ctx = context.applicationContext ?: context
-        if (sourcePkg.isNotBlank()) {
+        val callerPkg = ctx.packageName?.takeIf { it.isNotBlank() } ?: context.packageName.orEmpty()
+        if (sourcePkg.isNotBlank() &&
+            callerPkg != PKG_CONTENT_EXTENSION &&
+            sourcePkg != PKG_CONTENT_EXTENSION
+        ) {
             registerHostCommandMessenger(ctx, sourcePkg, isResumed = true, force = true)
         }
 
-        val bridged = runCatching {
-            val res = context.contentResolver.call(
+        val bridgeRes = runCatching {
+            context.contentResolver.call(
                 PortalBridgeProvider.CONTENT_URI,
                 PortalBridgeProvider.METHOD_OPEN_PORTAL,
                 null,
                 extras
             )
-            res?.getBoolean("ok", false) == true
-        }.getOrDefault(false)
+        }.getOrNull()
 
-        if (bridged) return
+        val ok = bridgeRes?.getBoolean("ok", false) == true
+        val rejectedByPolicy = bridgeRes?.getBoolean(PortalBridgeProvider.KEY_REJECTED_BY_POLICY, false) == true
+        if (!shouldFallbackAfterBridgeCall(ok = ok, rejectedByPolicy = rejectedByPolicy)) {
+            return
+        }
 
         // Fallback for text payloads when bridge is unreachable
         runCatching {
@@ -1332,6 +1371,9 @@ object ContentCaptureHook {
         allowRetry: Boolean = true
     ) {
         val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        if (hostPkg == PKG_CONTENT_EXTENSION || pkgName == PKG_CONTENT_EXTENSION) {
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val cooldownMs = if (isResumed) 15_000L else 60_000L
         if (!force && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null && now - lastHostMessengerPingMs < cooldownMs) {
@@ -1675,7 +1717,7 @@ object ContentCaptureHook {
         val hasImageCandidate = candidates.isNotEmpty() &&
             candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
         if (!hasImageCandidate) {
-            mediaSignalExecutor.execute {
+            mediaRelayExecutor.execute {
                 abortRecentMediaOnBridge(appCtx, hostPkg, token)
             }
             return

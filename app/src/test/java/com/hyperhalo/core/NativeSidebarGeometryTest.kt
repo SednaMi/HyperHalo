@@ -448,4 +448,53 @@ class NativeSidebarGeometryTest {
             resolved!!.centerX > screenW / 2
         )
     }
+
+    @Test
+    fun isCompactLandscape_distinguishesPhoneLandscapeFromFoldableAndTablet() {
+        // Portrait phone -> false
+        assertFalse(NativeSidebarGeometry.isCompactLandscape(1120, 2436, 2.85f))
+        // Compact landscape phone (shortest ~393dp < 600dp) -> true
+        assertTrue(NativeSidebarGeometry.isCompactLandscape(2436, 1120, 2.85f))
+        // Unfolded foldable (e.g. 2160x1916 @ 2.75, shortest ~696dp >= 600dp) -> false
+        assertFalse(NativeSidebarGeometry.isCompactLandscape(2160, 1916, 2.75f))
+        // Tablet landscape (e.g. 2880x1800 @ 2.5, shortest 720dp >= 600dp) -> false
+        assertFalse(NativeSidebarGeometry.isCompactLandscape(2880, 1800, 2.5f))
+    }
+
+    @Test
+    fun resolveVisualSidebarRect_allowsUnfoldedFoldableAndTabletLandscape() {
+        // Unfolded foldable (shortest ~696dp)
+        val foldW = 2160
+        val foldH = 1916
+        val foldDensity = 2.75f
+        val foldPill = NativeSidebarGeometry.ScreenRect(1940, 400, 2130, 1420)
+        val foldResolved = NativeSidebarGeometry.resolveVisualSidebarRect(
+            windowFrame = foldPill,
+            windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
+            windowGravity = 0,
+            handleBounds = null,
+            dockLineLocation = 1,
+            screenW = foldW,
+            screenH = foldH,
+            density = foldDensity
+        )
+        assertEquals(foldPill, foldResolved)
+
+        // Tablet landscape (shortest 720dp)
+        val tabW = 2880
+        val tabH = 1800
+        val tabDensity = 2.5f
+        val tabPill = NativeSidebarGeometry.ScreenRect(20, 360, 210, 1340)
+        val tabResolved = NativeSidebarGeometry.resolveVisualSidebarRect(
+            windowFrame = tabPill,
+            windowType = NativeSidebarGeometry.TYPE_SYSTEM_ALERT,
+            windowGravity = 0,
+            handleBounds = null,
+            dockLineLocation = 0,
+            screenW = tabW,
+            screenH = tabH,
+            density = tabDensity
+        )
+        assertEquals(tabPill, tabResolved)
+    }
 }

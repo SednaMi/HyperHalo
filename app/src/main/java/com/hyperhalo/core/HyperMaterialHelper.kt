@@ -613,6 +613,7 @@ object HyperMaterialHelper {
         val existing = sfgClient
         if (existing != null) {
             // Retry (throttled) when an earlier registration failed, e.g. during Direct Boot.
+            existing.start()
             if (!systemMaterialObserverRegistered) registerSystemMaterialObserver(appCtx)
             return
         }
@@ -877,6 +878,7 @@ object HyperMaterialHelper {
         surfaceStyle: GlassSurfaceStyle,
         smoothCorner: Boolean = true
     ): Int {
+        removeLifecycle(targetView)
         HyperLightSoftGlassClient.clearSystemGlass(targetView)
         if (decor !== targetView) {
             HyperLightSoftGlassClient.clearSystemGlass(decor)
@@ -963,15 +965,13 @@ object HyperMaterialHelper {
 
         // Safety net: dialog dismissed/collected before the view ever became ready (or still
         // never ready after a long grace period) -> drop listeners and the callback.
-        var wasShowing = false
         var checks = 0
         val watchdog = object : Runnable {
             override fun run() {
                 if (fired) return
                 val d = dialogRef.get()
-                if (d != null && d.isShowing) wasShowing = true
                 checks++
-                if (d == null || (wasShowing && !d.isShowing) || checks >= MATERIAL_READY_MAX_CHECKS) {
+                if (d == null || !d.isShowing || checks >= MATERIAL_READY_MAX_CHECKS) {
                     fired = true
                     pendingOnReady = null
                     cleanup()

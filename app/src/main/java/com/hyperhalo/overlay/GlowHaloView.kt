@@ -111,19 +111,24 @@ class GlowHaloView(context: Context) : View(context) {
         }
     }
 
+    private var ambientPeriodMsOnAttach: Long = 5200L
+    private var ambientFadeInMsOnAttach: Long = 320L
+
     /** Fades the halo smoothly from its current state to [peak] while continuing rotation seamlessly. */
     fun startAmbient(peak: Float = 0.6f, periodMs: Long = 5200L, fadeInMs: Long = 320L) {
         ambientMode = true
+        ambientPeriodMsOnAttach = periodMs
+        ambientFadeInMsOnAttach = fadeInMs
         if (!isAttachedToWindow) {
             // Never start an infinite animator on a detached view (nothing would ever cancel it).
             // Remember the request; onAttachedToWindow starts it.
-            stopAmbient()
+            pauseAmbient()
             ambientPeakOnAttach = peak
             return
         }
         val fromProgress = progress
         val startAngle = ((sweepAngle % 360f) + 360f) % 360f
-        stopAmbient()
+        pauseAmbient()
         val target = peak.coerceIn(0f, 1f)
         fadeAnimator = ValueAnimator.ofFloat(fromProgress, target).apply {
             duration = fadeInMs
@@ -144,21 +149,27 @@ class GlowHaloView(context: Context) : View(context) {
     fun enableAmbient(peak: Float = 0.6f) {
         ambientMode = true
         ambientPeakOnAttach = peak
-        if (isAttachedToWindow) startAmbient(peak)
+        ambientPeriodMsOnAttach = 5200L
+        ambientFadeInMsOnAttach = 320L
+        if (isAttachedToWindow) startAmbient(peak, ambientPeriodMsOnAttach, ambientFadeInMsOnAttach)
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (ambientPeakOnAttach >= 0f && isShown) startAmbient(ambientPeakOnAttach)
+        if (ambientPeakOnAttach >= 0f && isShown) {
+            startAmbient(ambientPeakOnAttach, ambientPeriodMsOnAttach, ambientFadeInMsOnAttach)
+        }
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         if (ambientPeakOnAttach < 0f) return
         if (visibility == VISIBLE && isAttachedToWindow && windowVisibility == VISIBLE) {
-            if (rotateAnimator == null) startAmbient(ambientPeakOnAttach)
+            if (rotateAnimator == null) {
+                startAmbient(ambientPeakOnAttach, ambientPeriodMsOnAttach, ambientFadeInMsOnAttach)
+            }
         } else {
-            stopAmbient()
+            pauseAmbient()
         }
     }
 
@@ -166,21 +177,29 @@ class GlowHaloView(context: Context) : View(context) {
         super.onWindowVisibilityChanged(visibility)
         if (ambientPeakOnAttach < 0f) return
         if (visibility == VISIBLE && isAttachedToWindow && isShown) {
-            if (rotateAnimator == null) startAmbient(ambientPeakOnAttach)
+            if (rotateAnimator == null) {
+                startAmbient(ambientPeakOnAttach, ambientPeriodMsOnAttach, ambientFadeInMsOnAttach)
+            }
         } else {
-            stopAmbient()
+            pauseAmbient()
         }
     }
 
-    fun stopAmbient() {
+    private fun pauseAmbient() {
         fadeAnimator?.cancel()
         fadeAnimator = null
         rotateAnimator?.cancel()
         rotateAnimator = null
     }
 
+    fun stopAmbient() {
+        ambientPeakOnAttach = -1f
+        ambientMode = false
+        pauseAmbient()
+    }
+
     override fun onDetachedFromWindow() {
-        stopAmbient()
+        pauseAmbient()
         super.onDetachedFromWindow()
     }
 

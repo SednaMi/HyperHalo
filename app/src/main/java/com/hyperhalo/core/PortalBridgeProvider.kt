@@ -39,7 +39,9 @@ class PortalBridgeProvider : ContentProvider() {
         val touchY: Float,
         val imagePath: String,
         val payloadType: String,
-        val timestampMs: Long
+        val timestampMs: Long,
+        /** Binder uid of the writer; [OWNER_BY_PACKAGE] = bound to [sourcePkg] instead. */
+        val ownerUid: Int = OWNER_BY_PACKAGE
     )
 
     private data class PendingMediaEntry(
@@ -47,7 +49,8 @@ class PortalBridgeProvider : ContentProvider() {
         val touchX: Float,
         val touchY: Float,
         val token: String,
-        val timestampMs: Long
+        val timestampMs: Long,
+        val ownerUid: Int = OWNER_BY_PACKAGE
     )
 
     override fun onCreate(): Boolean {
@@ -74,6 +77,7 @@ class PortalBridgeProvider : ContentProvider() {
                 pruneOldCaptures(dir)
                 val filename = "cap_${System.currentTimeMillis()}_${captureSeq.incrementAndGet()}.$ext"
                 val targetFile = File(dir, filename)
+                registerCaptureOwner(filename, Binder.getCallingUid())
                 Bundle().apply {
                     putString(KEY_FILENAME, filename)
                     putString(KEY_IMAGE_PATH, targetFile.absolutePath)
@@ -84,18 +88,20 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_OPEN_PORTAL -> {
                 val settings = PortalPrefs.settings.value
                 if (!settings.moduleEnabled) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val sourcePkg = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 if (sourcePkg.isNotBlank() && sourcePkg in settings.blacklistedPackages) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 if (!isTrustedBridgeCaller(ctx) && getCallingPackages(ctx).any { it in settings.blacklistedPackages }) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 val rawImagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH)
-                val safeImagePath = rawImagePath?.takeIf { isAllowedImagePath(ctx, it) }
+                val safeImagePath = rawImagePath?.takeIf {
+                    isAllowedImagePath(ctx, it) && isCaptureImageReadableByCaller(ctx, it)
+                }
                 if (!rawImagePath.isNullOrBlank() && safeImagePath == null) {
                     DiagnosticLogger.w("PortalBridgeProvider", "open_portal rejected disallowed image path")
                     return Bundle().apply { putBoolean("ok", false) }
@@ -137,14 +143,21 @@ class PortalBridgeProvider : ContentProvider() {
                 val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
                 val touchY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
                 val token = extras?.getString(KEY_TOKEN)?.takeIf { it.isNotBlank() } ?: arg.orEmpty()
+                val callerUid = Binder.getCallingUid()
+                val privileged = isPrivilegedUid()
+                val callerPkgs = getCallingPackages(ctx)
                 mediaLock.withLock {
+                    if (!privileged && isMediaSlotHeldByOther(callerUid, callerPkgs)) {
+                        return Bundle().apply { putBoolean("ok", false) }
+                    }
                     recentMediaEntry = null
                     pendingMediaEntry = PendingMediaEntry(
                         sourcePkg = sourcePkg,
                         touchX = touchX,
                         touchY = touchY,
                         token = token,
-                        timestampMs = SystemClock.uptimeMillis()
+                        timestampMs = SystemClock.uptimeMillis(),
+                        ownerUid = callerUid
                     )
                     mediaCondition.signalAll()
                 }
@@ -154,15 +167,28 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_CACHE_RECENT_MEDIA -> {
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val imagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH).orEmpty()
-                if (imagePath.isBlank() || !isAllowedImagePath(ctx, imagePath)) {
+                if (imagePath.isBlank() || !isAllowedImagePath(ctx, imagePath) || !isCaptureImageReadableByCaller(ctx, imagePath)) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 val sourcePkg = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val token = bundle.getString(KEY_TOKEN)?.takeIf { it.isNotBlank() } ?: arg.orEmpty()
+                val callerUid = Binder.getCallingUid()
+                val privileged = isPrivilegedUid()
+                val callerPkgs = getCallingPackages(ctx)
                 mediaLock.withLock {
                     val pending = pendingMediaEntry
                     if (token.isNotBlank() && (pending == null || pending.token != token)) {
                         return Bundle().apply { putBoolean("ok", false) }
+                    }
+                    if (!privileged) {
+                        val blocked = if (pending != null && token.isNotBlank()) {
+                            !isMediaOwnerAllowed(pending.ownerUid, pending.sourcePkg, callerUid, callerPkgs, false)
+                        } else {
+                            isMediaSlotHeldByOther(callerUid, callerPkgs)
+                        }
+                        if (blocked) {
+                            return Bundle().apply { putBoolean("ok", false) }
+                        }
                     }
                     recentMediaEntry = RecentMediaEntry(
                         sourcePkg = sourcePkg,
@@ -170,7 +196,8 @@ class PortalBridgeProvider : ContentProvider() {
                         touchY = bundle.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f),
                         imagePath = imagePath,
                         payloadType = bundle.getString(PortalOverlayService.EXTRA_TYPE) ?: PayloadType.GIF.name,
-                        timestampMs = SystemClock.uptimeMillis()
+                        timestampMs = SystemClock.uptimeMillis(),
+                        ownerUid = callerUid
                     )
                     if (pending != null && isMatchingPending(pending, token, sourcePkg)) {
                         pendingMediaEntry = null
@@ -183,9 +210,14 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_ABORT_RECENT_MEDIA -> {
                 val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val token = extras?.getString(KEY_TOKEN)?.takeIf { it.isNotBlank() } ?: arg.orEmpty()
+                val callerUid = Binder.getCallingUid()
+                val privileged = isPrivilegedUid()
+                val callerPkgs = getCallingPackages(ctx)
                 mediaLock.withLock {
                     val pending = pendingMediaEntry
-                    if (pending != null && isMatchingPending(pending, token, sourcePkg)) {
+                    if (pending != null && isMatchingPending(pending, token, sourcePkg) &&
+                        isMediaOwnerAllowed(pending.ownerUid, pending.sourcePkg, callerUid, callerPkgs, privileged)
+                    ) {
                         pendingMediaEntry = null
                     }
                     mediaCondition.signalAll()
@@ -194,15 +226,30 @@ class PortalBridgeProvider : ContentProvider() {
             }
 
             METHOD_CLEAR_RECENT_MEDIA -> {
+                val callerUid = Binder.getCallingUid()
+                val privileged = isPrivilegedUid()
+                val callerPkgs = getCallingPackages(ctx)
                 mediaLock.withLock {
-                    recentMediaEntry = null
-                    pendingMediaEntry = null
+                    recentMediaEntry?.let {
+                        if (isMediaOwnerAllowed(it.ownerUid, it.sourcePkg, callerUid, callerPkgs, privileged)) {
+                            recentMediaEntry = null
+                        }
+                    }
+                    pendingMediaEntry?.let {
+                        if (isMediaOwnerAllowed(it.ownerUid, it.sourcePkg, callerUid, callerPkgs, privileged)) {
+                            pendingMediaEntry = null
+                        }
+                    }
                     mediaCondition.signalAll()
                 }
                 Bundle().apply { putBoolean("ok", true) }
             }
 
             METHOD_CONSUME_RECENT_MEDIA -> {
+                // Only HyperHalo itself / system / trusted MIUI consumers may read cached host media paths.
+                if (!isTrustedBridgeCaller(ctx)) {
+                    return Bundle().apply { putBoolean("hit", false) }
+                }
                 val reqPkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val reqX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
                 val reqY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
@@ -410,18 +457,20 @@ class PortalBridgeProvider : ContentProvider() {
             METHOD_COLLECT_ITEM -> {
                 val settings = PortalPrefs.settings.value
                 if (!settings.moduleEnabled) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 val bundle = extras ?: return Bundle().apply { putBoolean("ok", false) }
                 val sourcePkg = bundle.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 if (sourcePkg.isNotBlank() && sourcePkg in settings.blacklistedPackages) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 if (!isTrustedBridgeCaller(ctx) && getCallingPackages(ctx).any { it in settings.blacklistedPackages }) {
-                    return Bundle().apply { putBoolean("ok", false) }
+                    return policyRejected()
                 }
                 val rawImagePath = bundle.getString(PortalOverlayService.EXTRA_IMAGE_PATH)
-                val safeImagePath = rawImagePath?.takeIf { isAllowedImagePath(ctx, it) }
+                val safeImagePath = rawImagePath?.takeIf {
+                    isAllowedImagePath(ctx, it) && isCaptureImageReadableByCaller(ctx, it)
+                }
                 if (!rawImagePath.isNullOrBlank() && safeImagePath == null) {
                     DiagnosticLogger.w("PortalBridgeProvider", "collect_item rejected disallowed image path")
                     return Bundle().apply { putBoolean("ok", false) }
@@ -466,9 +515,24 @@ class PortalBridgeProvider : ContentProvider() {
             throw SecurityException("Unsupported mode: $mode")
         }
 
+        if (!filename.startsWith("cap_") && !isPrivilegedUid()) {
+            throw SecurityException("Rejected non-capture filename: $filename")
+        }
         val dir = captureDir(ctx)
         val file = File(dir, filename)
+        if (!canAccessCapture(
+                captureOwners[filename]?.uid,
+                Binder.getCallingUid(),
+                isPrivilegedUid(),
+                file.exists() && file.length() > 0L
+            )
+        ) {
+            throw SecurityException("Capture file owned by another caller: $filename")
+        }
         if (!file.exists()) {
+            pruneOldCaptures(dir)
+            // Bind first writer when allocation record was lost (e.g. provider process restart).
+            if (captureOwners[filename] == null) registerCaptureOwner(filename, Binder.getCallingUid())
             file.createNewFile()
         }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
@@ -521,24 +585,117 @@ class PortalBridgeProvider : ContentProvider() {
         const val KEY_HOST_PKG = "host_pkg"
         const val KEY_HOST_MESSENGER = "host_messenger"
         const val KEY_RESUMED = "resumed"
+        const val KEY_REJECTED_BY_POLICY = "rejected_by_policy"
 
+        internal const val OWNER_BY_PACKAGE = -1
+        private const val MAX_CAPTURE_OWNERS = 128
+        private const val CAPTURE_OWNER_TTL_MS = 120_000L
         private const val RECENT_MEDIA_TTL_MS = 2200L
         private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
         private const val PENDING_WAIT_TIMEOUT_MS = 2200L
         private const val ON_DEMAND_WAIT_TIMEOUT_MS = 450L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
         private data class ResumedHost(val pkg: String, val uptimeMs: Long)
+        private data class CaptureOwner(val uid: Int, val allocatedAtMs: Long)
 
         private val ON_DEMAND_ANIMATED_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
         private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
         private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+(?:_\d+)?\.(jpg|png|gif|webp)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt")
+        private val ALLOWED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heif", "heic", "avif")
+        private val SHARED_MEDIA_PATH_REGEX = Regex(
+            """^/storage/emulated/\d+/(?:DCIM|Pictures|Download|Downloads|Movies|Documents|MIUI|Tencent|Android/media)/.+""",
+            RegexOption.IGNORE_CASE
+        )
         private val captureSeq = AtomicLong(0L)
         private val pruneLock = Any()
+        private val captureOwners = ConcurrentHashMap<String, CaptureOwner>()
 
         private val hostMessengers = ConcurrentHashMap<String, Messenger>()
         @Volatile
         private var latestResumedHost = ResumedHost("", 0L)
+
+        private fun policyRejected(): Bundle = Bundle().apply {
+            putBoolean("ok", false)
+            putBoolean(KEY_REJECTED_BY_POLICY, true)
+        }
+
+        private fun registerCaptureOwner(filename: String, uid: Int) {
+            if (captureOwners.size >= MAX_CAPTURE_OWNERS) {
+                val cutoff = SystemClock.uptimeMillis() - CAPTURE_OWNER_TTL_MS
+                captureOwners.entries.removeIf { it.value.allocatedAtMs < cutoff }
+                if (captureOwners.size >= MAX_CAPTURE_OWNERS) {
+                    val oldest = captureOwners.entries.minByOrNull { it.value.allocatedAtMs }?.key
+                    if (oldest != null) captureOwners.remove(oldest)
+                }
+            }
+            captureOwners[filename] = CaptureOwner(uid, SystemClock.uptimeMillis())
+        }
+
+        internal fun canAccessCapture(
+            ownerUid: Int?,
+            callerUid: Int,
+            callerIsPrivileged: Boolean,
+            fileHasContent: Boolean
+        ): Boolean {
+            if (callerIsPrivileged) return true
+            if (ownerUid != null) return ownerUid == callerUid
+            // If ownership record is missing (e.g. after provider process restart),
+            // never let an unknown caller overwrite/truncate an already-populated capture file.
+            return !fileHasContent
+        }
+
+        private fun isCaptureImageReadableByCaller(context: Context, rawPath: String): Boolean {
+            if (isTrustedBridgeCaller(context)) return true
+            val appCtx = context.applicationContext ?: context
+            val portalDir = runCatching {
+                File(appCtx.cacheDir, "portal_images").canonicalPath.trimEnd(File.separatorChar) + File.separator
+            }.getOrNull() ?: return false
+            val stashDir = runCatching {
+                File(appCtx.cacheDir, TransferStationStore.STASH_DIR_NAME).canonicalPath.trimEnd(File.separatorChar) + File.separator
+            }.getOrNull() ?: return false
+            val canonical = runCatching { File(rawPath.trim()).canonicalPath }.getOrNull() ?: return false
+            // Never let untrusted third-party apps reference HyperHalo's transfer_stash items.
+            if (canonical.startsWith(stashDir)) return false
+            if (!canonical.startsWith(portalDir)) return true
+            val filename = File(canonical).name
+            // Fail closed when no ownership record exists (protects scr_*.jpg, share_*, qr_scan_*).
+            val owner = captureOwners[filename] ?: return false
+            return owner.uid == Binder.getCallingUid()
+        }
+
+        internal fun isMediaOwnerAllowed(
+            ownerUid: Int,
+            ownerPkg: String,
+            callerUid: Int,
+            callerPkgs: Set<String>,
+            callerIsPrivileged: Boolean
+        ): Boolean {
+            if (callerIsPrivileged) return true
+            if (ownerUid != OWNER_BY_PACKAGE) {
+                return ownerUid == callerUid
+            }
+            return ownerPkg.isNotBlank() && ownerPkg in callerPkgs
+        }
+
+        private fun isMediaSlotHeldByOther(callerUid: Int, callerPkgs: Set<String>): Boolean {
+            val now = SystemClock.uptimeMillis()
+            pendingMediaEntry?.let { pending ->
+                if (now - pending.timestampMs > PENDING_MEDIA_MAX_AGE_MS) {
+                    pendingMediaEntry = null
+                } else if (!isMediaOwnerAllowed(pending.ownerUid, pending.sourcePkg, callerUid, callerPkgs, false)) {
+                    return true
+                }
+            }
+            recentMediaEntry?.let { recent ->
+                if (now - recent.timestampMs > RECENT_MEDIA_TTL_MS) {
+                    recentMediaEntry = null
+                } else if (!isMediaOwnerAllowed(recent.ownerUid, recent.sourcePkg, callerUid, callerPkgs, false)) {
+                    return true
+                }
+            }
+            return false
+        }
 
         private fun isPrivilegedUid(): Boolean {
             val uid = Binder.getCallingUid()
@@ -564,34 +721,58 @@ class PortalBridgeProvider : ContentProvider() {
         }
 
         /**
-         * Rejects paths pointing into HyperHalo's private internal directories other than
-         * `cache/portal_images/` and `cache/transfer_stash/` image files (never `session_index.tsv`,
-         * `shared_prefs`, `databases`, `files`, or `cache/logs`).
+         * Allowlist-only check for image paths passed across IPC or exposed via share/gallery.
+         * Explicitly rejects `/data/user_de/...`, other app private directories, `shared_prefs`,
+         * `databases`, `files`, `cache/logs`, `session_index*`, non-image extensions, and
+         * directory-traversal / symlink escapes.
          */
         fun isAllowedImagePath(context: Context, rawPath: String?): Boolean {
+            val appCtx = context.applicationContext ?: context
+            val cacheDir = appCtx.cacheDir ?: return false
+            val portalDir = File(cacheDir, "portal_images")
+            val stashDir = File(cacheDir, TransferStationStore.STASH_DIR_NAME)
+            return isAllowedImagePathForRoots(rawPath, portalDir, stashDir)
+        }
+
+        internal fun isAllowedImagePathForRoots(
+            rawPath: String?,
+            portalDir: File,
+            stashDir: File,
+            checkFileExists: Boolean = true
+        ): Boolean {
             val path = rawPath?.trim().orEmpty()
-            if (path.isEmpty()) return false
+            if (path.isEmpty() || '\u0000' in path) return false
             return runCatching {
                 val file = File(path)
-                if (!file.exists() || !file.isFile) return@runCatching false
+                if (checkFileExists && (!file.exists() || !file.isFile)) return@runCatching false
                 val canonical = file.canonicalPath
-                val appCtx = context.applicationContext ?: context
-                val dataRoot = appCtx.dataDir?.canonicalPath?.trimEnd(File.separatorChar)
-                    ?: appCtx.cacheDir?.parentFile?.canonicalPath?.trimEnd(File.separatorChar)
-                    ?: return@runCatching true
-                val dataPrefix = dataRoot + File.separator
-                if (!canonical.startsWith(dataPrefix)) {
-                    return@runCatching true
-                }
-                val portalDir = File(appCtx.cacheDir, "portal_images").canonicalPath.trimEnd(File.separatorChar) + File.separator
-                val stashDir = File(appCtx.cacheDir, TransferStationStore.STASH_DIR_NAME).canonicalPath.trimEnd(File.separatorChar) + File.separator
-                if (canonical.startsWith(portalDir)) return@runCatching true
-                if (canonical.startsWith(stashDir)) {
-                    val name = file.name
+                val canonicalFile = File(canonical)
+                val ext = canonicalFile.extension.lowercase()
+                if (ext !in ALLOWED_IMAGE_EXTENSIONS) return@runCatching false
+
+                val portalPrefix = portalDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                if (canonical.startsWith(portalPrefix)) return@runCatching true
+
+                val stashPrefix = stashDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                if (canonical.startsWith(stashPrefix)) {
+                    val name = canonicalFile.name
                     return@runCatching !name.startsWith("session_index")
                 }
-                false
+
+                // Only controlled public shared-media roots are allowed outside HyperHalo's
+                // own cache/portal_images and cache/transfer_stash directories.
+                val normalizedUnix = canonical.replace('\\', '/')
+                isAllowedSharedMediaPath(normalizedUnix)
             }.getOrDefault(false)
+        }
+
+        internal fun isAllowedSharedMediaPath(normalizedUnixPath: String): Boolean {
+            if (normalizedUnixPath.isBlank() || "/.." in normalizedUnixPath || "../" in normalizedUnixPath) {
+                return false
+            }
+            val ext = normalizedUnixPath.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+            if (ext !in ALLOWED_IMAGE_EXTENSIONS) return false
+            return SHARED_MEDIA_PATH_REGEX.matches(normalizedUnixPath)
         }
 
         fun getHostMessenger(pkg: String): Messenger? {
@@ -669,7 +850,9 @@ class PortalBridgeProvider : ContentProvider() {
                     val now = System.currentTimeMillis()
                     files.drop(maxFiles).forEach { file ->
                         if (now - file.lastModified() >= 10_000L) {
-                            runCatching { file.delete() }
+                            if (runCatching { file.delete() }.getOrDefault(false)) {
+                                captureOwners.remove(file.name)
+                            }
                         }
                     }
                 }

@@ -295,13 +295,6 @@ object MiuiContentExtensionHook {
             "com.miui.contentextension.cloud.CloudDataManager",
             "com.miui.contentextension.cloud.CloudControlManager"
         )
-        val boolQueryPrefixes = listOf(
-            "is", "in", "check", "should", "contain", "match", "hit", "need", "allow", "block", "forbid", "deny", "filter", "has"
-        )
-        val boolMutatorPrefixes = listOf("update", "set", "save", "sync", "load", "refresh", "clear", "reset", "init")
-        val boolBlacklistMethodHints = listOf(
-            "blacklist", "blocklist", "notsupport", "unsupport", "filteredapp", "disabledapp"
-        )
         val collectionBlacklistMethodHints = listOf(
             "getblacklist", "getcloudblacklist", "getappblacklist", "getblocklist"
         )
@@ -309,13 +302,11 @@ object MiuiContentExtensionHook {
         for (className in candidateClasses) {
             val clazz = runCatching { XposedReflect.findClass(className, classLoader) }.getOrNull() ?: continue
             for (method in clazz.declaredMethods) {
-                if (java.lang.reflect.Modifier.isAbstract(method.modifiers)) continue
+                if (java.lang.reflect.Modifier.isAbstract(method.modifiers) || method.isSynthetic || method.isBridge) continue
                 val lower = method.name.lowercase()
                 val rt = method.returnType
                 val isBoolCheck = (rt == Boolean::class.javaPrimitiveType || rt == Boolean::class.javaObjectType) &&
-                    boolQueryPrefixes.any { lower.startsWith(it) } &&
-                    boolMutatorPrefixes.none { lower.startsWith(it) } &&
-                    boolBlacklistMethodHints.any { lower.contains(it) }
+                    isBlacklistBoolQueryMethodName(method.name)
                 val isCollectionGetter = (Collection::class.java.isAssignableFrom(rt) || rt == Array<String>::class.java) &&
                     collectionBlacklistMethodHints.any { lower.contains(it) }
 
@@ -345,6 +336,20 @@ object MiuiContentExtensionHook {
             }
         }
         return hookedMethods
+    }
+
+    internal fun isBlacklistBoolQueryMethodName(methodName: String): Boolean {
+        val lower = methodName.lowercase()
+        val boolQueryPrefixes = listOf(
+            "is", "in", "check", "should", "contain", "match", "hit", "need", "block", "forbid", "deny", "filter", "has"
+        )
+        val boolMutatorPrefixes = listOf("update", "set", "save", "sync", "load", "refresh", "clear", "reset", "init", "allow")
+        val boolBlacklistMethodHints = listOf(
+            "blacklist", "blocklist", "notsupport", "unsupport", "filteredapp", "disabledapp"
+        )
+        return boolQueryPrefixes.any { lower.startsWith(it) } &&
+            boolMutatorPrefixes.none { lower.startsWith(it) } &&
+            boolBlacklistMethodHints.any { lower.contains(it) }
     }
 
     private fun defaultInterceptResult(method: Method?): Any? {

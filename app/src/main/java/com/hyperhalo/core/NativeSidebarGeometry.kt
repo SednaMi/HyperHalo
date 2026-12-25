@@ -8,6 +8,7 @@ object NativeSidebarGeometry {
     const val SECURITY_CENTER_PKG = "com.miui.securitycenter"
     const val TYPE_SYSTEM_ALERT = 2003
     const val TYPE_SIDEBAR_HANDLE = 2026
+    const val LARGE_SCREEN_MIN_SHORTEST_DP = 600f
 
     val NATIVE_SIDEBAR_TITLES: Set<String> = setOf(
         "DockAssistantView",
@@ -153,6 +154,13 @@ object NativeSidebarGeometry {
         return candidates.firstOrNull { it.width > 0 && it.height > 0 }
     }
 
+    fun isCompactLandscape(screenW: Int, screenH: Int, density: Float): Boolean {
+        if (screenW <= 0 || screenH <= 0 || density <= 0f) return false
+        if (screenW <= screenH) return false
+        val shortestDp = minOf(screenW, screenH) / density
+        return shortestDp < LARGE_SCREEN_MIN_SHORTEST_DP
+    }
+
     fun resolveVisualSidebarRect(
         windowFrame: ScreenRect?,
         windowType: Int,
@@ -169,8 +177,9 @@ object NativeSidebarGeometry {
         if (screenW <= 0 || screenH <= 0 || density <= 0f || windowType == TYPE_SIDEBAR_HANDLE) {
             return null
         }
-        // Landscape game/video mode: never popup to avoid disturbing the game/video toolbox.
-        if (screenW > screenH) {
+        // Compact phone landscape game/video mode: never popup to avoid disturbing the game/video toolbox.
+        // Large-screen devices (unfolded foldables / tablets, shortest side >= 600dp) remain enabled.
+        if (isCompactLandscape(screenW, screenH, density)) {
             return null
         }
         if (touchableRect != null && isExpandedSidebarRect(touchableRect, screenW, screenH, density)) {

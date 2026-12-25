@@ -50,7 +50,10 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.max
 import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
@@ -104,8 +107,25 @@ object SystemServerHook {
         val windowGravity: Int
     )
 
+    private data class SidebarWindowSnapshot(
+        val winRef: WeakReference<Any>,
+        val identity: WindowIdentity,
+        val visible: Boolean,
+        val alphaVisible: Boolean,
+        val frame: NativeSidebarGeometry.ScreenRect?,
+        val touchable: NativeSidebarGeometry.ScreenRect?,
+        val displayWidth: Int,
+        val displayHeight: Int
+    )
+
+    private data class PointerSession(
+        val sessionId: Long,
+        val messenger: Messenger
+    )
+
     private data class LumaWatchEntry(
         val watchId: Int,
+        val epoch: Long,
         val sampler: SystemLumaSampler,
         val messenger: Messenger,
         val deathRecipient: IBinder.DeathRecipient?
@@ -113,17 +133,34 @@ object SystemServerHook {
 
     private const val MAX_LUMA_WATCHES = 16
     private const val MAX_OCR_IMAGE_BYTES = 8 * 1024 * 1024
+    private const val MAX_OCR_SIDE = 1600
+    private const val MAX_OCR_PIXELS = 1600 * 1600
+    private const val SYSTEM_OCR_HARD_TIMEOUT_MS = 6_000L
+    private const val HYPER_HALO_UID_TTL_MS = 60_000L
 
-    private val ocrExecutor = Executors.newSingleThreadExecutor()
-    private val lumaExecutor = Executors.newSingleThreadExecutor()
-    private val lumaWatchExecutor = Executors.newSingleThreadExecutor()
-    private val bridgeIpcExecutor = Executors.newSingleThreadExecutor()
-    private val diagnosticExecutor = Executors.newSingleThreadExecutor()
+    private fun newDaemonSingleThreadExecutor(name: String) =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, name).apply { isDaemon = true }
+        }
+
+    private val ocrExecutor = newDaemonSingleThreadExecutor("HyperHalo-OCR")
+    private val lumaExecutor = newDaemonSingleThreadExecutor("HyperHalo-Luma")
+    private val lumaWatchExecutor = newDaemonSingleThreadExecutor("HyperHalo-LumaWatch")
+    private val bridgeIpcExecutor = newDaemonSingleThreadExecutor("HyperHalo-BridgeIPC")
+    private val diagnosticExecutor = newDaemonSingleThreadExecutor("HyperHalo-Diag")
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val activeLumaWatches = HashMap<Int, LumaWatchEntry>()
     private val lumaWatchSeq = ConcurrentHashMap<Int, Int>()
+    private val lumaClearEpoch = AtomicLong(0L)
     private val pendingTempMediaCleanups = ConcurrentHashMap<String, Runnable>()
     private val logcatInFlight = AtomicBoolean(false)
+    private val aicrCtxLock = Any()
+    @Volatile
+    private var cachedAicrPkgCtx: Context? = null
+    @Volatile
+    private var cachedAicrVersionCode: Long = -1L
+    @Volatile
+    private var cachedAicrLastUpdateTime: Long = -1L
 
     @Volatile
     private var lumaSamplerUnavailable: Boolean = false
@@ -152,8 +189,11 @@ object SystemServerHook {
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
 
-    private val activePointerMessengerRef = AtomicReference<Messenger?>(null)
+    private val pointerSessionSeq = AtomicLong(0L)
+    private val activePointerSessionRef = AtomicReference<PointerSession?>(null)
     private val activeStashMessengerRef = AtomicReference<Messenger?>(null)
+    private val stashDeathLock = Any()
+    private var activeStashDeathRecipient: Pair<IBinder, IBinder.DeathRecipient>? = null
 
     @Volatile
     private var stashActiveHint: Boolean = false
@@ -291,16 +331,16 @@ object SystemServerHook {
     private var lastHyperHaloUidLookupMs: Long = 0L
 
     @Volatile
-    private var allowedMiuiDispatcher: Any? = null
+    private var allowedMiuiDispatcher: WeakReference<Any>? = null
 
     @Volatile
-    private var ignoredMiuiDispatcher: Any? = null
+    private var ignoredMiuiDispatcher: WeakReference<Any>? = null
 
     @Volatile
-    private var allowedPedDispatcher: Any? = null
+    private var allowedPedDispatcher: WeakReference<Any>? = null
 
     @Volatile
-    private var ignoredPedDispatcher: Any? = null
+    private var ignoredPedDispatcher: WeakReference<Any>? = null
 
     private sealed interface PkgExtractor {
         data class GetPackageName(val method: Method) : PkgExtractor
@@ -837,6 +877,9 @@ object SystemServerHook {
                         val intent = chain.getArg(intentArgIdx) as? Intent
                             ?: return@intercept chain.proceed()
                         val action = intent.action
+                        if (action == null || !action.startsWith("com.hyperhalo.INTERNAL_")) {
+                            return@intercept chain.proceed()
+                        }
                         if (action != ACTION_SYSTEM_TOAST &&
                             action != ACTION_POINTER_SESSION &&
                             action != ACTION_SYSTEM_CLIPBOARD &&
@@ -890,20 +933,21 @@ object SystemServerHook {
                         if (action == ACTION_STASH_OBSERVER) {
                             val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
                             val rescan = runCatching { intent.getBooleanExtra("rescan", false) }.getOrDefault(false)
-                            stashActiveHint = active
                             if (active || rescan) {
                                 val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
-                                if (messenger != null) {
-                                    activeStashMessengerRef.set(messenger)
+                                val registered = if (messenger != null) {
+                                    registerStashMessenger(messenger)
+                                } else {
+                                    activeStashMessengerRef.get()?.binder?.isBinderAlive == true
                                 }
-                                executeSafe(bridgeIpcExecutor, "stashObserverRescan") {
-                                    scanCurrentNativeSidebar(wmsInstanceRef?.get())
+                                stashActiveHint = active && registered
+                                if (stashActiveHint || rescan) {
+                                    executeSafe(bridgeIpcExecutor, "stashObserverRescan") {
+                                        scanCurrentNativeSidebar(wmsInstanceRef?.get())
+                                    }
                                 }
                             } else {
-                                activeStashMessengerRef.set(null)
-                                lastSidebarVisible = false
-                                lastSidebarRect = null
-                                activeNativeSidebarRef = null
+                                clearStashObserverState()
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -934,16 +978,19 @@ object SystemServerHook {
                             val uriStr = runCatching { intent.getStringExtra("uri")?.trim() }.getOrNull().orEmpty()
                             val cancel = runCatching { intent.getBooleanExtra("cancel", false) }.getOrDefault(false)
                             if (cancel && uriStr.isNotEmpty()) {
-                                pendingTempMediaCleanups.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
+                                pendingTempMediaCleanups.compute(uriStr) { _, old ->
+                                    old?.let { mainHandler.removeCallbacks(it) }
+                                    null
+                                }
                                 return@intercept defaultBroadcastReturn(chain.executable as? Method)
                             }
-                            val delayMs = runCatching { intent.getLongExtra("delay_ms", 4_500L) }
-                                .getOrDefault(4_500L)
-                                .coerceIn(200L, 180_000L)
+                            val delayMs = runCatching { intent.getLongExtra("delay_ms", 60_000L) }
+                                .getOrDefault(60_000L)
+                                .coerceIn(200L, 300_000L)
                             if (uriStr.startsWith("content://media/external/images/media/")) {
-                                pendingTempMediaCleanups.remove(uriStr)?.let { mainHandler.removeCallbacks(it) }
-                                val r = Runnable {
-                                    pendingTempMediaCleanups.remove(uriStr)
+                                lateinit var r: Runnable
+                                r = Runnable {
+                                    if (!pendingTempMediaCleanups.remove(uriStr, r)) return@Runnable
                                     executeSafe(bridgeIpcExecutor, "cleanupTempMedia") {
                                         val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
                                         val identity = Binder.clearCallingIdentity()
@@ -959,8 +1006,11 @@ object SystemServerHook {
                                         }
                                     }
                                 }
-                                pendingTempMediaCleanups[uriStr] = r
-                                mainHandler.postDelayed(r, delayMs)
+                                pendingTempMediaCleanups.compute(uriStr) { _, old ->
+                                    old?.let { mainHandler.removeCallbacks(it) }
+                                    mainHandler.postDelayed(r, delayMs)
+                                    r
+                                }
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -1033,19 +1083,22 @@ object SystemServerHook {
                             lastSecondaryMoveDispatchMs = 0L
                             val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
                             if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
-                                activePointerMessengerRef.set(null)
+                                activePointerSessionRef.set(null)
                                 if (messenger != null) {
                                     runCatching {
                                         messenger.send(Message.obtain(null, MotionEvent.ACTION_UP, 0, 0))
                                     }
                                 }
                             } else {
-                                activePointerMessengerRef.set(messenger)
+                                val newSession = messenger?.let {
+                                    PointerSession(pointerSessionSeq.incrementAndGet(), it)
+                                }
+                                activePointerSessionRef.set(newSession)
                                 if (BuildConfig.DEBUG) {
                                     XposedReflect.logInfo(
                                         xposed,
                                         TAG,
-                                        "pointer session started (messenger=${messenger != null}, pilfer=$pilfer)"
+                                        "pointer session started (sid=${newSession?.sessionId ?: 0L}, messenger=${messenger != null}, pilfer=$pilfer)"
                                     )
                                 }
                                 if (pilfer) {
@@ -1058,7 +1111,7 @@ object SystemServerHook {
                             secondaryMovedTooFar = false
                             secondarySwiping = false
                             lastSecondaryMoveDispatchMs = 0L
-                            activePointerMessengerRef.set(null)
+                            activePointerSessionRef.set(null)
                         }
                         return@intercept defaultBroadcastReturn(chain.executable as? Method)
                     } catch (t: Throwable) {
@@ -1160,9 +1213,14 @@ object SystemServerHook {
                 triggerTapDown = false
             }
         }
-        if (activePointerMessengerRef.get() != null) {
+        if (activePointerSessionRef.get() != null) {
             dispatchGlobalPointerEvent(event)
         }
+    }
+
+    private fun isTrackingEdgeMoveForSidebar(): Boolean {
+        val downMs = lastEdgeTouchUptimeMs
+        return stashActiveHint && downMs > 0L && (SystemClock.uptimeMillis() - downMs) <= 350L
     }
 
     private fun hookMiuiGestureDispatcher(xposed: XposedInterface, classLoader: ClassLoader) {
@@ -1176,18 +1234,21 @@ object SystemServerHook {
                     val event = chain.getArg(0) as? MotionEvent ?: return@hookAllMethods chain.proceed()
                     val dispatcher = chain.thisObject
                     if (dispatcher != null) {
-                        if (dispatcher === ignoredMiuiDispatcher) {
+                        if (dispatcher === ignoredMiuiDispatcher?.get()) {
                             return@hookAllMethods chain.proceed()
                         }
-                        if (dispatcher !== allowedMiuiDispatcher) {
+                        if (dispatcher !== allowedMiuiDispatcher?.get()) {
                             if (isDispatcherIgnored(dispatcher) { it.endsWith("-1") }) {
-                                ignoredMiuiDispatcher = dispatcher
+                                ignoredMiuiDispatcher = WeakReference(dispatcher)
                                 return@hookAllMethods chain.proceed()
                             }
-                            allowedMiuiDispatcher = dispatcher
+                            allowedMiuiDispatcher = WeakReference(dispatcher)
                         }
                     }
-                    if (activePointerMessengerRef.get() == null && event.actionMasked == MotionEvent.ACTION_MOVE) {
+                    if (activePointerSessionRef.get() == null &&
+                        event.actionMasked == MotionEvent.ACTION_MOVE &&
+                        !isTrackingEdgeMoveForSidebar()
+                    ) {
                         if (event.eventTime - lastMiuiMoveEventTimeMs >= 800L) {
                             lastMiuiMoveEventTimeMs = event.eventTime
                             lastMiuiEventUptimeMs = SystemClock.uptimeMillis()
@@ -1218,20 +1279,23 @@ object SystemServerHook {
             XposedReflect.hookAllMethods(xposed, pedClass, "onInputEvent") { chain ->
                 try {
                     val event = chain.getArg(0) as? MotionEvent ?: return@hookAllMethods chain.proceed()
-                    if (activePointerMessengerRef.get() == null && event.actionMasked == MotionEvent.ACTION_MOVE) {
+                    if (activePointerSessionRef.get() == null &&
+                        event.actionMasked == MotionEvent.ACTION_MOVE &&
+                        !isTrackingEdgeMoveForSidebar()
+                    ) {
                         return@hookAllMethods chain.proceed()
                     }
                     val dispatcher = chain.thisObject
                     if (dispatcher != null) {
-                        if (dispatcher === ignoredPedDispatcher) {
+                        if (dispatcher === ignoredPedDispatcher?.get()) {
                             return@hookAllMethods chain.proceed()
                         }
-                        if (dispatcher !== allowedPedDispatcher) {
+                        if (dispatcher !== allowedPedDispatcher?.get()) {
                             if (isDispatcherIgnored(dispatcher) { it.endsWith("1") || it.endsWith("Overlay1") }) {
-                                ignoredPedDispatcher = dispatcher
+                                ignoredPedDispatcher = WeakReference(dispatcher)
                                 return@hookAllMethods chain.proceed()
                             }
-                            allowedPedDispatcher = dispatcher
+                            allowedPedDispatcher = WeakReference(dispatcher)
                         }
                     }
                     val miuiActive = lastMiuiEventUptimeMs > 0L &&
@@ -1295,7 +1359,7 @@ object SystemServerHook {
     private fun isCallingUidHyperHalo(): Boolean {
         val uid = Binder.getCallingUid()
         if (uid <= 0) return false
-        val pm = wmsContext?.packageManager ?: return false
+        val pm = (wmsContext ?: resolveSystemContext())?.packageManager ?: return false
         return runCatching {
             pm.getPackagesForUid(uid)?.contains(HYPER_HALO_PKG) == true
         }.getOrDefault(false)
@@ -1386,10 +1450,68 @@ object SystemServerHook {
         }
     }
 
+    private fun registerStashMessenger(messenger: Messenger): Boolean {
+        val binder = messenger.binder ?: return false
+        if (!binder.isBinderAlive) return false
+        val recipient = IBinder.DeathRecipient {
+            if (activeStashMessengerRef.compareAndSet(messenger, null)) {
+                stashActiveHint = false
+                lastSidebarVisible = false
+                lastSidebarRect = null
+                activeNativeSidebarRef = null
+            }
+        }
+        return synchronized(stashDeathLock) {
+            activeStashDeathRecipient?.let { (oldBinder, oldRecipient) ->
+                runCatching { oldBinder.unlinkToDeath(oldRecipient, 0) }
+            }
+            activeStashDeathRecipient = null
+            // Publish BEFORE linkToDeath so a concurrent DeathRecipient firing immediately
+            // matches activeStashMessengerRef.compareAndSet(messenger, null).
+            activeStashMessengerRef.set(messenger)
+            val linked = runCatching {
+                binder.linkToDeath(recipient, 0)
+                true
+            }.getOrDefault(false)
+            if (linked && binder.isBinderAlive) {
+                activeStashDeathRecipient = binder to recipient
+                true
+            } else {
+                if (activeStashMessengerRef.compareAndSet(messenger, null)) {
+                    stashActiveHint = false
+                    lastSidebarVisible = false
+                    lastSidebarRect = null
+                    activeNativeSidebarRef = null
+                }
+                if (linked) runCatching { binder.unlinkToDeath(recipient, 0) }
+                false
+            }
+        }
+    }
+
+    private fun clearStashObserverState() {
+        synchronized(stashDeathLock) {
+            activeStashDeathRecipient?.let { (oldBinder, oldRecipient) ->
+                runCatching { oldBinder.unlinkToDeath(oldRecipient, 0) }
+            }
+            activeStashDeathRecipient = null
+        }
+        stashActiveHint = false
+        activeStashMessengerRef.set(null)
+        lastSidebarVisible = false
+        lastSidebarRect = null
+        activeNativeSidebarRef = null
+    }
+
     private fun isStashObservationActive(): Boolean {
         val messenger = activeStashMessengerRef.get()
         if (messenger != null && messenger.binder?.isBinderAlive != true) {
-            activeStashMessengerRef.compareAndSet(messenger, null)
+            if (activeStashMessengerRef.compareAndSet(messenger, null)) {
+                stashActiveHint = false
+                lastSidebarVisible = false
+                lastSidebarRect = null
+                activeNativeSidebarRef = null
+            }
         }
         return stashActiveHint || activeStashMessengerRef.get() != null
     }
@@ -1532,27 +1654,21 @@ object SystemServerHook {
             notifySidebarHidden()
             return
         }
-        val (screenW, screenH, density) = readRealDisplaySize(null, ctx)
-        if (screenW > screenH) {
-            notifySidebarHidden()
-            return
-        }
-        val windows = snapshotWindows(wms)
-        var bestWin: Any? = null
-        var bestId: WindowIdentity? = null
+        val (fallbackW, fallbackH, density) = readRealDisplaySize(null, ctx)
+        val snapshots = snapshotSidebarWindows(wms)
+        var bestSnap: SidebarWindowSnapshot? = null
         var bestRank = -1
         var bestWidthDelta = Int.MAX_VALUE
         val targetPillW = (66f * density).toInt()
         val minW = (44f * density).toInt()
         val minH = (120f * density).toInt()
-        for (winState in windows) {
-            val id = readWindowIdentity(winState, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
-            if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) continue
-            val vis = readWindowVisibility(winState, emptyList())
-            if (vis != 0) continue
-            if (!isWindowAttrAlphaVisible(winState)) continue
-            val frame = readWindowFrame(winState)
-            val touchable = readWindowTouchableRect(winState, frame)
+        for (snap in snapshots) {
+            if (!snap.visible || !snap.alphaVisible) continue
+            val screenW = snap.displayWidth.takeIf { it > 0 } ?: fallbackW
+            val screenH = snap.displayHeight.takeIf { it > 0 } ?: fallbackH
+            if (NativeSidebarGeometry.isCompactLandscape(screenW, screenH, density)) continue
+            val frame = snap.frame
+            val touchable = snap.touchable
             val exactCandidate = when {
                 touchable != null && NativeSidebarGeometry.isExpandedSidebarRect(touchable, screenW, screenH, density) -> touchable
                 frame != null && NativeSidebarGeometry.isExpandedSidebarRect(frame, screenW, screenH, density) -> frame
@@ -1565,15 +1681,16 @@ object SystemServerHook {
                 else -> 0
             }
             val widthDelta = if (exactCandidate != null) kotlin.math.abs(exactCandidate.width - targetPillW) else Int.MAX_VALUE
-            if (bestWin == null || rank > bestRank || (rank == bestRank && widthDelta < bestWidthDelta)) {
-                bestWin = winState
-                bestId = id
+            if (bestSnap == null || rank > bestRank || (rank == bestRank && widthDelta < bestWidthDelta)) {
+                bestSnap = snap
                 bestRank = rank
                 bestWidthDelta = widthDelta
             }
         }
-        if (bestWin != null && bestId != null) {
-            handleNativeSidebarState(bestWin, bestId, vis = 0, fromScan = true)
+        if (bestSnap != null) {
+            handleNativeSidebarSnapshot(wms, ctx, bestSnap, fallbackW, fallbackH, density)
+        } else if (lastSidebarVisible) {
+            notifySidebarHidden()
         }
     }
 
@@ -1646,26 +1763,32 @@ object SystemServerHook {
             "android"
         )
         if (wms != null) {
-            val focused = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
-                ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
-            if (focused != null) {
-                val id = readWindowIdentity(focused)
-                if (!id.pkg.isNullOrBlank() && id.pkg !in excluded) {
-                    return id.pkg
+            val resolved = withWmsGlobalLock(wms) {
+                val focused = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                    ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+                if (focused != null) {
+                    val id = readWindowIdentity(focused)
+                    if (!id.pkg.isNullOrBlank() && id.pkg !in excluded) {
+                        return@withWmsGlobalLock id.pkg
+                    }
                 }
-            }
-            val windows = snapshotWindows(wms)
-            var candidate = ""
-            for (ws in windows) {
-                val vis = readWindowVisibility(ws, emptyList())
-                if (vis != 0) continue
-                val id = readWindowIdentity(ws)
-                if (id.windowType == 1 && !id.pkg.isNullOrBlank() && id.pkg !in excluded) {
-                    candidate = id.pkg
+                val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                var candidate = ""
+                if (windowMap != null) {
+                    for (ws in windowMap.values) {
+                        if (ws == null) continue
+                        val vis = readWindowVisibility(ws, emptyList())
+                        if (vis != 0) continue
+                        val id = readWindowIdentity(ws)
+                        if (id.windowType == 1 && !id.pkg.isNullOrBlank() && id.pkg !in excluded) {
+                            candidate = id.pkg
+                        }
+                    }
                 }
+                candidate
             }
-            if (candidate.isNotBlank()) {
-                return candidate
+            if (!resolved.isNullOrBlank()) {
+                return resolved
             }
         }
         return lastForegroundUserAppPkg
@@ -1684,8 +1807,8 @@ object SystemServerHook {
                 xposed.hook(method).intercept { chain ->
                     val res = chain.proceed()
                     try {
-                        val messenger = activePointerMessengerRef.get()
-                        if (messenger != null) {
+                        val session = activePointerSessionRef.get()
+                        if (session != null) {
                             val now = SystemClock.uptimeMillis()
                             if (now - maxOf(lastMoveDispatchMs, lastSyntheticMoveMs) >= 8L) {
                                 val x = (chain.getArg(floatIndices[0]) as? Number)?.toFloat()
@@ -1693,8 +1816,8 @@ object SystemServerHook {
                                 if (x != null && y != null) {
                                     lastSyntheticMoveMs = now
                                     val msg = Message.obtain(null, MotionEvent.ACTION_MOVE, x.roundToInt(), y.roundToInt())
-                                    runCatching { messenger.send(msg) }.onFailure {
-                                        activePointerMessengerRef.compareAndSet(messenger, null)
+                                    runCatching { session.messenger.send(msg) }.onFailure {
+                                        activePointerSessionRef.compareAndSet(session, null)
                                     }
                                 }
                             }
@@ -1712,19 +1835,69 @@ object SystemServerHook {
         XposedReflect.logInfo(xposed, TAG, "DragState.notifyMoveLocked hook installed=$hooked")
     }
 
-    private fun snapshotWindows(wms: Any): List<Any> {
+    /**
+     * Executes a microsecond-scale read-only snapshot under WMS.mGlobalLock.
+     * NEVER perform Binder IPC, Settings queries, broadcasts, or disk/log IO inside [block].
+     */
+    private inline fun <T> withWmsGlobalLock(wms: Any, crossinline block: () -> T): T? {
         return runCatching {
             val lock = runCatching { XposedReflect.getObjectField(wms, "mGlobalLock") }.getOrNull()
-            val copy: () -> List<Any> = {
-                val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
-                windowMap?.values?.filterNotNull()?.toList().orEmpty()
-            }
             if (lock != null) {
-                synchronized(lock) { copy() }
+                synchronized(lock) { block() }
             } else {
-                copy()
+                block()
             }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
+    }
+
+    private fun readWindowDisplaySizeLocked(winState: Any): Pair<Int, Int> {
+        val dc = runCatching { XposedReflect.callMethod(winState, "getDisplayContent") }.getOrNull()
+            ?: return 0 to 0
+        val bounds = runCatching { XposedReflect.callMethod(dc, "getBounds") as? Rect }.getOrNull()
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            cachedDisplayWidthPx = bounds.width()
+            return bounds.width() to bounds.height()
+        }
+        val info = runCatching { XposedReflect.getObjectField(dc, "mDisplayInfo") }.getOrNull()
+        if (info != null) {
+            val lw = runCatching { XposedReflect.getIntField(info, "logicalWidth") }.getOrDefault(0)
+            val lh = runCatching { XposedReflect.getIntField(info, "logicalHeight") }.getOrDefault(0)
+            if (lw > 0 && lh > 0) {
+                cachedDisplayWidthPx = lw
+                return lw to lh
+            }
+        }
+        return 0 to 0
+    }
+
+    private fun snapshotSidebarWindows(wms: Any): List<SidebarWindowSnapshot> {
+        return withWmsGlobalLock(wms) {
+            val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                ?: return@withWmsGlobalLock emptyList()
+            val out = ArrayList<SidebarWindowSnapshot>(4)
+            for (ws in windowMap.values) {
+                if (ws == null) continue
+                if (!isSecurityCenterWindowFast(ws)) continue
+                val id = readWindowIdentity(ws, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
+                if (!NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)) continue
+                val vis = readWindowVisibility(ws, emptyList())
+                val alphaVisible = isWindowAttrAlphaVisible(ws)
+                val frame = readWindowFrame(ws)
+                val touchable = readWindowTouchableRect(ws, frame)
+                val (dw, dh) = readWindowDisplaySizeLocked(ws)
+                out += SidebarWindowSnapshot(
+                    winRef = WeakReference(ws),
+                    identity = id,
+                    visible = (vis == 0),
+                    alphaVisible = alphaVisible,
+                    frame = frame,
+                    touchable = touchable,
+                    displayWidth = dw,
+                    displayHeight = dh
+                )
+            }
+            out
+        }.orEmpty()
     }
 
     private fun findWindowStateFromArgs(wms: Any, args: List<Any?>): Any? {
@@ -1840,95 +2013,35 @@ object SystemServerHook {
         return NativeSidebarGeometry.ScreenRect(rect.left, rect.top, rect.right, rect.bottom)
     }
 
-    private fun handleNativeSidebarState(
-        winState: Any,
-        id: WindowIdentity,
-        vis: Int,
-        fromScan: Boolean = false
+    private fun handleNativeSidebarSnapshot(
+        wms: Any?,
+        ctx: Context,
+        snap: SidebarWindowSnapshot,
+        fallbackScreenW: Int,
+        fallbackScreenH: Int,
+        density: Float
     ) {
-        if (id.windowType == NativeSidebarGeometry.TYPE_SIDEBAR_HANDLE) {
+        val targetId = snap.identity
+        if (targetId.windowType == NativeSidebarGeometry.TYPE_SIDEBAR_HANDLE) {
             return
         }
-        if (vis != 0) {
-            if (lastSidebarVisible && (activeNativeSidebarRef?.get() === winState || activeNativeSidebarRef?.get() == null)) {
+        val targetWin = snap.winRef.get()
+        if (!snap.visible || !snap.alphaVisible) {
+            if (lastSidebarVisible && (targetWin == null || activeNativeSidebarRef?.get() === targetWin)) {
                 notifySidebarHidden()
             }
             return
         }
-        val ctx = wmsContext ?: resolveSystemContext() ?: return
-        if (!isNativeToolBoxShowing(ctx)) {
+        val screenW = snap.displayWidth.takeIf { it > 0 } ?: fallbackScreenW
+        val screenH = snap.displayHeight.takeIf { it > 0 } ?: fallbackScreenH
+        if (NativeSidebarGeometry.isCompactLandscape(screenW, screenH, density)) {
             if (lastSidebarVisible) {
                 notifySidebarHidden()
             }
             return
         }
-        if (!isWindowAttrAlphaVisible(winState)) {
-            if (lastSidebarVisible && activeNativeSidebarRef?.get() === winState) {
-                notifySidebarHidden()
-            }
-            return
-        }
-        val (screenW, screenH, density) = readRealDisplaySize(winState, ctx)
-        if (screenW > screenH) {
-            if (lastSidebarVisible) {
-                notifySidebarHidden()
-            }
-            return
-        }
-
-        // When invoked from a single-window hook callback, pick the best visible sidebar window
-        // so a full-width container never shadows a narrower child/sibling pill window.
-        var targetWin = winState
-        var targetId = id
-        var frameRect = readWindowFrame(targetWin)
-        var touchableRect = readWindowTouchableRect(targetWin, frameRect)
-        val wms = wmsInstanceRef?.get()
-        if (!fromScan && wms != null) {
-            val targetPillW = (66f * density).toInt()
-            val minW = (44f * density).toInt()
-            val minH = (120f * density).toInt()
-            val selfExact = when {
-                touchableRect != null && NativeSidebarGeometry.isExpandedSidebarRect(touchableRect, screenW, screenH, density) -> touchableRect
-                frameRect != null && NativeSidebarGeometry.isExpandedSidebarRect(frameRect, screenW, screenH, density) -> frameRect
-                else -> null
-            }
-            var bestRank = when {
-                selfExact != null -> 2
-                frameRect != null && frameRect.width >= minW && frameRect.height >= minH -> 1
-                else -> 0
-            }
-            if (bestRank < 2) {
-                val windows = snapshotWindows(wms)
-                var bestWidthDelta = Int.MAX_VALUE
-                for (ws in windows) {
-                    if (ws === winState) continue
-                    val candId = readWindowIdentity(ws, onlyPkg = NativeSidebarGeometry.SECURITY_CENTER_PKG)
-                    if (!NativeSidebarGeometry.isNativeSidebarWindow(candId.pkg, candId.title, candId.windowType)) continue
-                    if (readWindowVisibility(ws, emptyList()) != 0) continue
-                    val candFrame = readWindowFrame(ws)
-                    val candTouch = readWindowTouchableRect(ws, candFrame)
-                    val candExact = when {
-                        candTouch != null && NativeSidebarGeometry.isExpandedSidebarRect(candTouch, screenW, screenH, density) -> candTouch
-                        candFrame != null && NativeSidebarGeometry.isExpandedSidebarRect(candFrame, screenW, screenH, density) -> candFrame
-                        else -> null
-                    }
-                    val candRank = when {
-                        candExact != null -> 2
-                        candFrame != null && candFrame.width >= minW && candFrame.height >= minH -> 1
-                        else -> 0
-                    }
-                    val delta = if (candExact != null) kotlin.math.abs(candExact.width - targetPillW) else Int.MAX_VALUE
-                    if (candRank > bestRank || (candRank == bestRank && candRank == 2 && delta < bestWidthDelta)) {
-                        bestRank = candRank
-                        bestWidthDelta = delta
-                        targetWin = ws
-                        targetId = candId
-                        frameRect = candFrame
-                        touchableRect = candTouch
-                    }
-                }
-            }
-        }
+        val frameRect = snap.frame
+        val touchableRect = snap.touchable
 
         val rawBounds = runCatching {
             Settings.Secure.getString(ctx.contentResolver, "sidebar_bounds")
@@ -1974,7 +2087,7 @@ object SystemServerHook {
         )
 
         if (visualRect == null) {
-            if (lastSidebarVisible && activeNativeSidebarRef?.get() === targetWin) {
+            if (lastSidebarVisible && (targetWin == null || activeNativeSidebarRef?.get() === targetWin)) {
                 notifySidebarHidden()
             }
             return
@@ -1992,7 +2105,7 @@ object SystemServerHook {
         lastSidebarVisible = true
         lastSidebarRect = visualRect
         lastSidebarNotifyMs = now
-        activeNativeSidebarRef = WeakReference(targetWin)
+        activeNativeSidebarRef = targetWin?.let { WeakReference(it) }
 
         val topAppPkg = resolveTopUserAppPackage(wms)
         if (!wasVisible || rectChanged) {
@@ -2123,15 +2236,14 @@ object SystemServerHook {
         try {
             val ctx = wmsContext ?: resolveSystemContext()
             val wms = wmsInstanceRef?.get()
-            val focusedWin = if (wms != null) {
-                runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
-                    ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
-            } else {
-                null
-            }
-            val focusedIsSidebar = if (focusedWin != null) {
-                val id = readWindowIdentity(focusedWin)
-                NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)
+            val focusedIsSidebar = if (wms != null) {
+                withWmsGlobalLock(wms) {
+                    val focusedWin = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                        ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+                        ?: return@withWmsGlobalLock false
+                    val id = readWindowIdentity(focusedWin)
+                    NativeSidebarGeometry.isNativeSidebarWindow(id.pkg, id.title, id.windowType)
+                } ?: false
             } else {
                 false
             }
@@ -2370,22 +2482,25 @@ object SystemServerHook {
             "remove" -> {
                 val watchId = runCatching { intent.getIntExtra("watch_id", -1) }.getOrDefault(-1)
                 if (watchId > 0) {
-                    lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 }
+                    val removeSeq = lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 } ?: 1
+                    val removeEpoch = lumaClearEpoch.get()
                     executeSafe(lumaWatchExecutor, "lumaWatchRemove") {
-                        activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
-                        lumaWatchSeq.remove(watchId)
+                        if (lumaClearEpoch.get() == removeEpoch && lumaWatchSeq[watchId] == removeSeq) {
+                            activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
+                            lumaWatchSeq.remove(watchId, removeSeq)
+                        }
                     }
                 }
             }
             "clear_all" -> {
-                lumaWatchSeq.keys.toList().forEach { key ->
-                    lumaWatchSeq.compute(key) { _, v -> (v ?: 0) + 1 }
-                }
+                val clearEpoch = lumaClearEpoch.incrementAndGet()
                 executeSafe(lumaWatchExecutor, "lumaWatchClearAll") {
-                    val entries = activeLumaWatches.values.toList()
-                    activeLumaWatches.clear()
-                    lumaWatchSeq.clear()
-                    entries.forEach { destroyLumaWatchEntry(it) }
+                    val staleKeys = activeLumaWatches.entries
+                        .filter { it.value.epoch < clearEpoch }
+                        .map { it.key }
+                    for (key in staleKeys) {
+                        activeLumaWatches.remove(key)?.let { destroyLumaWatchEntry(it) }
+                    }
                 }
             }
             "upsert" -> {
@@ -2399,9 +2514,10 @@ object SystemServerHook {
                 val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
                 if (watchId <= 0 || right <= left || bottom <= top || messenger == null) return
                 val rect = Rect(left, top, right, bottom)
+                val epoch = lumaClearEpoch.get()
                 val seq = lumaWatchSeq.compute(watchId) { _, v -> (v ?: 0) + 1 } ?: 1
                 executeSafe(lumaWatchExecutor, "lumaWatchUpsert") {
-                    upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt = 0)
+                    upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, epoch, seq, attempt = 0)
                 }
             }
         }
@@ -2413,11 +2529,12 @@ object SystemServerHook {
         rect: Rect,
         stopTitle: String,
         messenger: Messenger,
+        epoch: Long,
         seq: Int,
         attempt: Int
     ) {
         if (lumaSamplerUnavailable) return
-        if (lumaWatchSeq[watchId] != seq) return
+        if (lumaClearEpoch.get() != epoch || lumaWatchSeq[watchId] != seq) return
         if (messenger.binder?.isBinderAlive != true) {
             activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
             return
@@ -2428,16 +2545,20 @@ object SystemServerHook {
             if (attempt < 4) {
                 mainHandler.postDelayed({
                     executeSafe(lumaWatchExecutor, "lumaWatchRetry") {
-                        upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, seq, attempt + 1)
+                        upsertLumaWatch(xposed, watchId, rect, stopTitle, messenger, epoch, seq, attempt + 1)
                     }
                 }, 25L)
             }
             return
         }
-        if (lumaWatchSeq[watchId] != seq) return
+        if (lumaClearEpoch.get() != epoch || lumaWatchSeq[watchId] != seq) return
         val existing = activeLumaWatches[watchId]
         val entry = if (existing != null && existing.messenger.binder === messenger.binder) {
-            existing
+            if (existing.epoch != epoch) {
+                existing.copy(epoch = epoch).also { activeLumaWatches[watchId] = it }
+            } else {
+                existing
+            }
         } else {
             if (existing == null && activeLumaWatches.size >= MAX_LUMA_WATCHES) {
                 val oldestKey = activeLumaWatches.keys.firstOrNull()
@@ -2470,7 +2591,7 @@ object SystemServerHook {
                     val cur = activeLumaWatches[watchId]
                     if (cur != null && cur.messenger.binder === messenger.binder) {
                         activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
-                        lumaWatchSeq.remove(watchId)
+                        lumaWatchSeq.remove(watchId, seq)
                     }
                 }
             }
@@ -2478,11 +2599,11 @@ object SystemServerHook {
                 messenger.binder?.linkToDeath(deathRecipient, 0)
                 true
             }.getOrDefault(false)
-            LumaWatchEntry(watchId, sampler, messenger, if (linked) deathRecipient else null).also {
+            LumaWatchEntry(watchId, epoch, sampler, messenger, if (linked) deathRecipient else null).also {
                 activeLumaWatches[watchId] = it
             }
         }
-        if (lumaWatchSeq[watchId] != seq) {
+        if (lumaClearEpoch.get() != epoch || lumaWatchSeq[watchId] != seq) {
             activeLumaWatches.remove(watchId)?.let { destroyLumaWatchEntry(it) }
             return
         }
@@ -2493,40 +2614,113 @@ object SystemServerHook {
     }
 
     private fun findStopLayerForTitle(wms: Any, stopTitle: String): SurfaceControl? {
-        val windows = snapshotWindows(wms)
-        var exactMatch: Any? = null
-        var backdropMatch: Any? = null
-        var dockMatch: Any? = null
-        var fallbackMatch: Any? = null
-        for (winState in windows) {
-            val id = readWindowIdentity(winState, onlyPkg = HYPER_HALO_PKG)
-            if (id.pkg != HYPER_HALO_PKG) continue
-            val vis = readWindowVisibility(winState, emptyList())
-            if (vis != 0) continue
-            val title = id.title.orEmpty()
-            if (stopTitle.isNotEmpty() && title.contains(stopTitle)) {
-                exactMatch = winState
-                break
+        return withWmsGlobalLock(wms) {
+            val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                ?: return@withWmsGlobalLock null
+            var exactMatch: Any? = null
+            var backdropMatch: Any? = null
+            var dockMatch: Any? = null
+            var fallbackMatch: Any? = null
+            for (winState in windowMap.values) {
+                if (winState == null) continue
+                val id = readWindowIdentity(winState, onlyPkg = HYPER_HALO_PKG)
+                if (id.pkg != HYPER_HALO_PKG) continue
+                val vis = readWindowVisibility(winState, emptyList())
+                if (vis != 0) continue
+                val title = id.title.orEmpty()
+                if (stopTitle.isNotEmpty() && title.contains(stopTitle)) {
+                    exactMatch = winState
+                    break
+                }
+                if (backdropMatch == null && title.contains("HyperHaloBackdrop")) {
+                    backdropMatch = winState
+                }
+                if (dockMatch == null && title.contains("HyperHaloDock")) {
+                    dockMatch = winState
+                }
+                if (fallbackMatch == null) {
+                    fallbackMatch = winState
+                }
             }
-            if (backdropMatch == null && title.contains("HyperHaloBackdrop")) {
-                backdropMatch = winState
-            }
-            if (dockMatch == null && title.contains("HyperHaloDock")) {
-                dockMatch = winState
-            }
-            if (fallbackMatch == null) {
-                fallbackMatch = winState
-            }
-        }
-        val chosen = if (stopTitle.contains("HyperHaloBackdrop") || stopTitle.contains("HyperHaloDock")) {
-            exactMatch ?: backdropMatch ?: dockMatch
-        } else {
-            exactMatch ?: backdropMatch ?: fallbackMatch
-        } ?: return null
-        return runCatching {
-            val sc = XposedReflect.callMethod(chosen, "getSurfaceControl") as? SurfaceControl
+            val chosen = if (stopTitle.contains("HyperHaloBackdrop") || stopTitle.contains("HyperHaloDock")) {
+                exactMatch ?: backdropMatch ?: dockMatch
+            } else {
+                exactMatch ?: backdropMatch ?: fallbackMatch
+            } ?: return@withWmsGlobalLock null
+            val sc = runCatching { XposedReflect.callMethod(chosen, "getSurfaceControl") as? SurfaceControl }.getOrNull()
             sc?.takeIf { it.isValid }
+        }
+    }
+
+    private fun decodeScaledOcrBitmap(imageBytes: ByteArray): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return@runCatching null
+            var sample = 1
+            while (
+                (srcW / sample > MAX_OCR_SIDE) ||
+                (srcH / sample > MAX_OCR_SIDE) ||
+                ((srcW / sample).toLong() * (srcH / sample).toLong() > MAX_OCR_PIXELS.toLong())
+            ) {
+                sample *= 2
+            }
+            val raw = BitmapFactory.decodeByteArray(
+                imageBytes,
+                0,
+                imageBytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return@runCatching null
+            val curMax = max(raw.width, raw.height)
+            if (curMax > MAX_OCR_SIDE) {
+                try {
+                    val ratio = MAX_OCR_SIDE.toFloat() / curMax.toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width * ratio).roundToInt().coerceAtLeast(1),
+                        (raw.height * ratio).roundToInt().coerceAtLeast(1),
+                        true
+                    )
+                    if (scaled !== raw && !raw.isRecycled) raw.recycle()
+                    scaled
+                } catch (t: Throwable) {
+                    if (!raw.isRecycled) raw.recycle()
+                    throw t
+                }
+            } else {
+                raw
+            }
         }.getOrNull()
+    }
+
+    private fun resolveAicrPackageContext(ctx: Context): Context? {
+        val pkgInfo = runCatching { ctx.packageManager.getPackageInfo("com.xiaomi.aicr", 0) }.getOrNull()
+        val currentVersion = pkgInfo?.longVersionCode ?: -1L
+        val currentUpdateTime = pkgInfo?.lastUpdateTime ?: -1L
+        synchronized(aicrCtxLock) {
+            val cached = cachedAicrPkgCtx
+            if (cached != null &&
+                currentVersion > 0L &&
+                cachedAicrVersionCode == currentVersion &&
+                cachedAicrLastUpdateTime == currentUpdateTime
+            ) {
+                return cached
+            }
+            val fresh = runCatching {
+                ctx.createPackageContext(
+                    "com.xiaomi.aicr",
+                    Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY
+                )
+            }.getOrNull()
+            if (fresh != null) {
+                cachedAicrPkgCtx = fresh
+                cachedAicrVersionCode = currentVersion
+                cachedAicrLastUpdateTime = currentUpdateTime
+            }
+            return fresh
+        }
     }
 
     private fun handleSystemAicrOcr(
@@ -2539,19 +2733,22 @@ object SystemServerHook {
             sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "systemContext unavailable")
             return
         }
+        val replied = AtomicBoolean(false)
+        fun replyOnce(ok: Boolean, text: String, diagnostic: String) {
+            if (replied.compareAndSet(false, true)) {
+                sendOcrReply(replyMessenger, ok = ok, text = text, diagnostic = diagnostic)
+            }
+        }
         ocrExecutor.execute {
-            val identity = Binder.clearCallingIdentity()
-            val bitmap = runCatching {
-                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-            }.getOrNull()
+            val bitmap = decodeScaledOcrBitmap(imageBytes)
             if (bitmap == null) {
-                Binder.restoreCallingIdentity(identity)
-                sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "bitmap decode failed in system_server")
+                replyOnce(ok = false, text = "", diagnostic = "bitmap decode failed in system_server")
                 return@execute
             }
 
             val latch = CountDownLatch(1)
             val binderRef = AtomicReference<IBinder?>(null)
+            val boundFlag = AtomicBoolean(false)
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                     binderRef.set(service)
@@ -2567,144 +2764,161 @@ object SystemServerHook {
                     latch.countDown()
                 }
             }
+            fun unbindOnce() {
+                if (boundFlag.compareAndSet(true, false)) {
+                    runCatching { ctx.unbindService(conn) }
+                }
+            }
 
-            var bound = false
-            try {
-                val bindIntent = Intent("com.xiaomi.aicr.access.AICR_ENGINE").apply {
-                    component = ComponentName("com.xiaomi.aicr", "com.xiaomi.aicr.access.AiCrCoreService")
-                }
-                bound = ctx.bindService(bindIntent, conn, Context.BIND_AUTO_CREATE)
-                if (!bound || !latch.await(4000L, TimeUnit.MILLISECONDS)) {
-                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server bind AiCrCoreService timeout (bound=$bound)")
-                    return@execute
-                }
-                val binder = binderRef.get()
-                if (binder == null) {
-                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server AiCrCoreService binder null")
-                    return@execute
-                }
-                val descriptor = runCatching { binder.interfaceDescriptor }.getOrNull().orEmpty()
-                val pkgCtx = ctx.createPackageContext(
-                    "com.xiaomi.aicr",
-                    Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY
-                )
-                val cl = pkgCtx.classLoader
-                val coreStub = Class.forName(
-                    if (descriptor.isNotBlank()) "$descriptor\$Stub" else "com.xiaomi.aicr.IAiCrCoreService\$Stub",
-                    false,
-                    cl
-                )
-                val coreProxy = coreStub.getDeclaredMethod("asInterface", IBinder::class.java)
-                    .invoke(null, binder)
-                if (coreProxy == null) {
-                    sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "IAiCrCoreService proxy null")
-                    return@execute
-                }
-
-                val clientKey = "android:hyperhalo"
+            val worker = Thread({
+                val identity = Binder.clearCallingIdentity()
                 try {
-                    val cbInterface = Class.forName("com.xiaomi.aicr.ICoreServiceCallback", false, cl)
-                    val cbBinder = object : Binder() {
-                        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                            if (code == INTERFACE_TRANSACTION) {
-                                reply?.writeString("com.xiaomi.aicr.ICoreServiceCallback")
-                                return true
-                            }
-                            return super.onTransact(code, data, reply, flags)
-                        }
+                    val bindIntent = Intent("com.xiaomi.aicr.access.AICR_ENGINE").apply {
+                        component = ComponentName("com.xiaomi.aicr", "com.xiaomi.aicr.access.AiCrCoreService")
                     }
-                    val cbProxy = Proxy.newProxyInstance(cl, arrayOf(cbInterface)) { _, method, _ ->
-                        when (method.name) {
-                            "asBinder" -> cbBinder
-                            "toString" -> "SystemHyperHaloAicrCb"
-                            "hashCode" -> System.identityHashCode(cbBinder)
-                            "equals" -> false
-                            else -> null
-                        }
+                    val bound = ctx.bindService(bindIntent, conn, Context.BIND_AUTO_CREATE)
+                    boundFlag.set(true)
+                    if (!bound || !latch.await(4000L, TimeUnit.MILLISECONDS)) {
+                        replyOnce(ok = false, text = "", diagnostic = "system_server bind AiCrCoreService timeout (bound=$bound)")
+                        return@Thread
                     }
-                    val getPluginMethod = coreProxy.javaClass.getMethod(
-                        "getPluginBinder",
-                        cbInterface,
-                        String::class.java,
-                        String::class.java,
-                        String::class.java,
-                        Bundle::class.java
-                    )
-                    var visionBinder: IBinder? = null
-                    var lastDiag = "descriptor=$descriptor"
-                    val candidates = listOf(
-                        "com.xiaomi.aicr.plugin.IVisionService" to "",
-                        "com.xiaomi.aicr.plugin.IVisionService" to "V2",
-                        "OCR_Plugin" to "",
-                        "VisionPlugIn" to ""
-                    )
-                    for ((pluginName, minVersion) in candidates) {
-                        val outBundle = Bundle()
-                        val candidate = runCatching {
-                            getPluginMethod.invoke(coreProxy, cbProxy, clientKey, pluginName, minVersion, outBundle) as? IBinder
-                        }.getOrNull()
-                        val outInfo = runCatching {
-                            outBundle.keySet().joinToString(",") { key ->
-                                "$key=${@Suppress("DEPRECATION") outBundle.get(key)}"
-                            }
-                        }.getOrDefault(outBundle.toString())
-                        lastDiag = "plugin=$pluginName ver=$minVersion binder=${candidate != null} out={$outInfo}"
-                        if (candidate != null) {
-                            visionBinder = candidate
-                            break
-                        }
+                    val binder = binderRef.get()
+                    if (binder == null) {
+                        replyOnce(ok = false, text = "", diagnostic = "system_server AiCrCoreService binder null")
+                        return@Thread
                     }
-                    if (visionBinder == null) {
-                        sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server no vision binder ($lastDiag)")
-                        return@execute
+                    val descriptor = runCatching { binder.interfaceDescriptor }.getOrNull().orEmpty()
+                    val pkgCtx = resolveAicrPackageContext(ctx)
+                    if (pkgCtx == null) {
+                        replyOnce(ok = false, text = "", diagnostic = "createPackageContext(com.xiaomi.aicr) failed")
+                        return@Thread
                     }
-                    val visionDesc = runCatching { visionBinder.interfaceDescriptor }.getOrNull().orEmpty()
-                    val visionStub = Class.forName(
-                        if (visionDesc.isNotBlank()) "$visionDesc\$Stub" else "com.xiaomi.aicr.plugin.IVisionService\$Stub",
+                    val cl = pkgCtx.classLoader
+                    val coreStub = Class.forName(
+                        if (descriptor.isNotBlank()) "$descriptor\$Stub" else "com.xiaomi.aicr.IAiCrCoreService\$Stub",
                         false,
                         cl
                     )
-                    val visionProxy = visionStub.getDeclaredMethod("asInterface", IBinder::class.java)
-                        .invoke(null, visionBinder)
-                    if (visionProxy == null) {
-                        sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "IVisionService proxy null")
-                        return@execute
+                    val coreProxy = coreStub.getDeclaredMethod("asInterface", IBinder::class.java)
+                        .invoke(null, binder)
+                    if (coreProxy == null) {
+                        replyOnce(ok = false, text = "", diagnostic = "IAiCrCoreService proxy null")
+                        return@Thread
                     }
-                    val imgId = (visionProxy.javaClass.getMethod("setImage", android.graphics.Bitmap::class.java)
-                        .invoke(visionProxy, bitmap) as? Int) ?: 0
-                    val locations = visionProxy.javaClass.getMethod("doOCRDetect", Int::class.javaPrimitiveType)
-                        .invoke(visionProxy, imgId) as? Array<*>
-                    val ocrRes = if (!locations.isNullOrEmpty()) {
-                        visionProxy.javaClass.getMethod("doOCRRecognize", Int::class.javaPrimitiveType)
-                            .invoke(visionProxy, imgId)
-                    } else {
-                        null
+
+                    val clientKey = "android:hyperhalo"
+                    try {
+                        val cbInterface = Class.forName("com.xiaomi.aicr.ICoreServiceCallback", false, cl)
+                        val cbBinder = object : Binder() {
+                            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                                if (code == INTERFACE_TRANSACTION) {
+                                    reply?.writeString("com.xiaomi.aicr.ICoreServiceCallback")
+                                    return true
+                                }
+                                return super.onTransact(code, data, reply, flags)
+                            }
+                        }
+                        val cbProxy = Proxy.newProxyInstance(cl, arrayOf(cbInterface)) { _, method, _ ->
+                            when (method.name) {
+                                "asBinder" -> cbBinder
+                                "toString" -> "SystemHyperHaloAicrCb"
+                                "hashCode" -> System.identityHashCode(cbBinder)
+                                "equals" -> false
+                                else -> null
+                            }
+                        }
+                        val getPluginMethod = coreProxy.javaClass.getMethod(
+                            "getPluginBinder",
+                            cbInterface,
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            Bundle::class.java
+                        )
+                        var visionBinder: IBinder? = null
+                        var lastDiag = "descriptor=$descriptor"
+                        val candidates = listOf(
+                            "com.xiaomi.aicr.plugin.IVisionService" to "",
+                            "com.xiaomi.aicr.plugin.IVisionService" to "V2",
+                            "OCR_Plugin" to "",
+                            "VisionPlugIn" to ""
+                        )
+                        for ((pluginName, minVersion) in candidates) {
+                            val outBundle = Bundle()
+                            val candidate = runCatching {
+                                getPluginMethod.invoke(coreProxy, cbProxy, clientKey, pluginName, minVersion, outBundle) as? IBinder
+                            }.getOrNull()
+                            val outInfo = runCatching {
+                                outBundle.keySet().joinToString(",") { key ->
+                                    "$key=${@Suppress("DEPRECATION") outBundle.get(key)}"
+                                }
+                            }.getOrDefault(outBundle.toString())
+                            lastDiag = "plugin=$pluginName ver=$minVersion binder=${candidate != null} out={$outInfo}"
+                            if (candidate != null) {
+                                visionBinder = candidate
+                                break
+                            }
+                        }
+                        if (visionBinder == null) {
+                            replyOnce(ok = false, text = "", diagnostic = "system_server no vision binder ($lastDiag)")
+                            return@Thread
+                        }
+                        val visionDesc = runCatching { visionBinder.interfaceDescriptor }.getOrNull().orEmpty()
+                        val visionStub = Class.forName(
+                            if (visionDesc.isNotBlank()) "$visionDesc\$Stub" else "com.xiaomi.aicr.plugin.IVisionService\$Stub",
+                            false,
+                            cl
+                        )
+                        val visionProxy = visionStub.getDeclaredMethod("asInterface", IBinder::class.java)
+                            .invoke(null, visionBinder)
+                        if (visionProxy == null) {
+                            replyOnce(ok = false, text = "", diagnostic = "IVisionService proxy null")
+                            return@Thread
+                        }
+                        val imgId = (visionProxy.javaClass.getMethod("setImage", android.graphics.Bitmap::class.java)
+                            .invoke(visionProxy, bitmap) as? Int) ?: 0
+                        val locations = visionProxy.javaClass.getMethod("doOCRDetect", Int::class.javaPrimitiveType)
+                            .invoke(visionProxy, imgId) as? Array<*>
+                        val ocrRes = if (!locations.isNullOrEmpty()) {
+                            visionProxy.javaClass.getMethod("doOCRRecognize", Int::class.javaPrimitiveType)
+                                .invoke(visionProxy, imgId)
+                        } else {
+                            null
+                        }
+                        val text = extractSystemOcrText(ocrRes).orEmpty().trim()
+                        XposedReflect.logInfo(
+                            xposed,
+                            TAG,
+                            "system_server AICR OCR done (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
+                        )
+                        replyOnce(
+                            ok = true,
+                            text = text,
+                            diagnostic = "system_server ok (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
+                        )
+                    } finally {
+                        runCatching {
+                            coreProxy.javaClass.getMethod("releaseConnect", String::class.java)
+                                .invoke(coreProxy, clientKey)
+                        }
                     }
-                    val text = extractSystemOcrText(ocrRes).orEmpty().trim()
-                    XposedReflect.logInfo(
-                        xposed,
-                        TAG,
-                        "system_server AICR OCR done (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
-                    )
-                    sendOcrReply(
-                        replyMessenger,
-                        ok = true,
-                        text = text,
-                        diagnostic = "system_server ok (imgId=$imgId, locs=${locations?.size ?: 0}, len=${text.length})"
-                    )
+                } catch (t: Throwable) {
+                    XposedReflect.logWarn(xposed, TAG, "system_server AICR OCR error: ${t.cause?.message ?: t.message}")
+                    replyOnce(ok = false, text = "", diagnostic = "system_server error: ${t.cause?.message ?: t.message}")
                 } finally {
-                    runCatching {
-                        coreProxy.javaClass.getMethod("releaseConnect", String::class.java)
-                            .invoke(coreProxy, clientKey)
-                    }
+                    unbindOnce()
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    Binder.restoreCallingIdentity(identity)
                 }
-            } catch (t: Throwable) {
-                XposedReflect.logWarn(xposed, TAG, "system_server AICR OCR error: ${t.cause?.message ?: t.message}")
-                sendOcrReply(replyMessenger, ok = false, text = "", diagnostic = "system_server error: ${t.cause?.message ?: t.message}")
-            } finally {
-                if (bound) runCatching { ctx.unbindService(conn) }
-                if (!bitmap.isRecycled) bitmap.recycle()
-                Binder.restoreCallingIdentity(identity)
+            }, "HyperHalo-OCR-Worker").apply { isDaemon = true }
+
+            worker.start()
+            runCatching { worker.join(SYSTEM_OCR_HARD_TIMEOUT_MS) }
+            if (worker.isAlive) {
+                XposedReflect.logWarn(xposed, TAG, "system_server AICR OCR hard timeout (${SYSTEM_OCR_HARD_TIMEOUT_MS}ms)")
+                replyOnce(ok = false, text = "", diagnostic = "system_server AICR OCR hard timeout")
+                unbindOnce()
+                runCatching { worker.interrupt() }
             }
         }
     }
@@ -3017,12 +3231,14 @@ object SystemServerHook {
             return
         }
 
+        val session = activePointerSessionRef.get() ?: return
+
         if (primaryDragPointerId == -1 && event.pointerCount > 0) {
             primaryDragPointerId = event.getPointerId(0)
         }
 
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            val active = activePointerMessengerRef.get() ?: return
+            val active = session.messenger
             val idx = event.actionIndex
             val pid = event.getPointerId(idx)
             if (pid != primaryDragPointerId && secondaryTapPointerId == -1 && active.binder?.isBinderAlive == true) {
@@ -3055,16 +3271,16 @@ object SystemServerHook {
                 secondarySwiping = false
                 secondaryMovedTooFar = false
                 lastSecondaryMoveDispatchMs = 0L
-                val messenger = activePointerMessengerRef.get() ?: return
+                val messenger = session.messenger
                 if (wasSwiping) {
                     val msg = Message.obtain(null, MSG_SECONDARY_SWIPE_END, ux.roundToInt(), uy.roundToInt())
                     runCatching { messenger.send(msg) }.onFailure {
-                        activePointerMessengerRef.compareAndSet(messenger, null)
+                        activePointerSessionRef.compareAndSet(session, null)
                     }
                 } else if (dt <= 380L && dist <= 64.0) {
                     val msg = Message.obtain(null, MSG_SECONDARY_TAP, ux.roundToInt(), uy.roundToInt())
                     runCatching { messenger.send(msg) }.onFailure {
-                        activePointerMessengerRef.compareAndSet(messenger, null)
+                        activePointerSessionRef.compareAndSet(session, null)
                     }
                 }
                 return
@@ -3079,23 +3295,22 @@ object SystemServerHook {
                 secondarySwiping = false
                 lastSecondaryMoveDispatchMs = 0L
                 lastMoveEventTime = -1L
-                val messenger = activePointerMessengerRef.getAndSet(null) ?: return
+                if (!activePointerSessionRef.compareAndSet(session, null)) return
+                val messenger = session.messenger
                 if (wasSwiping) {
                     runCatching {
                         messenger.send(Message.obtain(null, MSG_SECONDARY_SWIPE_CANCEL, cancelX, cancelY))
                     }
                 }
                 val msg = Message.obtain(null, MotionEvent.ACTION_UP, ux.roundToInt(), uy.roundToInt())
-                runCatching { messenger.send(msg) }.onFailure {
-                    activePointerMessengerRef.compareAndSet(messenger, null)
-                }
+                runCatching { messenger.send(msg) }
                 return
             }
             return
         }
 
         if (action == MotionEvent.ACTION_MOVE) {
-            val active = activePointerMessengerRef.get() ?: return
+            val active = session.messenger
             val now = SystemClock.uptimeMillis()
             if (secondaryTapPointerId != -1) {
                 val sIdx = event.findPointerIndex(secondaryTapPointerId)
@@ -3130,7 +3345,7 @@ object SystemServerHook {
                                 )
                             )
                         }.onFailure {
-                            activePointerMessengerRef.compareAndSet(active, null)
+                            activePointerSessionRef.compareAndSet(session, null)
                             return
                         }
                     } else if (secondarySwiping && now - lastSecondaryMoveDispatchMs >= 6L) {
@@ -3145,7 +3360,7 @@ object SystemServerHook {
                                 )
                             )
                         }.onFailure {
-                            activePointerMessengerRef.compareAndSet(active, null)
+                            activePointerSessionRef.compareAndSet(session, null)
                             return
                         }
                     } else if (dist > 76.0) {
@@ -3162,7 +3377,7 @@ object SystemServerHook {
             runCatching {
                 active.send(msg)
             }.onFailure {
-                activePointerMessengerRef.compareAndSet(active, null)
+                activePointerSessionRef.compareAndSet(session, null)
             }
             return
         }
@@ -3176,7 +3391,8 @@ object SystemServerHook {
         secondarySwiping = false
         lastSecondaryMoveDispatchMs = 0L
         lastMoveEventTime = -1L
-        val messenger = activePointerMessengerRef.getAndSet(null) ?: return
+        if (!activePointerSessionRef.compareAndSet(session, null)) return
+        val messenger = session.messenger
         if (wasSwiping) {
             runCatching {
                 messenger.send(Message.obtain(null, MSG_SECONDARY_SWIPE_CANCEL, cancelX, cancelY))
@@ -3185,23 +3401,23 @@ object SystemServerHook {
         val msg = Message.obtain(null, action, event.rawX.roundToInt(), event.rawY.roundToInt())
         runCatching {
             messenger.send(msg)
-        }.onFailure {
-            activePointerMessengerRef.compareAndSet(messenger, null)
         }
     }
 
     private fun getHyperHaloUidCached(): Int {
-        val cached = cachedHyperHaloUid
-        if (cached > 0) return cached
         val now = SystemClock.uptimeMillis()
-        if (lastHyperHaloUidLookupMs != 0L && now - lastHyperHaloUidLookupMs < 30_000L) {
+        val cached = cachedHyperHaloUid
+        if (cached > 0 && lastHyperHaloUidLookupMs != 0L && now - lastHyperHaloUidLookupMs < HYPER_HALO_UID_TTL_MS) {
+            return cached
+        }
+        if (cached <= 0 && lastHyperHaloUidLookupMs != 0L && now - lastHyperHaloUidLookupMs < 30_000L) {
             return -1
         }
-        val pm = wmsContext?.packageManager ?: return -1
+        val pm = (wmsContext ?: resolveSystemContext())?.packageManager ?: return cached
         lastHyperHaloUidLookupMs = now
         val uid = runCatching { pm.getPackageUid(HYPER_HALO_PKG, 0) }.getOrDefault(-1)
-        if (uid > 0) cachedHyperHaloUid = uid
-        return uid
+        cachedHyperHaloUid = if (uid > 0) uid else -1
+        return cachedHyperHaloUid
     }
 
     private fun argsMentionHyperHaloOrGeminiRelay(args: List<Any?>): Boolean {

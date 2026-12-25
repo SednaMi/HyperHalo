@@ -98,4 +98,41 @@ class TransferStationStoreTest {
         assertNull(TransferStationStore.decodeSessionIndex("v1\t42\t8\n3\tTEXT\tbadcol\n"))
         assertNull(TransferStationStore.decodeSessionIndex("v1\t42\t8\n3\tTEXT\tTEXT\t100\t!!!\ta\t\tb\n"))
     }
+
+    @Test
+    fun mergeTexts_preservesCaptionsOnImageItemsInOrder() {
+        val items = listOf(
+            StashItem(
+                id = 1L,
+                kind = StashItemKind.TEXT,
+                text = "开场白",
+                imagePath = null,
+                payloadType = PayloadType.TEXT,
+                mimeType = "text/plain",
+                sourcePackage = "pkg",
+                createdAtMs = 1_000L
+            ),
+            StashItem(
+                id = 2L,
+                kind = StashItemKind.IMAGE,
+                text = "图片附带配文",
+                imagePath = "/tmp/a.jpg",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/jpeg",
+                sourcePackage = "pkg",
+                createdAtMs = 2_000L
+            ),
+            StashItem(
+                id = 3L,
+                kind = StashItemKind.IMAGE,
+                text = "   ",
+                imagePath = "/tmp/b.jpg",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/jpeg",
+                sourcePackage = "pkg",
+                createdAtMs = 3_000L
+            )
+        )
+        assertEquals("开场白\n图片附带配文", TransferStationStore.mergeTexts(items))
+    }
 }

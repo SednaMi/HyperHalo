@@ -2,6 +2,8 @@ package com.hyperhalo.xposed
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -18,8 +20,11 @@ import com.hyperhalo.core.HyperFreeformLauncher
 import io.github.libxposed.api.XposedInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
 
 /**
  * Hooks WeChat's Activity lifecycle to automatically feed a staged QR image into
@@ -35,13 +40,22 @@ object WeChatScanHook {
     private const val BASE_SCAN_UI = "com.tencent.mm.plugin.scanner.ui.BaseScanUI"
     private const val SHARE_IMG_UI = "com.tencent.mm.ui.tools.ShareImgUI"
     private const val REQ_CODE_SCAN_GALLERY = 4660
-    private const val PENDING_TTL_MS = 15_000L
+    private const val PENDING_TTL_MS = 8_000L
     private const val CAPTION_TTL_MS = 25_000L
-    private const val DISPATCH_DELAY_MS = 350L
+    private const val DISPATCH_DELAY_MS = 180L
     private const val BREADCRUMB_FILE = "hyperhalo_pending_qr.txt"
     private const val QR_DIR_NAME = "hyperhalo_qr"
     private const val QR_FILE_PREFIX = "hyperhalo_qr_"
     private const val MAX_QR_BYTES = 16 * 1024 * 1024
+    internal const val MAX_QR_DECODE_SIDE = 1600
+
+    private val ALLOWED_SHARE_CAPTION_ACTIVITIES = setOf(
+        SHARE_IMG_UI,
+        "com.tencent.mm.ui.transmit.SelectConversationUI",
+        "com.tencent.mm.ui.transmit.SendAppMessageWrapperUI",
+        "com.tencent.mm.ui.tools.AddFavoriteUI",
+        "com.tencent.mm.ui.tools.ShareToTimeLineUI"
+    )
 
     private val installed = AtomicBoolean(false)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -49,11 +63,12 @@ object WeChatScanHook {
         Thread(r, "hyperhalo-wechat-qr").apply { isDaemon = true }
     }
 
-    @Volatile
+    private val pendingScanLock = Any()
+    private val pendingScanSeq = AtomicLong(0L)
     private var pendingScanPath: String? = null
-
-    @Volatile
     private var pendingScanUptimeMs: Long = 0L
+    private var pendingScanInFlightSeq: Long = 0L
+    private var activeBaseScanActivityRef: WeakReference<Activity>? = null
 
     @Volatile
     private var pendingShareCaption: String? = null
@@ -102,9 +117,44 @@ object WeChatScanHook {
                 val res = chain.proceed()
                 val activity = chain.thisObject as? Activity
                 if (activity != null && activity.javaClass.name == BASE_SCAN_UI) {
+                    synchronized(pendingScanLock) {
+                        activeBaseScanActivityRef = WeakReference(activity)
+                    }
                     runCatching { maybeDispatchPendingScan(xposed, activity) }
                 }
                 res
+            }
+
+            XposedReflect.hookMethod(
+                xposed,
+                activityClass,
+                "onPause"
+            ) { chain ->
+                val activity = chain.thisObject as? Activity
+                if (activity != null && activity.javaClass.name == BASE_SCAN_UI) {
+                    synchronized(pendingScanLock) {
+                        if (activeBaseScanActivityRef?.get() === activity) {
+                            activeBaseScanActivityRef = null
+                        }
+                    }
+                }
+                chain.proceed()
+            }
+
+            XposedReflect.hookMethod(
+                xposed,
+                activityClass,
+                "onDestroy"
+            ) { chain ->
+                val activity = chain.thisObject as? Activity
+                if (activity != null && activity.javaClass.name == BASE_SCAN_UI) {
+                    synchronized(pendingScanLock) {
+                        if (activeBaseScanActivityRef?.get() === activity) {
+                            activeBaseScanActivityRef = null
+                        }
+                    }
+                }
+                chain.proceed()
             }
 
             XposedReflect.hookMethod(
@@ -154,7 +204,17 @@ object WeChatScanHook {
         val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return
         val cacheDir = activity.cacheDir ?: return
         val appCtx = activity.applicationContext ?: activity
+        val seq = pendingScanSeq.incrementAndGet()
+        val requestedAtUptime = SystemClock.uptimeMillis()
+        synchronized(pendingScanLock) {
+            pendingScanPath = null
+            pendingScanUptimeMs = 0L
+            pendingScanInFlightSeq = seq
+        }
+        val breadcrumbFile = File(cacheDir, BREADCRUMB_FILE)
         ioExecutor.execute {
+            runCatching { if (breadcrumbFile.exists()) breadcrumbFile.delete() }
+            var staged = false
             runCatching {
                 val rawBytes = appCtx.contentResolver.openInputStream(uri)?.use { input ->
                     val out = ByteArrayOutputStream()
@@ -185,16 +245,67 @@ object WeChatScanHook {
                 outFile.writeBytes(finalBytes)
 
                 val nowUptime = SystemClock.uptimeMillis()
-                pendingScanPath = outFile.absolutePath
-                pendingScanUptimeMs = nowUptime
+                if (nowUptime - requestedAtUptime > PENDING_TTL_MS || pendingScanSeq.get() != seq) {
+                    runCatching { outFile.delete() }
+                    return@runCatching
+                }
+
+                // Write breadcrumb BEFORE publishing pendingScanPath so BaseScanUI cannot consume
+                // pendingScanPath and delete the breadcrumb prior to this write creating a zombie file.
                 runCatching {
-                    File(cacheDir, BREADCRUMB_FILE).writeText("${System.currentTimeMillis()}\n${outFile.absolutePath}")
+                    breadcrumbFile.writeText("${System.currentTimeMillis()}\n${outFile.absolutePath}")
+                }
+
+                val activeScanUi: Activity?
+                synchronized(pendingScanLock) {
+                    if (pendingScanSeq.get() != seq) {
+                        activeScanUi = null
+                    } else {
+                        pendingScanPath = outFile.absolutePath
+                        pendingScanUptimeMs = nowUptime
+                        pendingScanInFlightSeq = 0L
+                        staged = true
+                        activeScanUi = activeBaseScanActivityRef?.get()
+                    }
+                }
+                if (!staged) {
+                    runCatching { outFile.delete() }
+                    runCatching { if (breadcrumbFile.exists()) breadcrumbFile.delete() }
+                    return@runCatching
                 }
                 XposedReflect.logInfo(xposed, TAG, "staged QR scan image -> ${outFile.absolutePath} (${finalBytes.size}B)")
+                if (activeScanUi != null && !activeScanUi.isFinishing && !activeScanUi.isDestroyed) {
+                    mainHandler.post {
+                        if (!activeScanUi.isFinishing && !activeScanUi.isDestroyed) {
+                            dispatchPendingScanNow(xposed, activeScanUi)
+                        }
+                    }
+                }
             }.onFailure { err ->
                 XposedReflect.logWarn(xposed, TAG, "stageImageFromIntent async failed: ${err.message}")
             }
+            if (!staged) {
+                synchronized(pendingScanLock) {
+                    if (pendingScanInFlightSeq == seq) {
+                        pendingScanInFlightSeq = 0L
+                    }
+                }
+            }
         }
+    }
+
+    internal fun isAllowedShareCaptionActivity(className: String?): Boolean =
+        !className.isNullOrBlank() && className in ALLOWED_SHARE_CAPTION_ACTIVITIES
+
+    private fun unwrapActivity(context: Context?): Activity? {
+        var cur = context
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is Activity) return cur
+            cur = (cur as? ContextWrapper)?.baseContext
+            depth++
+        }
+        return null
     }
 
     private fun maybeFillPendingShareCaption(xposed: XposedInterface, dialog: Dialog) {
@@ -203,6 +314,10 @@ object WeChatScanHook {
         if (ageMs > CAPTION_TTL_MS) {
             pendingShareCaption = null
             pendingShareCaptionUptimeMs = 0L
+            return
+        }
+        val hostActivity = dialog.ownerActivity ?: unwrapActivity(dialog.context)
+        if (!isAllowedShareCaptionActivity(hostActivity?.javaClass?.name)) {
             return
         }
         mainHandler.postDelayed({
@@ -214,6 +329,10 @@ object WeChatScanHook {
                     return@runCatching
                 }
                 if (!dialog.isShowing) return@runCatching
+                val currentHost = dialog.ownerActivity ?: unwrapActivity(dialog.context)
+                if (!isAllowedShareCaptionActivity(currentHost?.javaClass?.name)) {
+                    return@runCatching
+                }
                 val decor = dialog.window?.decorView ?: return@runCatching
                 var targetEdit: EditText? = null
                 var hasSendButton = false
@@ -257,45 +376,60 @@ object WeChatScanHook {
     }
 
     private fun maybeDispatchPendingScan(xposed: XposedInterface, activity: Activity) {
-        if (pendingScanPath == null) {
+        val (hasMemPending, hasInFlight) = synchronized(pendingScanLock) {
+            (!pendingScanPath.isNullOrBlank()) to (pendingScanInFlightSeq != 0L)
+        }
+        if (!hasMemPending) {
+            if (hasInFlight) {
+                // Async transcoding is in progress; stageImageFromIntent will trigger dispatchPendingScanNow on completion.
+                return
+            }
             val breadcrumb = activity.cacheDir?.let { File(it, BREADCRUMB_FILE) }
             if (breadcrumb == null || !breadcrumb.exists()) {
-                // Async stageImageFromIntent may still be running on ioExecutor; check again after delay.
+                return
             }
         }
         mainHandler.postDelayed({
             if (activity.isFinishing || activity.isDestroyed) return@postDelayed
-            val file = consumePendingScanFile(activity) ?: return@postDelayed
-            runCatching {
-                val resultIntent = Intent().apply {
-                    data = Uri.fromFile(file)
-                }
-                val method = findOnActivityResultMethod(activity.javaClass)
-                    ?: error("onActivityResult not found on ${activity.javaClass.name}")
-                method.isAccessible = true
-                method.invoke(activity, REQ_CODE_SCAN_GALLERY, Activity.RESULT_OK, resultIntent)
-                XposedReflect.logInfo(
-                    xposed,
-                    TAG,
-                    "dispatched QR image to BaseScanUI.onActivityResult($REQ_CODE_SCAN_GALLERY): ${file.name}"
-                )
-            }.onFailure { err ->
-                XposedReflect.logWarn(
-                    xposed,
-                    TAG,
-                    "dispatch to BaseScanUI.onActivityResult failed: ${err.cause?.message ?: err.message}"
-                )
-            }
+            dispatchPendingScanNow(xposed, activity)
         }, DISPATCH_DELAY_MS)
     }
 
-    @Synchronized
+    private fun dispatchPendingScanNow(xposed: XposedInterface, activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val file = consumePendingScanFile(activity) ?: return
+        runCatching {
+            val resultIntent = Intent().apply {
+                data = Uri.fromFile(file)
+            }
+            val method = findOnActivityResultMethod(activity.javaClass)
+                ?: error("onActivityResult not found on ${activity.javaClass.name}")
+            method.isAccessible = true
+            method.invoke(activity, REQ_CODE_SCAN_GALLERY, Activity.RESULT_OK, resultIntent)
+            XposedReflect.logInfo(
+                xposed,
+                TAG,
+                "dispatched QR image to BaseScanUI.onActivityResult($REQ_CODE_SCAN_GALLERY): ${file.name}"
+            )
+        }.onFailure { err ->
+            XposedReflect.logWarn(
+                xposed,
+                TAG,
+                "dispatch to BaseScanUI.onActivityResult failed: ${err.cause?.message ?: err.message}"
+            )
+        }
+    }
+
     private fun consumePendingScanFile(activity: Activity): File? {
         val nowUptime = SystemClock.uptimeMillis()
-        val memPath = pendingScanPath
-        val memUptime = pendingScanUptimeMs
-        pendingScanPath = null
-        pendingScanUptimeMs = 0L
+        val memPath: String?
+        val memUptime: Long
+        synchronized(pendingScanLock) {
+            memPath = pendingScanPath
+            memUptime = pendingScanUptimeMs
+            pendingScanPath = null
+            pendingScanUptimeMs = 0L
+        }
 
         val cacheDir = activity.cacheDir
         val breadcrumb = cacheDir?.let { File(it, BREADCRUMB_FILE) }
@@ -338,11 +472,32 @@ object WeChatScanHook {
         return null
     }
 
+    internal fun computeQrDecodeSampleSize(
+        outWidth: Int,
+        outHeight: Int,
+        maxSide: Int = MAX_QR_DECODE_SIDE
+    ): Int {
+        if (outWidth <= 0 || outHeight <= 0 || maxSide <= 0) return 1
+        var sample = 1
+        var longest = max(outWidth, outHeight)
+        while (longest / 2 >= maxSide) {
+            sample *= 2
+            longest /= 2
+        }
+        return sample
+    }
+
     private fun normalizeForWeChatDecoder(bytes: ByteArray): Pair<ByteArray, String>? {
         detectDirectExtension(bytes)?.let { ext ->
             return bytes to ext
         }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = computeQrDecodeSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, MAX_QR_DECODE_SIDE)
+        }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
         return try {
             val baos = ByteArrayOutputStream()
             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)) return null

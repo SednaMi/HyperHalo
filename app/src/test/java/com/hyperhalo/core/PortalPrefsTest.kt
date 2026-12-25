@@ -80,6 +80,7 @@ class PortalPrefsTest {
 
     @After
     fun tearDown() {
+        PortalPrefs.detachXposedService()
         PortalPrefs.saveCustomRules(emptyList())
         PortalPrefs.saveUrlCleanRules(emptyList())
         PortalPrefs.update { PortalSettings() }
@@ -150,5 +151,51 @@ class PortalPrefsTest {
         }
         assertTrue("PortalPrefs deadlocked", done.await(20, TimeUnit.SECONDS))
         assertEquals(null, error.get())
+    }
+
+    @Test
+    fun attachRemoteLocked_preservesUnsyncedLocalEditsInsteadOfClobbering() {
+        // Local changes while remotePrefs == null
+        PortalPrefs.update { it.copy(longPressDelayMs = 888, moduleEnabled = false) }
+        PortalPrefs.saveCustomRules(listOf(rule("local_only")))
+        PortalPrefs.saveUrlCleanRules(listOf(UrlCleanRule(id = "local_clean", name = "lc", pattern = "xyz")))
+
+        // Stale non-empty remote prefs bind later
+        val staleRemote = FakePrefs()
+        staleRemote.data["long_press_delay_ms"] = 500
+        staleRemote.data["module_enabled"] = true
+        staleRemote.data["custom_rules_json"] = "[]"
+        staleRemote.data["url_clean_rules_json"] = "[]"
+
+        val attachMethod = PortalPrefs::class.java.getDeclaredMethod("attachRemoteLocked", SharedPreferences::class.java)
+        attachMethod.isAccessible = true
+        attachMethod.invoke(PortalPrefs, staleRemote)
+
+        assertEquals(888, PortalPrefs.settings.value.longPressDelayMs)
+        assertEquals(false, PortalPrefs.settings.value.moduleEnabled)
+        assertEquals(listOf("local_only"), PortalPrefs.getCustomRules().map { it.id })
+        assertEquals(listOf("local_clean"), PortalPrefs.getUrlCleanRules().map { it.id })
+        // Remote was also updated with unsynced local changes
+        assertEquals(888, staleRemote.data["long_press_delay_ms"])
+    }
+
+    @Test
+    fun importCustomRulesJson_rejectsUnsafeSchemesAndAllowsSafeTemplates() {
+        val raw = """
+            [
+              {"id":"bad_js","name":"JS","packageName":"","category":"SEARCH","schemeTemplate":"javascript:alert(1)"},
+              {"id":"bad_file","name":"File","packageName":"","category":"SEARCH","schemeTemplate":"file:///etc/hosts"},
+              {"id":"bad_content","name":"Content","packageName":"","category":"SEARCH","schemeTemplate":"content://com.hyperhalo.bridge/file/cap_1.jpg"},
+              {"id":"bad_intent","name":"Intent","packageName":"","category":"SEARCH","schemeTemplate":"intent:#Intent;end"},
+              {"id":"bad_tel","name":"Tel","packageName":"","category":"SEARCH","schemeTemplate":"tel:10086"},
+              {"id":"bad_action","name":"BadAction","packageName":"","category":"SEARCH","schemeTemplate":"action://save_gallery"},
+              {"id":"ok_https","name":"Web","packageName":"","category":"SEARCH","schemeTemplate":"https://example.com/?q={q}"},
+              {"id":"ok_action","name":"Share","packageName":"com.example","category":"SEARCH","schemeTemplate":"action://process_text"}
+            ]
+        """.trimIndent()
+        val res = PortalPrefs.importCustomRulesJson(raw)
+        assertTrue(res.isSuccess)
+        assertEquals(2, res.getOrNull())
+        assertEquals(setOf("ok_https", "ok_action"), PortalPrefs.getCustomRules().map { it.id }.toSet())
     }
 }

@@ -66,12 +66,11 @@
             </intent-filter>
         </receiver>
 
-        <!-- Dual-edge floating portal & hover overlay service (compat shim) -->
+        <!-- Dual-edge floating portal & hover overlay service (internal compat shim) -->
         <service
             android:name=".overlay.PortalOverlayService"
             android:enabled="true"
-            android:exported="true"
-            tools:ignore="ExportedService" />
+            android:exported="false" />
 
         <!-- Cross-process IPC bridge for hooked apps (safe image write + portal trigger) -->
         <provider

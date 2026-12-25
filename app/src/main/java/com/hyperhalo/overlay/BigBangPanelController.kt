@@ -118,6 +118,8 @@ internal class BigBangPanelController(
     private var topDialog: Dialog? = null
     private var bottomDialog: Dialog? = null
     private var tempDragDialog: Dialog? = null
+    private var tempDragGeneration: Int = 0
+    private var tempDragExiting: Boolean = false
     private var tempDragRoot: View? = null
 
     private var topRootLayout: LinearLayout? = null
@@ -197,7 +199,7 @@ internal class BigBangPanelController(
     private var tempDragTextColorAnim: ValueAnimator? = null
     private var tempDragHoveringDock: Boolean = false
     private val argbEvaluator = android.animation.ArgbEvaluator()
-    private val chipColorAnimators = java.util.WeakHashMap<TextView, ValueAnimator>()
+    private val chipColorAnimators = HashMap<TextView, ValueAnimator>()
     private var focusGlowAnimator: ValueAnimator? = null
     private var pendingFocusGlowRunnable: Runnable? = null
     private val focusGlowTargets = mutableListOf<BigBangToken>()
@@ -481,7 +483,7 @@ internal class BigBangPanelController(
         }
         if (nextTokens.isEmpty()) return
 
-        chipLayout?.cancelSentenceAssist()
+        chipLayout?.resetGesture()
         cancelFocusGlow(restoreStyle = false)
         hasUserInteracted = true
         val mappedSelection = BigBangTokenizer.mapSelectionAcrossModes(tokens, selectedIndices, nextTokens)
@@ -573,11 +575,14 @@ internal class BigBangPanelController(
     fun reTokenize(newText: String) {
         if (dismissed) return
         val nextTokens = BigBangTokenizer.tokenize(newText, PortalPrefs.getUrlCleanRules())
-        if (nextTokens.isEmpty()) return
+        if (nextTokens.isEmpty()) {
+            animatePanelsAlpha(1f, 130L)
+            return
+        }
         baseText = newText
         mode = BigBangMode.WORD
         tokens = nextTokens
-        chipLayout?.cancelSentenceAssist()
+        chipLayout?.resetGesture()
         cancelFocusGlow(restoreStyle = false)
         focusedParagraphIndex = -1
         hasUserInteracted = false
@@ -602,7 +607,7 @@ internal class BigBangPanelController(
         bottomHintJob = null
         chipLayout?.cancelSentenceAssist()
         cancelFocusGlow(restoreStyle = false)
-        chipColorAnimators.values.forEach { it.cancel() }
+        chipColorAnimators.values.toList().forEach { it.cancel() }
         chipColorAnimators.clear()
         topRootLayout?.animate()?.cancel()
         bottomContainerView?.animate()?.cancel()
@@ -694,7 +699,7 @@ internal class BigBangPanelController(
         chipLayout?.cancelSentenceAssist()
         cancelPendingTempDragFrame()
         cancelFocusGlow(restoreStyle = false)
-        chipColorAnimators.values.forEach { it.cancel() }
+        chipColorAnimators.values.toList().forEach { it.cancel() }
         chipColorAnimators.clear()
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
@@ -722,6 +727,8 @@ internal class BigBangPanelController(
 
     private fun populateChips() {
         val container = chipLayout ?: return
+        chipColorAnimators.values.toList().forEach { it.cancel() }
+        chipColorAnimators.clear()
         container.removeAllViews()
         chipViews.clear()
 
@@ -1789,9 +1796,18 @@ internal class BigBangPanelController(
         }
         chipColorAnimators.remove(chip)?.cancel()
         if (chip.isAttachedToWindow && chip.currentTextColor != textColor) {
+            val chipRef = java.lang.ref.WeakReference(chip)
             val anim = ValueAnimator.ofArgb(chip.currentTextColor, textColor).apply {
                 duration = 100L
-                addUpdateListener { a -> chip.setTextColor(a.animatedValue as Int) }
+                addUpdateListener { a -> chipRef.get()?.setTextColor(a.animatedValue as Int) }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        val target = chipRef.get()
+                        if (target != null && chipColorAnimators[target] === animation) {
+                            chipColorAnimators.remove(target)
+                        }
+                    }
+                })
                 start()
             }
             chipColorAnimators[chip] = anim
@@ -1814,7 +1830,7 @@ internal class BigBangPanelController(
             rect = Rect(x, y, x + w, y + h),
             stopWindowTitle = "HyperHaloBackdrop"
         ) { luma ->
-            if (tempDragTextView !== tv) return@watch
+            if (tempDragExiting || tempDragTextView !== tv) return@watch
             val surface = HyperMaterialHelper.resolveSurfaceContrastMetrics(
                 appContext,
                 isDark,
@@ -1955,10 +1971,16 @@ internal class BigBangPanelController(
         tempDragTextUseLight = isDark
         tempDragTextShadowColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
         tempDragHoveringDock = false
+        tempDragExiting = false
+        val dragGen = ++tempDragGeneration
         tempDragDialog = dlg
         runCatching { dlg.show() }.onSuccess {
             HyperMaterialHelper.runWhenMaterialReady(dlg) {
-                if (tempDragDialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
+                if (dismissed || tempDragDialog !== dlg || !dlg.isShowing ||
+                    tempDragGeneration != dragGen || tempDragExiting
+                ) {
+                    return@runWhenMaterialReady
+                }
                 val win = dlg.window ?: return@runWhenMaterialReady
                 val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
                 if (win.decorView !== scaleTarget) {
@@ -1994,6 +2016,7 @@ internal class BigBangPanelController(
     }
 
     private fun moveTempDragCard(rawX: Float, rawY: Float) {
+        if (tempDragExiting) return
         val dlg = tempDragDialog ?: return
         val win = dlg.window ?: return
         val root = tempDragRoot
@@ -2015,6 +2038,10 @@ internal class BigBangPanelController(
 
     private fun fadeOutTempDragCard() {
         val dlg = tempDragDialog ?: return
+        tempDragExiting = true
+        tempDragGeneration++
+        cancelPendingTempDragFrame()
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DRAG_CARD)
         val curAlpha = dlg.window?.attributes?.alpha ?: 0.96f
         animateDialogWindow(dlg, null, null, null, null, curAlpha, 0f, 125L, AccelerateInterpolator()) {
             if (tempDragDialog === dlg) {
@@ -2029,6 +2056,9 @@ internal class BigBangPanelController(
         get() = bottomScrollView?.currentDraggedText?.takeIf { it.isNotBlank() } ?: currentSelectedText
 
     fun animateTempDragCardSuctionTo(targetCX: Int, targetCY: Int, onEnd: () -> Unit) {
+        tempDragExiting = true
+        tempDragGeneration++
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DRAG_CARD)
         bottomScrollView?.cancelActiveDrag()
         cancelPendingTempDragFrame()
         animatePanelsAlpha(0f, 155L)
@@ -2091,6 +2121,8 @@ internal class BigBangPanelController(
     }
 
     private fun dismissTempDragCardImmediate() {
+        tempDragExiting = true
+        tempDragGeneration++
         cancelPendingTempDragFrame()
         LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DRAG_CARD)
         tempDragTextColorAnim?.cancel()
@@ -2678,7 +2710,7 @@ internal class BigBangPanelController(
             return super.onTouchEvent(event)
         }
 
-        private fun resetGesture() {
+        fun resetGesture() {
             cancelSentenceAssist()
             gestureMode = GestureMode.NONE
             downChipIndex = -1

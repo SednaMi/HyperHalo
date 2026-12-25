@@ -62,7 +62,7 @@ object SystemToastHelper {
                 if (BuildConfig.DEBUG) Log.i(TAG, "system_server toast broadcast sent")
                 true
             }.getOrDefault(false)
-            if (sent) return@Runnable
+            if (sent && com.hyperhalo.HyperHaloApp.isModuleActivated()) return@Runnable
 
             runCatching {
                 val toast = Toast.makeText(appCtx, clean, duration)

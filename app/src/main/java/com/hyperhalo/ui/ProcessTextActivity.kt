@@ -29,22 +29,25 @@ class ProcessTextActivity : Activity() {
             }.getOrDefault("")
 
             if (selectedText.isNotBlank()) {
-                val side = when (PortalPrefs.settings.value.defaultDockSide) {
-                    "LEFT" -> PortalSide.LEFT
-                    else -> PortalSide.RIGHT
-                }
+                val settings = PortalPrefs.settings.value
                 val callerPkg = callingPackage
                     ?: runCatching { referrer?.takeIf { it.scheme == "android-app" }?.host }.getOrNull()
                     ?: ""
-                PortalOverlayService.openFromBridge(
-                    applicationContext,
-                    PortalPayload(
-                        type = PayloadType.TEXT,
-                        text = selectedText,
-                        sourcePackage = callerPkg,
-                        preferredSide = side
+                if (settings.moduleEnabled && (callerPkg.isBlank() || callerPkg !in settings.blacklistedPackages)) {
+                    val side = when (settings.defaultDockSide) {
+                        "LEFT" -> PortalSide.LEFT
+                        else -> PortalSide.RIGHT
+                    }
+                    PortalOverlayService.openFromBridge(
+                        applicationContext,
+                        PortalPayload(
+                            type = PayloadType.TEXT,
+                            text = selectedText,
+                            sourcePackage = callerPkg,
+                            preferredSide = side
+                        )
                     )
-                )
+                }
             }
         }
 

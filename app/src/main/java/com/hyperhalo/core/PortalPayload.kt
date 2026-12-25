@@ -35,7 +35,11 @@ data class PortalPayload(
     val anchorCharOffset: Int = -1,
     val anchorParagraphRatio: Float = -1f,
     val timestamp: Long = System.currentTimeMillis()
-)
+) {
+    val hasText: Boolean get() = text.isNotBlank()
+    val hasImage: Boolean get() = !imagePath.isNullOrBlank()
+    val isMixed: Boolean get() = hasText && hasImage
+}
 
 @Serializable
 enum class TargetKind {

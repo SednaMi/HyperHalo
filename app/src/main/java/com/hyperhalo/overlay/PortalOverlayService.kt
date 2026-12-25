@@ -6,9 +6,11 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import com.hyperhalo.core.DiagnosticLogger
 import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PayloadType
 import com.hyperhalo.core.PortalPayload
+import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
 
 /**
@@ -21,9 +23,21 @@ class PortalOverlayService : Service() {
         val controller = PortalOverlayController.getInstance(applicationContext)
         when (intent?.action) {
             ACTION_OPEN_PORTAL -> {
+                PortalPrefs.init(applicationContext)
+                val settings = PortalPrefs.settings.value
+                val sourcePkg = intent.getStringExtra(EXTRA_SOURCE_PKG).orEmpty()
+                if (!settings.moduleEnabled || (sourcePkg.isNotBlank() && sourcePkg in settings.blacklistedPackages)) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 val rawImagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)
                 val safeImagePath = rawImagePath?.takeIf {
                     com.hyperhalo.core.PortalBridgeProvider.isAllowedImagePath(applicationContext, it)
+                }
+                if (!rawImagePath.isNullOrBlank() && safeImagePath == null) {
+                    DiagnosticLogger.w("PortalOverlayService", "ACTION_OPEN_PORTAL rejected disallowed image path")
+                    stopSelf(startId)
+                    return START_NOT_STICKY
                 }
                 val payload = PortalPayload(
                     type = runCatching {
@@ -31,7 +45,7 @@ class PortalOverlayService : Service() {
                     }.getOrDefault(PayloadType.TEXT),
                     text = intent.getStringExtra(EXTRA_TEXT).orEmpty(),
                     imagePath = safeImagePath,
-                    sourcePackage = intent.getStringExtra(EXTRA_SOURCE_PKG).orEmpty(),
+                    sourcePackage = sourcePkg,
                     preferredSide = runCatching {
                         PortalSide.valueOf(intent.getStringExtra(EXTRA_SIDE) ?: PortalSide.RIGHT.name)
                     }.getOrDefault(PortalSide.RIGHT),
@@ -48,11 +62,19 @@ class PortalOverlayService : Service() {
                 controller.showPortal(payload)
             }
 
-            ACTION_CAPTURE_SCREEN -> controller.triggerScreenCapture(
-                runCatching {
-                    PortalSide.valueOf(intent.getStringExtra(EXTRA_SIDE) ?: PortalSide.RIGHT.name)
-                }.getOrDefault(PortalSide.RIGHT)
-            )
+            ACTION_CAPTURE_SCREEN -> {
+                // Root screen capture must never be triggered by unauthenticated external Intents.
+                val token = intent.getStringExtra(EXTRA_INTERNAL_TOKEN)
+                if (token != INTERNAL_PROCESS_TOKEN) {
+                    DiagnosticLogger.w("PortalOverlayService", "ACTION_CAPTURE_SCREEN rejected without valid internal token")
+                } else {
+                    controller.triggerScreenCapture(
+                        runCatching {
+                            PortalSide.valueOf(intent.getStringExtra(EXTRA_SIDE) ?: PortalSide.RIGHT.name)
+                        }.getOrDefault(PortalSide.RIGHT)
+                    )
+                }
+            }
 
             ACTION_CLOSE_PORTAL -> controller.dismissOverlay()
         }
@@ -81,6 +103,8 @@ class PortalOverlayService : Service() {
         const val EXTRA_REQUIRE_CHARGE = "extra_require_charge"
         const val EXTRA_ANCHOR_OFFSET = "extra_anchor_offset"
         const val EXTRA_ANCHOR_RATIO = "extra_anchor_ratio"
+        private const val EXTRA_INTERNAL_TOKEN = "extra_internal_token"
+        private val INTERNAL_PROCESS_TOKEN: String = java.util.UUID.randomUUID().toString()
 
         private val mainHandler = Handler(Looper.getMainLooper())
 

@@ -103,56 +103,92 @@ object GallerySaver {
         }.getOrDefault(ByteArray(0))
     }
 
-    fun saveToGallery(context: Context, imagePath: String?): Boolean {
+    fun saveToGallery(
+        context: Context,
+        imagePath: String?,
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Boolean {
         val appCtx = context.applicationContext ?: context
         if (imagePath.isNullOrBlank()) {
             showToast(appCtx, "未找到可保存的图片")
+            onComplete?.let { cb -> mainHandler.post { cb(false) } }
             return false
         }
         if (!PortalBridgeProvider.isAllowedImagePath(appCtx, imagePath)) {
             showToast(appCtx, "图片路径受限，无法保存")
+            onComplete?.let { cb -> mainHandler.post { cb(false) } }
             return false
         }
-        val sourceFile = File(imagePath)
-        saveExecutor.execute {
-            if (!sourceFile.exists() || sourceFile.length() <= 0L) {
-                showToast(appCtx, "图片文件已失效，请重新抓取")
-                return@execute
-            }
-            val format = detectImageFormat(readFileHeader(sourceFile), sourceFile.extension)
+        val originalFile = File(imagePath)
+        if (!originalFile.exists() || originalFile.length() <= 0L) {
+            showToast(appCtx, "图片文件已失效，请重新抓取")
+            onComplete?.let { cb -> mainHandler.post { cb(false) } }
+            return false
+        }
+        // Snapshot cache files (transfer_stash and portal_images) via an instant hardlink so
+        // concurrent removeByIds or pruneOldCaptures cannot unlink the file before async MediaStore copy.
+        val isManagedCache = originalFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME) ||
+            originalFile.absolutePath.contains("portal_images")
+        val stagedSnapshot: File? = if (isManagedCache) {
             runCatching {
-                val resolver = appCtx.contentResolver
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                val displayName = "HyperHalo_${stamp}_${saveSeq.incrementAndGet()}.${format.ext}"
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                    put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/HyperHalo")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                val stageDir = File(appCtx.cacheDir, "gallery_stage").apply { mkdirs() }
+                val ext = originalFile.extension.ifBlank { "bin" }
+                val linkFile = File(stageDir, "save_${System.currentTimeMillis()}_${saveSeq.incrementAndGet()}.$ext")
+                java.nio.file.Files.createLink(linkFile.toPath(), originalFile.toPath())
+                linkFile
+            }.getOrNull()
+        } else {
+            null
+        }
+        val sourceFile = stagedSnapshot ?: originalFile
+        saveExecutor.execute {
+            var succeeded = false
+            try {
+                if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+                    showToast(appCtx, "图片文件已失效，请重新抓取")
+                    return@execute
                 }
-
-                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: error("无法创建相册媒体记录")
-
-                try {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        sourceFile.inputStream().use { input ->
-                            input.copyTo(out)
-                        }
-                    } ?: error("无法写入相册输出流")
-
-                    val doneValues = ContentValues().apply {
-                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                val format = detectImageFormat(readFileHeader(sourceFile), originalFile.extension)
+                runCatching {
+                    val resolver = appCtx.contentResolver
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+                    val displayName = "HyperHalo_${stamp}_${saveSeq.incrementAndGet()}.${format.ext}"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                        put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/HyperHalo")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
                     }
-                    resolver.update(uri, doneValues, null, null)
-                } catch (t: Throwable) {
-                    runCatching { resolver.delete(uri, null, null) }
-                    throw t
+
+                    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: error("无法创建相册媒体记录")
+
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            sourceFile.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        } ?: error("无法写入相册输出流")
+
+                        val doneValues = ContentValues().apply {
+                            put(MediaStore.Images.Media.IS_PENDING, 0)
+                        }
+                        resolver.update(uri, doneValues, null, null)
+                    } catch (t: Throwable) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw t
+                    }
+                }.onSuccess {
+                    succeeded = true
+                    showToast(appCtx, if (format.isAnimated) "动图已保存到相册" else "图片已保存到相册")
+                }.onFailure { err ->
+                    showToast(appCtx, "保存相册失败：${err.message ?: "未知错误"}")
                 }
-            }.onSuccess {
-                showToast(appCtx, if (format.isAnimated) "动图已保存到相册" else "图片已保存到相册")
-            }.onFailure { err ->
-                showToast(appCtx, "保存相册失败：${err.message ?: "未知错误"}")
+            } finally {
+                if (stagedSnapshot != null) {
+                    runCatching { stagedSnapshot.delete() }
+                }
+                onComplete?.let { cb -> mainHandler.post { cb(succeeded) } }
             }
         }
 

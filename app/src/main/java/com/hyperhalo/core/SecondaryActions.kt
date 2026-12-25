@@ -47,7 +47,7 @@ object SecondaryActions {
         rule.id == "stash" || rule.schemeTemplate == SCHEME_STASH_TRANSFER
 
     fun isImagePayload(payload: PortalPayload): Boolean =
-        payload.type in imageTypes && !payload.imagePath.isNullOrBlank()
+        payload.hasImage
 
     fun shouldImmediatelyStashOnCopy(
         rule: RouteRule,
@@ -81,7 +81,7 @@ object SecondaryActions {
             return emptyList()
         }
         if (isDialRule(rule)) {
-            if (payload.type != PayloadType.TEXT) return emptyList()
+            if (!payload.hasText) return emptyList()
             val phone = parent.queryText.trim().ifBlank {
                 SmartEntityExtractor.extractPhoneNumber(payload.text).orEmpty()
             }
@@ -126,8 +126,7 @@ object SecondaryActions {
         if (!isWeChatRule(rule)) {
             return emptyList()
         }
-        val isImagePayload = payload.type in imageTypes && !payload.imagePath.isNullOrBlank()
-        if (!isImagePayload) {
+        if (!payload.hasImage) {
             return emptyList()
         }
         return wechatQrActions(qrText, installedPackages)
