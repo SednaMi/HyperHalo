@@ -382,7 +382,8 @@ class PortalBridgeProvider : ContentProvider() {
                     appCtx,
                     NativeSidebarGeometry.ScreenRect(left, top, right, bottom),
                     exact = bundle.getBoolean("exact", false),
-                    topAppPackage = bundle.getString("top_app_pkg").orEmpty()
+                    topAppPackage = bundle.getString("top_app_pkg").orEmpty(),
+                    wmsNarrow = bundle.getBoolean("wms_narrow", false)
                 )
                 Bundle().apply {
                     putBoolean("ok", true)

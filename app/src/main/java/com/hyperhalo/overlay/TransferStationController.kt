@@ -123,6 +123,10 @@ internal class TransferStationController(
     private var currentTriggerPlacement: NativeSidebarGeometry.TriggerPlacement? = null
     private var lastTriggerRect: NativeSidebarGeometry.ScreenRect? = null
     private var currentTriggerSide: PortalSide = PortalSide.RIGHT
+    private var triggerEntranceStarted: Boolean = false
+    private var triggerEntranceCompleted: Boolean = false
+    private var triggerAnimTargetX: Int = 0
+    private var triggerAnimTargetY: Int = 0
 
     // --- Secondary Panel state ---
     private var panelDialog: Dialog? = null
@@ -348,38 +352,106 @@ internal class TransferStationController(
                 badge?.let { applyGlassBadgeStyle(it, useLightForeground = isDark) }
             }
             val prev = currentTriggerPlacement
-            currentTriggerPlacement = placement
-            if (prev != placement || themeChanged) {
-                existing.window?.let { win ->
-                    if (themeChanged || prev?.width != placement.width || prev?.height != placement.height) {
-                        HyperMaterialHelper.applyWindowGlassBlur(
-                            appContext,
-                            win,
-                            placement.width / 2f,
-                            isDark,
-                            HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
-                        )
+            if (prev != null && prev.side != placement.side) {
+                // Switching left <-> right: recreate on the target edge instead of teleporting across the screen.
+                hideTriggerButton(animate = false)
+            } else {
+                currentTriggerPlacement = placement
+                val slideOffsetX = if (placement.side == PortalSide.RIGHT) dp(24) else -dp(24)
+                val sizeChanged = prev?.width != placement.width || prev?.height != placement.height
+                val posNearSame = prev != null &&
+                    abs(prev.x - placement.x) <= 2 &&
+                    abs(prev.y - placement.y) <= 2 &&
+                    !sizeChanged
+                if (!posNearSame || themeChanged) {
+                    existing.window?.let { win ->
+                        if (themeChanged || sizeChanged) {
+                            HyperMaterialHelper.applyWindowGlassBlur(
+                                appContext,
+                                win,
+                                placement.width / 2f,
+                                isDark,
+                                HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+                            )
+                        }
+                        if (!triggerEntranceStarted) {
+                            // Still warming up: keep WARMUP_HIDDEN_ALPHA and update target origin.
+                            val lp = win.attributes
+                            configureEdgeToEdgeOverlay(lp)
+                            lp.x = placement.x + slideOffsetX
+                            lp.y = placement.y
+                            lp.width = placement.width
+                            lp.height = placement.height
+                            runCatching {
+                                windowManager?.updateViewLayout(win.decorView, lp)
+                                win.decorView.invalidateOutline()
+                            }
+                        } else if (!triggerEntranceCompleted) {
+                            // Mid-entrance: redirect the running animation smoothly instead of cancelling/slamming alpha.
+                            triggerAnimTargetX = placement.x
+                            triggerAnimTargetY = placement.y
+                            if (sizeChanged || themeChanged) {
+                                val lp = win.attributes
+                                configureEdgeToEdgeOverlay(lp)
+                                lp.width = placement.width
+                                lp.height = placement.height
+                                runCatching {
+                                    windowManager?.updateViewLayout(win.decorView, lp)
+                                    win.decorView.invalidateOutline()
+                                }
+                            }
+                        } else {
+                            // Settled: smoothly glide to new bounds instead of teleporting.
+                            triggerAnimator?.cancel()
+                            triggerAnimator = null
+                            val startX = win.attributes.x
+                            val startY = win.attributes.y
+                            triggerAnimTargetX = placement.x
+                            triggerAnimTargetY = placement.y
+                            if (sizeChanged) {
+                                val lp = win.attributes
+                                configureEdgeToEdgeOverlay(lp)
+                                lp.width = placement.width
+                                lp.height = placement.height
+                                lp.alpha = 1f
+                                runCatching {
+                                    windowManager?.updateViewLayout(win.decorView, lp)
+                                    win.decorView.invalidateOutline()
+                                }
+                            }
+                            if (startX != placement.x || startY != placement.y) {
+                                triggerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                                    duration = 110L
+                                    interpolator = enterInterpolator
+                                    addUpdateListener { anim ->
+                                        if (!existing.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                                        val f = anim.animatedFraction
+                                        val lp = win.attributes
+                                        configureEdgeToEdgeOverlay(lp)
+                                        lp.x = (startX + (triggerAnimTargetX - startX) * f).roundToInt()
+                                        lp.y = (startY + (triggerAnimTargetY - startY) * f).roundToInt()
+                                        lp.alpha = 1f
+                                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                                    }
+                                    start()
+                                }
+                            }
+                        }
                     }
-                    val lp = win.attributes
-                    configureEdgeToEdgeOverlay(lp)
-                    lp.x = placement.x
-                    lp.y = placement.y
-                    lp.width = placement.width
-                    lp.height = placement.height
-                    runCatching {
-                        windowManager?.updateViewLayout(win.decorView, lp)
-                        win.decorView.invalidateOutline()
-                    }
+                    startTriggerLumaWatch(placement)
+                    broadcastTriggerBounds(true, placement)
                 }
-                startTriggerLumaWatch(placement)
-                broadcastTriggerBounds(true, placement)
+                return
             }
-            return
         }
 
         hideTriggerButton(animate = false)
         triggerIsDark = isDark
         currentTriggerPlacement = placement
+        triggerEntranceStarted = false
+        triggerEntranceCompleted = false
+        triggerAnimTargetX = placement.x
+        triggerAnimTargetY = placement.y
 
         val dlg = dialogFactory(true, true)
         val root = FrameLayout(appContext).apply {
@@ -509,6 +581,11 @@ internal class TransferStationController(
             startTriggerLumaWatch(activePlacement)
             triggerAnimator?.cancel()
             val startX = win.attributes.x
+            val startY = win.attributes.y
+            triggerAnimTargetX = activePlacement.x
+            triggerAnimTargetY = activePlacement.y
+            triggerEntranceStarted = true
+            triggerEntranceCompleted = false
             scaleTarget.animate()
                 .setStartDelay(0L)
                 .scaleX(1f)
@@ -519,15 +596,28 @@ internal class TransferStationController(
             triggerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 185L
                 interpolator = enterInterpolator
+                var cancelled = false
                 addUpdateListener { anim ->
                     if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
                     val f = anim.animatedFraction
                     val lp = win.attributes
-                    lp.x = (startX + (activePlacement.x - startX) * f).roundToInt()
+                    lp.x = (startX + (triggerAnimTargetX - startX) * f).roundToInt()
+                    lp.y = (startY + (triggerAnimTargetY - startY) * f).roundToInt()
                     lp.alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA +
                         (1f - HyperMaterialHelper.WARMUP_HIDDEN_ALPHA) * f
                     runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!cancelled && triggerDialog === dlg) {
+                            triggerEntranceCompleted = true
+                        }
+                    }
+                })
                 start()
             }
         }
@@ -600,6 +690,10 @@ internal class TransferStationController(
         triggerIconUseLight = null
         triggerBadgeView = null
         currentTriggerPlacement = null
+        triggerEntranceStarted = false
+        triggerEntranceCompleted = false
+        triggerAnimTargetX = 0
+        triggerAnimTargetY = 0
 
         val startAlpha = dlg.window?.attributes?.alpha ?: 1f
         if (!animate || !dlg.isShowing || startAlpha <= HyperMaterialHelper.WARMUP_HIDDEN_ALPHA * 2f) {

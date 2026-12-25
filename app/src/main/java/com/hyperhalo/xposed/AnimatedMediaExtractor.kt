@@ -21,6 +21,7 @@ import android.graphics.drawable.LayerDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.SparseArray
 import android.view.View
@@ -37,6 +38,8 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -728,6 +731,13 @@ object AnimatedMediaExtractor {
             clsName.contains("ProgressBar", ignoreCase = true) ||
             clsName.contains("ProgressDrawable", ignoreCase = true) ||
             clsName.contains("Loading", ignoreCase = true) ||
+            clsName.contains("LoadingView", ignoreCase = true) ||
+            clsName.contains("DmtLoading", ignoreCase = true) ||
+            clsName.contains("DuxLoading", ignoreCase = true) ||
+            clsName.contains("TuxLoading", ignoreCase = true) ||
+            clsName.contains("DmtStatusView", ignoreCase = true) ||
+            clsName.contains("FadeProgress", ignoreCase = true) ||
+            clsName.contains("ByteLottie", ignoreCase = true) ||
             clsName.contains("Spinner", ignoreCase = true) ||
             clsName.contains("Placeholder", ignoreCase = true) ||
             clsName.contains("DoubleColorBall", ignoreCase = true) ||
@@ -742,6 +752,23 @@ object AnimatedMediaExtractor {
             clsName.contains("Ripple", ignoreCase = true) ||
             clsName.contains("Pulse", ignoreCase = true) ||
             clsName.contains("Breath", ignoreCase = true)
+    }
+
+    internal fun isLikelyLoadingOrPlaceholderSource(pathOrUrl: String): Boolean {
+        if (pathOrUrl.isBlank()) return false
+        val lower = pathOrUrl.lowercase()
+        return lower.contains("double_color_ball") ||
+            lower.contains("ic_loading") ||
+            lower.contains("loading_gif") ||
+            lower.contains("/loading.") ||
+            lower.contains("/loading_") ||
+            lower.contains("loading_anim") ||
+            lower.contains("placeholder") ||
+            lower.contains("skeleton") ||
+            lower.contains("lottie") ||
+            lower.contains("spinner") ||
+            lower.contains("/res/raw/") ||
+            lower.contains("/res/drawable")
     }
 
     internal fun isOpaqueWeChatWxgfClassName(clsName: String): Boolean {
@@ -941,8 +968,19 @@ object AnimatedMediaExtractor {
 
         if (isCancelled()) return ExtractionResult(null, "cancelled")
 
-        // Phase 3: view subclass fields & unwrapped drawables
-        run {
+        // Phase 2b: lookup controller/own-tag URLs BEFORE scanning view/drawable fields so an
+        // already-matched real Fresco sticker (e.g. webp/heif-seq) cannot be overwritten by a stray GIF.
+        val frescoRoots = findFrescoCacheRoots(view.context)
+        if (ownUrls.isNotEmpty() || ownResourceIds.isNotEmpty()) {
+            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
+                handleHit(hit)?.let { return it }
+            }
+        }
+
+        if (isCancelled()) return ExtractionResult(null, "cancelled")
+
+        // Phase 3: view subclass fields & unwrapped drawables (skipped when controller already hit)
+        if (fallbackContainer == null) {
             val visitedView = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
             scanObjectForContainerOrUrls(
                 rawObj = view,
@@ -968,14 +1006,13 @@ object AnimatedMediaExtractor {
                     handleHit(hit)?.let { return it }
                 }
             }
-        }
 
-        if (isCancelled()) return ExtractionResult(null, "cancelled")
+            if (isCancelled()) return ExtractionResult(null, "cancelled")
 
-        // Phase 4: match view-owned URLs & resourceIds against Fresco disk cache roots
-        val frescoRoots = findFrescoCacheRoots(view.context)
-        lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
-            handleHit(hit)?.let { return it }
+            // Phase 4: match any newly discovered view-owned URLs & resourceIds
+            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
+                handleHit(hit)?.let { return it }
+            }
         }
 
         if (isCancelled()) return ExtractionResult(null, "cancelled")
@@ -1010,7 +1047,11 @@ object AnimatedMediaExtractor {
         // Tier 2: Real GIF89a Frame Encoding whenever:
         // (a) matched disk container is heif-seq or webp, OR
         // (b) drawables contains a live multi-frame animated drawable (AnimatedDrawable2, GifDrawable, etc.)
-        val drawableList = drawables.toList()
+        val drawableList = if (isFrescoHierarchy && controllerDrawables.isNotEmpty()) {
+            controllerDrawables
+        } else {
+            drawables.toList()
+        }
         val hasAnimatedDrawable = drawableList.any { isAnimatedMultiFrameCandidate(it) }
         val diskHit = fallbackContainer
 
@@ -1811,7 +1852,17 @@ object AnimatedMediaExtractor {
         fun visit(d: Drawable?, depth: Int) {
             if (d == null || depth > 6 || !seen.add(d)) return
             if (isLikelyLoadingOrPlaceholderClass(d.javaClass)) return
-            result += d
+
+            val dClsName = d.javaClass.name
+            val isFrescoFade = isFrescoHierarchy ||
+                dClsName.contains("fresco", ignoreCase = true) ||
+                dClsName.contains("FadeDrawable", ignoreCase = true)
+            val layerCount = runCatching { XposedReflect.callMethod(d, "getNumberOfLayers") as? Int }
+                .getOrNull() ?: 0
+            val isFrescoMultiLayerFade = isFrescoFade && layerCount >= 4
+            if (!isFrescoMultiLayerFade) {
+                result += d
+            }
 
             if (d is DrawableWrapper) {
                 visit(d.drawable, depth + 1)
@@ -1826,49 +1877,42 @@ object AnimatedMediaExtractor {
             }
 
             var handledMultiLayer = false
-            runCatching { XposedReflect.callMethod(d, "getNumberOfLayers") as? Int }
-                .getOrNull()?.let { count ->
-                    if (count > 0) {
-                        handledMultiLayer = true
-                        val capped = min(count, 8)
-                        val (isLayerOn, alphas) = extractFadeLayerVisibility(d, count)
-                        val dClsName = d.javaClass.name
-                        val isFrescoFade = isFrescoHierarchy ||
-                            dClsName.contains("fresco", ignoreCase = true) ||
-                            dClsName.contains("FadeDrawable", ignoreCase = true)
-                        if (isFrescoFade && count >= 4) {
-                            // Strictly visit ONLY Fresco ACTUAL_IMAGE_INDEX (2); never touch placeholder/progress layers.
-                            val actualIdx = 2
-                            val layerOn = isLayerOn == null || isLayerOn[actualIdx]
-                            val layerAlpha = alphas == null || alphas[actualIdx] > 0
-                            if (layerOn && layerAlpha) {
-                                runCatching { XposedReflect.callMethod(d, "getDrawable", actualIdx) as? Drawable }
-                                    .getOrNull()?.let { child ->
-                                        if (child.alpha > 0 && child.isVisible) {
-                                            visit(child, depth + 1)
-                                        }
-                                    }
+            if (layerCount > 0) {
+                handledMultiLayer = true
+                val capped = min(layerCount, 8)
+                val (isLayerOn, alphas) = extractFadeLayerVisibility(d, layerCount)
+                if (isFrescoMultiLayerFade) {
+                    // Strictly visit ONLY Fresco ACTUAL_IMAGE_INDEX (2); never touch placeholder/progress layers.
+                    val actualIdx = 2
+                    val layerOn = isLayerOn == null || isLayerOn[actualIdx]
+                    val layerAlpha = alphas == null || alphas[actualIdx] > 0
+                    if (layerOn && layerAlpha) {
+                        runCatching { XposedReflect.callMethod(d, "getDrawable", actualIdx) as? Drawable }
+                            .getOrNull()?.let { child ->
+                                if (child.alpha > 0 && child.isVisible) {
+                                    visit(child, depth + 1)
+                                }
                             }
-                        } else {
-                            // Visit index 2 first when present so actual images beat lower layers.
-                            val order = ArrayList<Int>(capped)
-                            if (capped > 2) order += 2
-                            for (i in 0 until capped) {
-                                if (i != 2) order += i
+                    }
+                } else {
+                    // Visit index 2 first when present so actual images beat lower layers.
+                    val order = ArrayList<Int>(capped)
+                    if (capped > 2) order += 2
+                    for (i in 0 until capped) {
+                        if (i != 2) order += i
+                    }
+                    for (i in order) {
+                        if (isLayerOn != null && !isLayerOn[i]) continue
+                        if (alphas != null && alphas[i] <= 0) continue
+                        runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
+                            .getOrNull()?.let { child ->
+                                if (child.alpha > 0) {
+                                    visit(child, depth + 1)
+                                }
                             }
-                            for (i in order) {
-                                if (isLayerOn != null && !isLayerOn[i]) continue
-                                if (alphas != null && alphas[i] <= 0) continue
-                                runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
-                                    .getOrNull()?.let { child ->
-                                        if (child.alpha > 0) {
-                                            visit(child, depth + 1)
-                                        }
-                                    }
-                            }
-                        }
                     }
                 }
+            }
 
             if (!handledMultiLayer) {
                 runCatching { XposedReflect.callMethod(d, "getCurrent") as? Drawable }
@@ -2146,7 +2190,6 @@ object AnimatedMediaExtractor {
         drawables: List<Drawable>,
         isCancelled: () -> Boolean = { false }
     ): Pair<ByteArray, String>? {
-        val onMainThread = isRunningOnMainThread()
         // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
         for (d in drawables) {
             if (isCancelled()) return null
@@ -2155,12 +2198,12 @@ object AnimatedMediaExtractor {
             val clsName = cls.name
             if (isOpaqueWeChatWxgfClassName(clsName) || isLikelyLoadingOrPlaceholderClass(cls)) continue
             val backend = getAnimationBackend(d) ?: continue
+            if (isLikelyLoadingOrPlaceholderClass(backend.javaClass)) continue
             encodedDrawableGifCache[d]?.let { cached ->
                 if (cached.size >= 32) {
                     return cached to "live-cache:${d.javaClass.simpleName}"
                 }
             }
-            if (!onMainThread) continue
             extractGifFromFrescoBackend(d, backend, isCancelled)?.let { gifBytes ->
                 encodedDrawableGifCache[d] = gifBytes
                 return gifBytes to "live-backend:${d.javaClass.simpleName}"
@@ -2180,7 +2223,6 @@ object AnimatedMediaExtractor {
                         return cached to "live-cache:${d.javaClass.simpleName}"
                     }
                 }
-                if (!onMainThread) continue
                 extractGifFromSeekableGifDrawable(d, isCancelled)?.let { gifBytes ->
                     encodedDrawableGifCache[d] = gifBytes
                     return gifBytes to "live-gifdrawable:${d.javaClass.simpleName}"
@@ -2195,82 +2237,104 @@ object AnimatedMediaExtractor {
         backend: Any,
         isCancelled: () -> Boolean = { false }
     ): ByteArray? {
-        val frameCount = callIntMethod(backend, "getFrameCount")
-            ?: callIntMethod(drawable, "getFrameCount")
-            ?: return null
-        if (frameCount < 2) return null
+        if (isLikelyLoadingOrPlaceholderClass(backend.javaClass)) return null
+        val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_ENCODE_FRAMES)
+        val captureFrames: () -> Boolean = {
+            var ok = false
+            val frameCount = callIntMethod(backend, "getFrameCount")
+                ?: callIntMethod(drawable, "getFrameCount")
+                ?: 0
+            if (frameCount >= 2) {
+                val bounds = Rect(drawable.bounds)
+                val intrinsicW = callIntMethod(backend, "getIntrinsicWidth")?.takeIf { it > 0 }
+                    ?: drawable.intrinsicWidth.takeIf { it > 0 }
+                    ?: bounds.width().takeIf { it > 0 }
+                    ?: 0
+                val intrinsicH = callIntMethod(backend, "getIntrinsicHeight")?.takeIf { it > 0 }
+                    ?: drawable.intrinsicHeight.takeIf { it > 0 }
+                    ?: bounds.height().takeIf { it > 0 }
+                    ?: 0
+                if (intrinsicW > 0 && intrinsicH > 0) {
+                    val hasBounds = bounds.width() > 0 && bounds.height() > 0
+                    val srcW = if (hasBounds) bounds.width() else intrinsicW
+                    val srcH = if (hasBounds) bounds.height() else intrinsicH
+                    val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_ENCODE_SIDE)
 
-        val bounds = Rect(drawable.bounds)
-        val intrinsicW = callIntMethod(backend, "getIntrinsicWidth")?.takeIf { it > 0 }
-            ?: drawable.intrinsicWidth.takeIf { it > 0 }
-            ?: bounds.width().takeIf { it > 0 }
-            ?: return null
-        val intrinsicH = callIntMethod(backend, "getIntrinsicHeight")?.takeIf { it > 0 }
-            ?: drawable.intrinsicHeight.takeIf { it > 0 }
-            ?: bounds.height().takeIf { it > 0 }
-            ?: return null
-
-        val hasBounds = bounds.width() > 0 && bounds.height() > 0
-        val srcW = if (hasBounds) bounds.width() else intrinsicW
-        val srcH = if (hasBounds) bounds.height() else intrinsicH
-        val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_ENCODE_SIDE)
-
-        val loopDurationMs = callLongMethod(drawable, "getLoopDurationMs")?.takeIf { it > 0L } ?: 0L
-        val fallbackDelayMs = if (loopDurationMs > 0L) {
-            (loopDurationMs / frameCount).toInt().coerceIn(20, 1000)
-        } else {
-            DEFAULT_FRAME_DELAY_MS
-        }
-
-        val sampledFrames = buildSampledFrameSchedule(frameCount, MAX_ENCODE_FRAMES) { idx ->
-            callIntMethod(backend, "getFrameDurationMs", idx)?.takeIf { it > 0 } ?: fallbackDelayMs
-        }
-
-        val bitmaps = ArrayList<Pair<Bitmap, Int>>(sampledFrames.size)
-        var nonEmptyFrames = 0
-        try {
-            val scaleX = outW.toFloat() / srcW.toFloat()
-            val scaleY = outH.toFloat() / srcH.toFloat()
-            val drawMethod = runCatching {
-                XposedReflect.findMethodExact(
-                    backend.javaClass,
-                    "drawFrame",
-                    Drawable::class.java,
-                    Canvas::class.java,
-                    java.lang.Integer.TYPE
-                )
-            }.getOrNull()
-
-            for ((frameIdx, delayMs) in sampledFrames) {
-                if (isCancelled()) return null
-                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(Color.TRANSPARENT)
-                val canvas = Canvas(bmp)
-                canvas.save()
-                canvas.scale(scaleX, scaleY)
-                if (hasBounds && (bounds.left != 0 || bounds.top != 0)) {
-                    canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
-                }
-
-                val drawn = runCatching {
-                    val ok = if (drawMethod != null) {
-                        drawMethod.invoke(backend, drawable, canvas, frameIdx) as? Boolean
+                    val loopDurationMs = callLongMethod(drawable, "getLoopDurationMs")?.takeIf { it > 0L } ?: 0L
+                    val fallbackDelayMs = if (loopDurationMs > 0L) {
+                        (loopDurationMs / frameCount).toInt().coerceIn(20, 1000)
                     } else {
-                        XposedReflect.callMethod(backend, "drawFrame", drawable, canvas, frameIdx) as? Boolean
+                        DEFAULT_FRAME_DELAY_MS
                     }
-                    ok == true
-                }.getOrDefault(false)
-                canvas.restore()
 
-                if (drawn && bitmapHasVisiblePixels(bmp)) {
-                    nonEmptyFrames++
-                    bitmaps += bmp to delayMs
-                } else {
-                    bmp.recycle()
+                    val sampledFrames = buildSampledFrameSchedule(frameCount, MAX_ENCODE_FRAMES) { idx ->
+                        callIntMethod(backend, "getFrameDurationMs", idx)?.takeIf { it > 0 } ?: fallbackDelayMs
+                    }
+                    var nonEmptyFrames = 0
+                    val scaleX = outW.toFloat() / srcW.toFloat()
+                    val scaleY = outH.toFloat() / srcH.toFloat()
+                    val drawMethod = runCatching {
+                        XposedReflect.findMethodExact(
+                            backend.javaClass,
+                            "drawFrame",
+                            Drawable::class.java,
+                            Canvas::class.java,
+                            java.lang.Integer.TYPE
+                        )
+                    }.getOrNull()
+
+                    for ((frameIdx, delayMs) in sampledFrames) {
+                        if (isCancelled()) break
+                        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.TRANSPARENT)
+                        val canvas = Canvas(bmp)
+                        canvas.save()
+                        canvas.scale(scaleX, scaleY)
+                        if (hasBounds && (bounds.left != 0 || bounds.top != 0)) {
+                            canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+                        }
+                        val drawn = runCatching {
+                            val res = if (drawMethod != null) {
+                                drawMethod.invoke(backend, drawable, canvas, frameIdx) as? Boolean
+                            } else {
+                                XposedReflect.callMethod(backend, "drawFrame", drawable, canvas, frameIdx) as? Boolean
+                            }
+                            res == true
+                        }.getOrDefault(false)
+                        canvas.restore()
+                        if (drawn && bitmapHasVisiblePixels(bmp)) {
+                            nonEmptyFrames++
+                            bitmaps += bmp to delayMs
+                        } else {
+                            bmp.recycle()
+                        }
+                    }
+                    ok = nonEmptyFrames >= 2 && !isCancelled()
                 }
             }
+            ok
+        }
 
-            if (nonEmptyFrames < 2) return null
+        try {
+            val captured = if (isRunningOnMainThread()) {
+                captureFrames()
+            } else {
+                val latch = CountDownLatch(1)
+                val okFlag = AtomicBoolean(false)
+                val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return null
+                Handler(mainLooper).post {
+                    try {
+                        if (!isCancelled()) {
+                            okFlag.set(captureFrames())
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                val finished = runCatching { latch.await(600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                finished && okFlag.get()
+            }
+            if (!captured || isCancelled()) return null
             val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_ENCODE_SIDE)
             return gifBytes.takeIf { it.size >= 32 && detectContainerFormat(it) == "gif" }
         } finally {
@@ -2285,57 +2349,83 @@ object AnimatedMediaExtractor {
         isCancelled: () -> Boolean = { false }
     ): ByteArray? {
         if (isOpaqueWeChatWxgfClassName(drawable.javaClass.name)) return null
-        val seekMethod = runCatching {
-            XposedReflect.findMethodExact(drawable.javaClass, "seekTo", java.lang.Integer.TYPE)
-        }.getOrNull() ?: return null
-
-        val frameCount = callIntMethod(drawable, "getFrameCount") ?: return null
-        if (frameCount < 2) return null
-        val durationMs = callIntMethod(drawable, "getDuration")?.takeIf { it > 0 }
-            ?: (frameCount * DEFAULT_FRAME_DELAY_MS)
-
-        val bounds = Rect(drawable.bounds)
-        val srcW = bounds.width().takeIf { it > 0 } ?: drawable.intrinsicWidth.takeIf { it > 0 } ?: return null
-        val srcH = bounds.height().takeIf { it > 0 } ?: drawable.intrinsicHeight.takeIf { it > 0 } ?: return null
-        val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_ENCODE_SIDE)
-
-        val sampleCount = min(frameCount, MAX_ENCODE_FRAMES)
-        val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(20f)
-        val origPos = callIntMethod(drawable, "getCurrentPosition") ?: 0
-
-        val bitmaps = ArrayList<Pair<Bitmap, Int>>(sampleCount)
-        try {
-            val scaleX = outW.toFloat() / srcW.toFloat()
-            val scaleY = outH.toFloat() / srcH.toFloat()
-            for (i in 0 until sampleCount) {
-                if (isCancelled()) return null
-                val posMs = (i * stepMs).roundToInt().coerceIn(0, max(0, durationMs - 1))
-                runCatching { seekMethod.invoke(drawable, posMs) }
-                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(Color.TRANSPARENT)
-                val canvas = Canvas(bmp)
-                canvas.save()
-                canvas.scale(scaleX, scaleY)
-                if (bounds.left != 0 || bounds.top != 0) {
-                    canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
-                }
-                val ok = runCatching {
-                    drawable.draw(canvas)
-                    true
-                }.getOrDefault(false)
-                canvas.restore()
-
-                if (ok && bitmapHasVisiblePixels(bmp)) {
-                    bitmaps += bmp to stepMs.roundToInt().coerceIn(20, 2000)
+        val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_ENCODE_FRAMES)
+        val captureFrames: () -> Boolean = {
+            val seekMethod = runCatching {
+                XposedReflect.findMethodExact(drawable.javaClass, "seekTo", java.lang.Integer.TYPE)
+            }.getOrNull()
+            val frameCount = callIntMethod(drawable, "getFrameCount") ?: 0
+            if (seekMethod == null || frameCount < 2) {
+                false
+            } else {
+                val durationMs = callIntMethod(drawable, "getDuration")?.takeIf { it > 0 }
+                    ?: (frameCount * DEFAULT_FRAME_DELAY_MS)
+                val bounds = Rect(drawable.bounds)
+                val srcW = bounds.width().takeIf { it > 0 } ?: drawable.intrinsicWidth.takeIf { it > 0 } ?: 0
+                val srcH = bounds.height().takeIf { it > 0 } ?: drawable.intrinsicHeight.takeIf { it > 0 } ?: 0
+                if (srcW <= 0 || srcH <= 0) {
+                    false
                 } else {
-                    bmp.recycle()
+                    val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_ENCODE_SIDE)
+                    val sampleCount = min(frameCount, MAX_ENCODE_FRAMES)
+                    val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(20f)
+                    val origPos = callIntMethod(drawable, "getCurrentPosition") ?: 0
+                    try {
+                        val scaleX = outW.toFloat() / srcW.toFloat()
+                        val scaleY = outH.toFloat() / srcH.toFloat()
+                        for (i in 0 until sampleCount) {
+                            if (isCancelled()) break
+                            val posMs = (i * stepMs).roundToInt().coerceIn(0, max(0, durationMs - 1))
+                            runCatching { seekMethod.invoke(drawable, posMs) }
+                            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                            bmp.eraseColor(Color.TRANSPARENT)
+                            val canvas = Canvas(bmp)
+                            canvas.save()
+                            canvas.scale(scaleX, scaleY)
+                            if (bounds.left != 0 || bounds.top != 0) {
+                                canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+                            }
+                            val ok = runCatching {
+                                drawable.draw(canvas)
+                                true
+                            }.getOrDefault(false)
+                            canvas.restore()
+                            if (ok && bitmapHasVisiblePixels(bmp)) {
+                                bitmaps += bmp to stepMs.roundToInt().coerceIn(20, 2000)
+                            } else {
+                                bmp.recycle()
+                            }
+                        }
+                    } finally {
+                        runCatching { seekMethod.invoke(drawable, origPos) }
+                    }
+                    bitmaps.size >= 2 && !isCancelled()
                 }
             }
-            if (bitmaps.size < 2) return null
+        }
+        try {
+            val captured = if (isRunningOnMainThread()) {
+                captureFrames()
+            } else {
+                val latch = CountDownLatch(1)
+                val okFlag = AtomicBoolean(false)
+                val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return null
+                Handler(mainLooper).post {
+                    try {
+                        if (!isCancelled()) {
+                            okFlag.set(captureFrames())
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                val finished = runCatching { latch.await(600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                finished && okFlag.get()
+            }
+            if (!captured || isCancelled()) return null
             val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_ENCODE_SIDE)
             return gifBytes.takeIf { it.size >= 32 && detectContainerFormat(it) == "gif" }
         } finally {
-            runCatching { seekMethod.invoke(drawable, origPos) }
             for ((bmp, _) in bitmaps) {
                 if (!bmp.isRecycled) bmp.recycle()
             }
@@ -2506,10 +2596,21 @@ object AnimatedMediaExtractor {
         ) {
             return true
         }
+        val cls = obj.javaClass
+        if (isLikelyLoadingOrPlaceholderClass(cls)) {
+            return true
+        }
+        val clsName = cls.name
+        if (clsName.contains("FadeDrawable") ||
+            clsName.contains("ArrayDrawable") ||
+            clsName.contains("RootDrawable") ||
+            clsName.contains("GenericDraweeHierarchy")
+        ) {
+            return true
+        }
         if (skipDrawables && depth > 0 && obj is Drawable) {
             return true
         }
-        val clsName = obj.javaClass.name
         if (skipDrawables && depth > 0 && clsName.contains("DraweeHierarchy")) {
             return true
         }
@@ -2531,6 +2632,7 @@ object AnimatedMediaExtractor {
         candidateUrls: MutableSet<String>,
         candidateResourceIds: MutableSet<String>
     ) {
+        if (isLikelyLoadingOrPlaceholderSource(raw)) return
         if ((raw.startsWith("http://") || raw.startsWith("https://")) && raw.length < 2048) {
             candidateUrls += raw
         } else if (isFrescoResourceId(raw)) {
@@ -2643,6 +2745,15 @@ object AnimatedMediaExtractor {
         ) {
             for (field in curClass.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val fNameLower = field.name.lowercase()
+                if (fNameLower.contains("placeholder") ||
+                    fNameLower.contains("progress") ||
+                    fNameLower.contains("loading") ||
+                    fNameLower.contains("failure") ||
+                    fNameLower.contains("retry")
+                ) {
+                    continue
+                }
                 val rawFieldVal = runCatching {
                     field.isAccessible = true
                     field.get(obj)
@@ -2695,6 +2806,7 @@ object AnimatedMediaExtractor {
 
     private fun inspectContainerPath(path: String?, source: String): DiskContainerHit? {
         if (path.isNullOrBlank() || !path.startsWith("/")) return null
+        if (isLikelyLoadingOrPlaceholderSource(path)) return null
         return inspectContainerFile(File(path), source)
     }
 
@@ -2706,6 +2818,7 @@ object AnimatedMediaExtractor {
 
     private fun inspectContainerFile(file: File?, source: String): DiskContainerHit? {
         if (file == null || !file.exists() || !file.isFile) return null
+        if (isLikelyLoadingOrPlaceholderSource(file.path)) return null
         val len = file.length()
         if (len < 16L || len > MAX_MEDIA_BYTES) return null
         return runCatching {

@@ -193,12 +193,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var lastObservedSidebarExactMs: Long = 0L
     private var pendingSidebarRect: NativeSidebarGeometry.ScreenRect? = null
     private var pendingSidebarRectUptimeMs: Long = 0L
+    private var pendingSidebarRectExact: Boolean = false
+    private var hasReceivedViewExactSidebar: Boolean = false
     private var lastKnownSidebarRectForTap: NativeSidebarGeometry.ScreenRect? = null
     private var lastKnownSidebarSideForTap: PortalSide = PortalSide.RIGHT
     private var lastKnownSidebarTapExpireMs: Long = 0L
     private var lastOpenTransferStationUptimeMs: Long = 0L
     private var lastObservedTopAppPkg: String = ""
     private var pendingSettingsSidebarFallback: Runnable? = null
+    private var pendingApproxSidebarRunnable: Runnable? = null
+    private var pendingDismissPopupRunnable: Runnable? = null
     private val sidebarObserverHandler = Handler(Looper.getMainLooper()) { msg ->
         when (msg.what) {
             SystemServerHook.MSG_SIDEBAR_SHOWN -> {
@@ -212,7 +216,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 onNativeSidebarShownFromBridge(
                     rect = rect,
                     exact = data.getBoolean("exact", false),
-                    topAppPackage = data.getString("top_app_pkg").orEmpty()
+                    topAppPackage = data.getString("top_app_pkg").orEmpty(),
+                    wmsNarrow = data.getBoolean("wms_narrow", false)
                 )
                 true
             }
@@ -279,6 +284,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var fallbackScrollAccumX = 0f
     private var fallbackScrollAccumY = 0f
     private var fallbackScrollLastSendMs = 0L
+    private var fallbackAxisLock: Int = 0
+    private var secondaryTransferPending = false
+    private var secondaryTransferDone = false
     private val unscopedTapHintShownPkgs = mutableSetOf<String>()
     private var pendingUnscopedTapHintRunnable: Runnable? = null
     private val activeAnimators = mutableListOf<ValueAnimator>()
@@ -418,6 +426,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
         syncStashObserverRegistration(TransferStationStore.count() > 0)
     }
 
+    private fun isLivePointerFeedAvailable(): Boolean =
+        HyperHaloApp.isModuleActivated() || observedSystemServerSignal
+
+    private fun resolveForegroundPackageViaUsageStats(excludedFg: Set<String>): String {
+        if (!hasUsageStatsPermission()) return ""
+        val usm = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return ""
+        val now = System.currentTimeMillis()
+        val pkg = queryLatestResumedPackage(usm, now - 120_000L, now)
+        return pkg?.takeIf { it.isNotBlank() && it !in excludedFg }.orEmpty()
+    }
+
     private fun onStashItemsChanged(items: List<StashItem>) {
         syncStashObserverRegistration(items.isNotEmpty())
         transferStationController.pruneThumbCache(items)
@@ -434,9 +453,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         if (items.isEmpty()) {
+            pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
+            pendingSettingsSidebarFallback = null
+            pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingApproxSidebarRunnable = null
             lastObservedSidebarRect = null
             pendingSidebarRect = null
             pendingSidebarRectUptimeMs = 0L
+            pendingSidebarRectExact = false
             transferStationController.hideTriggerButton(animate = true)
         } else if (transferStationController.isTriggerShowing) {
             if (!isNativeToolBoxShowing()) {
@@ -502,6 +526,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         } else {
             pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
             pendingSettingsSidebarFallback = null
+            pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingApproxSidebarRunnable = null
             sidebarBoundsObserver?.let { obs ->
                 runCatching { appContext.contentResolver.unregisterContentObserver(obs) }
             }
@@ -554,7 +580,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         val now = SystemClock.uptimeMillis()
         val freshPending = pendingSidebarRect
-        if (freshPending != null && (now - pendingSidebarRectUptimeMs) <= 400L) {
+        if (pendingSidebarRectExact && freshPending != null && (now - pendingSidebarRectUptimeMs) <= 400L) {
             handleNativeSidebarShown(freshPending)
             return
         }
@@ -608,7 +634,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
     internal fun onNativeSidebarShownFromBridge(
         rect: NativeSidebarGeometry.ScreenRect,
         exact: Boolean = false,
-        topAppPackage: String = ""
+        topAppPackage: String = "",
+        wmsNarrow: Boolean = false
     ) {
         observedSystemServerSignal = true
         if (topAppPackage.isNotBlank() &&
@@ -620,14 +647,59 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         val now = SystemClock.uptimeMillis()
         if (exact) {
+            hasReceivedViewExactSidebar = true
+            pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingApproxSidebarRunnable = null
+            pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
+            pendingSettingsSidebarFallback = null
             lastObservedSidebarExactMs = now
-        } else if (lastObservedSidebarExactMs > 0L && (now - lastObservedSidebarExactMs) < 600L) {
+            pendingSidebarRect = rect
+            pendingSidebarRectUptimeMs = now
+            pendingSidebarRectExact = true
+            if (!isNativeToolBoxShowing()) {
+                transferStationController.hideTriggerButton(animate = true)
+                return
+            }
+            handleNativeSidebarShown(rect)
+            return
+        }
+
+        if (lastObservedSidebarExactMs > 0L && (now - lastObservedSidebarExactMs) < 1500L) {
             return
         }
         pendingSidebarRect = rect
         pendingSidebarRectUptimeMs = now
+        pendingSidebarRectExact = false
         if (!isNativeToolBoxShowing()) {
+            pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingApproxSidebarRunnable = null
             transferStationController.hideTriggerButton(animate = true)
+            return
+        }
+        // Delay non-view-exact WMS bounds briefly with a one-shot grace timer so
+        // SecurityCenterSidebarHook's exact bounds can arrive first without resetting the timer.
+        if (!transferStationController.isTriggerShowing) {
+            if (!hasReceivedViewExactSidebar && wmsNarrow) {
+                handleNativeSidebarShown(rect)
+                return
+            }
+            if (pendingApproxSidebarRunnable != null) {
+                // One-shot grace timer already armed; pendingSidebarRect is updated above—never reset the timer.
+                return
+            }
+            val graceMs = if (hasReceivedViewExactSidebar) 55L else 60L
+            val approxRect = rect
+            val approxRunnable = Runnable {
+                pendingApproxSidebarRunnable = null
+                if (!isNativeToolBoxShowing()) return@Runnable
+                val latestNow = SystemClock.uptimeMillis()
+                if (lastObservedSidebarExactMs > 0L && (latestNow - lastObservedSidebarExactMs) < 1500L) {
+                    return@Runnable
+                }
+                handleNativeSidebarShown(pendingSidebarRect ?: approxRect)
+            }
+            pendingApproxSidebarRunnable = approxRunnable
+            mainHandler.postDelayed(approxRunnable, graceMs)
             return
         }
         handleNativeSidebarShown(rect)
@@ -640,12 +712,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private fun handleNativeSidebarShown(rect: NativeSidebarGeometry.ScreenRect) {
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
         pendingSettingsSidebarFallback = null
+        pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingApproxSidebarRunnable = null
         if (!isNativeToolBoxShowing()) {
             handleNativeSidebarHidden()
             return
         }
         val bounds = realScreenBounds()
-        if (bounds.width() > bounds.height()) {
+        if (NativeSidebarGeometry.isCompactLandscape(
+                bounds.width(),
+                bounds.height(),
+                appContext.resources.displayMetrics.density
+            )
+        ) {
             transferStationController.hideTriggerButton(animate = false)
             return
         }
@@ -757,6 +836,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             fallbackScrollAccumX = 0f
             fallbackScrollAccumY = 0f
             fallbackScrollLastSendMs = 0L
+            fallbackAxisLock = 0
+            secondaryTransferPending = false
+            secondaryTransferDone = false
             if (targetPkg.isNotBlank() &&
                 sendHostCommand(
                     targetPkg,
@@ -769,13 +851,55 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             if (targetPkg.isNotBlank()) {
                 pingHostMessengerIfNeeded(targetPkg)
-                DiagnosticLogger.w("PortalOverlayController", "forwardSecondaryTouchToHost fallback scroll for $targetPkg (no messenger)")
-            } else {
-                DiagnosticLogger.w("PortalOverlayController", "forwardSecondaryTouchToHost fallback scroll: empty targetPkg")
+                DiagnosticLogger.w("PortalOverlayController", "forwardSecondaryTouchToHost fallback for $targetPkg (no messenger)")
+            }
+            val backdropTouchable = backdropView?.let { v ->
+                val lp = v.layoutParams as? WindowManager.LayoutParams
+                v.isAttachedToWindow && lp != null && (lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+            } == true
+            if (backdropTouchable && isLivePointerFeedAvailable()) {
+                secondaryTransferPending = true
+                val sessionTok = overlaySessionToken
+                val replyMessenger = Messenger(
+                    Handler(Looper.getMainLooper()) { msg ->
+                        if (dismissing || overlaySessionToken != sessionTok) return@Handler true
+                        if (msg.what == SystemServerHook.MSG_TRANSFER_RESULT) {
+                            secondaryTransferPending = false
+                            if (msg.arg1 == 1) {
+                                secondaryTransferDone = true
+                                fallbackScrollActive = false
+                            } else {
+                                fallbackScrollActive = true
+                            }
+                        }
+                        true
+                    }
+                )
+                runCatching {
+                    val intent = Intent(SystemServerHook.ACTION_TRANSFER_SECONDARY_TOUCH).apply {
+                        setPackage(appContext.packageName)
+                        putExtra("raw_x", rawX)
+                        putExtra("raw_y", rawY)
+                        putExtra("target_pkg", targetPkg)
+                        putExtra("messenger", replyMessenger)
+                    }
+                    appContext.sendBroadcast(intent)
+                }
+                fallbackScrollLastX = rawX
+                fallbackScrollLastY = rawY
+                return
             }
             fallbackScrollActive = true
             fallbackScrollLastX = rawX
             fallbackScrollLastY = rawY
+            return
+        }
+
+        if (secondaryTransferPending || secondaryTransferDone) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                secondaryTransferPending = false
+                secondaryTransferDone = false
+            }
             return
         }
 
@@ -788,30 +912,36 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 fallbackScrollAccumX += dx
                 fallbackScrollAccumY += dy
                 val now = SystemClock.uptimeMillis()
+                if (fallbackAxisLock == 0 && hypot(fallbackScrollAccumX, fallbackScrollAccumY) >= dp(6)) {
+                    fallbackAxisLock = if (kotlin.math.abs(fallbackScrollAccumY) >= kotlin.math.abs(fallbackScrollAccumX)) 1 else 2
+                }
                 if (now - fallbackScrollLastSendMs >= 16L &&
                     hypot(fallbackScrollAccumX, fallbackScrollAccumY) >= dp(4)
                 ) {
                     val stepPx = dp(64).toFloat().coerceAtLeast(120f)
-                    val vscroll = (fallbackScrollAccumY / stepPx).coerceIn(-3f, 3f)
-                    val hscroll = (-fallbackScrollAccumX / stepPx).coerceIn(-3f, 3f)
+                    val vscroll = if (fallbackAxisLock == 2) 0f else (fallbackScrollAccumY / stepPx).coerceIn(-3f, 3f)
+                    val hscroll = if (fallbackAxisLock == 1) 0f else (-fallbackScrollAccumX / stepPx).coerceIn(-3f, 3f)
                     fallbackScrollAccumX = 0f
                     fallbackScrollAccumY = 0f
                     fallbackScrollLastSendMs = now
-                    runCatching {
-                        val intent = Intent(SystemServerHook.ACTION_INJECT_SCROLL).apply {
-                            setPackage(appContext.packageName)
-                            putExtra("x", rawX)
-                            putExtra("y", rawY)
-                            putExtra("vscroll", vscroll)
-                            putExtra("hscroll", hscroll)
+                    if (vscroll != 0f || hscroll != 0f) {
+                        runCatching {
+                            val intent = Intent(SystemServerHook.ACTION_INJECT_SCROLL).apply {
+                                setPackage(appContext.packageName)
+                                putExtra("x", rawX)
+                                putExtra("y", rawY)
+                                putExtra("vscroll", vscroll)
+                                putExtra("hscroll", hscroll)
+                            }
+                            appContext.sendBroadcast(intent)
                         }
-                        appContext.sendBroadcast(intent)
                     }
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 fallbackScrollActive = false
                 fallbackScrollAccumX = 0f
                 fallbackScrollAccumY = 0f
+                fallbackAxisLock = 0
             }
             return
         }
@@ -850,16 +980,28 @@ class PortalOverlayController private constructor(private val appContext: Contex
         if (targetPkg.isBlank()) return
         if (sendHostCommand(targetPkg, ContentCaptureHook.MSG_HOST_DISMISS_RECENT_POPUP)) return
         pingHostMessengerIfNeeded(targetPkg)
+        if (isLivePointerFeedAvailable()) {
+            runCatching {
+                val intent = Intent(SystemServerHook.ACTION_DISMISS_RECENT_APP_POPUP).apply {
+                    setPackage(appContext.packageName)
+                    putExtra("target_pkg", targetPkg)
+                }
+                appContext.sendBroadcast(intent)
+            }
+        }
     }
 
     private fun handleNativeSidebarHidden() {
         observedSystemServerSignal = true
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
         pendingSettingsSidebarFallback = null
+        pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingApproxSidebarRunnable = null
         lastObservedSidebarRect = null
         lastObservedSidebarExactMs = 0L
         pendingSidebarRect = null
         pendingSidebarRectUptimeMs = 0L
+        pendingSidebarRectExact = false
         transferStationController.hideTriggerButton(animate = true)
     }
 
@@ -881,12 +1023,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val foregroundPkg = lastObservedTopAppPkg.takeIf { it.isNotBlank() && it !in excludedFg }
             ?: PortalBridgeProvider.getLatestResumedHost().first
                 .takeIf { it.isNotBlank() && it !in excludedFg }
-                .orEmpty()
-        runCatching {
-            val dismissIntent = Intent(SystemServerHook.ACTION_DISMISS_NATIVE_SIDEBAR).apply {
-                setPackage(appContext.packageName)
+            ?: resolveForegroundPackageViaUsageStats(excludedFg)
+        if (isLivePointerFeedAvailable()) {
+            runCatching {
+                val dismissIntent = Intent(SystemServerHook.ACTION_DISMISS_NATIVE_SIDEBAR).apply {
+                    setPackage(appContext.packageName)
+                }
+                appContext.sendBroadcast(dismissIntent)
             }
-            appContext.sendBroadcast(dismissIntent)
         }
 
         dismissOverlayImmediate()
@@ -2361,6 +2505,18 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeTopHintH = 0
         activeTopHint = hint
 
+        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
+        val screenW = metrics.width
+        val screenH = metrics.height
+        val safeTop = metrics.topInset + dp(8)
+        val safeBottom = metrics.bottomInset + dp(8)
+        val isTranslation = hint.kind == TopHintKind.QUICK_TRANSLATION
+        val maxPillW = if (isTranslation) {
+            (screenW - dp(32)).coerceIn(dp(260), dp(340))
+        } else {
+            dp(280)
+        }
+
         val dlg = createOverlayDialog(touchable = true, noLimits = true)
         val pillText = TextView(appContext).apply {
             text = hint.displayLine
@@ -2373,9 +2529,15 @@ class PortalOverlayController private constructor(private val appContext: Contex
             )
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            maxLines = 1
+            if (isTranslation) {
+                gravity = Gravity.START
+                maxLines = 10
+                setLineSpacing(0f, 1.18f)
+            } else {
+                maxLines = 1
+            }
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(280)
+            maxWidth = maxPillW
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { view ->
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -2401,7 +2563,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
             }
         }
-        val specW = View.MeasureSpec.makeMeasureSpec(dp(280), View.MeasureSpec.AT_MOST)
+        val specW = View.MeasureSpec.makeMeasureSpec(maxPillW, View.MeasureSpec.AT_MOST)
         val specH = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         pillText.measure(specW, specH)
         val pillW = pillText.measuredWidth.coerceAtLeast(dp(64))
@@ -2409,17 +2571,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeTopHintW = pillW
         activeTopHintH = pillH
 
-        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
-        val screenW = metrics.width
-        val screenH = metrics.height
-        val safeTop = metrics.topInset + dp(8)
-        val safeBottom = metrics.bottomInset + dp(8)
         val px = (cardX + (cardW - pillW) / 2)
             .coerceIn(dp(12), (screenW - dp(12) - pillW).coerceAtLeast(dp(12)))
         val aboveY = cardY - pillH - dp(10)
         val belowY = cardY + cardH + dp(10)
         val py = if (aboveY >= safeTop) aboveY else belowY.coerceAtMost((screenH - safeBottom - pillH).coerceAtLeast(safeTop))
         val placedAbove = py < cardY
+        val cornerRadius = if (pillText.lineCount > 1 || pillH > dp(44)) {
+            minOf(pillH / 2f, dp(18).toFloat())
+        } else {
+            pillH / 2f
+        }
 
         dlg.setContentView(
             pillText,
@@ -2431,7 +2593,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             HyperMaterialHelper.applyWindowGlassBlur(
                 appContext,
                 win,
-                pillH / 2f,
+                cornerRadius,
                 isDark,
                 HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
             )
@@ -2509,9 +2671,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dismissOverlayImmediate(preservePointerSession = fromLiveCharge)
         dismissing = false
         overlayShownAtUptimeMs = SystemClock.uptimeMillis()
-        if (fromLiveCharge) {
-            dismissRecentAppPopup(payload.sourcePackage)
-        }
         installOverlaySystemGuards(payload.sourcePackage)
         if (payload.sourcePackage.isNotBlank()) {
             pingHostMessengerIfNeeded(payload.sourcePackage)
@@ -3700,6 +3859,90 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
+        val spawnCollectHaloFlash: (PortalPayload) -> Unit = { incoming ->
+            if (!dismissing && dragDialog === pDialog && backdrop.isAttachedToWindow) {
+                val hasRawRect = incoming.contentLeft >= 0 && incoming.contentTop >= 0 &&
+                    incoming.contentRight > incoming.contentLeft && incoming.contentBottom > incoming.contentTop
+                val rawW = if (hasRawRect) incoming.contentRight - incoming.contentLeft else 0
+                val rawH = if (hasRawRect) incoming.contentBottom - incoming.contentTop else 0
+                val isFullScreenContainer = rawW >= screenW - dp(2) && rawH >= screenH * 0.88f
+                val (rect, haloCornerRadius) = if (
+                    hasRawRect &&
+                    !isFullScreenContainer &&
+                    rawW >= dp(24) &&
+                    rawH >= dp(20)
+                ) {
+                    val left = incoming.contentLeft.coerceIn(dp(2), (screenW - dp(26)).coerceAtLeast(dp(2)))
+                    val top = incoming.contentTop.coerceIn(dp(24), (screenH - dp(26)).coerceAtLeast(dp(24)))
+                    val right = incoming.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
+                    val bottom = incoming.contentBottom.coerceIn(top + dp(20), (screenH - dp(24)).coerceAtLeast(top + dp(20)))
+                    val r = Rect(left, top, right, bottom)
+                    val radius = minOf(dp(18).toFloat(), minOf(r.width(), r.height()) / 2f)
+                    r to radius
+                } else {
+                    val orbSize = dp(72)
+                    val cx = (if (incoming.touchX >= 0f) incoming.touchX else screenW * 0.5f).roundToInt()
+                    val cy = (if (incoming.touchY >= 0f) incoming.touchY else screenH * 0.5f).roundToInt()
+                    val left = (cx - orbSize / 2).coerceIn(dp(6), (screenW - dp(6) - orbSize).coerceAtLeast(dp(6)))
+                    val top = (cy - orbSize / 2).coerceIn(dp(24), (screenH - dp(24) - orbSize).coerceAtLeast(dp(24)))
+                    Rect(left, top, left + orbSize, top + orbSize) to dp(36).toFloat()
+                }
+                val haloPad = dp(18)
+                val glow = GlowHaloView(appContext).apply {
+                    cornerRadiusPx = haloCornerRadius
+                    haloInsetPx = dp(16).toFloat()
+                    progress = 0.25f
+                    sweepAngle = 0f
+                    alpha = 1f
+                    translationX = (rect.left - haloPad).toFloat()
+                    translationY = (rect.top - haloPad).toFloat()
+                    elevation = dp(7).toFloat()
+                }
+                backdrop.addView(
+                    glow,
+                    FrameLayout.LayoutParams(
+                        rect.width() + haloPad * 2,
+                        rect.height() + haloPad * 2,
+                        Gravity.TOP or Gravity.START
+                    )
+                )
+                flyingCollectViews.add(glow)
+                val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 250L
+                    interpolator = DecelerateInterpolator(1.3f)
+                    addUpdateListener { anim ->
+                        val f = anim.animatedFraction
+                        if (f <= 0.42f) {
+                            val t = f / 0.42f
+                            glow.progress = 0.25f + 0.75f * t
+                            glow.sweepAngle = 155f * t
+                            val s = 0.94f + 0.06f * t
+                            glow.scaleX = s
+                            glow.scaleY = s
+                            glow.alpha = 1f
+                        } else {
+                            val t = (f - 0.42f) / 0.58f
+                            glow.progress = 1f - 0.35f * t
+                            glow.sweepAngle = 155f + 95f * t
+                            val s = 1f + 0.08f * t
+                            glow.scaleX = s
+                            glow.scaleY = s
+                            glow.alpha = 1f - t
+                        }
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            activeAnimators.remove(animation)
+                            flyingCollectViews.remove(glow)
+                            runCatching { backdrop.removeView(glow) }
+                        }
+                    })
+                }
+                activeAnimators.add(haloAnim)
+                haloAnim.start()
+            }
+        }
+
         val spawnCollectFlyInChip: (PortalPayload, Int, Int) -> Unit = { incoming, destCX, destCY ->
             val sx = if (incoming.touchX >= 0f) incoming.touchX else screenW * 0.5f
             val sy = if (incoming.touchY >= 0f) incoming.touchY else screenH * 0.5f
@@ -3884,6 +4127,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     val curY = cardWin?.attributes?.y ?: 0
                     val cw = dragRoot.width.takeIf { it > 0 } ?: activeDragCardW.coerceAtLeast(dp(96))
                     val ch = dragRoot.height.takeIf { it > 0 } ?: activeDragCardH.coerceAtLeast(dp(56))
+                    spawnCollectHaloFlash(incoming)
                     spawnCollectFlyInChip(incoming, curX + cw / 2, curY + ch / 2)
 
                     val scaleTarget = if (lifted.isWindowGlass) {
@@ -4665,6 +4909,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 !continuousMoved &&
                                 !dragController.hasActiveTarget() &&
                                 activeTopHint != null &&
+                                activeTopHint?.kind != TopHintKind.QUICK_TRANSLATION &&
                                 topHintDialog?.isShowing == true
                             ) {
                                 promoteTopHintToLingering()
@@ -4674,7 +4919,35 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     }
                 }
             }
-            setPointerSessionActive(active = true, pilfer = true, requireFingerDown = true, force = true)
+            val targetPkgForSession = resolveActiveCaptureTargetPackage(activePayload.sourcePackage)
+            val isLikelyUnscoped = targetPkgForSession.isNotBlank() &&
+                PortalBridgeProvider.getHostMessenger(targetPkgForSession) == null
+            setPointerSessionActive(
+                active = true,
+                pilfer = true,
+                requireFingerDown = true,
+                force = true,
+                preferTransferToCard = isLikelyUnscoped,
+                targetPkg = targetPkgForSession,
+                touchX = rawAnchorX,
+                touchY = rawAnchorY
+            )
+            if (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f) {
+                dismissRecentAppPopup(payload.sourcePackage)
+                val dismissTok = overlaySessionToken
+                val dismissPkg = payload.sourcePackage
+                pendingDismissPopupRunnable?.let { mainHandler.removeCallbacks(it) }
+                val followUp = Runnable {
+                    pendingDismissPopupRunnable = null
+                    if (!dismissing && overlaySessionToken == dismissTok) {
+                        dismissRecentAppPopup(dismissPkg)
+                    }
+                }
+                pendingDismissPopupRunnable = followUp
+                mainHandler.postDelayed(followUp, 140L)
+            }
+        } else if (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f) {
+            dismissRecentAppPopup(payload.sourcePackage)
         }
     }
 
@@ -5696,15 +5969,25 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         dropOnTarget(target)
                     } else if (movedDuringTouch) {
                         animateAndDismiss(dragContent, backdrop)
-                    } else if (!isWindowGlass) {
-                        dragContent.animate()
-                            .setStartDelay(0L)
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(120L)
-                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
-                            .start()
-                        transferStationController.animateMultiCollectBackStackScale(1f, 120L)
+                    } else {
+                        if (event.actionMasked == MotionEvent.ACTION_UP &&
+                            !hasActiveTarget() &&
+                            activeTopHint != null &&
+                            activeTopHint?.kind != TopHintKind.QUICK_TRANSLATION &&
+                            topHintDialog?.isShowing == true
+                        ) {
+                            promoteTopHintToLingering()
+                        }
+                        if (!isWindowGlass) {
+                            dragContent.animate()
+                                .setStartDelay(0L)
+                                .scaleX(1f)
+                                .scaleY(1f)
+                                .setDuration(120L)
+                                .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                                .start()
+                            transferStationController.animateMultiCollectBackStackScale(1f, 120L)
+                        }
                     }
                     return true
                 }
@@ -5807,7 +6090,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
         active: Boolean,
         pilfer: Boolean = true,
         requireFingerDown: Boolean = false,
-        force: Boolean = false
+        force: Boolean = false,
+        preferTransferToCard: Boolean = false,
+        targetPkg: String = "",
+        touchX: Float = -1f,
+        touchY: Float = -1f
     ) {
         updateBackdropTouchable(touchable = !active)
         if (!force && active == pointerSessionActive && (!active || pilfer == pointerSessionPilfered)) return
@@ -5819,6 +6106,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 putExtra("active", active)
                 putExtra("pilfer", pilfer)
                 putExtra("require_finger_down", requireFingerDown)
+                putExtra("prefer_transfer_to_card", preferTransferToCard)
+                if (targetPkg.isNotBlank()) {
+                    putExtra("target_pkg", targetPkg)
+                }
+                if (touchX >= 0f && touchY >= 0f) {
+                    putExtra("touch_x", touchX)
+                    putExtra("touch_y", touchY)
+                }
                 if (active) {
                     putExtra("messenger", pointerMessenger)
                 }
@@ -6283,12 +6578,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
         qrDecodeJob = null
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
         pendingSettingsSidebarFallback = null
+        pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingApproxSidebarRunnable = null
         pendingUnscopedTapHintRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingUnscopedTapHintRunnable = null
+        pendingDismissPopupRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDismissPopupRunnable = null
         unscopedTapHintShownPkgs.clear()
         fallbackScrollActive = false
         fallbackScrollAccumX = 0f
         fallbackScrollAccumY = 0f
+        fallbackAxisLock = 0
+        secondaryTransferPending = false
+        secondaryTransferDone = false
         cancelPendingDragFrame()
         uninstallOverlaySystemGuards()
         ocrJob?.cancel()

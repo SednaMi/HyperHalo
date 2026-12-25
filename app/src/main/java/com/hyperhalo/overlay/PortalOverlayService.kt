@@ -131,11 +131,13 @@ class PortalOverlayService : Service() {
             context: Context,
             rect: NativeSidebarGeometry.ScreenRect,
             exact: Boolean = false,
-            topAppPackage: String = ""
+            topAppPackage: String = "",
+            wmsNarrow: Boolean = false
         ) {
             val appCtx = context.applicationContext ?: context
             mainHandler.post {
-                PortalOverlayController.getInstance(appCtx).onNativeSidebarShownFromBridge(rect, exact, topAppPackage)
+                PortalOverlayController.getInstance(appCtx)
+                    .onNativeSidebarShownFromBridge(rect, exact, topAppPackage, wmsNarrow)
             }
         }
 

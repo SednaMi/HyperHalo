@@ -100,4 +100,15 @@ class PerformanceGuardTest {
         assertFalse(WeChatScanHook.isAllowedShareCaptionActivity("com.tencent.mm.plugin.wallet.pay.ui.WalletPayUI"))
         assertFalse(WeChatScanHook.isAllowedShareCaptionActivity(null))
     }
+
+    @Test
+    fun `SystemServerHook hasDismissibleAppPopup only allows dismiss when base activity and popup coexist`() {
+        assertFalse(SystemServerHook.hasDismissibleAppPopup(emptyList()))
+        assertFalse(SystemServerHook.hasDismissibleAppPopup(listOf(1)))
+        assertFalse(SystemServerHook.hasDismissibleAppPopup(listOf(2)))
+        assertFalse(SystemServerHook.hasDismissibleAppPopup(listOf(1000)))
+        assertTrue(SystemServerHook.hasDismissibleAppPopup(listOf(1, 2)))
+        assertTrue(SystemServerHook.hasDismissibleAppPopup(listOf(1, 1000)))
+        assertTrue(SystemServerHook.hasDismissibleAppPopup(listOf(1, 1002, 1)))
+    }
 }

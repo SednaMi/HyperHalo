@@ -636,31 +636,45 @@ object ContentCaptureHook {
         }
     }
 
+    private fun isLoadingOrOverlayView(view: View, includeSocialOverlays: Boolean = false): Boolean {
+        if (view is android.widget.ProgressBar) return true
+        val cls = view.javaClass.name
+        if (AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName(cls)) return true
+        if (includeSocialOverlays && (
+                cls.contains("LikeView", ignoreCase = true) ||
+                    cls.contains("Digg", ignoreCase = true)
+                )
+        ) {
+            return true
+        }
+        if (view.id != View.NO_ID) {
+            val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+            if (!entryName.isNullOrBlank()) {
+                val lower = entryName.lowercase()
+                if (lower.contains("loading") ||
+                    lower.contains("progress") ||
+                    lower.contains("placeholder") ||
+                    lower.contains("skeleton") ||
+                    lower.contains("spinner") ||
+                    lower.contains("double_color_ball") ||
+                    lower.contains("lottie")
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun findHitImageCandidates(root: View, rawX: Float, rawY: Float): List<View> {
         val imageHits = ArrayList<View>(6)
         val leafHits = ArrayList<View>(3)
         val loc = IntArray(2)
         val minLeafPx = (48f * root.resources.displayMetrics.density).roundToInt()
 
-        fun isLoadingOverlayView(view: View): Boolean {
-            if (view is android.widget.ProgressBar) return true
-            val cls = view.javaClass.name
-            return cls.contains("Loading", ignoreCase = true) ||
-                cls.contains("Progress", ignoreCase = true) ||
-                cls.contains("Spinner", ignoreCase = true) ||
-                cls.contains("DoubleColorBall", ignoreCase = true) ||
-                cls.contains("Lottie", ignoreCase = true) ||
-                cls.contains("Shimmer", ignoreCase = true) ||
-                cls.contains("Skeleton", ignoreCase = true) ||
-                cls.contains("Shield", ignoreCase = true) ||
-                cls.contains("Watermark", ignoreCase = true) ||
-                cls.contains("Guide", ignoreCase = true) ||
-                cls.contains("LikeView", ignoreCase = true) ||
-                cls.contains("Digg", ignoreCase = true)
-        }
-
         fun visit(view: View) {
             if (imageHits.size >= 6 || view.visibility != View.VISIBLE || view.alpha <= 0.01f) return
+            if (isLoadingOrOverlayView(view, includeSocialOverlays = true)) return
             view.getLocationOnScreen(loc)
             val left = loc[0].toFloat()
             val top = loc[1].toFloat()
@@ -674,7 +688,6 @@ object ContentCaptureHook {
                     if (imageHits.size >= 6) return
                 }
             }
-            if (isLoadingOverlayView(view)) return
             if (view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
                 imageHits += view
             } else if (leafHits.size < 3 && view !is ViewGroup && view.width >= minLeafPx && view.height >= minLeafPx) {
@@ -1602,32 +1615,144 @@ object ContentCaptureHook {
         }
     }
 
+    private fun unwrapWindowCallbackDialog(callback: Any?): android.app.Dialog? {
+        var cur = callback
+        var hops = 0
+        while (cur != null && hops < 4) {
+            if (cur is android.app.Dialog) return cur
+            val next = runCatching {
+                cur?.javaClass?.getMethod("getWrapped")?.invoke(cur)
+            }.getOrNull() ?: runCatching {
+                var c: Class<*>? = cur?.javaClass
+                var found: Any? = null
+                while (c != null && c != Any::class.java) {
+                    try {
+                        val f = c.getDeclaredField("mWrapped")
+                        f.isAccessible = true
+                        found = f.get(cur)
+                        break
+                    } catch (_: NoSuchFieldException) {
+                        c = c.superclass
+                    }
+                }
+                found
+            }.getOrNull()
+            if (next === cur) break
+            cur = next
+            hops++
+        }
+        return null
+    }
+
+    private fun tryDismissDialogFromDecor(popupRoot: View): Boolean {
+        val window = runCatching {
+            val f = popupRoot.javaClass.getDeclaredField("mWindow")
+            f.isAccessible = true
+            f.get(popupRoot) as? android.view.Window
+        }.getOrNull() ?: return false
+        val dialog = unwrapWindowCallbackDialog(window.callback) ?: return false
+        return runCatching {
+            if (dialog.isShowing) {
+                dialog.cancel()
+            }
+            if (dialog.isShowing) {
+                dialog.dismiss()
+            }
+            !dialog.isShowing
+        }.getOrDefault(false)
+    }
+
+    private fun tryDismissPopupWindowFromDecor(popupRoot: View): Boolean {
+        val cls = popupRoot.javaClass
+        val popup: android.widget.PopupWindow = runCatching {
+            val f = cls.getDeclaredField("this$0")
+            f.isAccessible = true
+            f.get(popupRoot) as? android.widget.PopupWindow
+        }.getOrNull() ?: runCatching {
+            var found: android.widget.PopupWindow? = null
+            for (f in cls.declaredFields) {
+                if (android.widget.PopupWindow::class.java.isAssignableFrom(f.type)) {
+                    f.isAccessible = true
+                    found = f.get(popupRoot) as? android.widget.PopupWindow
+                    if (found != null) break
+                }
+            }
+            found
+        }.getOrNull() ?: return false
+        return runCatching {
+            if (popup.isShowing) {
+                popup.dismiss()
+            }
+            !popup.isShowing
+        }.getOrDefault(false)
+    }
+
+    private fun tryFinishActionModeOnDecor(decor: View) {
+        for (fieldName in listOf("mFloatingActionMode", "mPrimaryActionMode")) {
+            val mode = runCatching {
+                var c: Class<*>? = decor.javaClass
+                var found: Any? = null
+                while (c != null && c != Any::class.java) {
+                    try {
+                        val f = c.getDeclaredField(fieldName)
+                        f.isAccessible = true
+                        found = f.get(decor)
+                        break
+                    } catch (_: NoSuchFieldException) {
+                        c = c.superclass
+                    }
+                }
+                found
+            }.getOrNull() ?: continue
+            if (mode is android.view.ActionMode) {
+                runCatching { mode.finish() }
+            }
+        }
+    }
+
     private fun handleDismissRecentPopup() {
         val roots = collectVisibleWindowRoots()
         if (roots.isEmpty()) return
         val now = SystemClock.uptimeMillis()
-        val targets = if (baselineCapturedAtMs > 0L && (now - baselineCapturedAtMs) <= 3000L) {
+        val targets = LinkedHashSet<View>()
+        if (baselineCapturedAtMs > 0L && (now - baselineCapturedAtMs) <= 4500L) {
             val hasBaselineUnderneath = roots.any { System.identityHashCode(it) in baselineWindowHashes }
-            if (!hasBaselineUnderneath) return
-            roots.filter { System.identityHashCode(it) !in baselineWindowHashes }
-        } else if (roots.size >= 2) {
-            val top = roots[0]
-            val lpType = (top.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
-            val isPanelOrPopup = lpType in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW ||
-                top.javaClass.name.contains("PopupDecorView")
-            val isNonActivityDecor = top.javaClass.name.contains("DecorView") &&
-                top.context !is Activity &&
-                synchronized(recentDecorLock) { recentDecorRefs.none { it.get() === top } }
-            if (isPanelOrPopup || isNonActivityDecor) listOf(top) else emptyList()
-        } else {
-            emptyList()
+            if (hasBaselineUnderneath) {
+                roots.filterTo(targets) { System.identityHashCode(it) !in baselineWindowHashes }
+            }
+        }
+        val hasBaseApp = roots.any { r ->
+            val lpType = (r.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
+            lpType == WindowManager.LayoutParams.TYPE_BASE_APPLICATION || r.context is Activity
+        }
+        if (roots.size >= 2 && hasBaseApp) {
+            for (r in roots) {
+                val lpType = (r.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
+                val isDialogOrOverlay = lpType == WindowManager.LayoutParams.TYPE_APPLICATION ||
+                    lpType in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW ||
+                    r.javaClass.name.contains("PopupDecorView") ||
+                    (r.javaClass.name.contains("DecorView") &&
+                        r.context !is Activity &&
+                        synchronized(recentDecorLock) { recentDecorRefs.none { it.get() === r } })
+                if (isDialogOrOverlay) {
+                    targets += r
+                }
+            }
         }
         for (popupRoot in targets) {
-            runCatching {
-                val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
-                val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
-                popupRoot.dispatchKeyEvent(down)
-                popupRoot.dispatchKeyEvent(up)
+            val dismissedDirect = tryDismissDialogFromDecor(popupRoot) || tryDismissPopupWindowFromDecor(popupRoot)
+            if (!dismissedDirect && popupRoot.isAttachedToWindow && popupRoot.visibility == View.VISIBLE) {
+                runCatching {
+                    val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+                    val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+                    popupRoot.dispatchKeyEvent(down)
+                    popupRoot.dispatchKeyEvent(up)
+                }
+            }
+        }
+        for (r in roots) {
+            if (r !in targets) {
+                tryFinishActionModeOnDecor(r)
             }
         }
     }
@@ -1791,20 +1916,7 @@ object ContentCaptureHook {
         val maxControlIconPx = (56f * dm.density).roundToInt()
         val loc = IntArray(2)
 
-        fun isLoadingOverlayView(view: View): Boolean {
-            if (view is android.widget.ProgressBar) return true
-            val cls = view.javaClass.name
-            return cls.contains("Loading", ignoreCase = true) ||
-                cls.contains("Progress", ignoreCase = true) ||
-                cls.contains("Spinner", ignoreCase = true) ||
-                cls.contains("DoubleColorBall", ignoreCase = true) ||
-                cls.contains("Lottie", ignoreCase = true) ||
-                cls.contains("Shimmer", ignoreCase = true) ||
-                cls.contains("Skeleton", ignoreCase = true) ||
-                cls.contains("Shield", ignoreCase = true) ||
-                cls.contains("Watermark", ignoreCase = true) ||
-                cls.contains("Guide", ignoreCase = true)
-        }
+        fun isLoadingOverlayView(view: View): Boolean = isLoadingOrOverlayView(view, includeSocialOverlays = false)
 
         fun isScrollOrContentContainer(view: View): Boolean {
             val cls = view.javaClass.name

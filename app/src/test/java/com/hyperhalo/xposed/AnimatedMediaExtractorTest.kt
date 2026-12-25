@@ -140,8 +140,22 @@ class AnimatedMediaExtractorTest {
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("android.graphics.drawable.AnimatedVectorDrawable"))
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.ss.android.ugc.aweme.ShieldAnimationDrawable"))
         assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.shimmer.ShimmerDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.bytedance.ies.dmt.ui.widget.DmtLoadingLayout"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.bytedance.dux.loading.DuxLoadingView"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.bytedance.lottie.ByteLottieView"))
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
         assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
+    }
+
+    @Test
+    fun `isLikelyLoadingOrPlaceholderSource rejects loading paths and allows real stickers`() {
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("https://cdn.example.com/assets/double_color_ball.gif"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("/data/user/0/com.ss.android.ugc.aweme/cache/ic_loading.gif"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("https://cdn.example.com/loading_anim.webp"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("android.resource://com.ss.android.ugc.aweme/res/raw/loading.json"))
+        assertTrue(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("https://cdn.example.com/skeleton_placeholder.png"))
+        assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("https://p3-sign.douyinpic.com/obj/tos-cn-i-0813/emoji_cat.webp"))
+        assertFalse(AnimatedMediaExtractor.isLikelyLoadingOrPlaceholderSource("/data/user/0/com.ss.android.ugc.aweme/cache/fresco/v2.ols100.1/42/abcDEF123.cnt"))
     }
 
     @Test

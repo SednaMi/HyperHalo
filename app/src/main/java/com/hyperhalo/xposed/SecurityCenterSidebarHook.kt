@@ -28,8 +28,8 @@ import java.util.concurrent.atomic.AtomicLong
 object SecurityCenterSidebarHook {
 
     private const val TAG = "HyperHalo.SecSidebar"
-    private const val DEBOUNCE_MS = 50L
-    private const val SETTLE_MS = 220L
+    private const val DEBOUNCE_MS = 20L
+    private const val SETTLE_MS = 180L
     private const val EMPTY_STASH_BACKOFF_MS = 3_000L
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -199,8 +199,8 @@ object SecurityCenterSidebarHook {
             return
         }
 
-        val pillRect = findSidebarPillRect(root, screenW, screenH, density)
-        if (pillRect == null) {
+        val tracked = trackedRoots[root]
+        val pillRect = findSidebarPillRect(root, screenW, screenH, density) ?: run {
             if (activeRootRef?.get() === root) {
                 reportHidden(ctx)
             }
@@ -211,17 +211,29 @@ object SecurityCenterSidebarHook {
         if (!lastReportedVisible && now < stashEmptyUntilMs) {
             return
         }
-        if (lastReportedVisible && lastReportedRect == pillRect) return
-        val trackedTitle = trackedRoots[root]?.title.orEmpty()
+        val prevReported = lastReportedRect
+        if (lastReportedVisible && prevReported != null &&
+            kotlin.math.abs(prevReported.left - pillRect.left) <= 2 &&
+            kotlin.math.abs(prevReported.top - pillRect.top) <= 2 &&
+            kotlin.math.abs(prevReported.right - pillRect.right) <= 2 &&
+            kotlin.math.abs(prevReported.bottom - pillRect.bottom) <= 2
+        ) {
+            return
+        }
+        val trackedTitle = tracked?.title.orEmpty()
         desiredVisible = true
         val seq = reportSeq.incrementAndGet()
         ipcExecutor.execute {
             runCatching {
                 if (reportSeq.get() != seq) return@runCatching
                 if (!isNativeToolBoxShowing(ctx)) {
+                    desiredVisible = false
+                    lastReportedRect = null
+                    if (activeRootRef?.get() === root) {
+                        activeRootRef = null
+                    }
                     if (lastReportedVisible) {
                         lastReportedVisible = false
-                        lastReportedRect = null
                         ctx.contentResolver.call(
                             PortalBridgeProvider.CONTENT_URI,
                             PortalBridgeProvider.METHOD_NATIVE_SIDEBAR_HIDDEN,
@@ -248,15 +260,20 @@ object SecurityCenterSidebarHook {
                     null,
                     extras
                 )
-                val ok = reply?.getBoolean("ok", false) ?: false
-                if (!ok) {
-                    return@runCatching
-                }
-                val hasStash = reply.getBoolean(PortalBridgeProvider.KEY_HAS_STASH, true)
-                if (!hasStash) {
+                if (reply != null && !reply.getBoolean(PortalBridgeProvider.KEY_HAS_STASH, true)) {
                     stashEmptyUntilMs = SystemClock.uptimeMillis() + EMPTY_STASH_BACKOFF_MS
+                    desiredVisible = false
                     lastReportedVisible = false
                     lastReportedRect = null
+                    if (activeRootRef?.get() === root) activeRootRef = null
+                    return@runCatching
+                }
+                val ok = reply?.getBoolean("ok", false) ?: false
+                if (!ok) {
+                    if (!lastReportedVisible) {
+                        desiredVisible = false
+                        lastReportedRect = null
+                    }
                     return@runCatching
                 }
                 stashEmptyUntilMs = 0L
@@ -322,13 +339,26 @@ object SecurityCenterSidebarHook {
         screenH: Int,
         density: Float
     ): NativeSidebarGeometry.ScreenRect? {
+        val rootW = root.width
+        val rootH = root.height
+        if (rootW <= 0 || rootH <= 0) return null
+        val rootScreenLoc = IntArray(2)
+        val rootWinLoc = IntArray(2)
+        root.getLocationOnScreen(rootScreenLoc)
+        root.getLocationInWindow(rootWinLoc)
+        val rootScreenX = rootScreenLoc[0] - rootWinLoc[0]
+        val rootScreenY = rootScreenLoc[1] - rootWinLoc[1]
+        val winClipL = maxOf(0, rootScreenX)
+        val winClipT = maxOf(0, rootScreenY)
+        val winClipR = minOf(screenW, rootScreenX + rootW)
+        val winClipB = minOf(screenH, rootScreenY + rootH)
+        if (winClipR <= winClipL || winClipB <= winClipT) return null
+
         val minW = (44f * density).toInt()
         val maxW = minOf((220f * density).toInt(), (screenW * 0.55f).toInt())
         val minH = (120f * density).toInt()
         val maxH = (screenH * 0.88f).toInt()
         val maxEdgeDist = (40f * density).toInt()
-        val loc = IntArray(2)
-        val visRect = Rect()
         val rootLp = root.layoutParams as? WindowManager.LayoutParams
         val rootForcesRight = rootLp != null &&
             (((rootLp.gravity and 0x07) == 0x05) || rootLp.x > screenW / 2)
@@ -337,29 +367,48 @@ object SecurityCenterSidebarHook {
         val extraParts = ArrayList<NativeSidebarGeometry.ScreenRect>()
         val minPartW = (36f * density).toInt()
 
-        fun hasVisibleContent(view: View): Boolean {
-            if (!view.isShown || view.alpha <= 0.15f) return false
-            if (view.background != null) return true
-            if (view !is ViewGroup) return true
-            for (i in 0 until view.childCount) {
-                val child = view.getChildAt(i) ?: continue
-                if (hasVisibleContent(child)) return true
-            }
-            return false
-        }
-
-        fun visit(v: View) {
-            if (!v.isShown || v.alpha <= 0.15f) return
+        fun visit(
+            v: View,
+            originX: Int,
+            originY: Int,
+            clipL: Int,
+            clipT: Int,
+            clipR: Int,
+            clipB: Int
+        ): Boolean {
+            if (!v.isShown || v.alpha <= 0.05f) return false
             val w = v.width
             val h = v.height
-            if (w in minPartW..maxW && h > 0) {
-                val hasVisible = v.getGlobalVisibleRect(visRect) &&
-                    visRect.width() >= (minPartW / 2) &&
-                    visRect.height() > 0
-                if (hasVisible && hasVisibleContent(v)) {
-                    v.getLocationOnScreen(loc)
-                    val left = loc[0]
-                    var top = loc[1]
+            if (w <= 0 || h <= 0) return false
+            var childHasContent = false
+            if (v is ViewGroup) {
+                val childClipL = if (v.clipChildren) maxOf(clipL, originX) else clipL
+                val childClipT = if (v.clipChildren) maxOf(clipT, originY) else clipT
+                val childClipR = if (v.clipChildren) minOf(clipR, originX + w) else clipR
+                val childClipB = if (v.clipChildren) minOf(clipB, originY + h) else clipB
+                val sx = v.scrollX
+                val sy = v.scrollY
+                for (i in 0 until v.childCount) {
+                    val child = v.getChildAt(i) ?: continue
+                    val childX = originX + child.left - sx
+                    val childY = originY + child.top - sy
+                    if (visit(child, childX, childY, childClipL, childClipT, childClipR, childClipB)) {
+                        childHasContent = true
+                    }
+                }
+            }
+            val selfHasContent = v.background != null || v !is ViewGroup || childHasContent
+            if (selfHasContent && w in minPartW..maxW) {
+                val visL = maxOf(originX, clipL)
+                val visT = maxOf(originY, clipT)
+                val visR = minOf(originX + w, clipR)
+                val visB = minOf(originY + h, clipB)
+                val visW = visR - visL
+                val visH = visB - visT
+                val hasVisible = visW >= (w * 0.72f).toInt().coerceAtLeast(minPartW / 2) && visH > 0
+                if (hasVisible) {
+                    val left = originX
+                    var top = originY
                     val right = left + w
                     var bottom = top + h
                     // Inset transparent outer padding so the trigger hugs the real glass edge closely.
@@ -391,15 +440,10 @@ object SecurityCenterSidebarHook {
                     }
                 }
             }
-            if (v is ViewGroup) {
-                for (i in 0 until v.childCount) {
-                    val child = v.getChildAt(i) ?: continue
-                    visit(child)
-                }
-            }
+            return selfHasContent
         }
 
-        visit(root)
+        visit(root, rootScreenX, rootScreenY, winClipL, winClipT, winClipR, winClipB)
         if (candidates.isEmpty()) return null
 
         // Pick the tallest enclosing pill container (breaking ties by largest area)

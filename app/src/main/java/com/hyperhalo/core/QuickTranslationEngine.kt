@@ -34,8 +34,8 @@ import kotlin.coroutines.resume
 object QuickTranslationEngine {
 
     private const val MAX_CACHE_ENTRIES = 64
-    private const val MAX_TEXT_LENGTH = 180
-    private const val MAX_NON_EMPTY_LINES = 4
+    private const val MAX_TEXT_LENGTH = 360
+    private const val MAX_NON_EMPTY_LINES = 8
     private const val GOOGLE_AT_UA =
         "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1"
     private const val MOBILE_UA =
