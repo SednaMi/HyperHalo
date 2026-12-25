@@ -20,6 +20,14 @@ HyperHalo 是一个面向 Root 设备的 HyperOS 4 跨应用任意门模块，�
 
 - [下载最新版本](https://github.com/SednaMi/HyperHalo/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/SednaMi/HyperHalo/issues/new/choose)
 
+## 实机预览
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/showcase-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/showcase-light.png" />
+  <img alt="HyperHalo 实机预览" src="docs/assets/showcase-light.png" width="100%" />
+</picture>
+
 ## 工作方式
 
 <picture>
