@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 📦 下载最新版本 / Latest Releases
+  - name: 下载最新版本 / Latest Releases
     url: https://github.com/SednaMi/HyperHalo/releases/latest
     about: 前往 Releases 页面获取最新正式签名的 APK
-  - name: ❓ 常见问题 / FAQ
-    url: https://github.com/SednaMi/HyperHalo#-常见问题
-    about: 提交问题前可以先看看 HMA 兼容、更新报错与作用域重启说明
+  - name: 常见问题 / FAQ
+    url: https://github.com/SednaMi/HyperHalo#常见问题
+    about: 提交问题前可先查看 HMA 兼容、检查更新限流与重启说明
