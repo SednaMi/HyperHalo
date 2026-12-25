@@ -29,7 +29,8 @@ jobs:
       - name: Checkout SednaMi/HyperHalo
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref }}
+          ref: main
+          fetch-depth: 0
 
       - name: Resolve versionCode, versionName, and release metadata
         id: meta
@@ -46,8 +47,9 @@ jobs:
           else
             TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')"
           fi
-          VERSION_CODE="$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
-          VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          GRADLE_CONTENT="$(git show "refs/tags/${TAG}:app/build.gradle.kts" 2>/dev/null || cat app/build.gradle.kts)"
+          VERSION_CODE="$(printf '%s\n' "$GRADLE_CONTENT" | grep -E 'versionCode\s*=' | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+          VERSION_NAME="$(printf '%s\n' "$GRADLE_CONTENT" | grep -E 'versionName\s*=' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$TAG" ] || [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
             echo "::error::Failed to parse release metadata (TAG=$TAG VERSION_CODE=$VERSION_CODE VERSION_NAME=$VERSION_NAME)"
             exit 1
