@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108" role="img" aria-label="HyperHalo Logo">
+  <defs>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="108" height="108" rx="24" ry="24" />
+    </clipPath>
+    <linearGradient id="bg-base" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0C1224" />
+      <stop offset="0.52" stop-color="#16203B" />
+      <stop offset="1" stop-color="#0F172C" />
+    </linearGradient>
+    <radialGradient id="bg-violet" cx="84" cy="24" r="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8B5CF6" stop-opacity="0.24" />
+      <stop offset="1" stop-color="#8B5CF6" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bg-cyan" cx="22" cy="84" r="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.20" />
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="arch-grad" x1="43" y1="31" x2="77" y2="77" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9A44" />
+      <stop offset="0.33" stop-color="#FF6B8B" />
+      <stop offset="0.68" stop-color="#A78BFA" />
+      <stop offset="1" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="card-grad" x1="27" y1="43" x2="58" y2="65" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" />
+      <stop offset="1" stop-color="#E0F2FE" stop-opacity="0.85" />
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="108" height="108" fill="url(#bg-base)" />
+    <rect x="0" y="0" width="108" height="108" fill="url(#bg-violet)" />
+    <rect x="0" y="0" width="108" height="108" fill="url(#bg-cyan)" />
+
+    <path
+      d="M43,31 H64 C71.18,31 77,36.82 77,44 V64 C77,71.18 71.18,77 64,77 H43"
+      fill="none"
+      stroke="url(#arch-grad)"
+      stroke-width="5.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <path
+      d="M34,43 H51 C54.87,43 58,46.13 58,50 V58 C58,61.87 54.87,65 51,65 H34 C30.13,65 27,61.87 27,58 V50 C27,46.13 30.13,43 34,43 Z"
+      fill="url(#card-grad)"
+    />
+
+    <path
+      d="M34,50.5 H50 C50.83,50.5 51.5,51.17 51.5,52 C51.5,52.83 50.83,53.5 50,53.5 H34 C33.17,53.5 32.5,52.83 32.5,52 C32.5,51.17 33.17,50.5 34,50.5 Z"
+      fill="#38BDF8"
+      fill-opacity="0.40"
+    />
+    <path
+      d="M34,56.5 H44 C44.83,56.5 45.5,57.17 45.5,58 C45.5,58.83 44.83,59.5 44,59.5 H34 C33.17,59.5 32.5,58.83 32.5,58 C32.5,57.17 33.17,56.5 34,56.5 Z"
+      fill="#6366F1"
+      fill-opacity="0.30"
+    />
+
+    <path
+      d="M65.5,37 L66.8,41.2 L71,42.5 L66.8,43.8 L65.5,48 L64.2,43.8 L60,42.5 L64.2,41.2 Z"
+      fill="#FFFFFF"
+      fill-opacity="0.96"
+    />
+  </g>
+</svg>

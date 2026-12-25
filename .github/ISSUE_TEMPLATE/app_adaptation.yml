@@ -1,0 +1,38 @@
+name: 📱 第三方应用适配 / App Adaptation
+description: 申请适配新应用的动图抓取、多卡片收集或自由小窗直达
+title: "[适配]: "
+labels: ["enhancement", "app-adaptation"]
+body:
+  - type: input
+    id: app_name
+    attributes:
+      label: 应用名称与包名
+      placeholder: 例如：酷安 (com.coolapk.market)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: capability
+    attributes:
+      label: 希望适配的能力
+      options:
+        - 动图原图抓取 / Animated Media
+        - 多卡片连续抓取与光圈定位 / Multi-Card Capture
+        - 自由小窗搜词直达 / Freeform Search Route
+        - 图片/文案分享直达 / Share Routing
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与具体页面描述
+      placeholder: 请描述在应用的哪个页面、长按什么内容、希望完成什么操作
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图或补充信息（可选）

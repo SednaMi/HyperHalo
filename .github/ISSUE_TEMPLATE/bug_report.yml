@@ -1,0 +1,89 @@
+name: 🐛 Bug 反馈 / Bug Report
+description: 反馈闪退、抓取异常、光圈错位、侧边栏或小窗拉起问题 / Report a bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为了更快定位问题，请尽量附带模块内的诊断日志（打开 **HyperHalo → 设置 → 导出诊断日志**），上传前请注意隐去个人隐私信息。
+
+  - type: input
+    id: version
+    attributes:
+      label: HyperHalo 版本号
+      description: 可以在 HyperHalo 设置页或 LSPosed 模块列表中查看
+      placeholder: 例如：v0.6.1
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: 机型与系统版本
+      placeholder: 例如：Xiaomi 15 Pro / HyperOS 4 / Android 16
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root_env
+    attributes:
+      label: Root 与框架环境
+      options:
+        - KernelSU / KernelSU Next
+        - Magisk
+        - APatch
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: input
+    id: lsposed_hma
+    attributes:
+      label: LSPosed 变体与是否启用 HMA（隐藏应用列表）
+      placeholder: 例如：LSPosed (JingMatrix) / 已对微信、QQ 启用 HMA
+    validations:
+      required: true
+
+  - type: input
+    id: target_app
+    attributes:
+      label: 出现问题的应用
+      placeholder: 例如：微信 / QQ / 小红书 / 全局
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 长按 ...
+        3. 拖拽到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 vs 实际现象
+      placeholder: 预期应该 ...，实际却 ...
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 截图 / 录屏 / 诊断日志
+      description: 可直接将截图或录屏拖入输入框，或粘贴关键日志片段
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 反馈前自查
+      options:
+        - label: 已更新至最新 Release 版本
+          required: true
+        - label: 勾选或更新 LSPosed 作用域后已重启手机
+          required: true
+        - label: 已确认不是旧包名 `com.hyperhalo`（<= v0.4.0）残留冲突
+          required: true

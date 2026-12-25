@@ -1,0 +1,25 @@
+name: 💡 功能建议 / Feature Request
+description: 提出新想法、交互优化或视觉体验改进
+title: "[建议]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么痛点或使用场景？
+      placeholder: 描述日常使用中遇到的不便
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期望的交互方式或效果
+      placeholder: 简单说说理想中应该怎么操作、长什么样
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 参考案例或补充说明（可选）
