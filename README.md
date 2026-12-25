@@ -16,7 +16,7 @@
   </a>
 </p>
 
-HyperHalo（原 `HyperPortal`）是一个面向 Root 设备的 HyperOS 4 跨应用任意门模块，基于 **LSPosed（libxposed API 102）** 与 **Miuix Compose** 构建。它在保留宿主应用原生长按菜单的同时，把长按识别、单指拖拽、多卡片收集、文字大爆炸与自由小窗串联成一次连贯操作。
+HyperHalo 是一个面向 Root 设备的 HyperOS 4 跨应用任意门模块，基于 **LSPosed（libxposed API 102）** 与 **Miuix Compose** 构建。它在保留宿主应用原生长按菜单的同时，把长按识别、单指拖拽、多卡片收集、文字大爆炸与自由小窗串联成一次连贯操作。
 
 - [下载最新版本](https://github.com/SednaMi/HyperHalo/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/SednaMi/HyperHalo/issues/new/choose)
 
