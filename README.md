@@ -117,6 +117,7 @@ GitHub 对未登录访问 `api.github.com` 限制每个出口 IP 每小时 60 �
 ## 相关文档与开源协议
 
 - [更新日志 (CHANGELOG)](CHANGELOG.md)
+- [待办与问题跟踪 (TODO)](docs/TODO.md)
 - [参与贡献 (CONTRIBUTING)](CONTRIBUTING.md)
 - [安全与隐私说明 (SECURITY)](SECURITY.md)
 
