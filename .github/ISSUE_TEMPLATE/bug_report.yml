@@ -38,10 +38,10 @@ body:
       required: true
 
   - type: input
-    id: lsposed_hma
+    id: lsposed
     attributes:
-      label: LSPosed 变体与是否启用 HMA（隐藏应用列表）
-      placeholder: 例如：LSPosed (JingMatrix) / 已对微信、QQ 启用 HMA
+      label: LSPosed 变体与版本
+      placeholder: 例如：LSPosed (JingMatrix) 1.10.x
     validations:
       required: true
 

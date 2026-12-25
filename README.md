@@ -35,7 +35,7 @@ HyperHalo（原 `HyperPortal`）是一个面向 Root 设备的 HyperOS 4 跨应�
 - **HyperLight 柔光玻璃与智感握持**：接入官方 HyperLight SFG API v1 与澎湃底层 `MiGlass` 柔光玻璃，支持 `ContentObserver` 跟随系统滑杆同步。侧边栏根据握持位置自动切换左右弹出，应用列表支持拖拽排序与 JSON 导入导出。
 - **文字大爆炸与快捷胶囊**：拖入大爆炸后自动分词并高亮链接，支持单指滑动正反连选与二次炸词；悬浮胶囊内置汇率/单位换算、中英快译、离线二维码解码、验证码/取件码/日程提取，以及防过审 Emoji 链接清洗直达。
 - **跨应用动图原图抓取与自动清理**：支持微信、QQ、抖音动图原图直出或 GIF89a 转码保存至相册，并通过 `system_server` 弹出系统 Toast。分享或拖拽写入 MediaStore 的临时图片会在离开目标应用后尽早清理，并由系统在 20 秒后兜底唤醒删除。
-- **自由小窗直达与 HMA 兼容**：在 `system_server` 内拉起自由小窗并放行 `MIUIOP(10021)` 后台弹窗限制，支持 Gemini 两跳接力与主流应用搜词直达。从 `v0.6.1` 起，QQ、微信通过 HMA 隐藏本模块后无需取消隐藏即可继续多抓。
+- **自由小窗直达**：在 `system_server` 内拉起自由小窗并放行 `MIUIOP(10021)` 后台弹窗限制，支持 Gemini 两跳接力与主流应用搜词直达。
 
 ## 安装与启用
 
@@ -53,7 +53,7 @@ HyperHalo（原 `HyperPortal`）是一个面向 Root 设备的 HyperOS 4 跨应�
 4. 打开 HyperHalo 授予「悬浮窗权限」，即可在支持的页面长按测试。
 
 > [!NOTE]
-> - 涉及 `system_server` 改动的版本更新（如 `v0.6.1`）或调整作用域后，需要重启一次手机。
+> - 涉及 `system_server` 改动的版本更新或调整作用域后，需要重启一次手机。
 > - 如果此前安装过旧包名 `com.hyperhalo`（`v0.4.0` 及以前），请先导出规则并卸载旧版，再安装当前 `io.github.sednami.hyperhalo` 正式包。
 
 ### 作用域说明
@@ -62,7 +62,7 @@ HyperHalo（原 `HyperPortal`）是一个面向 Root 设备的 HyperOS 4 跨应�
 
 | 级别 | 应用 / 组件 | 包名 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 必选 | 系统框架 | `system` | 指针接管、自由小窗、HMA 安全中继、系统 Toast、临时图定时清理 |
+| 必选 | 系统框架 | `system` | 指针接管、自由小窗、跨进程桥接、系统 Toast、临时图定时清理 |
 | 必选 | 传送门 | `com.miui.contentextension` | 长按图文内容与组件边界回传 |
 | 推荐 | 手机管家 | `com.miui.securitycenter` | 系统侧边栏位置识别与中转站贴边联动 |
 | 按需 | 微信 | `com.tencent.mm` | 多卡片抓取、动图/表情提取、扫码联动 |
@@ -75,13 +75,6 @@ HyperHalo（原 `HyperPortal`）是一个面向 Root 设备的 HyperOS 4 跨应�
 | 按需 | 微博 | `com.sina.weibo` | 多卡片抓取与长按增强 |
 
 ## 常见问题
-
-<details>
-<summary>开启了 HMA（隐藏应用列表）后，QQ 和微信还能用多卡片抓取吗？</summary>
-
-可以。`v0.6.1` 及以上版本在直连被 HMA 拦截时，会自动走 `system_server` 的受控中继通道，不需要对 QQ 或微信取消隐藏。
-
-</details>
 
 <details>
 <summary>在设置里点「检查更新」提示 HTTP 403 怎么办？</summary>
