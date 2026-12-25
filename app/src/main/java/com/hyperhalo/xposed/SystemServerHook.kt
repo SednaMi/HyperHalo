@@ -223,7 +223,9 @@ object SystemServerHook {
     @Volatile
     private var lastSidebarNotifyMs: Long = 0L
 
+    private val sidebarCheckLock = Any()
     private val sidebarCheckPending = AtomicBoolean(false)
+    private var sidebarCheckFirstScheduledMs: Long = 0L
 
     private val sidebarMidRescanRunnable = Runnable {
         executeSafe(bridgeIpcExecutor, "sidebarMidRescan") {
@@ -274,7 +276,10 @@ object SystemServerHook {
     }
 
     private val sidebarCheckRunnable = Runnable {
-        sidebarCheckPending.set(false)
+        synchronized(sidebarCheckLock) {
+            sidebarCheckPending.set(false)
+            sidebarCheckFirstScheduledMs = 0L
+        }
         executeSafe(bridgeIpcExecutor, "sidebarStateCheck") {
             scanCurrentNativeSidebar(wmsInstanceRef?.get())
         }
@@ -963,9 +968,7 @@ object SystemServerHook {
                                 }
                                 stashActiveHint = active && registered
                                 if (stashActiveHint || rescan) {
-                                    executeSafe(bridgeIpcExecutor, "stashObserverRescan") {
-                                        scanCurrentNativeSidebar(wmsInstanceRef?.get())
-                                    }
+                                    scheduleSidebarStateCheck()
                                 }
                             } else {
                                 clearStashObserverState()
@@ -1565,8 +1568,11 @@ object SystemServerHook {
             activeStashDeathRecipient = null
         }
         stashActiveHint = false
-        sidebarCheckPending.set(false)
-        mainHandler.removeCallbacks(sidebarCheckRunnable)
+        synchronized(sidebarCheckLock) {
+            sidebarCheckPending.set(false)
+            sidebarCheckFirstScheduledMs = 0L
+            mainHandler.removeCallbacks(sidebarCheckRunnable)
+        }
         mainHandler.removeCallbacks(sidebarRescanRunnable)
         mainHandler.removeCallbacks(sidebarMidRescanRunnable)
         mainHandler.removeCallbacks(sidebarLateRescanRunnable)
@@ -2000,8 +2006,16 @@ object SystemServerHook {
     }
 
     private fun scheduleSidebarStateCheck() {
-        if (sidebarCheckPending.compareAndSet(false, true)) {
-            mainHandler.postDelayed(sidebarCheckRunnable, 32L)
+        synchronized(sidebarCheckLock) {
+            val now = SystemClock.uptimeMillis()
+            if (!sidebarCheckPending.get()) {
+                sidebarCheckPending.set(true)
+                sidebarCheckFirstScheduledMs = now
+                mainHandler.postDelayed(sidebarCheckRunnable, 40L)
+            } else if (now - sidebarCheckFirstScheduledMs < 110L) {
+                mainHandler.removeCallbacks(sidebarCheckRunnable)
+                mainHandler.postDelayed(sidebarCheckRunnable, 40L)
+            }
         }
     }
 
@@ -2299,6 +2313,11 @@ object SystemServerHook {
     }
 
     private fun notifySidebarHidden() {
+        synchronized(sidebarCheckLock) {
+            sidebarCheckPending.set(false)
+            sidebarCheckFirstScheduledMs = 0L
+            mainHandler.removeCallbacks(sidebarCheckRunnable)
+        }
         mainHandler.removeCallbacks(sidebarRescanRunnable)
         mainHandler.removeCallbacks(sidebarMidRescanRunnable)
         mainHandler.removeCallbacks(sidebarLateRescanRunnable)

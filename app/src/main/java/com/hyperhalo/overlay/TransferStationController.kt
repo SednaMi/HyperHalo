@@ -364,6 +364,16 @@ internal class TransferStationController(
                     abs(prev.y - placement.y) <= 2 &&
                     !sizeChanged
                 if (!posNearSame || themeChanged) {
+                    if (sizeChanged) {
+                        val badgeInset = (placement.width * 0.145f).roundToInt().coerceAtLeast(dp(8))
+                        (badge?.layoutParams as? FrameLayout.LayoutParams)?.let { blp ->
+                            if (blp.topMargin != badgeInset || blp.marginEnd != badgeInset) {
+                                blp.topMargin = badgeInset
+                                blp.marginEnd = badgeInset
+                                badge.layoutParams = blp
+                            }
+                        }
+                    }
                     existing.window?.let { win ->
                         if (themeChanged || sizeChanged) {
                             HyperMaterialHelper.applyWindowGlassBlur(
@@ -463,12 +473,14 @@ internal class TransferStationController(
         val initialTint = if (isDark) BackdropContrastResolver.LIGHT_ICON_COLOR else BackdropContrastResolver.DARK_ICON_COLOR
         triggerCurrentTint = initialTint
         triggerIconUseLight = isDark
+        val iconSize = dp(32)
         val iconView = ImageView(appContext).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setImageBitmap(BuiltInRuleIcons.loadTriggerStashIcon(dp(34)))
+            setImageBitmap(BuiltInRuleIcons.loadTriggerStashIcon(iconSize))
             colorFilter = PorterDuffColorFilter(initialTint, PorterDuff.Mode.SRC_IN)
-            layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
         }
+        val badgeInset = (placement.width * 0.145f).roundToInt().coerceAtLeast(dp(8))
         val badgeView = TextView(appContext).apply {
             text = count.toString()
             gravity = Gravity.CENTER
@@ -482,8 +494,8 @@ internal class TransferStationController(
                 dp(16),
                 Gravity.TOP or Gravity.END
             ).apply {
-                topMargin = dp(4)
-                marginEnd = dp(4)
+                topMargin = badgeInset
+                marginEnd = badgeInset
             }
         }
         root.addView(iconView)
@@ -544,6 +556,7 @@ internal class TransferStationController(
             win.setLayout(placement.width, placement.height)
             win.attributes = win.attributes.apply {
                 title = "HyperHaloStashTrigger"
+                windowAnimations = 0
                 configureEdgeToEdgeOverlay(this)
                 width = placement.width
                 height = placement.height

@@ -497,4 +497,102 @@ class NativeSidebarGeometryTest {
         )
         assertEquals(tabPill, tabResolved)
     }
+
+    @Test
+    fun isRectNearSame_checksToleranceAcrossAllEdges() {
+        val base = NativeSidebarGeometry.ScreenRect(900, 400, 1090, 1500)
+        assertTrue(NativeSidebarGeometry.isRectNearSame(base, base))
+        assertTrue(
+            NativeSidebarGeometry.isRectNearSame(
+                base,
+                NativeSidebarGeometry.ScreenRect(903, 397, 1093, 1503),
+                tolerancePx = 3
+            )
+        )
+        assertFalse(
+            NativeSidebarGeometry.isRectNearSame(
+                base,
+                NativeSidebarGeometry.ScreenRect(900, 400, 1090, 1504),
+                tolerancePx = 3
+            )
+        )
+        assertFalse(NativeSidebarGeometry.isRectNearSame(null, base))
+        assertFalse(NativeSidebarGeometry.isRectNearSame(base, null))
+        assertFalse(NativeSidebarGeometry.isRectNearSame(null, null))
+    }
+
+    @Test
+    fun unionRects_handlesNullAndMergesDisjointBounds() {
+        val a = NativeSidebarGeometry.ScreenRect(900, 400, 1080, 900)
+        val b = NativeSidebarGeometry.ScreenRect(910, 1100, 1095, 1480)
+        assertNull(NativeSidebarGeometry.unionRects(null, null))
+        assertEquals(a, NativeSidebarGeometry.unionRects(a, null))
+        assertEquals(b, NativeSidebarGeometry.unionRects(null, b))
+        assertEquals(
+            NativeSidebarGeometry.ScreenRect(900, 400, 1095, 1480),
+            NativeSidebarGeometry.unionRects(a, b)
+        )
+    }
+
+    @Test
+    fun computeApproxSidebarGraceMs_givesExactHookEnoughTime() {
+        assertEquals(600L, NativeSidebarGeometry.computeApproxSidebarGraceMs(hasReceivedViewExact = true, wmsNarrow = true))
+        assertEquals(600L, NativeSidebarGeometry.computeApproxSidebarGraceMs(hasReceivedViewExact = true, wmsNarrow = false))
+        assertEquals(360L, NativeSidebarGeometry.computeApproxSidebarGraceMs(hasReceivedViewExact = false, wmsNarrow = true))
+        assertEquals(480L, NativeSidebarGeometry.computeApproxSidebarGraceMs(hasReceivedViewExact = false, wmsNarrow = false))
+    }
+
+    @Test
+    fun shouldAcceptApproxSidebarUpdate_blocksPostExactAndNarrowDowngrades() {
+        assertFalse(
+            NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = true,
+                lastExactMs = 1000L,
+                nowMs = 5000L,
+                currentIsNarrow = false,
+                incomingIsNarrow = true,
+                currentAgeMs = 4000L
+            )
+        )
+        assertFalse(
+            NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = false,
+                lastExactMs = 2000L,
+                nowMs = 3400L,
+                currentIsNarrow = false,
+                incomingIsNarrow = true,
+                currentAgeMs = 800L
+            )
+        )
+        assertFalse(
+            NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = false,
+                lastExactMs = 0L,
+                nowMs = 1000L,
+                currentIsNarrow = true,
+                incomingIsNarrow = false,
+                currentAgeMs = 250L
+            )
+        )
+        assertTrue(
+            NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = false,
+                lastExactMs = 0L,
+                nowMs = 1000L,
+                currentIsNarrow = false,
+                incomingIsNarrow = true,
+                currentAgeMs = 100L
+            )
+        )
+        assertTrue(
+            NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = false,
+                lastExactMs = 0L,
+                nowMs = 1000L,
+                currentIsNarrow = true,
+                incomingIsNarrow = false,
+                currentAgeMs = 650L
+            )
+        )
+    }
 }

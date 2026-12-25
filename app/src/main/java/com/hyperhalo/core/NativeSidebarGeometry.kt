@@ -238,6 +238,53 @@ object NativeSidebarGeometry {
         return ScreenRect(left, top, right, bottom)
     }
 
+    fun isRectNearSame(
+        a: ScreenRect?,
+        b: ScreenRect?,
+        tolerancePx: Int = 3
+    ): Boolean {
+        if (a == null || b == null) return false
+        val tol = tolerancePx.coerceAtLeast(0)
+        return kotlin.math.abs(a.left - b.left) <= tol &&
+            kotlin.math.abs(a.top - b.top) <= tol &&
+            kotlin.math.abs(a.right - b.right) <= tol &&
+            kotlin.math.abs(a.bottom - b.bottom) <= tol
+    }
+
+    fun unionRects(a: ScreenRect?, b: ScreenRect?): ScreenRect? {
+        if (a == null) return b
+        if (b == null) return a
+        return ScreenRect(
+            left = minOf(a.left, b.left),
+            top = minOf(a.top, b.top),
+            right = maxOf(a.right, b.right),
+            bottom = maxOf(a.bottom, b.bottom)
+        )
+    }
+
+    fun computeApproxSidebarGraceMs(
+        hasReceivedViewExact: Boolean,
+        wmsNarrow: Boolean
+    ): Long = when {
+        hasReceivedViewExact -> 600L
+        wmsNarrow -> 360L
+        else -> 480L
+    }
+
+    fun shouldAcceptApproxSidebarUpdate(
+        currentSessionHasExact: Boolean,
+        lastExactMs: Long,
+        nowMs: Long,
+        currentIsNarrow: Boolean,
+        incomingIsNarrow: Boolean,
+        currentAgeMs: Long
+    ): Boolean {
+        if (currentSessionHasExact) return false
+        if (lastExactMs > 0L && (nowMs - lastExactMs) < 1500L) return false
+        if (currentIsNarrow && !incomingIsNarrow && currentAgeMs in 0L..600L) return false
+        return true
+    }
+
     fun computeTriggerPlacement(
         sidebarRect: ScreenRect,
         screenW: Int,

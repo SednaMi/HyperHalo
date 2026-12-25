@@ -195,6 +195,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var pendingSidebarRectUptimeMs: Long = 0L
     private var pendingSidebarRectExact: Boolean = false
     private var hasReceivedViewExactSidebar: Boolean = false
+    private var currentSessionHasExact: Boolean = false
+    private var pendingSidebarWmsNarrow: Boolean = false
+    private var lastShownWmsNarrow: Boolean = false
     private var lastKnownSidebarRectForTap: NativeSidebarGeometry.ScreenRect? = null
     private var lastKnownSidebarSideForTap: PortalSide = PortalSide.RIGHT
     private var lastKnownSidebarTapExpireMs: Long = 0L
@@ -458,9 +461,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
             pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingApproxSidebarRunnable = null
             lastObservedSidebarRect = null
+            lastObservedSidebarExactMs = 0L
             pendingSidebarRect = null
             pendingSidebarRectUptimeMs = 0L
             pendingSidebarRectExact = false
+            currentSessionHasExact = false
+            pendingSidebarWmsNarrow = false
+            lastShownWmsNarrow = false
             transferStationController.hideTriggerButton(animate = true)
         } else if (transferStationController.isTriggerShowing) {
             if (!isNativeToolBoxShowing()) {
@@ -587,7 +594,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
         val fallback = Runnable {
             pendingSettingsSidebarFallback = null
-            if (lastObservedSidebarRect != null || isCharging || dockDialog?.isShowing == true || transferStationController.isPanelOpen) {
+            if (lastObservedSidebarRect != null ||
+                pendingApproxSidebarRunnable != null ||
+                currentSessionHasExact ||
+                isCharging ||
+                dockDialog?.isShowing == true ||
+                transferStationController.isPanelOpen
+            ) {
                 return@Runnable
             }
             if (TransferStationStore.count() <= 0) return@Runnable
@@ -628,7 +641,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         pendingSettingsSidebarFallback = fallback
-        mainHandler.postDelayed(fallback, 180L)
+        mainHandler.postDelayed(fallback, 650L)
     }
 
     internal fun onNativeSidebarShownFromBridge(
@@ -648,6 +661,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val now = SystemClock.uptimeMillis()
         if (exact) {
             hasReceivedViewExactSidebar = true
+            currentSessionHasExact = true
+            pendingSidebarWmsNarrow = false
+            lastShownWmsNarrow = false
             pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingApproxSidebarRunnable = null
             pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
@@ -664,44 +680,62 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return
         }
 
-        if (lastObservedSidebarExactMs > 0L && (now - lastObservedSidebarExactMs) < 1500L) {
+        val currentIsNarrow = if (transferStationController.isTriggerShowing) {
+            lastShownWmsNarrow
+        } else {
+            pendingSidebarWmsNarrow
+        }
+        val currentAgeMs = (now - pendingSidebarRectUptimeMs).coerceAtLeast(0L)
+        if (!NativeSidebarGeometry.shouldAcceptApproxSidebarUpdate(
+                currentSessionHasExact = currentSessionHasExact,
+                lastExactMs = lastObservedSidebarExactMs,
+                nowMs = now,
+                currentIsNarrow = currentIsNarrow,
+                incomingIsNarrow = wmsNarrow,
+                currentAgeMs = currentAgeMs
+            )
+        ) {
             return
         }
-        pendingSidebarRect = rect
-        pendingSidebarRectUptimeMs = now
-        pendingSidebarRectExact = false
         if (!isNativeToolBoxShowing()) {
             pendingApproxSidebarRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingApproxSidebarRunnable = null
             transferStationController.hideTriggerButton(animate = true)
             return
         }
-        // Delay non-view-exact WMS bounds briefly with a one-shot grace timer so
-        // SecurityCenterSidebarHook's exact bounds can arrive first without resetting the timer.
+        pendingSidebarRect = rect
+        pendingSidebarRectUptimeMs = now
+        pendingSidebarRectExact = false
+        pendingSidebarWmsNarrow = wmsNarrow
+        // Always hold non-view-exact WMS bounds behind a one-shot grace timer so
+        // SecurityCenterSidebarHook's exact bounds can arrive before the trigger first renders.
         if (!transferStationController.isTriggerShowing) {
-            if (!hasReceivedViewExactSidebar && wmsNarrow) {
-                handleNativeSidebarShown(rect)
-                return
-            }
             if (pendingApproxSidebarRunnable != null) {
                 // One-shot grace timer already armed; pendingSidebarRect is updated above—never reset the timer.
                 return
             }
-            val graceMs = if (hasReceivedViewExactSidebar) 55L else 60L
+            val graceMs = NativeSidebarGeometry.computeApproxSidebarGraceMs(
+                hasReceivedViewExact = hasReceivedViewExactSidebar,
+                wmsNarrow = wmsNarrow
+            )
             val approxRect = rect
             val approxRunnable = Runnable {
                 pendingApproxSidebarRunnable = null
                 if (!isNativeToolBoxShowing()) return@Runnable
                 val latestNow = SystemClock.uptimeMillis()
-                if (lastObservedSidebarExactMs > 0L && (latestNow - lastObservedSidebarExactMs) < 1500L) {
+                if (currentSessionHasExact ||
+                    (lastObservedSidebarExactMs > 0L && (latestNow - lastObservedSidebarExactMs) < 1500L)
+                ) {
                     return@Runnable
                 }
+                lastShownWmsNarrow = pendingSidebarWmsNarrow
                 handleNativeSidebarShown(pendingSidebarRect ?: approxRect)
             }
             pendingApproxSidebarRunnable = approxRunnable
             mainHandler.postDelayed(approxRunnable, graceMs)
             return
         }
+        lastShownWmsNarrow = wmsNarrow
         handleNativeSidebarShown(rect)
     }
 
@@ -741,6 +775,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         lastKnownSidebarRectForTap = rect
         lastKnownSidebarSideForTap = if (rect.centerX < bounds.width() / 2) PortalSide.LEFT else PortalSide.RIGHT
         lastKnownSidebarTapExpireMs = SystemClock.uptimeMillis() + 2500L
+        DiagnosticLogger.i(
+            "NativeSidebar",
+            "show trigger rect=$rect exact=$currentSessionHasExact wmsNarrow=$lastShownWmsNarrow"
+        )
         transferStationController.showOrUpdateTriggerButton(
             sidebarRect = rect,
             count = count,
@@ -1002,6 +1040,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         pendingSidebarRect = null
         pendingSidebarRectUptimeMs = 0L
         pendingSidebarRectExact = false
+        currentSessionHasExact = false
+        pendingSidebarWmsNarrow = false
+        lastShownWmsNarrow = false
         transferStationController.hideTriggerButton(animate = true)
     }
 
