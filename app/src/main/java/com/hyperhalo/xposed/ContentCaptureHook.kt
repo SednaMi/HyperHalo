@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -22,9 +23,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -43,6 +46,7 @@ import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -92,6 +96,43 @@ internal fun resolveLongPressDockSide(dockSidePref: String?, dx: Float): PortalS
 
 internal fun shouldFallbackAfterBridgeCall(ok: Boolean, rejectedByPolicy: Boolean): Boolean =
     !ok && !rejectedByPolicy
+
+internal fun isAuthorityBlockedError(err: Throwable): Boolean {
+    if (err is SecurityException) return true
+    if (err is IllegalArgumentException) {
+        val msg = err.message.orEmpty()
+        if (msg.contains("Unknown authority", ignoreCase = true) ||
+            msg.contains(PortalBridgeProvider.AUTHORITY, ignoreCase = true)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+internal fun isDecorativeImageResourceName(entryName: String?): Boolean {
+    val lower = entryName?.trim()?.lowercase().orEmpty()
+    if (lower.isEmpty()) return false
+    if (lower == "bg") return true
+    return lower.contains("chatting_bg") ||
+        lower.contains("wallpaper") ||
+        lower.contains("background") ||
+        lower.contains("_bg") ||
+        lower.contains("bg_") ||
+        lower.contains("mask") ||
+        lower.contains("scrim") ||
+        lower.contains("shadow") ||
+        lower.contains("divider") ||
+        lower.contains("swipe_back") ||
+        lower.contains("snapshot") ||
+        lower.contains("blur_bg") ||
+        lower.contains("gradient")
+}
+
+internal fun isLargeContainerBounds(width: Int, height: Int, screenW: Int, screenH: Int): Boolean =
+    screenW > 0 && screenH > 0 &&
+        width >= (screenW * 0.88f).roundToInt() &&
+        height >= (screenH * 0.65f).roundToInt()
 
 object ContentCaptureHook {
 
@@ -204,6 +245,160 @@ object ContentCaptureHook {
     private val mediaTokenSeq = AtomicLong(0L)
     private val recentDecorLock = Any()
     private val recentDecorRefs = ArrayDeque<WeakReference<View>>()
+
+    @Volatile
+    private var useSystemBridgeRelay = false
+    private val loggedBridgeRelaySwitch = AtomicBoolean(false)
+    private val bridgeReplyHandler: Handler by lazy {
+        val ht = HandlerThread("HyperHalo-BridgeReply").apply { isDaemon = true }
+        ht.start()
+        Handler(ht.looper)
+    }
+
+    private fun relayHostBridgeCall(
+        context: Context,
+        method: String,
+        arg: String? = null,
+        extras: Bundle? = null,
+        withPfd: Boolean = false,
+        awaitReply: Boolean = false,
+        timeoutMs: Long = 1500L
+    ): Bundle? {
+        val intent = Intent(SystemServerHook.ACTION_HOST_BRIDGE_CALL).apply {
+            setPackage("android")
+            putExtra(SystemServerHook.KEY_RELAY_METHOD, method)
+            if (arg != null) putExtra(SystemServerHook.KEY_RELAY_ARG, arg)
+            if (extras != null) putExtra(SystemServerHook.KEY_RELAY_EXTRAS, extras)
+            if (withPfd) putExtra(SystemServerHook.KEY_RELAY_WITH_PFD, true)
+        }
+        val canAwait = awaitReply && Looper.myLooper() != Looper.getMainLooper()
+        if (!canAwait) {
+            return runCatching {
+                context.sendBroadcast(intent)
+                Bundle().apply { putBoolean("ok", true) }
+            }.getOrNull()
+        }
+        val latch = CountDownLatch(1)
+        var replyData: Bundle? = null
+        val replyMessenger = Messenger(object : Handler(bridgeReplyHandler.looper) {
+            override fun handleMessage(msg: Message) {
+                if (msg.what == SystemServerHook.MSG_BRIDGE_CALL_REPLY) {
+                    replyData = msg.data?.also { it.classLoader = ContentCaptureHook::class.java.classLoader }
+                    latch.countDown()
+                }
+            }
+        })
+        intent.putExtra("messenger", replyMessenger)
+        val sent = runCatching {
+            context.sendBroadcast(intent)
+            true
+        }.getOrDefault(false)
+        if (!sent) return null
+        val completed = runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        return if (completed) replyData else null
+    }
+
+    private fun callPortalBridge(
+        context: Context,
+        method: String,
+        arg: String? = null,
+        extras: Bundle? = null,
+        awaitReply: Boolean = false,
+        timeoutMs: Long = 1500L
+    ): Bundle? {
+        if (!useSystemBridgeRelay) {
+            try {
+                val res = context.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    method,
+                    arg,
+                    extras
+                )
+                if (method == PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER &&
+                    res?.getBoolean("ok", false) == true
+                ) {
+                    val hostPkg = extras?.getString(PortalBridgeProvider.KEY_HOST_PKG).orEmpty()
+                    if (hostPkg in MINIMAL_FOOTPRINT_PKGS) {
+                        relayHostBridgeCall(context, method, arg, extras, awaitReply = false)
+                    }
+                }
+                return res
+            } catch (err: Throwable) {
+                if (!isAuthorityBlockedError(err)) {
+                    throw err
+                }
+                useSystemBridgeRelay = true
+                if (loggedBridgeRelaySwitch.compareAndSet(false, true)) {
+                    XposedReflect.logInfo(
+                        xposedRef,
+                        TAG,
+                        "bridge authority hidden in ${context.packageName}; switching to system_server relay"
+                    )
+                }
+            }
+        }
+        val reply = relayHostBridgeCall(
+            context = context,
+            method = method,
+            arg = arg,
+            extras = extras,
+            withPfd = false,
+            awaitReply = awaitReply,
+            timeoutMs = timeoutMs
+        ) ?: return null
+        return if (awaitReply && Looper.myLooper() != Looper.getMainLooper()) {
+            reply.getBundle(SystemServerHook.KEY_RELAY_REPLY_BUNDLE)
+        } else {
+            reply
+        }
+    }
+
+    private fun openCaptureWriter(context: Context, ext: String): Pair<String, java.io.OutputStream>? {
+        if (!useSystemBridgeRelay) {
+            try {
+                val alloc = context.contentResolver.call(
+                    PortalBridgeProvider.CONTENT_URI,
+                    PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
+                    ext,
+                    null
+                ) ?: return null
+                val writeUri = alloc.getString(PortalBridgeProvider.KEY_WRITE_URI)?.let(Uri::parse) ?: return null
+                val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return null
+                val out = context.contentResolver.openOutputStream(writeUri, "wt") ?: return null
+                return imagePath to out
+            } catch (err: Throwable) {
+                if (!isAuthorityBlockedError(err)) {
+                    throw err
+                }
+                useSystemBridgeRelay = true
+                if (loggedBridgeRelaySwitch.compareAndSet(false, true)) {
+                    XposedReflect.logInfo(
+                        xposedRef,
+                        TAG,
+                        "bridge authority hidden in ${context.packageName}; switching to system_server relay"
+                    )
+                }
+            }
+        }
+        val reply = relayHostBridgeCall(
+            context = context,
+            method = PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
+            arg = ext,
+            extras = null,
+            withPfd = true,
+            awaitReply = true,
+            timeoutMs = 2000L
+        ) ?: return null
+        val alloc = reply.getBundle(SystemServerHook.KEY_RELAY_REPLY_BUNDLE) ?: return null
+        val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return null
+        @Suppress("DEPRECATION")
+        val pfd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            reply.getParcelable(SystemServerHook.KEY_RELAY_PFD, ParcelFileDescriptor::class.java)
+        } else {
+            reply.getParcelable(SystemServerHook.KEY_RELAY_PFD) as? ParcelFileDescriptor
+        } ?: return null
+        return imagePath to ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+    }
 
     @Volatile
     private var xposedRef: XposedInterface? = null
@@ -962,11 +1157,11 @@ object ContentCaptureHook {
                 putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
                 putString(PortalBridgeProvider.KEY_TOKEN, token)
             }
-            context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_BEGIN_RECENT_MEDIA,
-                token,
-                extras
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_BEGIN_RECENT_MEDIA,
+                arg = token,
+                extras = extras
             )
         }.onFailure { err ->
             XposedReflect.logWarn(xposedRef, TAG, "begin_recent_media error in $pkgName: ${err.message}")
@@ -983,11 +1178,11 @@ object ContentCaptureHook {
                 putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
                 putString(PortalBridgeProvider.KEY_TOKEN, token)
             }
-            context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_ABORT_RECENT_MEDIA,
-                token,
-                extras
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_ABORT_RECENT_MEDIA,
+                arg = token,
+                extras = extras
             )
         }.onFailure { err ->
             XposedReflect.logWarn(xposedRef, TAG, "abort_recent_media error in $pkgName: ${err.message}")
@@ -996,11 +1191,9 @@ object ContentCaptureHook {
 
     private fun clearRecentMediaOnBridge(context: Context) {
         runCatching {
-            context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_CLEAR_RECENT_MEDIA,
-                null,
-                null
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_CLEAR_RECENT_MEDIA
             )
         }
     }
@@ -1029,11 +1222,12 @@ object ContentCaptureHook {
                     putString(PortalBridgeProvider.KEY_TOKEN, token)
                 }
             }
-            val res = context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA,
-                token.ifBlank { null },
-                extras
+            val res = callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA,
+                arg = token.ifBlank { null },
+                extras = extras,
+                awaitReply = true
             )
             val ok = res?.getBoolean("ok", false) == true
             if (!ok) {
@@ -1190,19 +1384,10 @@ object ContentCaptureHook {
                 val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
                 val quality = if (hasAlpha) 100 else 92
 
-                val alloc = context.contentResolver.call(
-                    PortalBridgeProvider.CONTENT_URI,
-                    PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
-                    ext,
-                    null
-                ) ?: return@runCatching null
-
-                val writeUri = alloc.getString(PortalBridgeProvider.KEY_WRITE_URI)?.let(Uri::parse) ?: return@runCatching null
-                val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return@runCatching null
-
-                val wrote = context.contentResolver.openOutputStream(writeUri, "wt")?.use { out ->
+                val (imagePath, outStream) = openCaptureWriter(context, ext) ?: return@runCatching null
+                val wrote = outStream.use { out ->
                     finalBitmap.compress(compressFormat, quality, out)
-                } ?: false
+                }
                 if (!wrote) null else imagePath
             } finally {
                 if (finalBitmap !== rawBitmap && !finalBitmap.isRecycled) {
@@ -1248,19 +1433,10 @@ object ContentCaptureHook {
     }
 
     private fun writeBytesToBridge(context: Context, ext: String, bytes: ByteArray): String? {
-        val alloc = context.contentResolver.call(
-            PortalBridgeProvider.CONTENT_URI,
-            PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
-            ext,
-            null
-        ) ?: return null
-
-        val writeUri = alloc.getString(PortalBridgeProvider.KEY_WRITE_URI)?.let(Uri::parse) ?: return null
-        val imagePath = alloc.getString(PortalBridgeProvider.KEY_IMAGE_PATH) ?: return null
-
-        context.contentResolver.openOutputStream(writeUri, "wt")?.use { out ->
+        val (imagePath, outStream) = openCaptureWriter(context, ext) ?: return null
+        outStream.use { out ->
             out.write(bytes)
-        } ?: return null
+        }
         return imagePath
     }
 
@@ -1311,11 +1487,11 @@ object ContentCaptureHook {
         }
 
         val bridgeRes = runCatching {
-            context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_OPEN_PORTAL,
-                null,
-                extras
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_OPEN_PORTAL,
+                extras = extras,
+                awaitReply = true
             )
         }.getOrNull()
 
@@ -1446,17 +1622,19 @@ object ContentCaptureHook {
                     putParcelable(PortalBridgeProvider.KEY_HOST_MESSENGER, messenger)
                     putBoolean(PortalBridgeProvider.KEY_RESUMED, isResumed)
                 }
-                val res = appCtx.contentResolver.call(
-                    PortalBridgeProvider.CONTENT_URI,
-                    PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER,
-                    null,
-                    extras
+                val res = callPortalBridge(
+                    context = appCtx,
+                    method = PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER,
+                    extras = extras,
+                    awaitReply = true
                 )
                 ok = res?.getBoolean("ok", false) == true
                 if (!ok) {
+                    lastHostMessengerPingMs = 0L
                     XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger returned ok=false in $hostPkg")
                 }
             }.onFailure { err ->
+                lastHostMessengerPingMs = 0L
                 XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger failed in $hostPkg: ${err.message}")
             }
             if (!ok && allowRetry) {
@@ -1714,44 +1892,49 @@ object ContentCaptureHook {
         val roots = collectVisibleWindowRoots()
         if (roots.isEmpty()) return
         val now = SystemClock.uptimeMillis()
-        val targets = LinkedHashSet<View>()
-        if (baselineCapturedAtMs > 0L && (now - baselineCapturedAtMs) <= 4500L) {
-            val hasBaselineUnderneath = roots.any { System.identityHashCode(it) in baselineWindowHashes }
-            if (hasBaselineUnderneath) {
-                roots.filterTo(targets) { System.identityHashCode(it) !in baselineWindowHashes }
+        val hasFreshBaseline = baselineCapturedAtMs > 0L &&
+            (now - baselineCapturedAtMs) <= 4500L &&
+            roots.any { System.identityHashCode(it) in baselineWindowHashes }
+        if (hasFreshBaseline) {
+            val targets = LinkedHashSet<View>()
+            roots.filterTo(targets) { System.identityHashCode(it) !in baselineWindowHashes }
+            for (popupRoot in targets) {
+                val dismissedDirect = tryDismissDialogFromDecor(popupRoot) || tryDismissPopupWindowFromDecor(popupRoot)
+                if (!dismissedDirect && popupRoot.isAttachedToWindow && popupRoot.visibility == View.VISIBLE) {
+                    val lp = popupRoot.layoutParams as? WindowManager.LayoutParams
+                    val lpType = lp?.type ?: 0
+                    val flags = lp?.flags ?: 0
+                    val isSafePopupType = lpType == WindowManager.LayoutParams.TYPE_APPLICATION_PANEL ||
+                        lpType == WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL ||
+                        lpType == WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG ||
+                        popupRoot.javaClass.name.contains("PopupDecorView")
+                    val isFocusableTouchable = (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0 &&
+                        (flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+                    if (popupRoot.context !is Activity && isSafePopupType && isFocusableTouchable) {
+                        runCatching {
+                            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+                            val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+                            popupRoot.dispatchKeyEvent(down)
+                            popupRoot.dispatchKeyEvent(up)
+                        }
+                    }
+                }
             }
-        }
-        val hasBaseApp = roots.any { r ->
-            val lpType = (r.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
-            lpType == WindowManager.LayoutParams.TYPE_BASE_APPLICATION || r.context is Activity
-        }
-        if (roots.size >= 2 && hasBaseApp) {
+            for (r in roots) {
+                if (r !in targets) {
+                    tryFinishActionModeOnDecor(r)
+                }
+            }
+        } else {
+            // Without a fresh touch-down baseline (e.g. QQ/TIM minimal-footprint mode),
+            // never dispatch KEYCODE_BACK to any window; only dismiss explicit Dialog/PopupWindow overlays.
             for (r in roots) {
                 val lpType = (r.layoutParams as? WindowManager.LayoutParams)?.type ?: 0
-                val isDialogOrOverlay = lpType == WindowManager.LayoutParams.TYPE_APPLICATION ||
-                    lpType in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW ||
-                    r.javaClass.name.contains("PopupDecorView") ||
-                    (r.javaClass.name.contains("DecorView") &&
-                        r.context !is Activity &&
-                        synchronized(recentDecorLock) { recentDecorRefs.none { it.get() === r } })
-                if (isDialogOrOverlay) {
-                    targets += r
+                if (lpType != WindowManager.LayoutParams.TYPE_BASE_APPLICATION && r.context !is Activity) {
+                    if (!tryDismissDialogFromDecor(r)) {
+                        tryDismissPopupWindowFromDecor(r)
+                    }
                 }
-            }
-        }
-        for (popupRoot in targets) {
-            val dismissedDirect = tryDismissDialogFromDecor(popupRoot) || tryDismissPopupWindowFromDecor(popupRoot)
-            if (!dismissedDirect && popupRoot.isAttachedToWindow && popupRoot.visibility == View.VISIBLE) {
-                runCatching {
-                    val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
-                    val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
-                    popupRoot.dispatchKeyEvent(down)
-                    popupRoot.dispatchKeyEvent(up)
-                }
-            }
-        }
-        for (r in roots) {
-            if (r !in targets) {
                 tryFinishActionModeOnDecor(r)
             }
         }
@@ -1938,6 +2121,62 @@ object ContentCaptureHook {
             return Color.red(color) < 45 && Color.green(color) < 45 && Color.blue(color) < 45
         }
 
+        fun isRenderableContentImageView(view: ImageView): Boolean {
+            if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) return true
+            val d = view.drawable ?: return false
+            if (d is ColorDrawable) return false
+            if (view.id != View.NO_ID) {
+                val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+                if (isDecorativeImageResourceName(entryName)) return false
+            }
+            val cls = view.javaClass.name
+            if (cls.contains("Mask", ignoreCase = true) ||
+                cls.contains("Scrim", ignoreCase = true) ||
+                cls.contains("Shadow", ignoreCase = true) ||
+                cls.contains("Background", ignoreCase = true)
+            ) {
+                return false
+            }
+            return true
+        }
+
+        fun computeTightViewRect(view: View, l: Int, t: Int, r: Int, b: Int): Rect {
+            val rect = Rect(l, t, r, b)
+            val vis = Rect()
+            if (view.getGlobalVisibleRect(vis) && !vis.isEmpty) {
+                rect.intersect(vis)
+            }
+            if (view is ImageView) {
+                val d = view.drawable
+                val dw = d?.intrinsicWidth ?: 0
+                val dh = d?.intrinsicHeight ?: 0
+                if (d != null && dw > 0 && dh > 0) {
+                    val matrix = view.imageMatrix
+                    if (!matrix.isIdentity || view.scaleType != ImageView.ScaleType.FIT_XY) {
+                        val mapped = RectF(0f, 0f, dw.toFloat(), dh.toFloat())
+                        if (matrix.mapRect(mapped)) {
+                            val offsetX = (l + view.paddingLeft).toFloat()
+                            val offsetY = (t + view.paddingTop).toFloat()
+                            val imgRect = Rect(
+                                (mapped.left + offsetX).roundToInt(),
+                                (mapped.top + offsetY).roundToInt(),
+                                (mapped.right + offsetX).roundToInt(),
+                                (mapped.bottom + offsetY).roundToInt()
+                            )
+                            if (imgRect.intersect(rect) && imgRect.width() >= 24 && imgRect.height() >= 24) {
+                                val imgArea = imgRect.width().toLong() * imgRect.height().toLong()
+                                val rectArea = rect.width().toLong() * rect.height().toLong()
+                                if (imgArea < rectArea) {
+                                    return imgRect
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return rect
+        }
+
         fun extractViewText(view: View): String? {
             val raw: String? = when {
                 view is TextView -> view.text?.toString()
@@ -1954,14 +2193,22 @@ object ContentCaptureHook {
                     }.getOrNull()
                     if (!reflected.isNullOrBlank()) {
                         reflected
-                    } else if (!view.contentDescription.isNullOrBlank() && view.height < screenH * 0.55f) {
-                        view.contentDescription.toString()
-                    } else if (view.height < screenH * 0.55f && view.width < screenW * 0.98f) {
-                        runCatching {
-                            view.createAccessibilityNodeInfo()?.text?.toString()
-                        }.getOrNull()
                     } else {
-                        null
+                        val wrappedText = runCatching {
+                            val m = view.javaClass.getMethod("getWrappedTextView")
+                            (m.invoke(view) as? TextView)?.text?.toString()
+                        }.getOrNull()
+                        if (!wrappedText.isNullOrBlank()) {
+                            wrappedText
+                        } else if (!view.contentDescription.isNullOrBlank() && view.height < screenH * 0.55f) {
+                            view.contentDescription.toString()
+                        } else if (view.height < screenH * 0.55f && view.width < screenW * 0.98f) {
+                            runCatching {
+                                view.createAccessibilityNodeInfo()?.text?.toString()
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
                     }
                 }
                 else -> null
@@ -1973,6 +2220,7 @@ object ContentCaptureHook {
 
         data class HitCandidate(val view: View, val isImage: Boolean, val text: String?, val rect: Rect)
         var dismissedScrim = false
+        var largeImageFallback: HitCandidate? = null
 
         fun findTopmost(view: View): HitCandidate? {
             if (view.visibility != View.VISIBLE || view.alpha <= 0.01f) return null
@@ -2011,12 +2259,26 @@ object ContentCaptureHook {
                         PortalContentFilter.isInTopOrBottomChromeBar(t, b, screenH, dm.density) ||
                         PortalContentFilter.isNavigationActionDescription(view.contentDescription?.toString())
                     )
-                if (!isChromeControl) {
-                    return HitCandidate(view, isImage = true, text = null, rect = Rect(l, t, r, b))
+                if (!isChromeControl && isRenderableContentImageView(view)) {
+                    val tightRect = computeTightViewRect(view, l, t, r, b)
+                    if (isLargeContainerBounds(tightRect.width(), tightRect.height(), screenW, screenH)) {
+                        if (largeImageFallback == null) {
+                            largeImageFallback = HitCandidate(view, isImage = true, text = null, rect = tightRect)
+                        }
+                    } else {
+                        return HitCandidate(view, isImage = true, text = null, rect = tightRect)
+                    }
                 }
             }
             if (AnimatedMediaExtractor.isLikelyAnimatedView(view) && view.width >= minImgPx && view.height >= minImgPx) {
-                return HitCandidate(view, isImage = true, text = null, rect = Rect(l, t, r, b))
+                val tightRect = computeTightViewRect(view, l, t, r, b)
+                if (isLargeContainerBounds(tightRect.width(), tightRect.height(), screenW, screenH)) {
+                    if (largeImageFallback == null) {
+                        largeImageFallback = HitCandidate(view, isImage = true, text = null, rect = tightRect)
+                    }
+                } else {
+                    return HitCandidate(view, isImage = true, text = null, rect = tightRect)
+                }
             }
             val text = extractViewText(view)
             if (text != null) {
@@ -2024,13 +2286,14 @@ object ContentCaptureHook {
                     view.height <= maxControlIconPx &&
                     PortalContentFilter.isInTopOrBottomChromeBar(t, b, screenH, dm.density)
                 if (!isChromeTabLabel) {
-                    return HitCandidate(view, isImage = false, text = text, rect = Rect(l, t, r, b))
+                    val tightRect = computeTightViewRect(view, l, t, r, b)
+                    return HitCandidate(view, isImage = false, text = text, rect = tightRect)
                 }
             }
             return null
         }
 
-        val hit = findTopmost(root)
+        val hit = findTopmost(root) ?: largeImageFallback
         if (dismissedScrim) return TapCaptureOutcome.DISMISSED_SCRIM
         if (hit == null) return TapCaptureOutcome.NOT_FOUND
         if (!hit.isImage && !hit.text.isNullOrBlank()) {
@@ -2109,11 +2372,10 @@ object ContentCaptureHook {
             }
         }
         runCatching {
-            context.contentResolver.call(
-                PortalBridgeProvider.CONTENT_URI,
-                PortalBridgeProvider.METHOD_COLLECT_ITEM,
-                null,
-                extras
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_COLLECT_ITEM,
+                extras = extras
             )
         }
     }

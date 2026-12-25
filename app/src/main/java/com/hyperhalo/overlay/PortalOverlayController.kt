@@ -836,6 +836,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             appContext.sendBroadcast(intent)
         }
+        runCatching {
+            val replay = Intent(SystemServerHook.ACTION_REPLAY_HOST_MESSENGER).apply {
+                setPackage(appContext.packageName)
+                putExtra("target_pkg", targetPkg)
+            }
+            appContext.sendBroadcast(replay)
+        }
     }
 
     private fun updateBackdropTouchable(touchable: Boolean) {
@@ -2142,7 +2149,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val rawW = if (hasRawRect) payload.contentRight - payload.contentLeft else 0
         val rawH = if (hasRawRect) payload.contentBottom - payload.contentTop else 0
 
-        val isFullScreenContainer = rawW >= screenW - dp(2) && rawH >= screenH * 0.88f
+        val isFullScreenContainer = isOversizedContainerRect(rawW, rawH, screenW, screenH, dp(2))
 
         val (rect, haloCornerRadius) = if (
             hasRawRect &&
@@ -3906,7 +3913,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     incoming.contentRight > incoming.contentLeft && incoming.contentBottom > incoming.contentTop
                 val rawW = if (hasRawRect) incoming.contentRight - incoming.contentLeft else 0
                 val rawH = if (hasRawRect) incoming.contentBottom - incoming.contentTop else 0
-                val isFullScreenContainer = rawW >= screenW - dp(2) && rawH >= screenH * 0.88f
+                val isFullScreenContainer = isOversizedContainerRect(rawW, rawH, screenW, screenH, dp(2))
                 val (rect, haloCornerRadius) = if (
                     hasRawRect &&
                     !isFullScreenContainer &&
@@ -4963,6 +4970,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val targetPkgForSession = resolveActiveCaptureTargetPackage(activePayload.sourcePackage)
             val isLikelyUnscoped = targetPkgForSession.isNotBlank() &&
                 PortalBridgeProvider.getHostMessenger(targetPkgForSession) == null
+            if (isLikelyUnscoped) {
+                pingHostMessengerIfNeeded(targetPkgForSession)
+            }
             setPointerSessionActive(
                 active = true,
                 pilfer = true,
@@ -6935,6 +6945,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private const val THUMB_MAX_TEXTURE_DIM_PX = 4096
         private const val THUMB_MAX_SAFE_HEIGHT_PX = 3584
         private const val THUMB_MAX_PIXELS = 2_000_000L
+
+        internal fun isOversizedContainerRect(
+            rawW: Int,
+            rawH: Int,
+            screenW: Int,
+            screenH: Int,
+            edgeMarginPx: Int
+        ): Boolean {
+            if (screenW <= 0 || screenH <= 0) return false
+            val nearFullWidth = rawW >= (screenW * 0.90f).roundToInt() || rawW >= screenW - edgeMarginPx
+            val nearFullHeight = rawH >= (screenH * 0.68f).roundToInt()
+            return nearFullWidth && nearFullHeight
+        }
 
         internal fun computeThumbnailSampleSize(
             outWidth: Int,

@@ -256,9 +256,9 @@ class TempMediaLeaseManager(
     }
 
     companion object {
-        const val DRAG_POST_DROP_TTL_MS = 15_000L
-        const val SHARE_TTL_MS = 60_000L
-        const val CLIPBOARD_TTL_MS = 120_000L
+        const val DRAG_POST_DROP_TTL_MS = 8_000L
+        const val SHARE_TTL_MS = 20_000L
+        const val CLIPBOARD_TTL_MS = 45_000L
         const val CANCELED_DROP_TTL_MS = 0L
         private const val DEFAULT_CACHE_MAX = 24
 

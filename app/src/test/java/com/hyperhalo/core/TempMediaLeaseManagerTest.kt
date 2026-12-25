@@ -164,4 +164,51 @@ class TempMediaLeaseManagerTest {
         assertTrue(HyperFreeformLauncher.isSafeCustomRuleUri("https://example.com/search?q=hi"))
         assertTrue(HyperFreeformLauncher.isSafeCustomRuleUri("bilibili://search?keyword=hi"))
     }
+
+    @Test
+    fun hasLeftShareTargetAfterResume_detectsExitOnlyAfterTargetResumed() {
+        val ignored = setOf(
+            "io.github.sednami.hyperhalo",
+            "android",
+            "com.android.systemui",
+            "com.miui.contentextension",
+            "com.miui.securitycenter"
+        )
+        assertFalse(hasLeftShareTargetAfterResume(emptyList(), "com.tencent.mm", ignored))
+        assertFalse(
+            hasLeftShareTargetAfterResume(
+                listOf("com.xingin.xhs", "io.github.sednami.hyperhalo"),
+                "com.tencent.mm",
+                ignored
+            )
+        )
+        assertFalse(
+            hasLeftShareTargetAfterResume(
+                listOf("com.xingin.xhs", "com.tencent.mm", "com.android.systemui", "io.github.sednami.hyperhalo"),
+                "com.tencent.mm",
+                ignored
+            )
+        )
+        assertTrue(
+            hasLeftShareTargetAfterResume(
+                listOf("com.xingin.xhs", "com.tencent.mm", "com.miui.gallery"),
+                "com.tencent.mm",
+                ignored
+            )
+        )
+        assertTrue(
+            hasLeftShareTargetAfterResume(
+                listOf("com.tencent.mm", "com.miui.home"),
+                "com.tencent.mm",
+                ignored
+            )
+        )
+        assertTrue(
+            hasLeftShareTargetAfterResume(
+                listOf("com.xingin.xhs", "com.tencent.mm", "com.xingin.xhs"),
+                "com.tencent.mm",
+                ignored
+            )
+        )
+    }
 }

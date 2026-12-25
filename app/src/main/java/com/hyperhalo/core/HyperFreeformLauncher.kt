@@ -2,6 +2,8 @@ package com.hyperhalo.core
 
 import android.app.ActivityOptions
 import android.app.AppOpsManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -51,6 +53,24 @@ private val TEMP_MEDIA_URI_REGEX = Regex("""^content://media/external/images/med
 
 internal fun isTempMediaStoreUri(uriString: String?): Boolean =
     !uriString.isNullOrBlank() && TEMP_MEDIA_URI_REGEX.matches(uriString)
+
+internal fun hasLeftShareTargetAfterResume(
+    resumedPackagesInOrder: List<String>,
+    targetPkg: String,
+    ignoredPackages: Set<String>
+): Boolean {
+    if (targetPkg.isBlank()) return false
+    var sawTarget = false
+    for (pkg in resumedPackagesInOrder) {
+        if (pkg.isBlank() || pkg in ignoredPackages) continue
+        if (pkg == targetPkg) {
+            sawTarget = true
+        } else if (sawTarget) {
+            return true
+        }
+    }
+    return false
+}
 
 private const val FINGERPRINT_HEAD_BYTES = 8192
 private const val FINGERPRINT_MID_BYTES = 4096
@@ -165,6 +185,18 @@ object HyperFreeformLauncher {
     const val CLIPBOARD_TEMP_MEDIA_TTL_MS = TempMediaLeaseManager.CLIPBOARD_TTL_MS
     internal val leaseManager = TempMediaLeaseManager.default
     private val tempMediaRunnables = ConcurrentHashMap<String, Runnable>()
+    private data class ShareExitWatch(
+        val targetPkg: String,
+        val startWallMs: Long,
+        val tokens: MutableList<TempMediaLeaseManager.LeaseToken>,
+        val generation: Int
+    )
+    private val shareExitWatchLock = Any()
+    private val activeShareExitWatches = HashMap<String, ShareExitWatch>()
+    private var shareExitWatchSeq = 0
+    private val SHARE_EXIT_POLL_DELAYS_MS = longArrayOf(3_500L, 6_500L, 10_000L, 14_000L)
+    private const val SHARE_EXIT_COALESCE_WINDOW_MS = 2_500L
+    private const val SHARE_EXIT_GRACE_MS = 1_200L
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val sharedPruneExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "HyperHalo-SharedPrune").apply { isDaemon = true }
@@ -620,6 +652,9 @@ object HyperFreeformLauncher {
             if (published != null) {
                 uri = published.first
                 leaseToken = published.second
+                if (leasePurpose == TempMediaLeaseManager.LeasePurpose.SHARE && targetPkg.isNotBlank()) {
+                    trackShareLeaseForEarlyCleanup(context, targetPkg, published.second)
+                }
             }
         }
         if (uri == null) {
@@ -810,6 +845,116 @@ object HyperFreeformLauncher {
             }
             appCtx.sendBroadcast(intent)
         }
+    }
+
+    private fun trackShareLeaseForEarlyCleanup(
+        context: Context,
+        targetPkg: String,
+        token: TempMediaLeaseManager.LeaseToken
+    ) {
+        val appCtx = context.applicationContext ?: context
+        if (targetPkg.isBlank() || targetPkg == appCtx.packageName) return
+        val nowWallMs = System.currentTimeMillis()
+        val generationToSchedule: Int? = synchronized(shareExitWatchLock) {
+            val existing = activeShareExitWatches[targetPkg]
+            if (existing != null && (nowWallMs - existing.startWallMs) in 0L..SHARE_EXIT_COALESCE_WINDOW_MS) {
+                existing.tokens += token
+                null
+            } else {
+                val gen = ++shareExitWatchSeq
+                activeShareExitWatches[targetPkg] = ShareExitWatch(
+                    targetPkg = targetPkg,
+                    startWallMs = nowWallMs,
+                    tokens = mutableListOf(token),
+                    generation = gen
+                )
+                gen
+            }
+        }
+        if (generationToSchedule != null) {
+            scheduleShareExitProbe(appCtx, targetPkg, generationToSchedule, stepIdx = 0)
+        }
+    }
+
+    private fun scheduleShareExitProbe(
+        appCtx: Context,
+        targetPkg: String,
+        generation: Int,
+        stepIdx: Int
+    ) {
+        val delayMs = if (stepIdx == 0) {
+            SHARE_EXIT_POLL_DELAYS_MS[0]
+        } else {
+            (SHARE_EXIT_POLL_DELAYS_MS[stepIdx] - SHARE_EXIT_POLL_DELAYS_MS[stepIdx - 1]).coerceAtLeast(500L)
+        }
+        mainHandler.postDelayed({
+            sharedPruneExecutor.execute {
+                val snapshot = synchronized(shareExitWatchLock) {
+                    val watch = activeShareExitWatches[targetPkg] ?: return@execute
+                    if (watch.generation != generation) return@execute
+                    Triple(watch.startWallMs, watch.tokens.toList(), watch.generation)
+                }
+                val (startWallMs, tokensSnapshot, watchGen) = snapshot
+                val hasActive = tokensSnapshot.any { leaseManager.hasActiveLease(it.uriString) }
+                if (!hasActive) {
+                    synchronized(shareExitWatchLock) {
+                        if (activeShareExitWatches[targetPkg]?.generation == watchGen) {
+                            activeShareExitWatches.remove(targetPkg)
+                        }
+                    }
+                    return@execute
+                }
+                val leftTarget = runCatching {
+                    val usm = appCtx.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                        ?: return@runCatching false
+                    val events = usm.queryEvents(startWallMs - 1_000L, System.currentTimeMillis())
+                        ?: return@runCatching false
+                    val resumedPkgs = ArrayList<String>()
+                    val event = UsageEvents.Event()
+                    while (events.hasNextEvent()) {
+                        events.getNextEvent(event)
+                        if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                            val pkg = event.packageName
+                            if (!pkg.isNullOrBlank()) resumedPkgs += pkg
+                        }
+                    }
+                    val ignored = buildSet {
+                        add(appCtx.packageName)
+                        add("android")
+                        add("com.android.systemui")
+                        add("com.miui.contentextension")
+                        add(NativeSidebarGeometry.SECURITY_CENTER_PKG)
+                        if (targetPkg == PKG_GEMINI) add(PKG_GOOGLE_APP)
+                        else if (targetPkg == PKG_GOOGLE_APP) add(PKG_GEMINI)
+                    }
+                    hasLeftShareTargetAfterResume(resumedPkgs, targetPkg, ignored)
+                }.getOrDefault(false)
+
+                if (leftTarget) {
+                    val removed = synchronized(shareExitWatchLock) {
+                        val cur = activeShareExitWatches[targetPkg]
+                        if (cur != null && cur.generation == watchGen) {
+                            activeShareExitWatches.remove(targetPkg)
+                            cur.tokens.toList()
+                        } else {
+                            null
+                        }
+                    }
+                    if (!removed.isNullOrEmpty()) {
+                        DiagnosticLogger.i(TAG, "target exited early cleanup pkg=$targetPkg count=${removed.size}")
+                        releaseTempMediaLeases(appCtx, removed, extendTtlMs = SHARE_EXIT_GRACE_MS)
+                    }
+                } else if (stepIdx + 1 < SHARE_EXIT_POLL_DELAYS_MS.size) {
+                    scheduleShareExitProbe(appCtx, targetPkg, watchGen, stepIdx + 1)
+                } else {
+                    synchronized(shareExitWatchLock) {
+                        if (activeShareExitWatches[targetPkg]?.generation == watchGen) {
+                            activeShareExitWatches.remove(targetPkg)
+                        }
+                    }
+                }
+            }
+        }, delayMs)
     }
 
     fun releaseTempMediaLeases(

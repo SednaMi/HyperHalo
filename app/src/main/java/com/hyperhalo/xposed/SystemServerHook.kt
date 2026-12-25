@@ -23,6 +23,8 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.InputDevice
@@ -36,6 +38,8 @@ import com.hyperhalo.BuildConfig
 import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.NativeSidebarGeometry
+import com.hyperhalo.core.PortalBridgeProvider
+import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
@@ -90,6 +94,15 @@ object SystemServerHook {
     const val ACTION_DISMISS_RECENT_APP_POPUP = "com.hyperhalo.INTERNAL_DISMISS_RECENT_APP_POPUP"
     const val ACTION_READ_HYPERHALO_LOGCAT = "com.hyperhalo.INTERNAL_READ_HYPERHALO_LOGCAT"
     const val ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP = "com.hyperhalo.INTERNAL_SCHEDULE_TEMP_MEDIA_CLEANUP"
+    const val ACTION_HOST_BRIDGE_CALL = "com.hyperhalo.INTERNAL_HOST_BRIDGE_CALL"
+    const val ACTION_REPLAY_HOST_MESSENGER = "com.hyperhalo.INTERNAL_REPLAY_HOST_MESSENGER"
+
+    const val KEY_RELAY_METHOD = "relay_method"
+    const val KEY_RELAY_ARG = "relay_arg"
+    const val KEY_RELAY_EXTRAS = "relay_extras"
+    const val KEY_RELAY_WITH_PFD = "relay_with_pfd"
+    const val KEY_RELAY_PFD = "relay_pfd"
+    const val KEY_RELAY_REPLY_BUNDLE = "relay_reply_bundle"
 
     const val MSG_SIDEBAR_SHOWN = 101
     const val MSG_SIDEBAR_HIDDEN = 102
@@ -102,6 +115,33 @@ object SystemServerHook {
     const val MSG_SECONDARY_SWIPE_CANCEL = 1005
     const val MSG_TRANSFER_RESULT = 1006
     const val MSG_LOGCAT_RESULT = 5101
+    const val MSG_BRIDGE_CALL_REPLY = 5201
+
+    private data class CachedHostMessenger(
+        val messenger: Messenger,
+        val isResumed: Boolean,
+        val updatedAtMs: Long
+    )
+
+    internal data class AppWindowCandidate(
+        val identityHash: Int,
+        val type: Int,
+        val flags: Int
+    )
+
+    private val ALLOWED_HOST_RELAY_METHODS = setOf(
+        PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER,
+        PortalBridgeProvider.METHOD_COLLECT_ITEM,
+        PortalBridgeProvider.METHOD_ALLOC_CAPTURE,
+        PortalBridgeProvider.METHOD_OPEN_PORTAL,
+        PortalBridgeProvider.METHOD_BEGIN_RECENT_MEDIA,
+        PortalBridgeProvider.METHOD_ABORT_RECENT_MEDIA,
+        PortalBridgeProvider.METHOD_CLEAR_RECENT_MEDIA,
+        PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA
+    )
+
+    internal fun isAllowedHostRelayMethod(method: String?): Boolean =
+        method != null && method in ALLOWED_HOST_RELAY_METHODS
 
     private data class WindowIdentity(
         val pkg: String?,
@@ -154,6 +194,14 @@ object SystemServerHook {
     private val inputInjectExecutor = newDaemonSingleThreadExecutor("HyperHalo-InputInject")
     private val bridgeIpcExecutor = newDaemonSingleThreadExecutor("HyperHalo-BridgeIPC")
     private val diagnosticExecutor = newDaemonSingleThreadExecutor("HyperHalo-Diag")
+    private val hostBridgeRelayExecutor = Executors.newFixedThreadPool(2) { runnable ->
+        Thread(runnable, "HyperHalo-HostRelay").apply { isDaemon = true }
+    }
+    private val cachedHostMessengers = ConcurrentHashMap<String, CachedHostMessenger>()
+    private val downBaselineLock = Any()
+    private var downBaselineWindowHashes: Set<Int> = emptySet()
+    private var downBaselineAtMs: Long = 0L
+    private var downBaselineDismissed: Boolean = false
     private var transferMethodLookupDone: Boolean = false
     private var cachedTransferTarget: Any? = null
     private var cachedTransferMethod: Method? = null
@@ -904,6 +952,11 @@ object SystemServerHook {
                         if (action == null || !action.startsWith("com.hyperhalo.INTERNAL_")) {
                             return@intercept chain.proceed()
                         }
+                        if (action == ACTION_HOST_BRIDGE_CALL) {
+                            val callingUid = Binder.getCallingUid()
+                            handleHostBridgeRelayBroadcast(xposed, intent, callingUid)
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
                         if (action != ACTION_SYSTEM_TOAST &&
                             action != ACTION_POINTER_SESSION &&
                             action != ACTION_SYSTEM_CLIPBOARD &&
@@ -918,7 +971,8 @@ object SystemServerHook {
                             action != ACTION_TRANSFER_SECONDARY_TOUCH &&
                             action != ACTION_DISMISS_RECENT_APP_POPUP &&
                             action != ACTION_READ_HYPERHALO_LOGCAT &&
-                            action != ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP
+                            action != ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP &&
+                            action != ACTION_REPLAY_HOST_MESSENGER
                         ) {
                             return@intercept chain.proceed()
                         }
@@ -926,6 +980,16 @@ object SystemServerHook {
                         val callerAllowed = isCallingUidHyperHalo()
                         if (!callerAllowed) {
                             return@intercept chain.proceed()
+                        }
+
+                        if (action == ACTION_REPLAY_HOST_MESSENGER) {
+                            val targetPkg = runCatching {
+                                intent.getStringExtra("target_pkg").orEmpty().trim()
+                            }.getOrDefault("")
+                            if (targetPkg.isNotBlank()) {
+                                replayCachedHostMessenger(xposed, targetPkg)
+                            }
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
 
                         if (action == ACTION_SYSTEM_TOAST) {
@@ -1224,6 +1288,15 @@ object SystemServerHook {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 isFingerDown = true
+                val downMs = SystemClock.uptimeMillis()
+                synchronized(downBaselineLock) {
+                    downBaselineDismissed = false
+                    downBaselineAtMs = 0L
+                    downBaselineWindowHashes = emptySet()
+                }
+                executeSafe(inputInjectExecutor, "captureDownBaseline") {
+                    captureActionDownWindowBaseline(downMs)
+                }
                 val tb = activeTriggerBounds
                 if (tb != null &&
                     event.rawX >= tb.left - 16f &&
@@ -3198,6 +3271,222 @@ object SystemServerHook {
         return null
     }
 
+    private fun extractRelayMessengerFromBundle(bundle: Bundle): Messenger? {
+        return runCatching {
+            bundle.classLoader = SystemServerHook::class.java.classLoader
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                bundle.getParcelable(PortalBridgeProvider.KEY_HOST_MESSENGER, Messenger::class.java)
+            } else {
+                bundle.getParcelable(PortalBridgeProvider.KEY_HOST_MESSENGER) as? Messenger
+            }
+        }.getOrNull()
+    }
+
+    private fun sendBridgeRelayReply(
+        replyMessenger: Messenger?,
+        replyBundle: Bundle?,
+        pfd: ParcelFileDescriptor? = null
+    ) {
+        if (replyMessenger == null || replyMessenger.binder?.isBinderAlive != true) return
+        val msg = Message.obtain(null, MSG_BRIDGE_CALL_REPLY).apply {
+            data = Bundle().apply {
+                if (replyBundle != null) putBundle(KEY_RELAY_REPLY_BUNDLE, replyBundle)
+                if (pfd != null) putParcelable(KEY_RELAY_PFD, pfd)
+            }
+        }
+        runCatching { replyMessenger.send(msg) }
+    }
+
+    private fun handleHostBridgeRelayBroadcast(
+        xposed: XposedInterface,
+        intent: Intent,
+        callingUid: Int
+    ) {
+        val method = runCatching { intent.getStringExtra(KEY_RELAY_METHOD) }.getOrNull()
+        val arg = runCatching { intent.getStringExtra(KEY_RELAY_ARG) }.getOrNull()
+        val rawExtras = runCatching { intent.getBundleExtra(KEY_RELAY_EXTRAS) }.getOrNull()
+        val withPfd = runCatching { intent.getBooleanExtra(KEY_RELAY_WITH_PFD, false) }.getOrDefault(false)
+        val replyMessenger = extractMessenger(intent)
+
+        if (callingUid <= 0 || !isAllowedHostRelayMethod(method)) {
+            sendBridgeRelayReply(replyMessenger, null)
+            return
+        }
+
+        executeSafe(hostBridgeRelayExecutor, "hostBridgeRelay") {
+            val identity = Binder.clearCallingIdentity()
+            try {
+                val ctx = wmsContext ?: run {
+                    sendBridgeRelayReply(replyMessenger, null)
+                    return@executeSafe
+                }
+                val isPrivileged = callingUid == Process.SYSTEM_UID || callingUid == 0
+                val callerPkgs = if (isPrivileged) {
+                    emptySet()
+                } else {
+                    runCatching {
+                        ctx.packageManager.getPackagesForUid(callingUid)?.toSet().orEmpty()
+                    }.getOrDefault(emptySet())
+                }
+                if (!isPrivileged && callerPkgs.isEmpty()) {
+                    sendBridgeRelayReply(replyMessenger, null)
+                    return@executeSafe
+                }
+
+                val safeExtras = rawExtras?.let { Bundle(it) } ?: Bundle()
+                safeExtras.classLoader = SystemServerHook::class.java.classLoader
+
+                if (method == PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER) {
+                    val pkg = safeExtras.getString(PortalBridgeProvider.KEY_HOST_PKG).orEmpty().trim()
+                        .ifEmpty { callerPkgs.firstOrNull().orEmpty() }
+                    if (!isPrivileged && pkg !in callerPkgs) {
+                        XposedReflect.logWarn(xposed, TAG, "hostBridgeRelay rejected spoofed register pkg=$pkg uid=$callingUid")
+                        sendBridgeRelayReply(replyMessenger, null)
+                        return@executeSafe
+                    }
+                    if (pkg.isNotBlank()) {
+                        safeExtras.putString(PortalBridgeProvider.KEY_HOST_PKG, pkg)
+                        val hostMessenger = extractRelayMessengerFromBundle(safeExtras)
+                        if (hostMessenger != null && hostMessenger.binder?.isBinderAlive == true) {
+                            cachedHostMessengers[pkg] = CachedHostMessenger(
+                                messenger = hostMessenger,
+                                isResumed = safeExtras.getBoolean(PortalBridgeProvider.KEY_RESUMED, false),
+                                updatedAtMs = SystemClock.uptimeMillis()
+                            )
+                        }
+                    }
+                } else if (!isPrivileged && (
+                        method == PortalBridgeProvider.METHOD_COLLECT_ITEM ||
+                            method == PortalBridgeProvider.METHOD_OPEN_PORTAL ||
+                            method == PortalBridgeProvider.METHOD_BEGIN_RECENT_MEDIA ||
+                            method == PortalBridgeProvider.METHOD_ABORT_RECENT_MEDIA ||
+                            method == PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA
+                        )
+                ) {
+                    val srcPkg = safeExtras.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty().trim()
+                        .ifEmpty { callerPkgs.first() }
+                    if (srcPkg !in callerPkgs) {
+                        XposedReflect.logWarn(xposed, TAG, "hostBridgeRelay rejected spoofed srcPkg=$srcPkg uid=$callingUid method=$method")
+                        sendBridgeRelayReply(replyMessenger, null)
+                        return@executeSafe
+                    }
+                    safeExtras.putString(PortalOverlayService.EXTRA_SOURCE_PKG, srcPkg)
+                }
+
+                val result = runCatching {
+                    ctx.contentResolver.call(PortalBridgeProvider.CONTENT_URI, method!!, arg, safeExtras)
+                }.onFailure { err ->
+                    XposedReflect.logWarn(xposed, TAG, "hostBridgeRelay call($method) failed: ${err.message}")
+                }.getOrNull()
+
+                if (method == PortalBridgeProvider.METHOD_ALLOC_CAPTURE && withPfd && result != null) {
+                    var pfd: ParcelFileDescriptor? = null
+                    try {
+                        val writeUriStr = result.getString(PortalBridgeProvider.KEY_WRITE_URI)
+                        if (!writeUriStr.isNullOrBlank()) {
+                            pfd = runCatching {
+                                ctx.contentResolver.openFileDescriptor(Uri.parse(writeUriStr), "wt")
+                            }.onFailure { err ->
+                                XposedReflect.logWarn(xposed, TAG, "hostBridgeRelay openFileDescriptor failed: ${err.message}")
+                            }.getOrNull()
+                        }
+                        sendBridgeRelayReply(replyMessenger, result, pfd)
+                    } finally {
+                        runCatching { pfd?.close() }
+                    }
+                } else {
+                    sendBridgeRelayReply(replyMessenger, result)
+                }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private fun replayCachedHostMessenger(xposed: XposedInterface, targetPkg: String) {
+        executeSafe(hostBridgeRelayExecutor, "replayHostMessenger") {
+            val cached = cachedHostMessengers[targetPkg] ?: return@executeSafe
+            if (cached.messenger.binder?.isBinderAlive != true) {
+                cachedHostMessengers.remove(targetPkg, cached)
+                return@executeSafe
+            }
+            val identity = Binder.clearCallingIdentity()
+            try {
+                val ctx = wmsContext ?: return@executeSafe
+                val extras = Bundle().apply {
+                    putString(PortalBridgeProvider.KEY_HOST_PKG, targetPkg)
+                    putParcelable(PortalBridgeProvider.KEY_HOST_MESSENGER, cached.messenger)
+                    putBoolean(PortalBridgeProvider.KEY_RESUMED, true)
+                }
+                val res = runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER,
+                        null,
+                        extras
+                    )
+                }.onFailure { err ->
+                    XposedReflect.logWarn(xposed, TAG, "replayCachedHostMessenger($targetPkg) failed: ${err.message}")
+                }.getOrNull()
+                if (res?.getBoolean("ok", false) == true && BuildConfig.DEBUG) {
+                    XposedReflect.logInfo(xposed, TAG, "replayed cached host messenger for $targetPkg")
+                }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private fun captureActionDownWindowBaseline(downMs: Long) {
+        val wms = wmsInstanceRef?.get() ?: return
+        val hashes = withWmsGlobalLock(wms) {
+            val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                ?: return@withWmsGlobalLock emptySet<Int>()
+            val out = HashSet<Int>(windowMap.size.coerceAtLeast(8))
+            for (winState in windowMap.values) {
+                if (winState == null) continue
+                val vis = readWindowVisibility(winState, emptyList())
+                if (vis != 0 || !isWindowAttrAlphaVisible(winState)) continue
+                out += System.identityHashCode(winState)
+            }
+            out
+        }.orEmpty()
+        synchronized(downBaselineLock) {
+            downBaselineWindowHashes = hashes
+            downBaselineAtMs = downMs
+            downBaselineDismissed = false
+        }
+    }
+
+    internal fun isLikelyDismissiblePopupType(type: Int): Boolean =
+        type == WindowManager.LayoutParams.TYPE_APPLICATION_PANEL ||
+            type == WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL ||
+            type == WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG
+
+    internal fun isFocusableTouchableWindow(flags: Int): Boolean =
+        (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0 &&
+            (flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+
+    internal fun hasNewlyAppearedDismissiblePopup(
+        currentWindows: List<AppWindowCandidate>,
+        baselineWindowHashes: Set<Int>,
+        hasFreshBaseline: Boolean
+    ): Boolean {
+        if (!hasFreshBaseline) return false
+        val hasBaseActivity = currentWindows.any {
+            it.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION &&
+                it.identityHash in baselineWindowHashes
+        }
+        if (!hasBaseActivity) return false
+        return currentWindows.any { win ->
+            win.identityHash !in baselineWindowHashes &&
+                isFocusableTouchableWindow(win.flags) &&
+                (isLikelyDismissiblePopupType(win.type) ||
+                    win.type == WindowManager.LayoutParams.TYPE_APPLICATION)
+        }
+    }
+
     internal fun hasDismissibleAppPopup(windowTypes: List<Int>): Boolean {
         var hasBaseActivity = false
         var hasPopupOrDialog = false
@@ -3214,11 +3503,23 @@ object SystemServerHook {
 
     private fun dismissRecentAppPopupFromSystem(xposed: XposedInterface, targetPkg: String) {
         if (targetPkg.isBlank()) return
+        val baselineHashes: Set<Int>
+        val baselineMs: Long
+        val alreadyDismissed: Boolean
+        synchronized(downBaselineLock) {
+            baselineHashes = downBaselineWindowHashes
+            baselineMs = downBaselineAtMs
+            alreadyDismissed = downBaselineDismissed
+        }
+        val now = SystemClock.uptimeMillis()
+        val hasFreshBaseline = baselineMs > 0L && (now - baselineMs) in 0L..5000L
+        if (!hasFreshBaseline || alreadyDismissed) return
+
         val wms = wmsInstanceRef?.get() ?: return
-        val windowTypes = withWmsGlobalLock(wms) {
+        val candidates = withWmsGlobalLock(wms) {
             val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
-                ?: return@withWmsGlobalLock emptyList<Int>()
-            val types = ArrayList<Int>(4)
+                ?: return@withWmsGlobalLock emptyList<AppWindowCandidate>()
+            val out = ArrayList<AppWindowCandidate>(4)
             for (winState in windowMap.values) {
                 if (winState == null) continue
                 val vis = readWindowVisibility(winState, emptyList())
@@ -3227,13 +3528,26 @@ object SystemServerHook {
                 val pkg = XposedReflect.getObjectField(attrs, "packageName") as? String ?: continue
                 if (pkg != targetPkg) continue
                 val type = runCatching { XposedReflect.getIntField(attrs, "type") }.getOrDefault(-1)
-                if (type > 0) types += type
+                val flags = runCatching { XposedReflect.getIntField(attrs, "flags") }.getOrDefault(0)
+                if (type > 0) {
+                    out += AppWindowCandidate(System.identityHashCode(winState), type, flags)
+                }
             }
-            types
+            out
         }.orEmpty()
-        if (hasDismissibleAppPopup(windowTypes)) {
+        if (!hasNewlyAppearedDismissiblePopup(candidates, baselineHashes, hasFreshBaseline)) return
+
+        val shouldInject = synchronized(downBaselineLock) {
+            if (downBaselineDismissed || downBaselineAtMs != baselineMs) {
+                false
+            } else {
+                downBaselineDismissed = true
+                true
+            }
+        }
+        if (shouldInject) {
             if (BuildConfig.DEBUG) {
-                XposedReflect.logInfo(xposed, TAG, "dismissRecentAppPopupFromSystem injecting back for $targetPkg types=$windowTypes")
+                XposedReflect.logInfo(xposed, TAG, "dismissRecentAppPopupFromSystem injecting back for $targetPkg candidates=$candidates")
             }
             injectSystemBackPress(xposed)
         }

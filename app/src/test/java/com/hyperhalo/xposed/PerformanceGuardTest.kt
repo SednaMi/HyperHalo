@@ -111,4 +111,154 @@ class PerformanceGuardTest {
         assertTrue(SystemServerHook.hasDismissibleAppPopup(listOf(1, 1000)))
         assertTrue(SystemServerHook.hasDismissibleAppPopup(listOf(1, 1002, 1)))
     }
+
+    @Test
+    fun `SystemServerHook hasNewlyAppearedDismissiblePopup requires fresh baseline and focusable popup`() {
+        val baseWin = SystemServerHook.AppWindowCandidate(identityHash = 10, type = 1, flags = 0)
+        val preExistingDialog = SystemServerHook.AppWindowCandidate(identityHash = 20, type = 2, flags = 0)
+        val preExistingPanel = SystemServerHook.AppWindowCandidate(identityHash = 21, type = 1000, flags = 0)
+        val newMediaSubWin = SystemServerHook.AppWindowCandidate(identityHash = 30, type = 1001, flags = 0)
+        val newNonFocusablePanel = SystemServerHook.AppWindowCandidate(identityHash = 31, type = 1000, flags = 0x8)
+        val newFocusablePanel = SystemServerHook.AppWindowCandidate(identityHash = 32, type = 1000, flags = 0)
+        val newFocusableDialog = SystemServerHook.AppWindowCandidate(identityHash = 33, type = 2, flags = 0)
+        val newAttachedDialog = SystemServerHook.AppWindowCandidate(identityHash = 34, type = 1003, flags = 0)
+
+        // No baseline -> never dismiss
+        assertFalse(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, newFocusableDialog),
+                baselineWindowHashes = setOf(10),
+                hasFreshBaseline = false
+            )
+        )
+        // Pre-existing dialogs/panels -> never dismiss
+        assertFalse(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, preExistingDialog, preExistingPanel),
+                baselineWindowHashes = setOf(10, 20, 21),
+                hasFreshBaseline = true
+            )
+        )
+        // Newly appeared media sub-window or non-focusable panel -> never dismiss
+        assertFalse(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, newMediaSubWin, newNonFocusablePanel),
+                baselineWindowHashes = setOf(10),
+                hasFreshBaseline = true
+            )
+        )
+        // Newly appeared focusable popup/dialog with baseline base activity -> allow dismiss
+        assertTrue(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, newFocusablePanel),
+                baselineWindowHashes = setOf(10),
+                hasFreshBaseline = true
+            )
+        )
+        assertTrue(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, newFocusableDialog),
+                baselineWindowHashes = setOf(10),
+                hasFreshBaseline = true
+            )
+        )
+        assertTrue(
+            SystemServerHook.hasNewlyAppearedDismissiblePopup(
+                listOf(baseWin, newAttachedDialog),
+                baselineWindowHashes = setOf(10),
+                hasFreshBaseline = true
+            )
+        )
+    }
+
+    @Test
+    fun `SystemServerHook isAllowedHostRelayMethod allows only host capture bridge methods`() {
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("register_host_messenger"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("collect_item"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("alloc_capture"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("open_portal"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("begin_recent_media"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("abort_recent_media"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("clear_recent_media"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("cache_recent_media"))
+
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("cleanup_temp_media"))
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("native_sidebar_shown"))
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("open_transfer_station"))
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("unknown"))
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod(null))
+    }
+
+    @Test
+    fun `ContentCaptureHook isAuthorityBlockedError detects HMA hidden authority errors`() {
+        assertTrue(
+            isAuthorityBlockedError(
+                IllegalArgumentException("Unknown authority io.github.sednami.hyperhalo.bridge")
+            )
+        )
+        assertTrue(isAuthorityBlockedError(SecurityException("Permission Denial")))
+        assertFalse(isAuthorityBlockedError(IllegalArgumentException("invalid width")))
+        assertFalse(isAuthorityBlockedError(IllegalStateException("disconnected")))
+    }
+
+    @Test
+    fun `ContentCaptureHook isDecorativeImageResourceName skips background and overlay image ids`() {
+        assertTrue(isDecorativeImageResourceName("chatting_bg_iv"))
+        assertTrue(isDecorativeImageResourceName("wallpaper_view"))
+        assertTrue(isDecorativeImageResourceName("swipe_back_shadow"))
+        assertTrue(isDecorativeImageResourceName("ic_mask"))
+        assertTrue(isDecorativeImageResourceName("bg"))
+        assertFalse(isDecorativeImageResourceName("chatting_content_iv"))
+        assertFalse(isDecorativeImageResourceName("photo_view"))
+        assertFalse(isDecorativeImageResourceName("avatar_img"))
+        assertFalse(isDecorativeImageResourceName(null))
+    }
+
+    @Test
+    fun `ContentCaptureHook isLargeContainerBounds detects near-fullscreen containers`() {
+        assertTrue(isLargeContainerBounds(1120, 1950, 1120, 2436))
+        assertTrue(isLargeContainerBounds(1000, 1600, 1120, 2436))
+        assertFalse(isLargeContainerBounds(420, 420, 1120, 2436))
+        assertFalse(isLargeContainerBounds(900, 500, 1120, 2436))
+    }
+
+    @Test
+    fun `PortalOverlayController isOversizedContainerRect rejects tall full-width frames`() {
+        assertTrue(
+            com.hyperhalo.overlay.PortalOverlayController.isOversizedContainerRect(
+                rawW = 1120,
+                rawH = 1950,
+                screenW = 1120,
+                screenH = 2436,
+                edgeMarginPx = 6
+            )
+        )
+        assertTrue(
+            com.hyperhalo.overlay.PortalOverlayController.isOversizedContainerRect(
+                rawW = 1040,
+                rawH = 1700,
+                screenW = 1120,
+                screenH = 2436,
+                edgeMarginPx = 6
+            )
+        )
+        assertFalse(
+            com.hyperhalo.overlay.PortalOverlayController.isOversizedContainerRect(
+                rawW = 950,
+                rawH = 600,
+                screenW = 1120,
+                screenH = 2436,
+                edgeMarginPx = 6
+            )
+        )
+        assertFalse(
+            com.hyperhalo.overlay.PortalOverlayController.isOversizedContainerRect(
+                rawW = 400,
+                rawH = 1800,
+                screenW = 1120,
+                screenH = 2436,
+                edgeMarginPx = 6
+            )
+        )
+    }
 }

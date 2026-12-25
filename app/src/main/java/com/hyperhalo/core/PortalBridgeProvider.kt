@@ -494,7 +494,10 @@ class PortalBridgeProvider : ContentProvider() {
                     contentBottom = bundle.getInt(PortalOverlayService.EXTRA_CONTENT_BOTTOM, -1)
                 )
                 PortalOverlayService.appendCollectItemFromBridge(ctx.applicationContext ?: ctx, payload)
-                DiagnosticLogger.i("PortalBridgeProvider", "collect_item src=${payload.sourcePackage} type=${payload.type}")
+                DiagnosticLogger.i(
+                    "PortalBridgeProvider",
+                    "collect_item src=${payload.sourcePackage} type=${payload.type} rect=(${payload.contentLeft},${payload.contentTop}-${payload.contentRight},${payload.contentBottom})"
+                )
                 Bundle().apply { putBoolean("ok", true) }
             }
 
