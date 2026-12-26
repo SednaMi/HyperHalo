@@ -67,15 +67,8 @@ class GlowHaloView(context: Context) : View(context) {
 
     private var ambientMode: Boolean = false
 
-    private val haloColors = intArrayOf(
-        0xFFFF9A44.toInt(),
-        0xFFFF6B8B.toInt(),
-        0xFFA78BFA.toInt(),
-        0xFF60A5FA.toInt(),
-        0xFFE0F2FE.toInt(),
-        0xFFFF9A44.toInt()
-    )
-    private val haloPositions = floatArrayOf(0f, 0.2f, 0.44f, 0.68f, 0.85f, 1f)
+    private val haloColors = HyperAuroraShaders.AURORA_COLORS
+    private val haloPositions = HyperAuroraShaders.AURORA_POSITIONS
 
     private var shader: SweepGradient? = null
     private var shaderW = -1
@@ -137,25 +130,25 @@ class GlowHaloView(context: Context) : View(context) {
         crispRimPaint.strokeCap = cap
         when {
             edgeMarquee -> {
-                wideBloomPaint.strokeWidth = dp(26f)
-                outerBloomPaint.strokeWidth = dp(17f)
-                softHaloPaint.strokeWidth = dp(10.5f)
-                midGlowPaint.strokeWidth = dp(5.2f)
-                crispRimPaint.strokeWidth = dp(2.2f)
+                wideBloomPaint.strokeWidth = dp(32f)
+                outerBloomPaint.strokeWidth = dp(20f)
+                softHaloPaint.strokeWidth = dp(12f)
+                midGlowPaint.strokeWidth = dp(5.8f)
+                crispRimPaint.strokeWidth = dp(2.0f)
             }
             compact -> {
-                wideBloomPaint.strokeWidth = dp(5.4f)
-                outerBloomPaint.strokeWidth = dp(3.8f)
+                wideBloomPaint.strokeWidth = dp(6.0f)
+                outerBloomPaint.strokeWidth = dp(4.0f)
                 softHaloPaint.strokeWidth = dp(2.6f)
-                midGlowPaint.strokeWidth = dp(1.7f)
-                crispRimPaint.strokeWidth = dp(1.1f)
+                midGlowPaint.strokeWidth = dp(1.6f)
+                crispRimPaint.strokeWidth = dp(0.95f)
             }
             else -> {
-                wideBloomPaint.strokeWidth = dp(16f)
-                outerBloomPaint.strokeWidth = dp(11f)
-                softHaloPaint.strokeWidth = dp(7.2f)
-                midGlowPaint.strokeWidth = dp(4.2f)
-                crispRimPaint.strokeWidth = dp(2.1f)
+                wideBloomPaint.strokeWidth = dp(18.5f)
+                outerBloomPaint.strokeWidth = dp(12.2f)
+                softHaloPaint.strokeWidth = dp(7.6f)
+                midGlowPaint.strokeWidth = dp(4.0f)
+                crispRimPaint.strokeWidth = dp(1.8f)
             }
         }
     }
@@ -288,25 +281,25 @@ class GlowHaloView(context: Context) : View(context) {
 
         when {
             edgeMarquee -> {
-                wideBloomPaint.alpha = (progress * 34f).toInt().coerceIn(0, 255)
-                outerBloomPaint.alpha = (progress * 72f).toInt().coerceIn(0, 255)
-                softHaloPaint.alpha = (progress * 128f).toInt().coerceIn(0, 255)
-                midGlowPaint.alpha = (progress * 195f).toInt().coerceIn(0, 255)
-                crispRimPaint.alpha = (progress * 245f).toInt().coerceIn(0, 255)
+                wideBloomPaint.alpha = (progress * 26f).toInt().coerceIn(0, 255)
+                outerBloomPaint.alpha = (progress * 58f).toInt().coerceIn(0, 255)
+                softHaloPaint.alpha = (progress * 114f).toInt().coerceIn(0, 255)
+                midGlowPaint.alpha = (progress * 182f).toInt().coerceIn(0, 255)
+                crispRimPaint.alpha = (progress * 238f).toInt().coerceIn(0, 255)
             }
             compact -> {
-                wideBloomPaint.alpha = (progress * 22f).toInt().coerceIn(0, 255)
-                outerBloomPaint.alpha = (progress * 52f).toInt().coerceIn(0, 255)
-                softHaloPaint.alpha = (progress * 98f).toInt().coerceIn(0, 255)
-                midGlowPaint.alpha = (progress * 165f).toInt().coerceIn(0, 255)
-                crispRimPaint.alpha = (progress * 240f).toInt().coerceIn(0, 255)
+                wideBloomPaint.alpha = (progress * 18f).toInt().coerceIn(0, 255)
+                outerBloomPaint.alpha = (progress * 44f).toInt().coerceIn(0, 255)
+                softHaloPaint.alpha = (progress * 88f).toInt().coerceIn(0, 255)
+                midGlowPaint.alpha = (progress * 155f).toInt().coerceIn(0, 255)
+                crispRimPaint.alpha = (progress * 232f).toInt().coerceIn(0, 255)
             }
             else -> {
-                wideBloomPaint.alpha = (progress * 20f).toInt().coerceIn(0, 255)
-                outerBloomPaint.alpha = (progress * 48f).toInt().coerceIn(0, 255)
-                softHaloPaint.alpha = (progress * 96f).toInt().coerceIn(0, 255)
-                midGlowPaint.alpha = (progress * 175f).toInt().coerceIn(0, 255)
-                crispRimPaint.alpha = (progress * 255f).toInt().coerceIn(0, 255)
+                wideBloomPaint.alpha = (progress * 18f).toInt().coerceIn(0, 255)
+                outerBloomPaint.alpha = (progress * 44f).toInt().coerceIn(0, 255)
+                softHaloPaint.alpha = (progress * 92f).toInt().coerceIn(0, 255)
+                midGlowPaint.alpha = (progress * 168f).toInt().coerceIn(0, 255)
+                crispRimPaint.alpha = (progress * 244f).toInt().coerceIn(0, 255)
             }
         }
         val useDualStreamSurge = edgeMarquee && edgeRevealFraction < 0.999f

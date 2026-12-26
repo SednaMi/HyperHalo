@@ -133,4 +133,126 @@ class ScreenRegionCropGeometryTest {
         val headHalfSpan = ((headYRange.maxOrNull() ?: 0f) - (headYRange.minOrNull() ?: 0f)) * 0.5f
         org.junit.Assert.assertTrue("Expected headHalfSpan ($headHalfSpan) > tailHalfSpan ($tailHalfSpan)", headHalfSpan > tailHalfSpan)
     }
+
+    @Test
+    fun `computeCanvasRect preserves bitmap aspect ratio and leaves bottom control clearance`() {
+        val rect = ScreenRegionCaptureController.computeCanvasRect(
+            viewW = 1080,
+            viewH = 2400,
+            topInset = 108,
+            bottomInset = 72,
+            bitmapW = 1080,
+            bitmapH = 2400,
+            density = 3f
+        )
+        org.junit.Assert.assertTrue(rect.left > 0f)
+        org.junit.Assert.assertTrue(rect.right < 1080f)
+        org.junit.Assert.assertTrue(rect.top >= 108f)
+        org.junit.Assert.assertTrue("Bottom stage clearance preserved", 2400f - rect.bottom >= 72f + 94f * 3f - 1f)
+        val expectedAspect = 1080f / 2400f
+        val actualAspect = rect.width / rect.height
+        assertEquals(expectedAspect, actualAspect, 0.002f)
+    }
+
+    @Test
+    fun `canvas and full-screen coordinate mappings round-trip cleanly`() {
+        val canvas = ScreenRegionCaptureController.computeCanvasRect(
+            viewW = 1080,
+            viewH = 2400,
+            topInset = 96,
+            bottomInset = 64,
+            bitmapW = 1080,
+            bitmapH = 2400,
+            density = 3f
+        )
+        val canvasPtX = canvas.left + canvas.width * 0.35f
+        val canvasPtY = canvas.top + canvas.height * 0.62f
+        val (fsX, fsY) = ScreenRegionCaptureController.mapCanvasToFullScreenPoint(
+            canvasPtX, canvasPtY, canvas, 1080, 2400
+        )
+        assertEquals(1080f * 0.35f, fsX, 0.5f)
+        assertEquals(2400f * 0.62f, fsY, 0.5f)
+
+        val mapped = ScreenRegionCaptureController.mapFullScreenToCanvasRect(
+            fsLeft = 108f,
+            fsTop = 480f,
+            fsRight = 864f,
+            fsBottom = 1680f,
+            canvasRect = canvas,
+            viewW = 1080,
+            viewH = 2400
+        )
+        val crop = ScreenRegionCaptureController.computeCropBoundsFromCanvas(
+            selLeft = mapped.left,
+            selTop = mapped.top,
+            selRight = mapped.right,
+            selBottom = mapped.bottom,
+            canvasRect = canvas,
+            bitmapWidth = 1080,
+            bitmapHeight = 2400
+        )
+        assertNotNull(crop)
+        assertEquals(108, crop!!.left)
+        assertEquals(480, crop.top)
+        assertEquals(864, crop.right)
+        assertEquals(1680, crop.bottom)
+    }
+
+    @Test
+    fun `translateSelectionClamped moves box preserving exact size and clamps at all four edges`() {
+        val moved = ScreenRegionCaptureController.translateSelectionClamped(
+            selLeft = 200f,
+            selTop = 300f,
+            selRight = 500f,
+            selBottom = 700f,
+            dx = 40f,
+            dy = -50f,
+            boundsLeft = 80f,
+            boundsTop = 120f,
+            boundsRight = 1000f,
+            boundsBottom = 2000f
+        )
+        assertEquals(240f, moved.left, 0.01f)
+        assertEquals(250f, moved.top, 0.01f)
+        assertEquals(540f, moved.right, 0.01f)
+        assertEquals(650f, moved.bottom, 0.01f)
+
+        // Pushing past top-left clamps without shrinking width/height
+        val clampedTL = ScreenRegionCaptureController.translateSelectionClamped(
+            selLeft = 200f,
+            selTop = 300f,
+            selRight = 500f,
+            selBottom = 700f,
+            dx = -500f,
+            dy = -500f,
+            boundsLeft = 80f,
+            boundsTop = 120f,
+            boundsRight = 1000f,
+            boundsBottom = 2000f
+        )
+        assertEquals(80f, clampedTL.left, 0.01f)
+        assertEquals(120f, clampedTL.top, 0.01f)
+        assertEquals(300f, clampedTL.width, 0.01f)
+        assertEquals(400f, clampedTL.height, 0.01f)
+
+        // Pushing past bottom-right clamps without shrinking width/height
+        val clampedBR = ScreenRegionCaptureController.translateSelectionClamped(
+            selLeft = 200f,
+            selTop = 300f,
+            selRight = 500f,
+            selBottom = 700f,
+            dx = 900f,
+            dy = 1800f,
+            boundsLeft = 80f,
+            boundsTop = 120f,
+            boundsRight = 1000f,
+            boundsBottom = 2000f
+        )
+        assertEquals(700f, clampedBR.left, 0.01f)
+        assertEquals(1600f, clampedBR.top, 0.01f)
+        assertEquals(1000f, clampedBR.right, 0.01f)
+        assertEquals(2000f, clampedBR.bottom, 0.01f)
+        assertEquals(300f, clampedBR.width, 0.01f)
+        assertEquals(400f, clampedBR.height, 0.01f)
+    }
 }

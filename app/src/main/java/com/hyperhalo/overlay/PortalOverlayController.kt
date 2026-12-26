@@ -248,8 +248,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var ocrJob: Job? = null
     private var screenRegionCaptureController: ScreenRegionCaptureController? = null
     @Volatile
-    private var gestureBarChargeHaloView: GlowHaloView? = null
-    private var gestureBarChargeAnimator: ValueAnimator? = null
+    private var gestureBarChargeView: GestureBarChargeView? = null
     @Volatile
     private var isGestureBarTransitioning: Boolean = false
     private var lumaCaptureJob: Job? = null
@@ -2155,7 +2154,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         overrideSide: PortalSide? = null,
         forceSmartHold: Boolean = false,
         openBigBangDirectly: Boolean = false,
-        startPointerSession: Boolean = true
+        startPointerSession: Boolean = true,
+        keepCardOnStationaryRelease: Boolean = false,
+        suppressDismissPopup: Boolean = false
     ) {
         if (!Settings.canDrawOverlays(appContext)) {
             SystemToastHelper.show(appContext, "请先在 HyperHalo 中授予悬浮窗权限", Toast.LENGTH_SHORT)
@@ -2171,7 +2172,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             overrideSide = overrideSide,
             forceSmartHold = forceSmartHold,
             openBigBangDirectly = openBigBangDirectly,
-            startPointerSession = startPointerSession
+            startPointerSession = startPointerSession,
+            keepCardOnStationaryRelease = keepCardOnStationaryRelease,
+            suppressDismissPopup = suppressDismissPopup
         )
     }
 
@@ -2755,7 +2758,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         forceSmartHold: Boolean = false,
         fromLiveCharge: Boolean = false,
         openBigBangDirectly: Boolean = false,
-        startPointerSession: Boolean = true
+        startPointerSession: Boolean = true,
+        keepCardOnStationaryRelease: Boolean = false,
+        suppressDismissPopup: Boolean = false
     ) {
         dismissOverlayImmediate(preservePointerSession = fromLiveCharge)
         dismissing = false
@@ -2798,7 +2803,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             setBackgroundColor(Color.parseColor(if (isDark) "#16000000" else "#0A000000"))
             alpha = 0f
         }
-        val initiallyUntouchable = fromLiveCharge || pointerSessionActive
+        val initiallyUntouchable = fromLiveCharge || pointerSessionActive || startPointerSession
         val backdropFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
@@ -5020,15 +5025,31 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 dragController.updateHover(lastContinuousRawX, lastContinuousRawY, fromAutoScroll = true)
                             }
                             if (action == MotionEvent.ACTION_UP &&
+                                keepCardOnStationaryRelease &&
                                 !continuousMoved &&
-                                !dragController.hasActiveTarget() &&
-                                activeTopHint != null &&
-                                activeTopHint?.kind != TopHintKind.QUICK_TRANSLATION &&
-                                topHintDialog?.isShowing == true
+                                !dragController.hasActiveTarget()
                             ) {
-                                promoteTopHintToLingering()
+                                if (!lifted.isWindowGlass) {
+                                    dragCard.animate()
+                                        .setStartDelay(0L)
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(130L)
+                                        .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                                        .start()
+                                }
+                            } else {
+                                if (action == MotionEvent.ACTION_UP &&
+                                    !continuousMoved &&
+                                    !dragController.hasActiveTarget() &&
+                                    activeTopHint != null &&
+                                    activeTopHint?.kind != TopHintKind.QUICK_TRANSLATION &&
+                                    topHintDialog?.isShowing == true
+                                ) {
+                                    promoteTopHintToLingering()
+                                }
+                                dragController.finishDrag(action == MotionEvent.ACTION_UP)
                             }
-                            dragController.finishDrag(action == MotionEvent.ACTION_UP)
                         }
                     }
                 }
@@ -5044,12 +5065,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 pilfer = true,
                 requireFingerDown = true,
                 force = true,
-                preferTransferToCard = isLikelyUnscoped,
+                preferTransferToCard = !suppressDismissPopup && isLikelyUnscoped,
                 targetPkg = targetPkgForSession,
                 touchX = rawAnchorX,
                 touchY = rawAnchorY
             )
-            if (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f) {
+            if (!suppressDismissPopup && (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f)) {
                 dismissRecentAppPopup(payload.sourcePackage)
                 val dismissTok = overlaySessionToken
                 val dismissPkg = payload.sourcePackage
@@ -5063,7 +5084,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 pendingDismissPopupRunnable = followUp
                 mainHandler.postDelayed(followUp, 140L)
             }
-        } else if (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f) {
+        } else if (!suppressDismissPopup && (fromLiveCharge || payload.touchX >= 0f || payload.touchY >= 0f)) {
             dismissRecentAppPopup(payload.sourcePackage)
         }
     }
@@ -6735,14 +6756,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         } else {
             dp(38).toFloat()
         }
-        val halo = GlowHaloView(appContext).apply {
-            edgeMarquee = true
-            compact = false
+        val chargeView = GestureBarChargeView(appContext).apply {
             cornerRadiusPx = cornerPx
-            haloInsetPx = 1.5f * appContext.resources.displayMetrics.density
-            edgeRevealFraction = 0.02f
-            progress = 0f
-            sweepAngle = 0f
+            chargeProgress = 0f
+            glowIntensity = 0f
             alpha = 1f
         }
         val lp = WindowManager.LayoutParams(
@@ -6760,30 +6777,18 @@ class PortalOverlayController private constructor(private val appContext: Contex
             OverlayDesignTokens.configureEdgeToEdgeWindow(this)
         }
         val added = runCatching {
-            wm.addView(halo, lp)
+            wm.addView(chargeView, lp)
             true
         }.getOrDefault(false)
         if (!added) return
 
-        gestureBarChargeHaloView = halo
+        gestureBarChargeView = chargeView
         isGestureBarTransitioning = true
-        val safeDur = durationMs.coerceIn(220L, 480L)
-        gestureBarChargeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = safeDur
-            interpolator = PathInterpolator(0.2f, 0.9f, 0.25f, 1.0f)
-            addUpdateListener { anim ->
-                if (gestureBarChargeHaloView !== halo) return@addUpdateListener
-                val f = anim.animatedValue as Float
-                halo.edgeRevealFraction = 0.02f + 0.98f * f
-                halo.progress = 0.18f + 0.72f * f
-                halo.sweepAngle = f * 300f
-            }
-            start()
-        }
+        chargeView.startCharging(durationMs)
     }
 
     fun hideChargingHaloForCaptureSync() {
-        if (!isGestureBarTransitioning && gestureBarChargeHaloView == null) return
+        if (!isGestureBarTransitioning && gestureBarChargeView == null) return
         val isMain = Looper.myLooper() == Looper.getMainLooper()
         if (isMain) {
             cancelGestureBarEdgeTransition(animate = false)
@@ -6798,29 +6803,23 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         runCatching { latch.await(120L, java.util.concurrent.TimeUnit.MILLISECONDS) }
-        // Let SurfaceFlinger flush clean frames without the transition halo before captureDisplay.
+        // Let SurfaceFlinger flush clean frames without the transition aurora before captureDisplay.
         runCatching { Thread.sleep(38L) }
     }
 
     fun cancelGestureBarEdgeTransition(animate: Boolean = true) {
-        gestureBarChargeAnimator?.cancel()
-        gestureBarChargeAnimator = null
         isGestureBarTransitioning = false
-        val halo = gestureBarChargeHaloView ?: return
-        gestureBarChargeHaloView = null
+        val chargeView = gestureBarChargeView ?: return
+        gestureBarChargeView = null
         val wm = windowManager ?: return
         if (!animate) {
-            runCatching { wm.removeView(halo) }
+            chargeView.stopImmediate()
+            runCatching { wm.removeView(chargeView) }
             return
         }
-        halo.animate()
-            .alpha(0f)
-            .setDuration(130L)
-            .setInterpolator(DecelerateInterpolator(1.3f))
-            .withEndAction {
-                runCatching { wm.removeView(halo) }
-            }
-            .start()
+        chargeView.stopAndFadeOut {
+            runCatching { wm.removeView(chargeView) }
+        }
     }
 
     fun openGestureBarScreenCapture(
@@ -6836,6 +6835,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val screenW = metrics.width
         val effectivePkg = sourcePkg.ifBlank { appContext.packageName }
 
+        val resolvePreferredSide: (Float) -> PortalSide = { anchorX ->
+            when (PortalPrefs.settings.value.defaultDockSide) {
+                "LEFT" -> PortalSide.LEFT
+                "RIGHT" -> PortalSide.RIGHT
+                else -> if (anchorX >= screenW * 0.5f) PortalSide.LEFT else PortalSide.RIGHT
+            }
+        }
+
         val presentFrozenCanvas: (String) -> Unit = { resolvedPath ->
             if (Settings.canDrawOverlays(appContext) && !isAnyOverlayActive()) {
                 cancelGestureBarEdgeTransition(animate = false)
@@ -6845,12 +6852,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     imagePath = resolvedPath,
                     onRegionCropped = { croppedPath, screenRect, liveDrag, touchX, touchY ->
                         screenRegionCaptureController = null
-                        val defaultSide = PortalPrefs.settings.value.defaultDockSide
-                        val preferredSide = when (defaultSide) {
-                            "LEFT" -> PortalSide.LEFT
-                            "RIGHT" -> PortalSide.RIGHT
-                            else -> if (screenRect.centerX() >= screenW / 2) PortalSide.LEFT else PortalSide.RIGHT
-                        }
+                        val sideAnchorX = if (liveDrag && touchX >= 0f) touchX else screenRect.centerX().toFloat()
+                        val preferredSide = resolvePreferredSide(sideAnchorX)
                         showPortal(
                             PortalPayload(
                                 type = PayloadType.SCREENSHOT,
@@ -6867,13 +6870,20 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 requireCharge = false
                             ),
                             overrideSide = preferredSide,
-                            startPointerSession = liveDrag
+                            startPointerSession = liveDrag,
+                            keepCardOnStationaryRelease = liveDrag,
+                            suppressDismissPopup = true
                         )
                     },
                     onDismissed = {
                         screenRegionCaptureController = null
                     },
-                    ambientEdgeHalo = true
+                    ambientEdgeHalo = true,
+                    onRegionOcr = { croppedPath, screenRect ->
+                        screenRegionCaptureController = null
+                        val preferredSide = resolvePreferredSide(screenRect.centerX().toFloat())
+                        runOcrAndOpenBigBang(croppedPath, effectivePkg, preferredSide)
+                    }
                 )
                 screenRegionCaptureController = controller
                 if (!controller.show()) {
