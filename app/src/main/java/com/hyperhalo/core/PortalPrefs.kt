@@ -19,6 +19,8 @@ data class PortalSettings(
     val bypassAppLongPressBlock: Boolean = true,
     val hookMiuiContentExtension: Boolean = true,
     val takeoverTaplusPopup: Boolean = true,
+    val autoDismissNativePopup: Boolean = true,
+    val gestureBarScreenCapture: Boolean = true,
     val bypassTaplusCloudBlacklist: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
     val useHyperLightSfg: Boolean = true,
@@ -47,6 +49,8 @@ object PortalPrefs {
     private const val KEY_BYPASS_LONG_PRESS = "bypass_long_press"
     private const val KEY_HOOK_CONTENT_EXT = "hook_content_extension"
     private const val KEY_TAKEOVER_TAPLUS = "takeover_taplus_popup"
+    private const val KEY_AUTO_DISMISS_NATIVE_POPUP = "auto_dismiss_native_popup"
+    private const val KEY_GESTURE_BAR_CAPTURE = "gesture_bar_screen_capture"
     private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_USE_HYPERLIGHT_SFG = "use_hyperlight_sfg"
@@ -252,6 +256,8 @@ object PortalPrefs {
             bypassAppLongPressBlock = source.getBoolean(KEY_BYPASS_LONG_PRESS, true),
             hookMiuiContentExtension = source.getBoolean(KEY_HOOK_CONTENT_EXT, true),
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
+            autoDismissNativePopup = source.getBoolean(KEY_AUTO_DISMISS_NATIVE_POPUP, true),
+            gestureBarScreenCapture = source.getBoolean(KEY_GESTURE_BAR_CAPTURE, true),
             bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
@@ -300,6 +306,8 @@ object PortalPrefs {
                 .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
                 .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
                 .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
+                .putBoolean(KEY_AUTO_DISMISS_NATIVE_POPUP, next.autoDismissNativePopup)
+                .putBoolean(KEY_GESTURE_BAR_CAPTURE, next.gestureBarScreenCapture)
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
                 .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)

@@ -2,9 +2,11 @@ package com.hyperhalo.xposed
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -27,7 +29,9 @@ import android.util.SparseArray
 import android.view.View
 import android.widget.ImageView
 import com.hyperhalo.BuildConfig
+import com.hyperhalo.core.AnimatedMediaConverter
 import io.github.libxposed.api.XposedInterface
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.Reference
 import java.lang.reflect.Modifier
@@ -73,7 +77,7 @@ object AnimatedMediaExtractor {
         val roots: List<File>
     )
 
-    private data class DiskContainerHit(
+    internal data class DiskContainerHit(
         val format: String,
         val file: File?,
         val bytes: ByteArray?,
@@ -82,6 +86,9 @@ object AnimatedMediaExtractor {
 
     private const val TAG = "HyperHalo.Extractor"
     private const val PKG_DOUYIN = "com.ss.android.ugc.aweme"
+    private const val PKG_DOUYIN_LITE = "com.ss.android.ugc.aweme.lite"
+    private const val PKG_XIAOHONGSHU = "com.xingin.xhs"
+    private const val PKG_COOLAPK = "com.coolapk.market"
     private const val PKG_QQ = "com.tencent.mobileqq"
     private const val PKG_TIM = "com.tencent.tim"
     private const val PKG_WECHAT = "com.tencent.mm"
@@ -132,6 +139,10 @@ object AnimatedMediaExtractor {
     }
 
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
+    private const val MAX_STATIC_ORIGINAL_BYTES = 20L * 1024L * 1024L
+    private const val MIN_STATIC_ORIGINAL_BYTES = 1024L
+    private const val MIN_STATIC_LONG_SIDE = 240
+    private const val MIN_STATIC_SHORT_SIDE = 80
     private const val MAX_CACHED_BYTES = 2 * 1024 * 1024
     private const val WECHAT_SINGLE_CACHE_TOTAL_BYTES = 4 * 1024 * 1024
     private const val CACHE_ROOT_TTL_MS = 120_000L
@@ -144,13 +155,17 @@ object AnimatedMediaExtractor {
     private const val WECHAT_CACHE_MAX = 12
 
     private val frescoRootsCache = ConcurrentHashMap<String, CachedRoots>()
+    private val warmRootsStarted = AtomicBoolean(false)
     private val runtimeHooksInstalled = AtomicBoolean(false)
+    private val imageDecoderHookInstalled = AtomicBoolean(false)
     private val classCacheLock = Any()
     private val animatedViewClassCache = WeakHashMap<Class<*>, Boolean>()
     private val animatedDrawableClassCache = WeakHashMap<Class<*>, Boolean>()
     private val loadingOrPlaceholderClassCache = WeakHashMap<Class<*>, Boolean>()
     private val drawableSourceFiles: MutableMap<Any, File> =
         Collections.synchronizedMap(WeakHashMap<Any, File>())
+    private val drawableSourceBytes: MutableMap<Any, ByteArray> =
+        Collections.synchronizedMap(WeakHashMap<Any, ByteArray>())
     private val encodedDrawableGifCache: MutableMap<Drawable, ByteArray> =
         Collections.synchronizedMap(WeakHashMap<Drawable, ByteArray>())
     private val wechatDrawableBytes: MutableMap<Any, ByteArray> =
@@ -212,9 +227,9 @@ object AnimatedMediaExtractor {
      * permanent I/O interception overhead and third-party risk-control exposure.
      */
     fun installRuntimeHooks(xposed: XposedInterface, pkgName: String, classLoader: ClassLoader?) {
-        if (pkgName != PKG_DOUYIN && pkgName != PKG_WECHAT) return
-        if (!runtimeHooksInstalled.compareAndSet(false, true)) return
         xposedRef = xposed
+        val imgDecHooked = installImageDecoderHook(xposed)
+        if (!runtimeHooksInstalled.compareAndSet(false, true)) return
 
         val libraHooked = false
 
@@ -247,8 +262,351 @@ object AnimatedMediaExtractor {
         XposedReflect.logInfo(
             xposed,
             TAG,
-            "runtime hooks in $pkgName (libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
+            "runtime hooks in $pkgName (imgDec=$imgDecHooked, libra=$libraHooked, wechatAppHook=$appOnCreateHooked)"
         )
+    }
+
+    private fun installImageDecoderHook(xposed: XposedInterface): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        if (!imageDecoderHookInstalled.compareAndSet(false, true)) return true
+        var hookedAny = false
+        val overloads = listOf(
+            arrayOf<Class<*>>(ImageDecoder.Source::class.java),
+            arrayOf<Class<*>>(ImageDecoder.Source::class.java, ImageDecoder.OnHeaderDecodedListener::class.java)
+        )
+        for (paramTypes in overloads) {
+            runCatching {
+                val method = ImageDecoder::class.java.getDeclaredMethod("decodeDrawable", *paramTypes)
+                xposed.hook(method).intercept { chain ->
+                    val res = chain.proceed()
+                    if (res is AnimatedImageDrawable) {
+                        runCatching {
+                            val source = chain.getArg(0) ?: return@runCatching
+                            recordAnimatedImageDecoderSource(res, source)
+                        }
+                    } else if (res is Drawable) {
+                        runCatching {
+                            val source = chain.getArg(0) ?: return@runCatching
+                            recordStaticImageDecoderFile(res, source)
+                        }
+                    }
+                    res
+                }
+                hookedAny = true
+            }
+        }
+        return hookedAny
+    }
+
+    private fun recordAnimatedImageDecoderSource(drawable: AnimatedImageDrawable, source: Any) {
+        var cur: Class<*>? = source.javaClass
+        var steps = 0
+        var fallbackBuffer: ByteBuffer? = null
+        while (cur != null && cur != Any::class.java && steps < 4) {
+            val fields = cur.declaredFields
+            // Prefer well-known field names first.
+            val ordered = fields.sortedBy { f ->
+                when (f.name) {
+                    "mFile" -> 0
+                    "mBuffer" -> 1
+                    else -> 2
+                }
+            }
+            for (field in ordered) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(source)
+                }.getOrNull() ?: continue
+                if (value is File && value.isFile && value.length() in 16L..MAX_MEDIA_BYTES) {
+                    drawableSourceFiles[drawable] = value
+                    return
+                }
+                if (value is ByteBuffer && fallbackBuffer == null) {
+                    fallbackBuffer = value
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+        val buf = fallbackBuffer ?: return
+        val dup = buf.asReadOnlyBuffer()
+        dup.rewind()
+        val remaining = dup.remaining()
+        if (remaining in 16..MAX_CACHED_BYTES) {
+            val bytes = ByteArray(remaining)
+            dup.get(bytes)
+            drawableSourceBytes[drawable] = bytes
+        }
+    }
+
+    private fun recordStaticImageDecoderFile(drawable: Drawable, source: Any) {
+        var cur: Class<*>? = source.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 4) {
+            val ordered = cur.declaredFields.sortedBy { f -> if (f.name == "mFile") 0 else 1 }
+            for (field in ordered) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(source)
+                }.getOrNull() ?: continue
+                if (value is File && value.isFile && value.length() in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) {
+                    drawableSourceFiles[drawable] = value
+                    return
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+    }
+
+    internal fun detectStaticOriginalImageExt(bytes: ByteArray): String? {
+        if (bytes.size < 12) return null
+        // Reject GIF and other animated containers immediately.
+        if (bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte()
+        ) {
+            return null
+        }
+        // JPEG
+        if (bytes[0] == 0xFF.toByte() &&
+            bytes[1] == 0xD8.toByte() &&
+            bytes[2] == 0xFF.toByte()
+        ) {
+            return "jpg"
+        }
+        // Static PNG (reject APNG with acTL before IDAT)
+        if (isPngSignature(bytes)) {
+            return if (detectContainerFormat(bytes) == "apng") null else "png"
+        }
+        // Static WebP (reject ANIM / VP8X animation flag / ANMF)
+        if (bytes.size >= 16 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+        ) {
+            if (detectContainerFormat(bytes) == "webp") return null
+            if (containsAscii(bytes, min(bytes.size, 512), "ANMF")) return null
+            return "webp"
+        }
+        // HEIF / HEIC
+        if (bytes.size >= 16 &&
+            bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) {
+            if (matchesAscii4(bytes, 8, 'h', 'e', 'i', 'c') ||
+                matchesAscii4(bytes, 8, 'h', 'e', 'i', 'x') ||
+                matchesAscii4(bytes, 8, 'm', 'i', 'f', '1') ||
+                matchesAscii4(bytes, 8, 'm', 's', 'f', '1')
+            ) {
+                return "heic"
+            }
+        }
+        return null
+    }
+
+    fun extractOriginalStaticImageFromView(
+        view: View,
+        isCancelled: () -> Boolean = { false }
+    ): ExtractedMedia? {
+        if (isCancelled()) return null
+        val ownKeyedTags = collectKeyedTags(view)
+        val controllerPair = findControllerInfo(view, ownKeyedTags)
+        val isFresco = controllerPair.controllers.isNotEmpty() || controllerPair.holders.isNotEmpty()
+        val drawables = LinkedHashSet<Drawable>(8)
+        for (ctrl in controllerPair.controllers) {
+            collectControllerDrawables(ctrl).forEach { extra ->
+                drawables.addAll(collectUnwrappedDrawables(extra, isFrescoHierarchy = true))
+            }
+        }
+        drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFresco))
+
+        // 1. Direct ImageDecoder source file on drawables
+        for (d in drawables) {
+            if (isCancelled()) return null
+            drawableSourceFiles[d]?.let { file ->
+                inspectStaticOriginalFile(file)?.let { return it }
+            }
+        }
+
+        // 2. Fresco DraweeController -> ImageRequest -> source file / file URI / disk cache
+        for (ctrl in controllerPair.controllers) {
+            if (isCancelled()) return null
+            extractStaticFromFrescoController(view.javaClass.classLoader, ctrl)?.let { return it }
+        }
+
+        // 3. Fast bounded object scan (depth <= 2) on view & drawables for local File / file:// Uri
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        for (d in drawables) {
+            if (isCancelled()) return null
+            scanObjectForStaticFile(d, depth = 0, visited = visited)?.let { return it }
+        }
+        if (!isCancelled()) {
+            scanObjectForStaticFile(view, depth = 0, visited = visited)?.let { return it }
+        }
+
+        // 4. High-res in-memory Bitmap fallback (only when no disk file was found)
+        if (!isCancelled()) {
+            for (d in drawables) {
+                val bmp = (d as? BitmapDrawable)?.bitmap ?: continue
+                if (bmp.isRecycled) continue
+                val w = bmp.width
+                val h = bmp.height
+                if (max(w, h) >= 900 && w.toLong() * h.toLong() >= 480_000L) {
+                    val (outW, outH) = computeCaptureTargetSize(w, h)
+                    val safeBmp = runCatching {
+                        val sw = if (bmp.config == Bitmap.Config.HARDWARE) {
+                            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
+                        } else {
+                            bmp
+                        }
+                        val scaled = if (outW != sw.width || outH != sw.height) {
+                            Bitmap.createScaledBitmap(sw, outW, outH, true).also {
+                                if (sw !== bmp && it !== sw && !sw.isRecycled) sw.recycle()
+                            }
+                        } else {
+                            sw
+                        }
+                        val baos = ByteArrayOutputStream()
+                        val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                        if (scaled !== bmp && !scaled.isRecycled) scaled.recycle()
+                        if (ok) baos.toByteArray() else null
+                    }.getOrNull()
+                    if (safeBmp != null && safeBmp.size >= MIN_STATIC_ORIGINAL_BYTES) {
+                        return ExtractedMedia("jpg", safeBmp)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun inspectStaticOriginalFile(file: File?): ExtractedMedia? {
+        if (file == null || !file.isFile) return null
+        if (isLikelyLoadingOrPlaceholderSource(file.path)) return null
+        val len = file.length()
+        if (len !in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) return null
+        return runCatching {
+            val header = file.inputStream().use { input ->
+                val buf = ByteArray(512)
+                val n = input.read(buf)
+                if (n <= 0) ByteArray(0) else buf.copyOf(n)
+            }
+            val ext = detectStaticOriginalImageExt(header) ?: return@runCatching null
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val maxSide = max(opts.outWidth, opts.outHeight)
+            val minSide = min(opts.outWidth, opts.outHeight)
+            if (maxSide < MIN_STATIC_LONG_SIDE || minSide < MIN_STATIC_SHORT_SIDE) return@runCatching null
+            val bytes = file.readBytes()
+            if (bytes.size.toLong() !in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) return@runCatching null
+            ExtractedMedia(ext, bytes)
+        }.getOrNull()
+    }
+
+    private fun extractStaticFromFrescoController(cl: ClassLoader?, controller: Any): ExtractedMedia? {
+        val imageRequests = ArrayList<Any>(2)
+        runCatching { XposedReflect.callMethod(controller, "getImageRequest") }.getOrNull()?.let { imageRequests += it }
+        for (fname in listOf("mImageRequest", "y", "v", "n")) {
+            val v = runCatching { XposedReflect.getObjectField(controller, fname) }.getOrNull() ?: continue
+            if (v.javaClass.name.endsWith("ImageRequest") && v !in imageRequests) {
+                imageRequests += v
+            }
+        }
+        for (req in imageRequests) {
+            runCatching { XposedReflect.callMethod(req, "getSourceFile") as? File }
+                .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+            runCatching { XposedReflect.getObjectField(req, "LJFF") as? File }
+                .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+            runCatching { XposedReflect.callMethod(req, "getSourceUri") as? Uri }
+                .getOrNull()?.let { uri ->
+                    if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        inspectStaticOriginalFile(File(uri.path!!))?.let { m -> return m }
+                    }
+                }
+            if (cl != null) {
+                queryFrescoDiskCacheForStaticFile(cl, req)?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+            }
+        }
+        return null
+    }
+
+    private fun queryFrescoDiskCacheForStaticFile(cl: ClassLoader, imageRequest: Any): File? {
+        return runCatching {
+            val factoryClass = XposedReflect.findClass("com.facebook.imagepipeline.core.ImagePipelineFactory", cl)
+            val factory = XposedReflect.callStaticMethod(factoryClass, "getInstance") ?: return null
+            val keyFactoryClass = XposedReflect.findClass("com.facebook.imagepipeline.cache.DefaultCacheKeyFactory", cl)
+            val keyFactory = XposedReflect.callStaticMethod(keyFactoryClass, "getInstance") ?: return null
+            val cacheKey = XposedReflect.callMethod(keyFactory, "getEncodedCacheKey", imageRequest, null)
+                ?: return null
+            for (cacheMethod in listOf("getMainFileCache", "getSmallImageFileCache")) {
+                val diskCache = runCatching { XposedReflect.callMethod(factory, cacheMethod) }.getOrNull() ?: continue
+                val resource = runCatching { XposedReflect.callMethod(diskCache, "getResource", cacheKey) }.getOrNull()
+                    ?: continue
+                val file = runCatching { XposedReflect.callMethod(resource, "getFile") as? File }.getOrNull()
+                if (file != null && file.isFile && file.length() in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) {
+                    return file
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun scanObjectForStaticFile(
+        rawObj: Any?,
+        depth: Int,
+        visited: MutableSet<Any>
+    ): ExtractedMedia? {
+        if (rawObj == null || depth > 2 || visited.size >= 48) return null
+        val obj = when (rawObj) {
+            is Reference<*> -> rawObj.get() ?: return null
+            is AtomicReference<*> -> rawObj.get() ?: return null
+            is Lazy<*> -> if (rawObj.isInitialized()) runCatching { rawObj.value }.getOrNull() ?: return null else return null
+            else -> rawObj
+        }
+        if (!visited.add(obj)) return null
+        if (obj is File) return inspectStaticOriginalFile(obj)
+        if (obj is Uri && obj.scheme == "file" && !obj.path.isNullOrBlank()) {
+            return inspectStaticOriginalFile(File(obj.path!!))
+        }
+        if (depth > 0 && shouldSkipDrawableContainerScan(obj)) return null
+        var cur: Class<*>? = obj.javaClass
+        var steps = 0
+        while (cur != null &&
+            cur != Any::class.java &&
+            !cur.name.startsWith("android.") &&
+            !cur.name.startsWith("java.lang.") &&
+            steps < 3
+        ) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                when (v) {
+                    is File -> inspectStaticOriginalFile(v)?.let { return it }
+                    is Uri -> if (v.scheme == "file" && !v.path.isNullOrBlank()) {
+                        inspectStaticOriginalFile(File(v.path!!))?.let { return it }
+                    }
+                    else -> if (depth < 2 && !shouldSkipDrawableContainerScan(v)) {
+                        scanObjectForStaticFile(v, depth + 1, visited)?.let { return it }
+                    }
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+        return null
     }
 
     private fun recordWeChatCacheKeyBytes(key: String?, bytes: ByteArray) {
@@ -675,13 +1033,52 @@ object AnimatedMediaExtractor {
             }
         }
 
+        if (bytes.size >= 16 && isPngSignature(bytes)) {
+            var off = 8
+            var chunks = 0
+            while (chunks < 64 && off + 8 <= bytes.size) {
+                val len = ((bytes[off].toLong() and 0xFFL) shl 24) or
+                    ((bytes[off + 1].toLong() and 0xFFL) shl 16) or
+                    ((bytes[off + 2].toLong() and 0xFFL) shl 8) or
+                    (bytes[off + 3].toLong() and 0xFFL)
+                if (matchesAscii4(bytes, off + 4, 'a', 'c', 'T', 'L')) {
+                    return "apng"
+                }
+                if (matchesAscii4(bytes, off + 4, 'I', 'D', 'A', 'T') ||
+                    matchesAscii4(bytes, off + 4, 'I', 'E', 'N', 'D')
+                ) {
+                    return null
+                }
+                val nextOff = off.toLong() + 12L + len
+                if (nextOff <= off.toLong() || nextOff > bytes.size.toLong()) {
+                    return null
+                }
+                off = nextOff.toInt()
+                chunks++
+            }
+            return null
+        }
+
         return null
+    }
+
+    private fun isPngSignature(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        return length >= 8 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() &&
+            bytes[7] == 0x0A.toByte()
     }
 
     fun detectAnimatedExt(bytes: ByteArray): String? {
         return when (detectContainerFormat(bytes)) {
             "gif" -> "gif"
             "webp" -> "webp"
+            "apng" -> "apng"
             "heif-seq" -> "heif"
             else -> null
         }
@@ -705,6 +1102,7 @@ object AnimatedMediaExtractor {
         return viewClass.contains("Drawee") ||
             viewClass.contains("URLImageView") ||
             viewClass.contains("RemoteImageView") ||
+            viewClass.contains("AnimatedImageView") ||
             viewClass.contains("MMAnimateView") ||
             viewClass.contains("ChattingEmojiView") ||
             viewClass.contains("EmojiStatusView") ||
@@ -720,7 +1118,11 @@ object AnimatedMediaExtractor {
             clsName.contains("URLDrawable") ||
             clsName.contains("Animated", ignoreCase = true) ||
             clsName.contains("Webp", ignoreCase = true) ||
+            clsName.contains("WebpDrawable") ||
             clsName.contains("Apng", ignoreCase = true) ||
+            clsName.contains("APNGDrawable") ||
+            clsName.contains("FrameAnimationDrawable") ||
+            clsName.contains("MovieDrawable") ||
             clsName.contains("Drawee") ||
             clsName.contains("MMGIFDrawable") ||
             clsName.contains("MMWXGFDrawable")
@@ -778,7 +1180,21 @@ object AnimatedMediaExtractor {
 
     internal fun isLikelyAnimatedViewClass(clazz: Class<*>): Boolean {
         synchronized(classCacheLock) { animatedViewClassCache[clazz] }?.let { return it }
-        val result = isLikelyAnimatedViewClassName(clazz.name)
+        var result = false
+        var cur: Class<*>? = clazz
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 6) {
+            val name = cur.name
+            if (name == "android.widget.ImageView" || name == "android.view.View") {
+                break
+            }
+            if (isLikelyAnimatedViewClassName(name)) {
+                result = true
+                break
+            }
+            cur = cur.superclass
+            steps++
+        }
         synchronized(classCacheLock) {
             if (animatedViewClassCache.size >= CLASS_CACHE_MAX) animatedViewClassCache.clear()
             animatedViewClassCache[clazz] = result
@@ -895,6 +1311,11 @@ object AnimatedMediaExtractor {
         for (d in drawables) {
             drawableSourceFiles[d]?.let { hookedFile ->
                 inspectContainerFile(hookedFile, "hook-drawable:${d.javaClass.simpleName}")?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
+            }
+            drawableSourceBytes[d]?.let { hookedBytes ->
+                inspectContainerBytes(hookedBytes, "hook-drawable-bytes:${d.javaClass.simpleName}")?.let { hit ->
                     handleHit(hit)?.let { return it }
                 }
             }
@@ -1622,6 +2043,31 @@ object AnimatedMediaExtractor {
         return result
     }
 
+    /**
+     * Populates [frescoRootsCache] off the main thread before the user's first long-press
+     * so Douyin/Xiaohongshu cold-start GIF extraction does not pay directory scan latency.
+     */
+    fun warmCacheRootsAsync(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val pkg = appCtx.packageName.orEmpty()
+        val now = System.currentTimeMillis()
+        frescoRootsCache[pkg]?.let { cached ->
+            if (now - cached.timestampMs < CACHE_ROOT_TTL_MS) return
+        }
+        if (!warmRootsStarted.compareAndSet(false, true)) return
+        Thread({
+            try {
+                runCatching { findFrescoCacheRoots(appCtx) }
+            } finally {
+                warmRootsStarted.set(false)
+            }
+        }, "HyperHalo-WarmRoots").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
+        }
+    }
+
     private fun findFrescoCacheRoots(context: Context?): List<File> {
         if (context == null) return emptyList()
         val pkg = context.packageName.orEmpty()
@@ -1642,14 +2088,14 @@ object AnimatedMediaExtractor {
 
         var scannedDirs = 0
         fun scanDir(dir: File?, depth: Int) {
-            if (dir == null || !dir.isDirectory || depth > 3 || scannedDirs >= 256) return
+            if (dir == null || !dir.isDirectory || depth > 4 || scannedDirs >= 384) return
             scannedDirs++
             val children = dir.listFiles() ?: return
             for (child in children) {
                 if (!child.isDirectory) continue
                 if (child.name == "v2.ols100.1") {
                     roots += dir
-                } else if (depth < 3 && scannedDirs < 256) {
+                } else if (depth < 4 && scannedDirs < 384) {
                     scanDir(child, depth + 1)
                 }
             }
@@ -1981,25 +2427,137 @@ object AnimatedMediaExtractor {
         return null
     }
 
-    private fun extractFromGlideOrGifDrawable(drawable: Drawable): DiskContainerHit? {
+    internal fun extractFromGlideOrGifDrawable(drawable: Drawable): DiskContainerHit? {
         val tag = "glide-or-gif:${drawable.javaClass.simpleName}"
         runCatching {
             val buf = XposedReflect.callMethod(drawable, "getBuffer") as? ByteBuffer
             inspectContainerBuffer(buf, tag)?.let { return it }
         }
-        val state = drawable.constantState ?: return null
-        val mGif = runCatching { XposedReflect.getObjectField(state, "mGif") }.getOrNull()
-        if (mGif != null) {
-            for (fieldName in listOf("mFile", "mSrcGifFile", "mCacheFile")) {
-                val f = runCatching { XposedReflect.getObjectField(mGif, fieldName) as? File }.getOrNull()
-                inspectContainerFile(f, tag)?.let { return it }
+        // penfeizhou FrameAnimationDrawable / APNGDrawable / WebPDrawable / GifDrawable
+        extractFromPenfeizhouDrawable(drawable, tag)?.let { return it }
+
+        val state = drawable.constantState
+        if (state != null) {
+            val mGif = runCatching { XposedReflect.getObjectField(state, "mGif") }.getOrNull()
+            if (mGif != null) {
+                for (fieldName in listOf("mFile", "mSrcGifFile", "mCacheFile")) {
+                    val f = runCatching { XposedReflect.getObjectField(mGif, fieldName) as? File }.getOrNull()
+                    inspectContainerFile(f, tag)?.let { return it }
+                }
+            }
+            val frameLoader = runCatching { XposedReflect.getObjectField(state, "frameLoader") }.getOrNull()
+            if (frameLoader != null) {
+                for (decoderName in listOf("gifDecoder", "webpDecoder")) {
+                    val decoder = runCatching { XposedReflect.getObjectField(frameLoader, decoderName) }.getOrNull()
+                        ?: continue
+                    for (fieldName in listOf("rawData", "data", "mData")) {
+                        val buf = runCatching { XposedReflect.getObjectField(decoder, fieldName) as? ByteBuffer }.getOrNull()
+                        inspectContainerBuffer(buf, tag)?.let { return it }
+                    }
+                }
             }
         }
-        val frameLoader = runCatching { XposedReflect.getObjectField(state, "frameLoader") }.getOrNull() ?: return null
-        val decoder = runCatching { XposedReflect.getObjectField(frameLoader, "gifDecoder") }.getOrNull() ?: return null
-        for (fieldName in listOf("rawData", "data", "mData")) {
-            val buf = runCatching { XposedReflect.getObjectField(decoder, fieldName) as? ByteBuffer }.getOrNull()
-            inspectContainerBuffer(buf, tag)?.let { return it }
+
+        // Obfuscation-resilient bounded type-based scan over drawable & drawable.constantState
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        scanDrawableForRawContainer(drawable, depth = 0, visited = visited, tag = "$tag:scan")?.let { return it }
+        if (state != null) {
+            scanDrawableForRawContainer(state, depth = 0, visited = visited, tag = "$tag:state-scan")?.let { return it }
+        }
+        return null
+    }
+
+    private fun extractFromPenfeizhouDrawable(drawable: Drawable, tag: String): DiskContainerHit? {
+        val decoder = runCatching {
+            XposedReflect.getObjectField(drawable, "frameSeqDecoder")
+        }.getOrNull() ?: return null
+        val loader = runCatching {
+            XposedReflect.getObjectField(decoder, "mLoader")
+        }.getOrNull() ?: return null
+        val pTag = "$tag:penfeizhou"
+        for (fieldName in listOf("mFile", "file")) {
+            val f = runCatching { XposedReflect.getObjectField(loader, fieldName) as? File }.getOrNull()
+            inspectContainerFile(f, pTag)?.let { return it }
+        }
+        for (fieldName in listOf("mBuffer", "mByteBuffer", "buffer")) {
+            val b = runCatching { XposedReflect.getObjectField(loader, fieldName) as? ByteBuffer }.getOrNull()
+            inspectContainerBuffer(b, pTag)?.let { return it }
+        }
+        for (fieldName in listOf("mBytes", "bytes", "mData")) {
+            val arr = runCatching { XposedReflect.getObjectField(loader, fieldName) as? ByteArray }.getOrNull()
+            inspectContainerBytes(arr ?: continue, pTag)?.let { return it }
+        }
+        // Fallback: bounded scan on mLoader for obfuscated File/ByteBuffer/ByteArray fields
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        return scanDrawableForRawContainer(loader, depth = 2, visited = visited, tag = pTag)
+    }
+
+    private fun shouldSkipDrawableContainerScan(obj: Any): Boolean {
+        if (obj is View || obj is Context || obj is Paint || obj is Bitmap ||
+            obj is Matrix || obj is Rect || obj is RectF || obj is Path ||
+            obj is ColorFilter || obj is Region
+        ) {
+            return true
+        }
+        val clsName = obj.javaClass.name
+        return clsName.startsWith("android.") || clsName.startsWith("java.lang.")
+    }
+
+    internal fun scanDrawableForRawContainer(
+        rawObj: Any?,
+        depth: Int = 0,
+        visited: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>()),
+        tag: String = "test"
+    ): DiskContainerHit? {
+        if (rawObj == null || depth > 3 || visited.size >= 64) return null
+        val obj = when (rawObj) {
+            is Reference<*> -> rawObj.get() ?: return null
+            is AtomicReference<*> -> rawObj.get() ?: return null
+            is Lazy<*> -> if (rawObj.isInitialized()) runCatching { rawObj.value }.getOrNull() ?: return null else return null
+            else -> rawObj
+        }
+        if (!visited.add(obj)) return null
+        if (obj is File) return inspectContainerFile(obj, tag)
+        if (obj is ByteBuffer) return inspectContainerBuffer(obj, tag)
+        if (obj is ByteArray) return inspectContainerBytes(obj, tag)
+        if (depth > 0 && shouldSkipDrawableContainerScan(obj)) return null
+
+        // Check zero-arg getBuffer() / getData() methods returning ByteBuffer or ByteArray
+        for (methodName in listOf("getBuffer", "getData")) {
+            val res = runCatching { XposedReflect.callMethod(obj, methodName) }.getOrNull()
+            when (res) {
+                is ByteBuffer -> inspectContainerBuffer(res, "$tag:$methodName")?.let { return it }
+                is ByteArray -> inspectContainerBytes(res, "$tag:$methodName")?.let { return it }
+            }
+        }
+
+        var cur: Class<*>? = obj.javaClass
+        var steps = 0
+        while (cur != null &&
+            cur != Any::class.java &&
+            !cur.name.startsWith("android.") &&
+            !cur.name.startsWith("java.lang.") &&
+            steps < 4
+        ) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val valObj = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                when (valObj) {
+                    is File -> inspectContainerFile(valObj, "$tag:${field.name}")?.let { return it }
+                    is ByteBuffer -> inspectContainerBuffer(valObj, "$tag:${field.name}")?.let { return it }
+                    is ByteArray -> inspectContainerBytes(valObj, "$tag:${field.name}")?.let { return it }
+                    else -> {
+                        if (depth < 3 && !shouldSkipDrawableContainerScan(valObj)) {
+                            scanDrawableForRawContainer(valObj, depth + 1, visited, tag)?.let { return it }
+                        }
+                    }
+                }
+            }
+            cur = cur.superclass
+            steps++
         }
         return null
     }
@@ -2168,6 +2726,10 @@ object AnimatedMediaExtractor {
         }
         if (clsName.contains("AnimatedDrawable") ||
             clsName.contains("GifDrawable") ||
+            clsName.contains("WebpDrawable") ||
+            clsName.contains("APNGDrawable") ||
+            clsName.contains("FrameAnimationDrawable") ||
+            clsName.contains("MovieDrawable") ||
             clsName.contains("MMGIFDrawable")
         ) {
             val count = callIntMethod(drawable, "getFrameCount") ?: 0
@@ -2438,11 +3000,24 @@ object AnimatedMediaExtractor {
         hit: DiskContainerHit,
         isCancelled: () -> Boolean = { false }
     ): Pair<ByteArray, String>? {
-        val file = hit.file ?: return null
-        if (!file.exists() || !file.isFile || isCancelled()) return null
-        if (hit.format == "heif-seq") {
+        if (isCancelled()) return null
+        val file = hit.file
+        if (hit.format == "heif-seq" && file != null && file.exists() && file.isFile) {
             decodeHeifSequenceWithMmr(file, isCancelled)?.let { gifBytes ->
                 return gifBytes to "${hit.source}:mmr-gif"
+            }
+        }
+        if (hit.format == "apng" || hit.format == "webp") {
+            AnimatedMediaConverter.transcodeAnimatedSourceToGif(
+                sourceFile = file,
+                sourceBytes = hit.bytes,
+                maxSide = MAX_ENCODE_SIDE,
+                maxFrames = MAX_ENCODE_FRAMES,
+                isCancelled = isCancelled
+            )?.let { gifBytes ->
+                if (gifBytes.size >= 32 && detectContainerFormat(gifBytes) == "gif") {
+                    return gifBytes to "${hit.source}:imgdec-gif"
+                }
             }
         }
         return null
@@ -2853,7 +3428,9 @@ object AnimatedMediaExtractor {
             val peekLen = min(remaining, 32)
             val peek = ByteArray(peekLen)
             dup.get(peek)
-            if (!hasPotentialAnimatedMagic(peek, peekLen)) return@runCatching null
+            if (!hasPotentialAnimatedMagic(peek, peekLen) && !isPngSignature(peek, peekLen)) {
+                return@runCatching null
+            }
 
             val headerLen = min(remaining, 512)
             val header = if (headerLen <= peekLen) {

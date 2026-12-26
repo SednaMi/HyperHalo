@@ -2,9 +2,11 @@ package com.hyperhalo.xposed
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class AnimatedMediaExtractorTest {
 
@@ -229,5 +231,76 @@ class AnimatedMediaExtractorTest {
         assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.animated.webp.WebPImage"))
         assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.imagepipeline.image.CloseableStaticBitmap"))
         assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("android.graphics.drawable.BitmapDrawable"))
+    }
+
+    private fun buildPngChunk(type: String, data: ByteArray): ByteArray {
+        val out = ByteArray(12 + data.size)
+        out[0] = ((data.size ushr 24) and 0xFF).toByte()
+        out[1] = ((data.size ushr 16) and 0xFF).toByte()
+        out[2] = ((data.size ushr 8) and 0xFF).toByte()
+        out[3] = (data.size and 0xFF).toByte()
+        type.toByteArray(Charsets.US_ASCII).copyInto(out, destinationOffset = 4)
+        data.copyInto(out, destinationOffset = 8)
+        return out
+    }
+
+    @Test
+    fun `detectContainerFormat distinguishes APNG with acTL before IDAT from static PNG`() {
+        val pngSig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val ihdr = buildPngChunk("IHDR", ByteArray(13))
+        val actl = buildPngChunk("acTL", ByteArray(8))
+        val idat = buildPngChunk("IDAT", ByteArray(16))
+        val iend = buildPngChunk("IEND", ByteArray(0))
+
+        val apng = pngSig + ihdr + actl + idat + iend
+        assertEquals("apng", AnimatedMediaExtractor.detectContainerFormat(apng))
+        assertEquals("apng", AnimatedMediaExtractor.detectAnimatedExt(apng))
+
+        val staticPng = pngSig + ihdr + idat + iend
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(staticPng))
+        assertNull(AnimatedMediaExtractor.detectAnimatedExt(staticPng))
+
+        // acTL after IDAT must not be treated as APNG
+        val actlAfterIdat = pngSig + ihdr + idat + actl + iend
+        assertNull(AnimatedMediaExtractor.detectContainerFormat(actlAfterIdat))
+    }
+
+    @Test
+    fun `isLikelyAnimatedViewClass walks superclass chain for Drawee subclasses`() {
+        open class FakeSimpleDraweeWidget
+        class ObfuscatedFeedImage : FakeSimpleDraweeWidget()
+
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClass(ObfuscatedFeedImage::class.java))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedViewClassName("com.example.ui.AnimatedImageView"))
+    }
+
+    @Test
+    fun `scanDrawableForRawContainer extracts obfuscated Glide and WebpDrawable ByteBuffers`() {
+        class ObfDecoder(val b: ByteBuffer)
+        class ObfLoader(val a: ObfDecoder)
+        class ObfState(val x: ObfLoader)
+        class ObfDrawable(val a: ObfState)
+
+        val gifBytes = "GIF89a0123456789abcdef".toByteArray(Charsets.US_ASCII)
+        val gifDrawable = ObfDrawable(ObfState(ObfLoader(ObfDecoder(ByteBuffer.wrap(gifBytes)))))
+        val gifHit = AnimatedMediaExtractor.scanDrawableForRawContainer(gifDrawable)
+        assertNotNull(gifHit)
+        assertEquals("gif", gifHit?.format)
+        assertEquals(gifBytes.size, gifHit?.bytes?.size)
+
+        val webpBytes = "RIFF1234WEBPVP8X0000000000ANIM0000".toByteArray(Charsets.US_ASCII)
+        val webpDrawable = ObfDrawable(ObfState(ObfLoader(ObfDecoder(ByteBuffer.wrap(webpBytes)))))
+        val webpHit = AnimatedMediaExtractor.scanDrawableForRawContainer(webpDrawable)
+        assertNotNull(webpHit)
+        assertEquals("webp", webpHit?.format)
+        assertEquals(webpBytes.size, webpHit?.bytes?.size)
+    }
+
+    @Test
+    fun `isLikelyAnimatedDrawableClassName recognizes WebpDrawable APNGDrawable FrameAnimationDrawable and MovieDrawable`() {
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.bumptech.glide.integration.webp.decoder.WebpDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.github.penfeizhou.animation.apng.APNGDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.github.penfeizhou.animation.FrameAnimationDrawable"))
+        assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.example.MovieDrawable"))
     }
 }

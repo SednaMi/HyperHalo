@@ -8,9 +8,10 @@ import kotlin.math.abs
 class CaptureSizePolicyTest {
 
     @Test
-    fun normalImages_keepSmallAndCapLargeAt2048() {
+    fun normalImages_keepSmallAndCapLargeAt4096() {
         assertEquals(1080 to 1920, computeCaptureTargetSize(1080, 1920))
-        assertEquals(2048 to 1365, computeCaptureTargetSize(3000, 2000))
+        assertEquals(3000 to 2000, computeCaptureTargetSize(3000, 2000))
+        assertEquals(4096 to 2731, computeCaptureTargetSize(6000, 4000))
     }
 
     @Test

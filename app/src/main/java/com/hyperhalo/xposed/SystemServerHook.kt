@@ -1,6 +1,7 @@
 package com.hyperhalo.xposed
 
 import android.app.ActivityOptions
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -39,8 +40,10 @@ import com.hyperhalo.core.BackdropContrastResolver
 import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PortalBridgeProvider
+import com.hyperhalo.core.PortalContentFilter
 import com.hyperhalo.overlay.PortalOverlayService
 import io.github.libxposed.api.XposedInterface
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -85,6 +88,8 @@ object SystemServerHook {
     const val ACTION_SYSTEM_OCR = "com.hyperhalo.INTERNAL_SYSTEM_OCR"
     const val ACTION_SYSTEM_LUMA_MAP = "com.hyperhalo.INTERNAL_SYSTEM_LUMA_MAP"
     const val ACTION_STASH_OBSERVER = "com.hyperhalo.INTERNAL_STASH_OBSERVER"
+    const val ACTION_CAPTURE_PREFS = "com.hyperhalo.INTERNAL_CAPTURE_PREFS"
+    const val KEY_GESTURE_BAR_CAPTURE = "gesture_bar_capture"
     const val ACTION_STASH_TRIGGER_BOUNDS = "com.hyperhalo.INTERNAL_STASH_TRIGGER_BOUNDS"
     const val ACTION_DISMISS_NATIVE_SIDEBAR = "com.hyperhalo.INTERNAL_DISMISS_NATIVE_SIDEBAR"
     const val ACTION_LUMA_WATCH = "com.hyperhalo.INTERNAL_LUMA_WATCH"
@@ -126,7 +131,8 @@ object SystemServerHook {
     internal data class AppWindowCandidate(
         val identityHash: Int,
         val type: Int,
-        val flags: Int
+        val flags: Int,
+        val isFocused: Boolean = false
     )
 
     private val ALLOWED_HOST_RELAY_METHODS = setOf(
@@ -255,6 +261,9 @@ object SystemServerHook {
 
     @Volatile
     private var stashActiveHint: Boolean = false
+
+    @Volatile
+    private var stashLikelyHasItems: Boolean = false
 
     @Volatile
     private var wmsInstanceRef: WeakReference<Any>? = null
@@ -427,8 +436,351 @@ object SystemServerHook {
     private val ignoredDispatchers: MutableMap<Any, Boolean> =
         Collections.synchronizedMap(WeakHashMap())
 
+    @Volatile
+    private var xposedInstance: XposedInterface? = null
+    private val gestureBarLock = Any()
+    private val gestureBarTracker = GestureBarHoldTracker(
+        graceMs = 55L,
+        transitionDurationMs = 320L
+    )
+    @Volatile
+    private var gestureBarGraceRunnable: Runnable? = null
+    @Volatile
+    private var gestureBarTransitionSent: Boolean = false
+    @Volatile
+    private var gestureBarLastTriggerUptimeMs: Long = 0L
+
+    @Volatile
+    private var gestureBarCaptureEnabled: Boolean = true
+
+    internal fun isGestureBarLongPressVoiceIntent(
+        action: String?,
+        componentPkg: String?,
+        componentClass: String?,
+        triggerType: String?,
+        startFromKey: String?
+    ): Boolean {
+        if (componentPkg != "com.miui.voiceassist" ||
+            componentClass != "com.xiaomi.voiceassistant.VoiceService"
+        ) {
+            return false
+        }
+        val fromKey = startFromKey?.trim().orEmpty()
+        val fromKeyLower = fromKey.lowercase()
+        if (fromKeyLower.contains("double_click") ||
+            fromKeyLower.contains("power_key") ||
+            fromKeyLower.contains("mi_ai_key")
+        ) {
+            return false
+        }
+        return triggerType.equals("NavLongPress", ignoreCase = true) ||
+            fromKeyLower in setOf(
+                "long_press_fullscreen_gesture_line",
+                "long_press_full_screen_gesture_line"
+            )
+    }
+
+    private fun resolveTopFocusedPackage(): String {
+        val wms = wmsInstanceRef?.get() ?: return ""
+        return withWmsGlobalLock(wms) {
+            val focusedWin = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+            if (focusedWin != null) readWindowIdentity(focusedWin).pkg else null
+        }.orEmpty()
+    }
+
+    private fun resolveDisplayBoundsPx(ctx: Context): Pair<Int, Int> {
+        val dm = ctx.resources.displayMetrics
+        val maxBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                (ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                    ?.maximumWindowMetrics?.bounds
+            }.getOrNull()
+        } else {
+            null
+        }
+        val rawW = maxBounds?.width()?.takeIf { it > 0 }
+            ?: cachedDisplayWidthPx.takeIf { it > 0 }
+            ?: dm.widthPixels
+        val rawH = maxBounds?.height()?.takeIf { it > 0 }
+            ?: dm.heightPixels
+        return rawW to rawH
+    }
+
+    private fun sendGestureBarChargeCancelAsync() {
+        executeSafe(bridgeIpcExecutor, "gestureBarChargeCancel") {
+            val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
+            val identity = Binder.clearCallingIdentity()
+            try {
+                runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_GESTURE_BAR_CHARGE_CANCEL,
+                        null,
+                        null
+                    )
+                }.onFailure { err ->
+                    xposedInstance?.let {
+                        XposedReflect.logWarn(it, TAG, "gestureBar charge_cancel failed: ${err.message}")
+                    }
+                }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private fun cancelGestureBarHold() {
+        val (pending, shouldCancelCharge) = synchronized(gestureBarLock) {
+            val r = gestureBarGraceRunnable
+            val sent = gestureBarTransitionSent
+            gestureBarGraceRunnable = null
+            gestureBarTransitionSent = false
+            gestureBarTracker.reset()
+            r to sent
+        }
+        pending?.let { mainHandler.removeCallbacks(it) }
+        if (shouldCancelCharge) {
+            sendGestureBarChargeCancelAsync()
+        }
+    }
+
+    private fun consumeGestureBarHoldForTrigger() {
+        val pending = synchronized(gestureBarLock) {
+            val r = gestureBarGraceRunnable
+            gestureBarGraceRunnable = null
+            gestureBarTransitionSent = false
+            gestureBarTracker.onTriggerIntercepted()
+            r
+        }
+        pending?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    private fun isTrackingGestureBarHold(): Boolean = gestureBarTracker.isTracking()
+
+    private fun handleGestureBarHoldEvent(event: MotionEvent) {
+        if (!gestureBarCaptureEnabled) {
+            cancelGestureBarHold()
+            return
+        }
+        val ctx = wmsContext ?: resolveSystemContext() ?: return
+        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
+        if (screenW <= 0 || screenH <= 0) return
+        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
+        val x = rawXAt(event, 0)
+        val y = rawYAt(event, 0)
+
+        var toRemove: Runnable? = null
+        var toPost: Pair<Runnable, Long>? = null
+        var shouldCancelCharge = false
+        synchronized(gestureBarLock) {
+            val action = gestureBarTracker.onTouch(
+                actionMasked = event.actionMasked,
+                pointerCount = event.pointerCount,
+                x = x,
+                y = y,
+                screenW = screenW,
+                screenH = screenH,
+                barHeightPx = 64f * density,
+                slopPx = 14f * density
+            )
+            when (action) {
+                is GestureBarHoldTracker.Action.Cancel -> {
+                    toRemove = gestureBarGraceRunnable
+                    gestureBarGraceRunnable = null
+                    if (action.wasTransitioning || gestureBarTransitionSent) {
+                        gestureBarTransitionSent = false
+                        shouldCancelCharge = true
+                    }
+                }
+                is GestureBarHoldTracker.Action.ScheduleGrace -> {
+                    toRemove = gestureBarGraceRunnable
+                    val gen = action.generation
+                    val graceRunnable = object : Runnable {
+                        override fun run() {
+                            val startAction = synchronized(gestureBarLock) {
+                                if (gestureBarGraceRunnable !== this) return@synchronized null
+                                gestureBarGraceRunnable = null
+                                gestureBarTracker.onGraceTimeout(gen)
+                            } ?: return
+                            if (startAction !is GestureBarHoldTracker.Action.StartTransition) return
+
+                            val sysCtx = wmsContext ?: resolveSystemContext()
+                            val km = sysCtx?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                            val topPkg = resolveTopFocusedPackage()
+                            if (sysCtx == null || km?.isKeyguardLocked == true || topPkg == HYPER_HALO_PKG) {
+                                cancelGestureBarHold()
+                                return
+                            }
+
+                            synchronized(gestureBarLock) {
+                                if (!gestureBarTracker.isTransitioning()) return@synchronized
+                                gestureBarTransitionSent = true
+                            }
+
+                            val durationMs = startAction.durationMs
+                            executeSafe(bridgeIpcExecutor, "gestureBarChargeStart") {
+                                val extras = Bundle().apply {
+                                    putString(PortalOverlayService.EXTRA_SOURCE_PKG, topPkg)
+                                    putLong(PortalBridgeProvider.KEY_CHARGE_DURATION_MS, durationMs)
+                                }
+                                val identity = Binder.clearCallingIdentity()
+                                val res = try {
+                                    runCatching {
+                                        sysCtx.contentResolver.call(
+                                            PortalBridgeProvider.CONTENT_URI,
+                                            PortalBridgeProvider.METHOD_GESTURE_BAR_CHARGE_START,
+                                            null,
+                                            extras
+                                        )
+                                    }.onFailure { err ->
+                                        xposedInstance?.let {
+                                            XposedReflect.logWarn(it, TAG, "gestureBar charge_start failed: ${err.message}")
+                                        }
+                                    }.getOrNull()
+                                } finally {
+                                    Binder.restoreCallingIdentity(identity)
+                                }
+                                if (res?.getBoolean(PortalBridgeProvider.KEY_ALLOWED, false) != true) {
+                                    cancelGestureBarHold()
+                                }
+                            }
+                        }
+                    }
+                    gestureBarGraceRunnable = graceRunnable
+                    toPost = graceRunnable to action.delayMs
+                }
+                is GestureBarHoldTracker.Action.StartTransition,
+                is GestureBarHoldTracker.Action.None -> Unit
+            }
+        }
+        toRemove?.let { mainHandler.removeCallbacks(it) }
+        if (shouldCancelCharge) {
+            sendGestureBarChargeCancelAsync()
+        }
+        toPost?.let { (r, delayMs) -> mainHandler.postDelayed(r, delayMs) }
+    }
+
+    private fun triggerGestureBarScreenCaptureFromHook() {
+        executeSafe(bridgeIpcExecutor, "gestureBarScreenCapture") {
+            val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
+            val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km?.isKeyguardLocked == true) return@executeSafe
+
+            val topPkg = resolveTopFocusedPackage()
+            if (topPkg == HYPER_HALO_PKG) {
+                return@executeSafe
+            }
+
+            val allocExtras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, topPkg)
+            }
+            val identity = Binder.clearCallingIdentity()
+            val allocRes = try {
+                runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_ALLOC_SCREEN_CAPTURE,
+                        null,
+                        allocExtras
+                    )
+                }.onFailure { err ->
+                    xposedInstance?.let {
+                        XposedReflect.logWarn(it, TAG, "gestureBar alloc_screen_capture failed: ${err.message}")
+                    }
+                }.getOrNull()
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+            if (allocRes?.getBoolean(PortalBridgeProvider.KEY_ALLOWED, false) != true) {
+                return@executeSafe
+            }
+            val writeUriStr = allocRes.getString(PortalBridgeProvider.KEY_WRITE_URI).orEmpty()
+            val allocatedPath = allocRes.getString(PortalBridgeProvider.KEY_PATH).orEmpty()
+
+            var writeSucceeded = false
+            if (writeUriStr.isNotBlank()) {
+                val cl = systemClassLoader
+                val (rawW, rawH) = resolveDisplayBoundsPx(ctx)
+                if (rawW > 0 && rawH > 0) {
+                    val maxSide = max(rawW, rawH)
+                    val scale = if (maxSide > 2560) 2560f / maxSide.toFloat() else 1f
+                    val capW = (rawW * scale).roundToInt().coerceAtLeast(1)
+                    val capH = (rawH * scale).roundToInt().coerceAtLeast(1)
+                    val token = resolvePrimaryDisplayToken(cl)
+                    if (token == null) {
+                        xposedInstance?.let {
+                            XposedReflect.logWarn(it, TAG, "gestureBarScreenCapture: resolvePrimaryDisplayToken returned null")
+                        }
+                    } else {
+                        val captured = captureDisplayViaSystem(cl, token, capW, capH)
+                        if (captured == null) {
+                            xposedInstance?.let {
+                                XposedReflect.logWarn(it, TAG, "gestureBarScreenCapture: captureDisplayViaSystem returned null (${capW}x${capH})")
+                            }
+                        } else {
+                            val rawBmp = captured.first
+                            val hwBuf = captured.second
+                            var softBmp: Bitmap? = null
+                            val writeIdentity = Binder.clearCallingIdentity()
+                            try {
+                                val bmpToCompress = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                    rawBmp.config == Bitmap.Config.HARDWARE
+                                ) {
+                                    softBmp = rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    softBmp ?: rawBmp
+                                } else {
+                                    rawBmp
+                                }
+                                ctx.contentResolver.openFileDescriptor(Uri.parse(writeUriStr), "wt")?.use { pfd ->
+                                    FileOutputStream(pfd.fileDescriptor).use { fos ->
+                                        writeSucceeded = bmpToCompress.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                                        fos.flush()
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                xposedInstance?.let {
+                                    XposedReflect.logWarn(it, TAG, "gestureBarScreenCapture compress failed: ${t.message}")
+                                }
+                            } finally {
+                                Binder.restoreCallingIdentity(writeIdentity)
+                                runCatching { if (softBmp != null && !softBmp.isRecycled) softBmp.recycle() }
+                                runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
+                                runCatching { hwBuf?.close() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val openExtras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_IMAGE_PATH, allocatedPath)
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, topPkg)
+                putBoolean(PortalBridgeProvider.KEY_CAPTURED, writeSucceeded)
+            }
+            val openIdentity = Binder.clearCallingIdentity()
+            try {
+                runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_OPEN_SCREEN_CAPTURE,
+                        null,
+                        openExtras
+                    )
+                }.onFailure { err ->
+                    xposedInstance?.let {
+                        XposedReflect.logWarn(it, TAG, "gestureBar open_screen_capture failed: ${err.message}")
+                    }
+                }
+            } finally {
+                Binder.restoreCallingIdentity(openIdentity)
+            }
+        }
+    }
+
     fun install(xposed: XposedInterface, classLoader: ClassLoader) {
         xposedRef = xposed
+        xposedInstance = xposed
         systemClassLoader = classLoader
         hookActivityStarter(xposed, classLoader)
         hookTaskMoveToFront(xposed, classLoader)
@@ -963,6 +1315,7 @@ object SystemServerHook {
                             action != ACTION_SYSTEM_OCR &&
                             action != ACTION_SYSTEM_LUMA_MAP &&
                             action != ACTION_STASH_OBSERVER &&
+                            action != ACTION_CAPTURE_PREFS &&
                             action != ACTION_STASH_TRIGGER_BOUNDS &&
                             action != ACTION_DISMISS_NATIVE_SIDEBAR &&
                             action != ACTION_LUMA_WATCH &&
@@ -1020,10 +1373,20 @@ object SystemServerHook {
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
 
+                        if (action == ACTION_CAPTURE_PREFS) {
+                            gestureBarCaptureEnabled = runCatching {
+                                intent.getBooleanExtra(KEY_GESTURE_BAR_CAPTURE, true)
+                            }.getOrDefault(true)
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
                         if (action == ACTION_STASH_OBSERVER) {
                             val active = runCatching { intent.getBooleanExtra("active", false) }.getOrDefault(false)
                             val rescan = runCatching { intent.getBooleanExtra("rescan", false) }.getOrDefault(false)
                             if (active || rescan) {
+                                if (active) {
+                                    stashLikelyHasItems = true
+                                }
                                 val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
                                 val registered = if (messenger != null) {
                                     registerStashMessenger(messenger)
@@ -1031,7 +1394,7 @@ object SystemServerHook {
                                     activeStashMessengerRef.get()?.binder?.isBinderAlive == true
                                 }
                                 stashActiveHint = active && registered
-                                if (stashActiveHint || rescan) {
+                                if (stashActiveHint || stashLikelyHasItems || rescan) {
                                     scheduleSidebarStateCheck()
                                 }
                             } else {
@@ -1258,6 +1621,46 @@ object SystemServerHook {
                 throw NoSuchMethodException("${amsClass.name}#broadcastIntentWithFeature")
             }
             XposedReflect.logInfo(xposed, TAG, "AMS pointer session hook installed")
+
+            runCatching {
+                XposedReflect.hookAllMethods(xposed, amsClass, "startService") { chain ->
+                    try {
+                        if (gestureBarCaptureEnabled && chain.args.size == 7) {
+                            val service = chain.getArg(1) as? Intent
+                            if (service != null && isGestureBarLongPressVoiceIntent(
+                                    action = service.action,
+                                    componentPkg = service.component?.packageName,
+                                    componentClass = service.component?.className,
+                                    triggerType = runCatching { service.getStringExtra("triggerType") }.getOrNull(),
+                                    startFromKey = runCatching {
+                                        service.getStringExtra("voice_assist_start_from_key")
+                                    }.getOrNull()
+                                )
+                            ) {
+                                val ctx = wmsContext ?: resolveSystemContext()
+                                val km = ctx?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                                val topPkg = resolveTopFocusedPackage()
+                                val fireMs = SystemClock.uptimeMillis()
+                                if (km?.isKeyguardLocked != true &&
+                                    topPkg != HYPER_HALO_PKG &&
+                                    fireMs - gestureBarLastTriggerUptimeMs >= 900L
+                                ) {
+                                    gestureBarLastTriggerUptimeMs = fireMs
+                                    consumeGestureBarHoldForTrigger()
+                                    triggerGestureBarScreenCaptureFromHook()
+                                    return@hookAllMethods service.component
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        XposedReflect.logWarn(xposed, TAG, "AMS startService gestureBar hook error: ${t.message}")
+                    }
+                    chain.proceed()
+                }
+                XposedReflect.logInfo(xposed, TAG, "AMS startService gesture-bar hook installed")
+            }.onFailure {
+                XposedReflect.logWarn(xposed, TAG, "AMS startService gesture-bar hook skipped (${it.message})")
+            }
         }.onFailure {
             XposedReflect.logWarn(xposed, TAG, "AMS pointer session hook skipped (${it.message})")
         }
@@ -1356,7 +1759,10 @@ object SystemServerHook {
             }
         }
         if (activePointerSessionRef.get() != null) {
+            cancelGestureBarHold()
             dispatchGlobalPointerEvent(event)
+        } else {
+            handleGestureBarHoldEvent(event)
         }
     }
 
@@ -1389,7 +1795,8 @@ object SystemServerHook {
                     }
                     if (activePointerSessionRef.get() == null &&
                         event.actionMasked == MotionEvent.ACTION_MOVE &&
-                        !isTrackingEdgeMoveForSidebar()
+                        !isTrackingEdgeMoveForSidebar() &&
+                        !isTrackingGestureBarHold()
                     ) {
                         if (event.eventTime - lastMiuiMoveEventTimeMs >= 800L) {
                             lastMiuiMoveEventTimeMs = event.eventTime
@@ -1423,7 +1830,8 @@ object SystemServerHook {
                     val event = chain.getArg(0) as? MotionEvent ?: return@hookAllMethods chain.proceed()
                     if (activePointerSessionRef.get() == null &&
                         event.actionMasked == MotionEvent.ACTION_MOVE &&
-                        !isTrackingEdgeMoveForSidebar()
+                        !isTrackingEdgeMoveForSidebar() &&
+                        !isTrackingGestureBarHold()
                     ) {
                         return@hookAllMethods chain.proceed()
                     }
@@ -1641,6 +2049,7 @@ object SystemServerHook {
             activeStashDeathRecipient = null
         }
         stashActiveHint = false
+        stashLikelyHasItems = false
         synchronized(sidebarCheckLock) {
             sidebarCheckPending.set(false)
             sidebarCheckFirstScheduledMs = 0L
@@ -1665,7 +2074,7 @@ object SystemServerHook {
                 activeNativeSidebarRef = null
             }
         }
-        return stashActiveHint || activeStashMessengerRef.get() != null
+        return stashActiveHint || stashLikelyHasItems || activeStashMessengerRef.get() != null
     }
 
     private fun hookNativeSidebarWindows(xposed: XposedInterface, classLoader: ClassLoader) {
@@ -2341,6 +2750,7 @@ object SystemServerHook {
             if (bridgeReply != null) {
                 if (!bridgeReply.getBoolean(com.hyperhalo.core.PortalBridgeProvider.KEY_HAS_STASH, true)) {
                     stashActiveHint = false
+                    stashLikelyHasItems = false
                     lastSidebarVisible = false
                     lastSidebarRect = null
                     activeNativeSidebarRef = null
@@ -3447,7 +3857,7 @@ object SystemServerHook {
             for (winState in windowMap.values) {
                 if (winState == null) continue
                 val vis = readWindowVisibility(winState, emptyList())
-                if (vis != 0 || !isWindowAttrAlphaVisible(winState)) continue
+                if (vis != 0) continue
                 out += System.identityHashCode(winState)
             }
             out
@@ -3457,6 +3867,13 @@ object SystemServerHook {
             downBaselineAtMs = downMs
             downBaselineDismissed = false
         }
+    }
+
+    private fun isWindowExitingOrDestroying(winState: Any): Boolean {
+        return runCatching { XposedReflect.getObjectField(winState, "mAnimatingExit") as? Boolean == true }.getOrDefault(false) ||
+            runCatching { XposedReflect.getObjectField(winState, "mRemoveOnExit") as? Boolean == true }.getOrDefault(false) ||
+            runCatching { XposedReflect.getObjectField(winState, "mDestroying") as? Boolean == true }.getOrDefault(false) ||
+            runCatching { XposedReflect.getObjectField(winState, "mRemoved") as? Boolean == true }.getOrDefault(false)
     }
 
     internal fun isLikelyDismissiblePopupType(type: Int): Boolean =
@@ -3471,19 +3888,28 @@ object SystemServerHook {
     internal fun hasNewlyAppearedDismissiblePopup(
         currentWindows: List<AppWindowCandidate>,
         baselineWindowHashes: Set<Int>,
-        hasFreshBaseline: Boolean
+        hasFreshBaseline: Boolean,
+        focusedWindowHash: Int = 0,
+        targetPkg: String = ""
     ): Boolean {
         if (!hasFreshBaseline) return false
+        if (focusedWindowHash == 0) return false
         val hasBaseActivity = currentWindows.any {
             it.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION &&
                 it.identityHash in baselineWindowHashes
         }
         if (!hasBaseActivity) return false
+        val isShortVideoApp = targetPkg in PortalContentFilter.VIDEO_SPEED_APPS
         return currentWindows.any { win ->
-            win.identityHash !in baselineWindowHashes &&
+            win.identityHash == focusedWindowHash &&
+                win.identityHash !in baselineWindowHashes &&
                 isFocusableTouchableWindow(win.flags) &&
-                (isLikelyDismissiblePopupType(win.type) ||
-                    win.type == WindowManager.LayoutParams.TYPE_APPLICATION)
+                if (isShortVideoApp) {
+                    isLikelyDismissiblePopupType(win.type)
+                } else {
+                    isLikelyDismissiblePopupType(win.type) ||
+                        win.type == WindowManager.LayoutParams.TYPE_APPLICATION
+                }
         }
     }
 
@@ -3516,26 +3942,32 @@ object SystemServerHook {
         if (!hasFreshBaseline || alreadyDismissed) return
 
         val wms = wmsInstanceRef?.get() ?: return
-        val candidates = withWmsGlobalLock(wms) {
+        val snapshot = withWmsGlobalLock(wms) {
             val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
-                ?: return@withWmsGlobalLock emptyList<AppWindowCandidate>()
+                ?: return@withWmsGlobalLock (0 to emptyList<AppWindowCandidate>())
+            val focusedWin = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+            val focusedHash = focusedWin?.let { System.identityHashCode(it) } ?: 0
             val out = ArrayList<AppWindowCandidate>(4)
             for (winState in windowMap.values) {
                 if (winState == null) continue
                 val vis = readWindowVisibility(winState, emptyList())
-                if (vis != 0 || !isWindowAttrAlphaVisible(winState)) continue
+                if (vis != 0 || !isWindowAttrAlphaVisible(winState) || isWindowExitingOrDestroying(winState)) continue
                 val attrs = XposedReflect.getObjectField(winState, "mAttrs") ?: continue
                 val pkg = XposedReflect.getObjectField(attrs, "packageName") as? String ?: continue
                 if (pkg != targetPkg) continue
                 val type = runCatching { XposedReflect.getIntField(attrs, "type") }.getOrDefault(-1)
                 val flags = runCatching { XposedReflect.getIntField(attrs, "flags") }.getOrDefault(0)
                 if (type > 0) {
-                    out += AppWindowCandidate(System.identityHashCode(winState), type, flags)
+                    val idHash = System.identityHashCode(winState)
+                    out += AppWindowCandidate(idHash, type, flags, isFocused = idHash == focusedHash)
                 }
             }
-            out
-        }.orEmpty()
-        if (!hasNewlyAppearedDismissiblePopup(candidates, baselineHashes, hasFreshBaseline)) return
+            focusedHash to out
+        } ?: (0 to emptyList())
+        val focusedHash = snapshot.first
+        val candidates = snapshot.second
+        if (!hasNewlyAppearedDismissiblePopup(candidates, baselineHashes, hasFreshBaseline, focusedHash, targetPkg)) return
 
         val shouldInject = synchronized(downBaselineLock) {
             if (downBaselineDismissed || downBaselineAtMs != baselineMs) {

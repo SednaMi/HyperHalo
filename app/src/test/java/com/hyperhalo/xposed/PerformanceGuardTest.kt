@@ -10,10 +10,10 @@ import org.junit.Test
 class PerformanceGuardTest {
 
     @Test
-    fun `pre-extract stationary delay is within 180 to 200 ms`() {
+    fun `pre-extract stationary delay is within 100 to 140 ms`() {
         assertTrue(
-            "PRE_EXTRACT_DELAY_MS=${ContentCaptureHook.PRE_EXTRACT_DELAY_MS} must be in 180..200",
-            ContentCaptureHook.PRE_EXTRACT_DELAY_MS in 180L..200L
+            "PRE_EXTRACT_DELAY_MS=${ContentCaptureHook.PRE_EXTRACT_DELAY_MS} must be in 100..140",
+            ContentCaptureHook.PRE_EXTRACT_DELAY_MS in 100L..140L
         )
     }
 
@@ -152,21 +152,24 @@ class PerformanceGuardTest {
             SystemServerHook.hasNewlyAppearedDismissiblePopup(
                 listOf(baseWin, newFocusablePanel),
                 baselineWindowHashes = setOf(10),
-                hasFreshBaseline = true
+                hasFreshBaseline = true,
+                focusedWindowHash = newFocusablePanel.identityHash
             )
         )
         assertTrue(
             SystemServerHook.hasNewlyAppearedDismissiblePopup(
                 listOf(baseWin, newFocusableDialog),
                 baselineWindowHashes = setOf(10),
-                hasFreshBaseline = true
+                hasFreshBaseline = true,
+                focusedWindowHash = newFocusableDialog.identityHash
             )
         )
         assertTrue(
             SystemServerHook.hasNewlyAppearedDismissiblePopup(
                 listOf(baseWin, newAttachedDialog),
                 baselineWindowHashes = setOf(10),
-                hasFreshBaseline = true
+                hasFreshBaseline = true,
+                focusedWindowHash = newAttachedDialog.identityHash
             )
         )
     }

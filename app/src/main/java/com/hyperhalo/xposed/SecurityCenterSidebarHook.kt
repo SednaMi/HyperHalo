@@ -34,10 +34,10 @@ object SecurityCenterSidebarHook {
     private const val STABILITY_POLL_MS = 36L
     private const val STABILITY_TOLERANCE_PX = 2
     private const val MAX_STABILITY_WAIT_MS = 450L
-    private const val MAX_EMPTY_POLL_MS = 480L
+    private const val MAX_EMPTY_POLL_MS = 700L
     private const val SETTLE_RECHECK_MS = 160L
     private const val SETTLE_DRIFT_THRESHOLD_PX = 4
-    private const val EMPTY_STASH_BACKOFF_MS = 3_000L
+    private const val EMPTY_STASH_BACKOFF_MS = 800L
 
     private data class SidebarScanResult(
         val rect: NativeSidebarGeometry.ScreenRect,
@@ -197,6 +197,7 @@ object SecurityCenterSidebarHook {
                         stashEmptyUntilMs = 0L
                         reportHidden(appCtx)
                     } else {
+                        stashEmptyUntilMs = 0L
                         val roots = synchronized(trackedRoots) {
                             trackedRoots.keys.filter { it.isAttachedToWindow }
                         }
@@ -235,6 +236,7 @@ object SecurityCenterSidebarHook {
         }
         val attachListener = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
+                stashEmptyUntilMs = 0L
                 scheduleStabilityWatch(v)
             }
 
@@ -247,6 +249,7 @@ object SecurityCenterSidebarHook {
             }
         }
         trackedRoots[root] = TrackedRoot(WeakReference(root), title, layoutListener, attachListener)
+        stashEmptyUntilMs = 0L
         root.addOnLayoutChangeListener(layoutListener)
         root.addOnAttachStateChangeListener(attachListener)
         scheduleStabilityWatch(root)

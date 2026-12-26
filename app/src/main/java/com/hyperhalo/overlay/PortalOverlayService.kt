@@ -162,6 +162,33 @@ class PortalOverlayService : Service() {
             }
         }
 
+        fun startGestureBarChargeFromBridge(context: Context, durationMs: Long) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).startGestureBarEdgeTransition(durationMs)
+            }
+        }
+
+        fun cancelGestureBarChargeFromBridge(context: Context) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx).cancelGestureBarEdgeTransition(animate = true)
+            }
+        }
+
+        fun openScreenCaptureFromBridge(
+            context: Context,
+            imagePath: String?,
+            sourcePkg: String,
+            captured: Boolean
+        ) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx)
+                    .openGestureBarScreenCapture(imagePath, sourcePkg, captured)
+            }
+        }
+
         fun openDemo(
             context: Context,
             sampleText: String,

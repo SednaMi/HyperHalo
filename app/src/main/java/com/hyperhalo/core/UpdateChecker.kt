@@ -17,6 +17,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.URI
+import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
 data class UpdateInfo(
@@ -28,6 +30,8 @@ data class UpdateInfo(
     val downloadUrl: String
 )
 
+internal class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
 /**
  * Checks GitHub Releases (SednaMi/HyperHalo) for newer signed APK releases.
  */
@@ -35,6 +39,8 @@ object UpdateChecker {
 
     const val REPO_URL = "https://github.com/SednaMi/HyperHalo"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/SednaMi/HyperHalo/releases/latest"
+    private const val LATEST_RELEASE_WEB_URL = "$REPO_URL/releases/latest"
+    private const val RELEASE_TAG_PATH_PREFIX = "/SednaMi/HyperHalo/releases/tag/"
     private const val MAX_RESPONSE_BYTES = 256L * 1024L
     private val ALLOWED_HOSTS = setOf(
         "github.com",
@@ -48,6 +54,13 @@ object UpdateChecker {
             .writeTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -76,14 +89,31 @@ object UpdateChecker {
         if (!forceRefresh) {
             cachedUpdate?.let { return@withContext Result.success(it) }
         }
-        try {
-            val request = Request.Builder()
-                .url(LATEST_RELEASE_API)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "HyperHalo/$currentVersion")
-                .build()
+        val result = checkLatestReleaseWithFetchers(
+            currentVersion = currentVersion,
+            fetchApiJson = {
+                val request = Request.Builder()
+                    .url(LATEST_RELEASE_API)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "HyperHalo/$currentVersion")
+                    .build()
+                executeCancellable(request)
+            },
+            fetchLatestRedirectLocation = {
+                fetchLatestReleaseRedirectLocation(currentVersion)
+            }
+        )
+        result.onSuccess { cachedUpdate = it }
+        result
+    }
 
-            val rawBody = executeCancellable(request)
+    internal suspend fun checkLatestReleaseWithFetchers(
+        currentVersion: String,
+        fetchApiJson: suspend () -> String,
+        fetchLatestRedirectLocation: suspend () -> String?
+    ): Result<UpdateInfo> {
+        return try {
+            val rawBody = fetchApiJson()
             val root = json.parseToJsonElement(rawBody).jsonObject
             val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
             require(tagName.isNotBlank()) { "未获取到最新版本号" }
@@ -120,12 +150,89 @@ object UpdateChecker {
                 releaseUrl = htmlUrl,
                 downloadUrl = apkUrl
             )
-            cachedUpdate = info
             Result.success(info)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: HttpStatusException) {
+            if (e.code == 403 || e.code == 429) {
+                try {
+                    val location = fetchLatestRedirectLocation()
+                    val tag = extractTagFromReleaseRedirect(location) ?: throw e
+                    Result.success(buildFallbackUpdateInfo(currentVersion, tag))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (fallbackError: Throwable) {
+                    Result.failure(fallbackError)
+                }
+            } else {
+                Result.failure(e)
+            }
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    internal fun extractTagFromReleaseRedirect(location: String?): String? {
+        val raw = location?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val withoutFragmentOrQuery = raw.substringBefore('#').substringBefore('?')
+        val path = if (withoutFragmentOrQuery.startsWith("/")) {
+            withoutFragmentOrQuery
+        } else {
+            val uri = runCatching { URI(withoutFragmentOrQuery) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            val host = uri.host?.lowercase().orEmpty()
+            if (scheme != "https" || host != "github.com") return null
+            uri.rawPath.orEmpty()
+        }
+        if (!path.startsWith(RELEASE_TAG_PATH_PREFIX)) return null
+        val encodedTag = path.removePrefix(RELEASE_TAG_PATH_PREFIX).trim()
+        if (encodedTag.isEmpty() || encodedTag.contains('/')) return null
+        val decoded = runCatching {
+            URLDecoder.decode(encodedTag, Charsets.UTF_8.name())
+        }.getOrNull()?.trim().orEmpty()
+        return decoded.takeIf { it.isNotEmpty() && !it.contains('/') }
+    }
+
+    internal fun buildFallbackUpdateInfo(currentVersion: String, tagName: String): UpdateInfo {
+        val trimmedTag = tagName.trim()
+        val tagUrl = "$REPO_URL/releases/tag/$trimmedTag"
+        return UpdateInfo(
+            currentVersion = currentVersion.removePrefix("v").removePrefix("V"),
+            latestVersion = trimmedTag.removePrefix("v").removePrefix("V"),
+            hasUpdate = isNewerVersion(trimmedTag, currentVersion),
+            releaseNotes = "",
+            releaseUrl = tagUrl,
+            downloadUrl = tagUrl
+        )
+    }
+
+    private suspend fun fetchLatestReleaseRedirectLocation(currentVersion: String): String? {
+        val request = Request.Builder()
+            .url(LATEST_RELEASE_WEB_URL)
+            .header("User-Agent", "HyperHalo/$currentVersion")
+            .build()
+        return suspendCancellableCoroutine { cont ->
+            val call = noRedirectClient.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use { resp ->
+                            if (resp.code in 300..399) {
+                                resp.header("Location")
+                            } else {
+                                throw HttpStatusException(resp.code)
+                            }
+                        }
+                    }
+                    if (cont.isActive) cont.resumeWith(result)
+                }
+            })
         }
     }
 
@@ -141,7 +248,7 @@ object UpdateChecker {
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
                         response.use { resp ->
-                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                            if (!resp.isSuccessful) throw HttpStatusException(resp.code)
                             val source = resp.body?.source() ?: error("empty response")
                             source.request(MAX_RESPONSE_BYTES)
                             val readLen = minOf(source.buffer.size, MAX_RESPONSE_BYTES)

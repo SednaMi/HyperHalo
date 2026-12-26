@@ -72,8 +72,8 @@ internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
             1f
         }
         min(1f, min(sideScale, pixelScale))
-    } else if (longest > 2048) {
-        2048f / longest.toFloat()
+    } else if (longest > 4096) {
+        4096f / longest.toFloat()
     } else {
         1f
     }
@@ -140,7 +140,7 @@ object ContentCaptureHook {
     private const val PKG_CONTENT_EXTENSION = "com.miui.contentextension"
     private const val TOUCH_STATE_STALE_TTL_MS = 15_000L
     private const val DEFAULT_HOLD_THRESHOLD_MS = 680
-    internal const val PRE_EXTRACT_DELAY_MS = 190L
+    internal const val PRE_EXTRACT_DELAY_MS = 110L
     private const val PREFS_REFRESH_TTL_MS = 5000L
     private const val MOVE_SLOP_DP = 16f
     private const val DRAG_THRESHOLD_DP = 28f
@@ -192,6 +192,8 @@ object ContentCaptureHook {
     private var baselineWindowHashes: Set<Int> = emptySet()
     @Volatile
     private var baselineCapturedAtMs: Long = 0L
+    @Volatile
+    private var lastDismissedBaselineAtMs: Long = 0L
     private var forwardTargetRootRef: WeakReference<View>? = null
     private var forwardDownTimeMs: Long = 0L
     private var forwardLastEventTimeMs: Long = 0L
@@ -510,6 +512,11 @@ object ContentCaptureHook {
             }.onFailure {
                 XposedReflect.logWarn(xposed, TAG, "runtime hooks skipped in $pkgName: ${it.message}")
             }
+            runCatching {
+                LivePhotoExtractor.installRuntimeHooks(xposed, pkgName, classLoader)
+            }.onFailure {
+                XposedReflect.logWarn(xposed, TAG, "live photo hooks skipped in $pkgName: ${it.message}")
+            }
             hookWindowTouchPreExtract(xposed, pkgName)
             hookActivityResumeForTapCapture(xposed, pkgName)
             if (enableLongPressDrag) {
@@ -814,6 +821,48 @@ object ContentCaptureHook {
                         }
                         break
                     }
+                    // Try Live Photo (Motion Photo JPEG+MP4) if animated extraction missed.
+                    if (mediaTokenSeq.get() == seq) {
+                        val live = runCatching {
+                            LivePhotoExtractor.extractFromView(view, coverBitmapHint = null) {
+                                mediaTokenSeq.get() != seq
+                            }
+                        }.getOrNull()
+                        if (live != null && mediaTokenSeq.get() == seq) {
+                            relayed = runCatching {
+                                relayLivePhotoToBridge(appCtx, live, hostPkg, downX, downY, token)
+                            }.getOrDefault(false)
+                            if (relayed && BuildConfig.DEBUG) {
+                                XposedReflect.logInfo(
+                                    xposed,
+                                    TAG,
+                                    "relayed live photo (${live.jpegMotionPhotoBytes.size}B) via ${live.source} in $hostPkg"
+                                )
+                            }
+                            break
+                        }
+                    }
+                    // Try original full-resolution static image before breaking on isStatic.
+                    if (mediaTokenSeq.get() == seq) {
+                        val staticMedia = runCatching {
+                            AnimatedMediaExtractor.extractOriginalStaticImageFromView(view) {
+                                mediaTokenSeq.get() != seq
+                            }
+                        }.getOrNull()
+                        if (staticMedia != null && mediaTokenSeq.get() == seq) {
+                            relayed = runCatching {
+                                relayStaticImageToBridge(appCtx, staticMedia, hostPkg, downX, downY, token)
+                            }.getOrDefault(false)
+                            if (relayed && BuildConfig.DEBUG) {
+                                XposedReflect.logInfo(
+                                    xposed,
+                                    TAG,
+                                    "relayed static ${staticMedia.ext} (${staticMedia.bytes.size}B) in $hostPkg"
+                                )
+                            }
+                            break
+                        }
+                    }
                     val isStatic = runCatching {
                         AnimatedMediaExtractor.isLoadedStaticImageView(view)
                     }.getOrDefault(false)
@@ -885,6 +934,12 @@ object ContentCaptureHook {
             }
             if (view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
                 imageHits += view
+            } else if (imageHits.isEmpty() &&
+                leafHits.size < 3 &&
+                (view is android.view.TextureView || view is android.view.SurfaceView) &&
+                view.width >= minLeafPx && view.height >= minLeafPx
+            ) {
+                leafHits += view
             } else if (leafHits.size < 3 && view !is ViewGroup && view.width >= minLeafPx && view.height >= minLeafPx) {
                 leafHits += view
             }
@@ -1112,6 +1167,11 @@ object ContentCaptureHook {
                                 sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
                                 return@execute
                             }
+                            val livePath = tryWriteLivePhotoViaBridge(appCtx, v, snapshot?.first)
+                            if (livePath != null) {
+                                sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY)
+                                return@execute
+                            }
                         }
                         val imgPath = if (snapshot != null && !snapshot.first.isRecycled) {
                             writeRawBitmapViaBridge(appCtx, snapshot.first)
@@ -1141,6 +1201,54 @@ object ContentCaptureHook {
             val media = AnimatedMediaExtractor.extractFromView(view) ?: return null
             writeBytesToBridge(context, media.ext, media.bytes)
         }.getOrNull()
+    }
+
+    private fun tryWriteLivePhotoViaBridge(context: Context, view: View, coverHint: Bitmap?): String? {
+        return runCatching {
+            val live = LivePhotoExtractor.extractFromView(view, coverHint) ?: return null
+            writeBytesToBridge(context, "mvimg", live.jpegMotionPhotoBytes)
+        }.getOrNull()
+    }
+
+    private fun relayLivePhotoToBridge(
+        context: Context,
+        live: LivePhotoExtractor.LivePhotoResult,
+        pkgName: String,
+        touchX: Float,
+        touchY: Float,
+        token: String = ""
+    ): Boolean {
+        return runCatching {
+            val path = writeBytesToBridge(context, "mvimg", live.jpegMotionPhotoBytes)
+            if (path == null) {
+                XposedReflect.logWarn(xposedRef, TAG, "relay live photo writeBytesToBridge null in $pkgName")
+                return@runCatching false
+            }
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
+                putString(PortalOverlayService.EXTRA_IMAGE_PATH, path)
+                putString(PortalOverlayService.EXTRA_TYPE, PayloadType.LIVE_PHOTO.name)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+                if (token.isNotBlank()) {
+                    putString(PortalBridgeProvider.KEY_TOKEN, token)
+                }
+            }
+            val res = callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA,
+                arg = token.ifBlank { null },
+                extras = extras,
+                awaitReply = true
+            )
+            val ok = res?.getBoolean("ok", false) == true
+            if (!ok) {
+                XposedReflect.logWarn(xposedRef, TAG, "relay live photo cache_recent_media failed in $pkgName")
+            }
+            ok
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposedRef, TAG, "relayLivePhotoToBridge error in $pkgName: ${err.message}")
+        }.getOrDefault(false)
     }
 
     private fun beginRecentMediaOnBridge(
@@ -1196,6 +1304,43 @@ object ContentCaptureHook {
                 method = PortalBridgeProvider.METHOD_CLEAR_RECENT_MEDIA
             )
         }
+    }
+
+    private fun relayStaticImageToBridge(
+        context: Context,
+        media: AnimatedMediaExtractor.ExtractedMedia,
+        pkgName: String,
+        touchX: Float,
+        touchY: Float,
+        token: String = ""
+    ): Boolean {
+        return runCatching {
+            val path = writeBytesToBridge(context, media.ext, media.bytes)
+            if (path == null) {
+                XposedReflect.logWarn(xposedRef, TAG, "relay static writeBytesToBridge null in $pkgName")
+                return@runCatching false
+            }
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, pkgName)
+                putString(PortalOverlayService.EXTRA_IMAGE_PATH, path)
+                putString(PortalOverlayService.EXTRA_TYPE, PayloadType.IMAGE.name)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+                if (token.isNotBlank()) {
+                    putString(PortalBridgeProvider.KEY_TOKEN, token)
+                }
+            }
+            val res = callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_CACHE_RECENT_MEDIA,
+                arg = token.ifBlank { null },
+                extras = extras,
+                awaitReply = true
+            )
+            res?.getBoolean("ok", false) == true
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposedRef, TAG, "relayStaticImageToBridge error in $pkgName: ${err.message}")
+        }.getOrDefault(false)
     }
 
     private fun relayAnimatedMediaToBridge(
@@ -1382,7 +1527,7 @@ object ContentCaptureHook {
                 val hasAlpha = bitmapHasTransparency(finalBitmap)
                 val ext = if (hasAlpha) "png" else "jpg"
                 val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                val quality = if (hasAlpha) 100 else 92
+                val quality = if (hasAlpha) 100 else 96
 
                 val (imagePath, outStream) = openCaptureWriter(context, ext) ?: return@runCatching null
                 val wrote = outStream.use { out ->
@@ -1538,6 +1683,9 @@ object ContentCaptureHook {
     ) {
         val appCtx = decor.context?.applicationContext ?: decor.context
         if (appCtx != null) {
+            if (isResumed) {
+                AnimatedMediaExtractor.warmCacheRootsAsync(appCtx)
+            }
             if (registerReceiver) {
                 ensureTapCaptureReceiver(appCtx, pkgName)
             }
@@ -1896,6 +2044,8 @@ object ContentCaptureHook {
             (now - baselineCapturedAtMs) <= 4500L &&
             roots.any { System.identityHashCode(it) in baselineWindowHashes }
         if (hasFreshBaseline) {
+            if (lastDismissedBaselineAtMs == baselineCapturedAtMs) return
+            lastDismissedBaselineAtMs = baselineCapturedAtMs
             val targets = LinkedHashSet<View>()
             roots.filterTo(targets) { System.identityHashCode(it) !in baselineWindowHashes }
             for (popupRoot in targets) {

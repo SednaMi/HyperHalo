@@ -17,6 +17,35 @@ object SmartEntityExtractor {
         val displayLabel: String
     )
 
+    enum class WeChatMiniProgramLinkKind {
+        SHORT_LINK,    // #小程序://滴滴出行/30CaSJ3X8Lnz4Db
+        WEIXIN_SCHEME, // weixin://dl/business/?t=xxx or ?appid=...
+        WXA_URL        // https://wxaurl.cn/xxx
+    }
+
+    data class WeChatMiniProgramLink(
+        val kind: WeChatMiniProgramLinkKind,
+        val rawLink: String,
+        val displayName: String?,
+        val token: String?
+    )
+
+    private val mpShortLinkRegex = Regex(
+        """#小程序://([^/\s]{1,40})/([A-Za-z0-9_-]{6,64})"""
+    )
+    private val mpWeixinSchemeRegex = Regex(
+        """weixin://dl/business/\?[^\s"'<>）)】\]」』，。！？；]+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val mpWxaUrlRegex = Regex(
+        """https?://wxaurl\.cn/([A-Za-z0-9_-]{6,64})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val mpTrailingPunctuation = setOf(
+        '。', '，', '!', '！', ')', '）', ']', '】', '」', '』', ';', '；', '.', ','
+    )
+    private val mpTokenParamRegex = Regex("""(?:^|&)t=([A-Za-z0-9_-]+)""")
+
     private const val MAX_CODE_TEXT_LEN = 400
     private const val MAX_PHONE_TEXT_LEN = 300
 
@@ -261,6 +290,71 @@ object SmartEntityExtractor {
                         return clean
                     }
                 }
+            }
+        }
+
+        return null
+    }
+
+    fun extractWeChatMiniProgramLink(
+        rawText: String,
+        customCleanRules: List<UrlCleanRule> = emptyList()
+    ): WeChatMiniProgramLink? {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return null
+
+        // 1. Short link: #小程序://name/token (normalize full-width punctuation first)
+        val normalized = trimmed
+            .replace('＃', '#')
+            .replace('：', ':')
+            .replace('／', '/')
+        mpShortLinkRegex.find(normalized)?.let { match ->
+            val name = match.groupValues[1].trim()
+            val token = match.groupValues[2].trim().trimEnd { it in mpTrailingPunctuation }
+            if (name.isNotEmpty() && token.length >= 6) {
+                return WeChatMiniProgramLink(
+                    kind = WeChatMiniProgramLinkKind.SHORT_LINK,
+                    rawLink = "#小程序://$name/$token",
+                    displayName = name,
+                    token = token
+                )
+            }
+        }
+
+        // 2. weixin://dl/business/?...
+        mpWeixinSchemeRegex.find(trimmed)?.let { match ->
+            val rawLink = match.value.trimEnd { it in mpTrailingPunctuation }
+            val query = rawLink.substringAfter('?', "")
+            val token = mpTokenParamRegex.find(query)?.groupValues?.getOrNull(1)
+            return WeChatMiniProgramLink(
+                kind = WeChatMiniProgramLinkKind.WEIXIN_SCHEME,
+                rawLink = rawLink,
+                displayName = null,
+                token = token
+            )
+        }
+
+        // 3. https://wxaurl.cn/xxx (direct regex + UrlExtractor probe for anti-censorship text)
+        mpWxaUrlRegex.find(trimmed)?.let { match ->
+            val token = match.groupValues[1].trimEnd { it in mpTrailingPunctuation }
+            val rawLink = match.value.trimEnd { it in mpTrailingPunctuation }
+            return WeChatMiniProgramLink(
+                kind = WeChatMiniProgramLinkKind.WXA_URL,
+                rawLink = rawLink,
+                displayName = null,
+                token = token
+            )
+        }
+        UrlExtractor.extractFirstUrl(trimmed, customCleanRules)?.let { extractedUrl ->
+            mpWxaUrlRegex.find(extractedUrl)?.let { match ->
+                val token = match.groupValues[1].trimEnd { it in mpTrailingPunctuation }
+                val rawLink = match.value.trimEnd { it in mpTrailingPunctuation }
+                return WeChatMiniProgramLink(
+                    kind = WeChatMiniProgramLinkKind.WXA_URL,
+                    rawLink = rawLink,
+                    displayName = null,
+                    token = token
+                )
             }
         }
 

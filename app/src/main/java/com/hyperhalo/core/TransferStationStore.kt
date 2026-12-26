@@ -283,13 +283,14 @@ object TransferStationStore {
         if (isImage) {
             val src = File(payload.imagePath!!)
             if (!src.exists() || src.length() <= 0L) return null
-            val format = GallerySaver.detectImageFormat(
-                GallerySaver.readFileHeader(src),
-                src.extension
-            )
+            val format = GallerySaver.detectFileFormat(src)
             val id = seq.getAndIncrement()
             val nowMs = System.currentTimeMillis()
-            val effectiveType = if (format.isAnimated) PayloadType.GIF else payload.type
+            val effectiveType = when {
+                format.isAnimated -> PayloadType.GIF
+                format.isLivePhoto -> PayloadType.LIVE_PHOTO
+                else -> payload.type
+            }
             val alreadyInStash = src.absolutePath.contains(STASH_DIR_NAME)
             val item = StashItem(
                 id = id,

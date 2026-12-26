@@ -1,0 +1,136 @@
+package com.hyperhalo.overlay
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class ScreenRegionCropGeometryTest {
+
+    @Test
+    fun `scales screen selection coordinates into bitmap coordinates`() {
+        val b = ScreenRegionCaptureController.computeCropBounds(
+            selLeft = 100f,
+            selTop = 200f,
+            selRight = 500f,
+            selBottom = 600f,
+            viewWidth = 1000,
+            viewHeight = 2000,
+            bitmapWidth = 2000,
+            bitmapHeight = 4000
+        )
+        assertNotNull(b)
+        assertEquals(200, b!!.left)
+        assertEquals(400, b.top)
+        assertEquals(1000, b.right)
+        assertEquals(1200, b.bottom)
+    }
+
+    @Test
+    fun `normalizes inverted drag from bottom-right to top-left`() {
+        val b = ScreenRegionCaptureController.computeCropBounds(
+            selLeft = 600f,
+            selTop = 800f,
+            selRight = 200f,
+            selBottom = 300f,
+            viewWidth = 1000,
+            viewHeight = 2000,
+            bitmapWidth = 1000,
+            bitmapHeight = 2000
+        )
+        assertNotNull(b)
+        assertEquals(200, b!!.left)
+        assertEquals(300, b.top)
+        assertEquals(600, b.right)
+        assertEquals(800, b.bottom)
+    }
+
+    @Test
+    fun `clamps out-of-bounds selection to bitmap bounds`() {
+        val b = ScreenRegionCaptureController.computeCropBounds(
+            selLeft = -50f,
+            selTop = -100f,
+            selRight = 1200f,
+            selBottom = 2500f,
+            viewWidth = 1000,
+            viewHeight = 2000,
+            bitmapWidth = 1080,
+            bitmapHeight = 2400
+        )
+        assertNotNull(b)
+        assertEquals(0, b!!.left)
+        assertEquals(0, b.top)
+        assertEquals(1080, b.right)
+        assertEquals(2400, b.bottom)
+    }
+
+    @Test
+    fun `rejects tiny selection below minCropPx`() {
+        val b = ScreenRegionCaptureController.computeCropBounds(
+            selLeft = 100f,
+            selTop = 100f,
+            selRight = 110f,
+            selBottom = 112f,
+            viewWidth = 1000,
+            viewHeight = 2000,
+            bitmapWidth = 1000,
+            bitmapHeight = 2000,
+            minCropPx = 16
+        )
+        assertNull(b)
+    }
+
+    @Test
+    fun `rejects invalid zero view or bitmap dimensions`() {
+        assertNull(
+            ScreenRegionCaptureController.computeCropBounds(
+                0f, 0f, 200f, 200f, 0, 2000, 1000, 2000
+            )
+        )
+        assertNull(
+            ScreenRegionCaptureController.computeCropBounds(
+                0f, 0f, 200f, 200f, 1000, 2000, 0, 2000
+            )
+        )
+    }
+
+    @Test
+    fun `hitTestSelectionHandle classifies corners edges center and outside`() {
+        val l = 100f
+        val t = 200f
+        val r = 500f
+        val b = 600f
+        val s = 26f
+        val h = ScreenRegionCaptureController.SelectionHandle.values()
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.TOP_LEFT, ScreenRegionCaptureController.hitTestSelectionHandle(105f, 208f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.TOP_RIGHT, ScreenRegionCaptureController.hitTestSelectionHandle(495f, 205f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.BOTTOM_LEFT, ScreenRegionCaptureController.hitTestSelectionHandle(108f, 595f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.BOTTOM_RIGHT, ScreenRegionCaptureController.hitTestSelectionHandle(505f, 604f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.LEFT, ScreenRegionCaptureController.hitTestSelectionHandle(104f, 400f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.RIGHT, ScreenRegionCaptureController.hitTestSelectionHandle(496f, 400f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.TOP, ScreenRegionCaptureController.hitTestSelectionHandle(300f, 204f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.BOTTOM, ScreenRegionCaptureController.hitTestSelectionHandle(300f, 596f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.CENTER, ScreenRegionCaptureController.hitTestSelectionHandle(300f, 400f, l, t, r, b, s))
+        assertEquals(ScreenRegionCaptureController.SelectionHandle.OUTSIDE, ScreenRegionCaptureController.hitTestSelectionHandle(40f, 40f, l, t, r, b, s))
+        assertEquals(10, h.size)
+    }
+
+    @Test
+    fun `buildSmoothRibbonPolygon produces finite smooth tapered vertices wider at head than tail`() {
+        assertNull(ScreenRegionCaptureController.buildSmoothRibbonPolygon(listOf(0f to 0f), 2f, 8f, 6f))
+        val pts = listOf(10f to 100f, 60f to 100f, 110f to 100f, 160f to 100f)
+        val poly = ScreenRegionCaptureController.buildSmoothRibbonPolygon(pts, tailHalfW = 2f, headHalfW = 10f, stepPx = 6f)
+        assertNotNull(poly)
+        val (xs, ys) = poly!!
+        assertEquals(xs.size, ys.size)
+        org.junit.Assert.assertTrue(xs.size > 20)
+        for (i in xs.indices) {
+            org.junit.Assert.assertTrue("non-finite x at $i", xs[i].isFinite())
+            org.junit.Assert.assertTrue("non-finite y at $i", ys[i].isFinite())
+        }
+        val tailHalfSpan = kotlin.math.abs(ys[0] - ys[ys.lastIndex]) * 0.5f
+        val headYRange = ys.filterIndexed { i, _ -> xs[i] in 150f..170f }
+        val headHalfSpan = ((headYRange.maxOrNull() ?: 0f) - (headYRange.minOrNull() ?: 0f)) * 0.5f
+        org.junit.Assert.assertTrue("Expected headHalfSpan ($headHalfSpan) > tailHalfSpan ($tailHalfSpan)", headHalfSpan > tailHalfSpan)
+    }
+}

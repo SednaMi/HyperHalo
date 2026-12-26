@@ -39,10 +39,12 @@ object WeChatScanHook {
     private const val LAUNCHER_ACTIVITY = "com.tencent.mm.ui.LauncherUI"
     private const val BASE_SCAN_UI = "com.tencent.mm.plugin.scanner.ui.BaseScanUI"
     private const val SHARE_IMG_UI = "com.tencent.mm.ui.tools.ShareImgUI"
+    private const val CHECK_WXA_SHORT_LINK_UI = "com.tencent.mm.plugin.appbrand.ui.AppBrandCheckWxaShortLinkUI"
     private const val REQ_CODE_SCAN_GALLERY = 4660
     private const val PENDING_TTL_MS = 8_000L
     private const val CAPTION_TTL_MS = 25_000L
     private const val DISPATCH_DELAY_MS = 180L
+    private const val SHORTLINK_DISPATCH_DELAY_MS = 140L
     private const val BREADCRUMB_FILE = "hyperhalo_pending_qr.txt"
     private const val QR_DIR_NAME = "hyperhalo_qr"
     private const val QR_FILE_PREFIX = "hyperhalo_qr_"
@@ -69,6 +71,10 @@ object WeChatScanHook {
     private var pendingScanUptimeMs: Long = 0L
     private var pendingScanInFlightSeq: Long = 0L
     private var activeBaseScanActivityRef: WeakReference<Activity>? = null
+
+    private val pendingShortLinkLock = Any()
+    private var pendingShortLink: String? = null
+    private var pendingShortLinkUptimeMs: Long = 0L
 
     @Volatile
     private var pendingShareCaption: String? = null
@@ -121,6 +127,8 @@ object WeChatScanHook {
                         activeBaseScanActivityRef = WeakReference(activity)
                     }
                     runCatching { maybeDispatchPendingScan(xposed, activity) }
+                } else if (activity != null && activity.javaClass.name == LAUNCHER_ACTIVITY) {
+                    runCatching { maybeDispatchPendingShortLink(xposed, activity) }
                 }
                 res
             }
@@ -195,6 +203,21 @@ object WeChatScanHook {
             pendingShareCaption = caption
             pendingShareCaptionUptimeMs = SystemClock.uptimeMillis()
             XposedReflect.logInfo(xposed, TAG, "captured pending share caption (${caption.length} chars)")
+        }
+
+        val shortLink = intent?.getStringExtra(HyperFreeformLauncher.EXTRA_WECHAT_MINIPROGRAM_SHORTLINK)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (shortLink != null) {
+            runCatching { intent.removeExtra(HyperFreeformLauncher.EXTRA_WECHAT_MINIPROGRAM_SHORTLINK) }
+            synchronized(pendingShortLinkLock) {
+                pendingShortLink = shortLink
+                pendingShortLinkUptimeMs = SystemClock.uptimeMillis()
+            }
+            XposedReflect.logInfo(xposed, TAG, "captured pending mini program short link (${shortLink.length} chars)")
+            if (activity.javaClass.name == LAUNCHER_ACTIVITY) {
+                maybeDispatchPendingShortLink(xposed, activity)
+            }
         }
 
         val uriStr = intent?.getStringExtra(HyperFreeformLauncher.EXTRA_WECHAT_SCAN_IMAGE_URI)
@@ -373,6 +396,91 @@ object WeChatScanHook {
                 }
             }
         }, 60L)
+    }
+
+    private fun maybeDispatchPendingShortLink(xposed: XposedInterface, activity: Activity) {
+        val hasPending = synchronized(pendingShortLinkLock) {
+            !pendingShortLink.isNullOrBlank()
+        }
+        if (!hasPending) return
+        mainHandler.postDelayed({
+            if (activity.isFinishing || activity.isDestroyed) return@postDelayed
+            dispatchPendingShortLinkNow(xposed, activity)
+        }, SHORTLINK_DISPATCH_DELAY_MS)
+    }
+
+    private fun dispatchPendingShortLinkNow(xposed: XposedInterface, activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val link: String?
+        val capturedAt: Long
+        synchronized(pendingShortLinkLock) {
+            link = pendingShortLink
+            capturedAt = pendingShortLinkUptimeMs
+            pendingShortLink = null
+            pendingShortLinkUptimeMs = 0L
+        }
+        if (link.isNullOrBlank()) return
+        if (SystemClock.uptimeMillis() - capturedAt > PENDING_TTL_MS) return
+
+        runCatching {
+            val cl = activity.classLoader ?: WeChatScanHook::class.java.classLoader
+            val targetCls = XposedReflect.findClass(CHECK_WXA_SHORT_LINK_UI, cl)
+            val sceneName = resolveShortLinkSceneName(targetCls)
+            val launchIntent = Intent(activity, targetCls).apply {
+                putExtra("url", link)
+                putExtra("scene", sceneName)
+                putExtra("need_check", true)
+                putExtra("chatType", 1)
+                putExtra("senderUsername", "")
+                putExtra("show_launchwxatipdialog", false)
+            }
+            activity.startActivity(launchIntent)
+            XposedReflect.logInfo(xposed, TAG, "dispatched mini program short link via $CHECK_WXA_SHORT_LINK_UI (scene=$sceneName)")
+        }.onFailure { err ->
+            XposedReflect.logWarn(xposed, TAG, "failed to launch mini program short link: ${err.message}")
+        }
+    }
+
+    internal fun selectPreferredShortLinkSceneName(enumNames: List<String>): String {
+        val preferred = listOf(
+            "SINGLE_CHATTING",
+            "FAVORITE",
+            "GROUP_CHATTING",
+            "TIME_LINE",
+            "SINGLE_CHAT"
+        )
+        for (candidate in preferred) {
+            if (candidate in enumNames) return candidate
+        }
+        return enumNames.firstOrNull() ?: "SINGLE_CHATTING"
+    }
+
+    private fun resolveShortLinkSceneName(checkActivityClass: Class<*>): String {
+        val enumNames = ArrayList<String>()
+        runCatching {
+            for (method in checkActivityClass.declaredMethods) {
+                for (p in method.parameterTypes) {
+                    if (p.isEnum && p.name.startsWith("com.tencent.mm.pluginsdk.ui.span.")) {
+                        p.enumConstants?.forEach { c ->
+                            (c as? Enum<*>)?.name?.let { enumNames += it }
+                        }
+                        if (enumNames.isNotEmpty()) {
+                            return@runCatching
+                        }
+                    }
+                }
+            }
+            val fallbackEnum = XposedReflect.findClass(
+                "com.tencent.mm.pluginsdk.ui.span.WxaShortLinkScene\$SCENE",
+                checkActivityClass.classLoader
+            )
+            if (fallbackEnum.isEnum) {
+                fallbackEnum.enumConstants?.forEach { c ->
+                    (c as? Enum<*>)?.name?.let { enumNames += it }
+                }
+            }
+        }
+        return selectPreferredShortLinkSceneName(enumNames)
     }
 
     private fun maybeDispatchPendingScan(xposed: XposedInterface, activity: Activity) {

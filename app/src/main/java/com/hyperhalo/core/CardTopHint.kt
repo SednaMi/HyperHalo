@@ -8,6 +8,7 @@ import java.time.ZoneId
  */
 enum class TopHintKind(val priority: Int) {
     OTP_OR_PICKUP_CODE(400),
+    WECHAT_MINIPROGRAM(350),
     QUICK_CONVERSION(300),
     QUICK_TRANSLATION(200),
     NUMBERED_ITEMS(100)
@@ -37,6 +38,14 @@ object CardTopHintResolver {
                 displayLine = "${hit.displayLabel} ${hit.code}",
                 copyValue = hit.code,
                 copyToast = "已复制${hit.displayLabel}：${hit.code}"
+            )
+        }
+        SmartEntityExtractor.extractWeChatMiniProgramLink(rawText, customCleanRules)?.let { mp ->
+            return CardTopHint(
+                kind = TopHintKind.WECHAT_MINIPROGRAM,
+                displayLine = if (!mp.displayName.isNullOrBlank()) "微信小程序 · ${mp.displayName}" else "微信小程序链接",
+                copyValue = mp.rawLink,
+                copyToast = "已复制小程序链接"
             )
         }
         QuickConversionEngine.convert(

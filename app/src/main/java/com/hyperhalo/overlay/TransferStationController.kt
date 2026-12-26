@@ -1269,7 +1269,7 @@ internal class TransferStationController(
                     marginEnd = dp(10)
                 }
             }
-            loadThumbnailAsync(item.imagePath, max(dp(48), dp(120)), thumbView)
+            loadThumbnailAsync(item.imagePath, max(dp(48), dp(220)), thumbView)
             row.addView(thumbView)
 
             val labelCol = LinearLayout(appContext).apply {
@@ -1277,7 +1277,11 @@ internal class TransferStationController(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val title = TextView(appContext).apply {
-                text = if (item.payloadType == com.hyperhalo.core.PayloadType.GIF) "GIF 动图" else "图片"
+                text = when (item.payloadType) {
+                    com.hyperhalo.core.PayloadType.GIF -> "GIF 动图"
+                    com.hyperhalo.core.PayloadType.LIVE_PHOTO -> "实况图"
+                    else -> "图片"
+                }
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setTextColor(if (panelIsDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK)
@@ -3948,7 +3952,7 @@ internal class TransferStationController(
     }
 
     private fun loadThumbnail(path: String, maxSidePx: Int): Bitmap? {
-        val bucketPx = max(maxSidePx, dp(120))
+        val bucketPx = max(maxSidePx, dp(320))
         lookupCachedThumbnail(path, bucketPx)?.let { return it }
         val bmp = decodeThumbnailBitmap(path, bucketPx) ?: return null
         putCachedThumbnail("$path@$bucketPx", bmp)
@@ -3964,7 +3968,10 @@ internal class TransferStationController(
             if (maxDim <= 0) return@runCatching null
             var sample = 1
             while (maxDim / (sample * 2) >= effectiveMaxSide) sample *= 2
-            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            })
         }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
                 val srcFile = File(path)

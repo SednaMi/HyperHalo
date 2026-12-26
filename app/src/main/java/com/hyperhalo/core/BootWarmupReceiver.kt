@@ -3,6 +3,10 @@ package com.hyperhalo.core
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import com.hyperhalo.overlay.PortalOverlayController
+import com.hyperhalo.xposed.SystemServerHook
 
 /**
  * Warms up HyperLight SFG client registration after device boot or package replacement.
@@ -21,7 +25,23 @@ class BootWarmupReceiver : BroadcastReceiver() {
         Thread({
             try {
                 PortalPrefs.init(appCtx)
+                runCatching {
+                    appCtx.sendBroadcast(
+                        Intent(SystemServerHook.ACTION_CAPTURE_PREFS).apply {
+                            setPackage(appCtx.packageName)
+                            putExtra(
+                                SystemServerHook.KEY_GESTURE_BAR_CAPTURE,
+                                PortalPrefs.settings.value.gestureBarScreenCapture
+                            )
+                        }
+                    )
+                }
                 TransferStationStore.init(appCtx)
+                if (!TransferStationStore.isEmpty()) {
+                    Handler(Looper.getMainLooper()).post {
+                        runCatching { PortalOverlayController.getInstance(appCtx) }
+                    }
+                }
                 HyperMaterialHelper.init(appCtx)
                 if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
                     HyperMaterialHelper.refreshSfgSnapshot(appCtx)

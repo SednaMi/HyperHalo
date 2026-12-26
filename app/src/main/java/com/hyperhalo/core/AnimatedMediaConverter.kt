@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.hyperhalo.xposed.Gif89Encoder
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
@@ -82,6 +83,19 @@ object AnimatedMediaConverter {
         payloadType: PayloadType,
         allowBlockingTranscode: Boolean = true
     ): PreparedMedia {
+        if (payloadType == PayloadType.LIVE_PHOTO || format.isLivePhoto || MotionPhotoMuxer.isMotionPhotoFile(sourceFile)) {
+            val targetFile = if (
+                !sourceFile.name.startsWith("MVIMG_", ignoreCase = true) &&
+                allowBlockingTranscode &&
+                !isMainThread()
+            ) {
+                copyAsMotionPhotoFile(context, sourceFile) ?: sourceFile
+            } else {
+                sourceFile
+            }
+            return PreparedMedia(file = targetFile, mimeType = "image/jpeg")
+        }
+
         if (format.ext == "gif") {
             val targetFile = if (
                 !sourceFile.name.endsWith(".gif", ignoreCase = true) &&
@@ -127,6 +141,22 @@ object AnimatedMediaConverter {
         }
 
         return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
+    }
+
+    private fun copyAsMotionPhotoFile(context: Context, sourceFile: File): File? {
+        return runCatching {
+            val dir = PortalBridgeProvider.captureDir(context)
+            PortalBridgeProvider.pruneOldCaptures(dir)
+            val dst = File(dir, "MVIMG_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.jpg")
+            sourceFile.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            dst.takeIf { it.exists() && it.length() > 0L }
+        }.onFailure { err ->
+            Log.w(TAG, "copyAsMotionPhotoFile failed: ${err.message}")
+        }.getOrNull()
     }
 
     private fun copyAsGifFile(context: Context, sourceFile: File): File? {
@@ -208,11 +238,41 @@ object AnimatedMediaConverter {
         }
     }
 
+    internal fun transcodeAnimatedSourceToGif(
+        sourceFile: File? = null,
+        sourceBytes: ByteArray? = null,
+        maxSide: Int = MAX_TRANSCODE_SIDE,
+        maxFrames: Int = MAX_TRANSCODE_FRAMES,
+        isCancelled: () -> Boolean = { false }
+    ): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        if (isMainThread() || isCancelled()) return null
+        val source = when {
+            sourceFile != null && sourceFile.isFile && sourceFile.length() >= 16L ->
+                runCatching { ImageDecoder.createSource(sourceFile) }.getOrNull()
+            sourceBytes != null && sourceBytes.size >= 16 ->
+                runCatching { ImageDecoder.createSource(ByteBuffer.wrap(sourceBytes)) }.getOrNull()
+            else -> null
+        } ?: return null
+        return decodeSourceViaAnimatedImageDrawable(source, maxSide, maxFrames, isCancelled)
+    }
+
     private fun decodeViaAnimatedImageDrawable(sourceFile: File): ByteArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         if (isMainThread()) return null
+        val source = runCatching { ImageDecoder.createSource(sourceFile) }.getOrNull() ?: return null
+        return decodeSourceViaAnimatedImageDrawable(source, MAX_TRANSCODE_SIDE, MAX_TRANSCODE_FRAMES)
+    }
+
+    private fun decodeSourceViaAnimatedImageDrawable(
+        source: ImageDecoder.Source,
+        maxSide: Int,
+        maxFrames: Int,
+        isCancelled: () -> Boolean = { false }
+    ): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        if (isMainThread() || isCancelled()) return null
         val drawable = runCatching {
-            val source = ImageDecoder.createSource(sourceFile)
             ImageDecoder.decodeDrawable(source) { decoder, _, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
@@ -222,11 +282,11 @@ object AnimatedMediaConverter {
         val srcH = drawable.intrinsicHeight
         if (srcW <= 0 || srcH <= 0) return null
 
-        val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_TRANSCODE_SIDE)
+        val (outW, outH) = computeScaledDimensions(srcW, srcH, maxSide)
         drawable.setBounds(0, 0, outW, outH)
         drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
 
-        val maxSampleFrames = min(MAX_TRANSCODE_FRAMES, 20)
+        val maxSampleFrames = min(maxFrames, 20)
         val stepDelayMs = 60L
         val deadlineMs = SystemClock.uptimeMillis() + 1200L
         val frames = ArrayList<Gif89Encoder.Frame>(maxSampleFrames)
@@ -239,6 +299,7 @@ object AnimatedMediaConverter {
         try {
             drawable.start()
             for (i in 0 until maxSampleFrames) {
+                if (isCancelled()) return null
                 if (i > 0) {
                     if (SystemClock.uptimeMillis() >= deadlineMs) break
                     SystemClock.sleep(stepDelayMs)
@@ -267,7 +328,7 @@ object AnimatedMediaConverter {
                     frames += Gif89Encoder.Frame(pixels, outW, outH, stepDelayMs.toInt())
                 }
             }
-            if (frames.size < 2) return null
+            if (frames.size < 2 || isCancelled()) return null
             val encoded = Gif89Encoder.encode(frames, loopCount = 0)
             return encoded.takeIf { it.size >= 32 }
         } finally {

@@ -2,8 +2,10 @@ package com.hyperhalo.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class GallerySaverTest {
 
@@ -60,5 +62,46 @@ class GallerySaverTest {
         val resVp8x = GallerySaver.detectImageFormat(vp8xAnimated)
         assertEquals("webp", resVp8x.ext)
         assertTrue(resVp8x.isAnimated)
+    }
+
+    @Test
+    fun `detectFileFormat identifies MotionPhoto JPEG as Live Photo`() {
+        val plainJpeg = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x00, 0x04, 0x00, 0x00,
+            0xFF.toByte(), 0xD9.toByte()
+        )
+        val mp4Bytes = ByteArray(10_000).apply {
+            this[4] = 'f'.code.toByte()
+            this[5] = 't'.code.toByte()
+            this[6] = 'y'.code.toByte()
+            this[7] = 'p'.code.toByte()
+            this[8] = 'i'.code.toByte()
+            this[9] = 's'.code.toByte()
+            this[10] = 'o'.code.toByte()
+            this[11] = 'm'.code.toByte()
+        }
+        val muxed = MotionPhotoMuxer.mux(plainJpeg, mp4Bytes, presentationTimestampUs = 500_000L)
+        assertNotNull(muxed)
+
+        val liveFile = File.createTempFile("mvimg_test_", ".jpg")
+        val plainFile = File.createTempFile("plain_test_", ".jpg")
+        try {
+            liveFile.writeBytes(muxed!!)
+            plainFile.writeBytes(plainJpeg)
+
+            val liveFormat = GallerySaver.detectFileFormat(liveFile)
+            assertEquals("jpg", liveFormat.ext)
+            assertEquals("image/jpeg", liveFormat.mimeType)
+            assertTrue(liveFormat.isLivePhoto)
+
+            val plainFormat = GallerySaver.detectFileFormat(plainFile)
+            assertEquals("jpg", plainFormat.ext)
+            assertEquals("image/jpeg", plainFormat.mimeType)
+            assertFalse(plainFormat.isLivePhoto)
+        } finally {
+            liveFile.delete()
+            plainFile.delete()
+        }
     }
 }

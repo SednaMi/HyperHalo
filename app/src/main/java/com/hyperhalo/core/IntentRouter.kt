@@ -607,6 +607,11 @@ object IntentRouter {
         } else {
             null
         }
+        val matchedMiniProgram = if (!isImage) {
+            SmartEntityExtractor.extractWeChatMiniProgramLink(text, customCleanRules)
+        } else {
+            null
+        }
         val installedExpressSpec = if (matchedExpressNo != null && installedPackages != null) {
             expressAppSpecs.firstOrNull { spec ->
                 (spec.prefixFilter == null || matchedExpressNo.startsWith(spec.prefixFilter, ignoreCase = true)) &&
@@ -744,6 +749,16 @@ object IntentRouter {
 
             if (pinPriority == 0 && !isImage && !uninstalled) {
                 when {
+                    matchedMiniProgram != null && rule.id == "wechat" -> {
+                        pinPriority = 112
+                        reason = if (!matchedMiniProgram.displayName.isNullOrBlank()) {
+                            "打开小程序「${matchedMiniProgram.displayName}」"
+                        } else {
+                            "打开微信小程序"
+                        }
+                        queryOverride = matchedMiniProgram.rawLink
+                    }
+
                     installedCloudSpec != null && rule.id == installedCloudSpec.id -> {
                         pinPriority = 110
                         reason = "网盘直达"

@@ -231,23 +231,19 @@ internal class BigBangPanelController(
             screenH / 2
         }
 
-        cardMaxW = if (dockCard.width > 0) {
-            val avail = if (activeSide == PortalSide.RIGHT) {
-                dockLoc[0] - dp(10) - dp(14)
-            } else {
-                screenW - (dockLoc[0] + dockCard.width) - dp(10) - dp(14)
-            }
-            avail.coerceAtLeast(dp(180))
-        } else {
-            (screenW - dp(77) - dp(10) - dp(14)).coerceAtLeast(dp(180))
-        }
-        baseTopCardX = if (activeSide == PortalSide.RIGHT) {
-            dp(14)
-        } else if (dockCard.width > 0) {
-            (dockLoc[0] + dockCard.width + dp(10)).coerceAtLeast(dp(14))
-        } else {
-            dp(87)
-        }
+        val bounds = computeHorizontalBounds(
+            activeSide = activeSide,
+            screenW = screenW,
+            dockLeftOnScreen = dockLoc[0],
+            dockWidth = dockCard.width,
+            restingDockMarginPx = dp(11),
+            fallbackDockWidthPx = dp(66),
+            dockGapPx = dp(10),
+            outerMarginPx = dp(14),
+            minCardWidthPx = dp(180)
+        )
+        baseTopCardX = bounds.first
+        cardMaxW = bounds.second
 
         // --- Top Card Dialog (mode segmented header + wrap_content chips/sentences up to ~65% of sidebar height) ---
         val tDialog = createPanelDialog(windowTitle = "HyperHaloBigBangTop")
@@ -2729,5 +2725,39 @@ internal class BigBangPanelController(
 
     companion object {
         private const val MAX_BIGBANG_CHARS = 4000
+
+        internal fun computeHorizontalBounds(
+            activeSide: PortalSide,
+            screenW: Int,
+            dockLeftOnScreen: Int,
+            dockWidth: Int,
+            restingDockMarginPx: Int,
+            fallbackDockWidthPx: Int,
+            dockGapPx: Int,
+            outerMarginPx: Int,
+            minCardWidthPx: Int
+        ): Pair<Int, Int> {
+            val effectiveDockW = if (dockWidth > 0) dockWidth else fallbackDockWidthPx
+            return if (activeSide == PortalSide.RIGHT) {
+                val settledDockLeft = screenW - restingDockMarginPx - effectiveDockW
+                val safeDockLeft = if (dockWidth > 0 && dockLeftOnScreen > 0) {
+                    minOf(dockLeftOnScreen, settledDockLeft)
+                } else {
+                    settledDockLeft
+                }
+                val maxW = (safeDockLeft - dockGapPx - outerMarginPx).coerceAtLeast(minCardWidthPx)
+                outerMarginPx to maxW
+            } else {
+                val settledDockRight = restingDockMarginPx + effectiveDockW
+                val safeDockRight = if (dockWidth > 0) {
+                    maxOf(dockLeftOnScreen + effectiveDockW, settledDockRight)
+                } else {
+                    settledDockRight
+                }
+                val baseX = (safeDockRight + dockGapPx).coerceAtLeast(outerMarginPx)
+                val maxW = (screenW - baseX - outerMarginPx).coerceAtLeast(minCardWidthPx)
+                baseX to maxW
+            }
+        }
     }
 }

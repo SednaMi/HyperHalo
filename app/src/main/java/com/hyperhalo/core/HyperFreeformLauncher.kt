@@ -157,6 +157,7 @@ object HyperFreeformLauncher {
     private const val TAG = "HyperFreeformLauncher"
     const val EXTRA_HYPER_HALO_FREEFORM = "com.hyperhalo.EXTRA_FREEFORM"
     const val EXTRA_WECHAT_SCAN_IMAGE_URI = "com.hyperhalo.EXTRA_WECHAT_SCAN_IMAGE_URI"
+    const val EXTRA_WECHAT_MINIPROGRAM_SHORTLINK = "com.hyperhalo.EXTRA_WECHAT_MINIPROGRAM_SHORTLINK"
     const val EXTRA_WECHAT_SHARE_CAPTION = "com.hyperhalo.EXTRA_WECHAT_SHARE_CAPTION"
     private const val WINDOWING_MODE_FREEFORM = 5
     private const val PKG_GEMINI = "com.google.android.apps.bard"
@@ -2006,6 +2007,36 @@ object HyperFreeformLauncher {
         }
     }
 
+    internal fun buildWeChatMiniProgramIntent(
+        context: Context,
+        link: SmartEntityExtractor.WeChatMiniProgramLink
+    ): Intent? {
+        return when (link.kind) {
+            SmartEntityExtractor.WeChatMiniProgramLinkKind.WEIXIN_SCHEME -> {
+                Intent(Intent.ACTION_VIEW, Uri.parse(link.rawLink)).apply {
+                    setPackage("com.tencent.mm")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            SmartEntityExtractor.WeChatMiniProgramLinkKind.WXA_URL -> {
+                Intent(Intent.ACTION_VIEW, Uri.parse(link.rawLink)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            SmartEntityExtractor.WeChatMiniProgramLinkKind.SHORT_LINK -> {
+                copyTextReliably(context, link.rawLink)
+                context.packageManager.getLaunchIntentForPackage("com.tencent.mm")?.apply {
+                    putExtra(EXTRA_WECHAT_MINIPROGRAM_SHORTLINK, link.rawLink)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                }
+            }
+        }
+    }
+
     private fun buildIntent(
         context: Context,
         match: RouteMatch,
@@ -2059,6 +2090,15 @@ object HyperFreeformLauncher {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                 }
+            }
+        }
+
+        if (payload.type == PayloadType.TEXT && (match.rule.id == "wechat" || resolvedPackage == "com.tencent.mm")) {
+            val rawCandidate = match.queryText.ifBlank { payload.text }
+            val mpLink = SmartEntityExtractor.extractWeChatMiniProgramLink(rawCandidate)
+                ?: SmartEntityExtractor.extractWeChatMiniProgramLink(payload.text)
+            if (mpLink != null) {
+                buildWeChatMiniProgramIntent(context, mpLink)?.let { return it }
             }
         }
 

@@ -13,6 +13,7 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import com.hyperhalo.overlay.PortalOverlayController
 import com.hyperhalo.overlay.PortalOverlayService
 import com.hyperhalo.xposed.ContentCaptureHook
 import java.io.File
@@ -69,13 +70,17 @@ class PortalBridgeProvider : ContentProvider() {
 
         return when (method) {
             METHOD_ALLOC_CAPTURE -> {
-                val ext = when (arg?.lowercase()) {
-                    "jpg", "png", "gif", "webp" -> arg.lowercase()
+                val requested = arg?.lowercase()
+                val isMvimg = requested == "mvimg"
+                val ext = when (requested) {
+                    "jpg", "png", "gif", "webp", "heic", "heif" -> requested
+                    "mvimg" -> "jpg"
                     else -> "jpg"
                 }
                 val dir = captureDir(ctx)
                 pruneOldCaptures(dir)
-                val filename = "cap_${System.currentTimeMillis()}_${captureSeq.incrementAndGet()}.$ext"
+                val prefix = if (isMvimg) "MVIMG" else "cap"
+                val filename = "${prefix}_${System.currentTimeMillis()}_${captureSeq.incrementAndGet()}.$ext"
                 val targetFile = File(dir, filename)
                 registerCaptureOwner(filename, Binder.getCallingUid())
                 Bundle().apply {
@@ -83,6 +88,84 @@ class PortalBridgeProvider : ContentProvider() {
                     putString(KEY_IMAGE_PATH, targetFile.absolutePath)
                     putString(KEY_WRITE_URI, "content://$AUTHORITY/file/$filename")
                 }
+            }
+
+            METHOD_GESTURE_BAR_CHARGE_START -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalPrefs.init(appCtx)
+                val settings = PortalPrefs.settings.value
+                val allowed = settings.moduleEnabled &&
+                    settings.gestureBarScreenCapture &&
+                    !PortalOverlayController.isAnyOverlayActiveNonCreating()
+                if (allowed) {
+                    val durationMs = extras?.getLong(KEY_CHARGE_DURATION_MS, 340L) ?: 340L
+                    PortalOverlayService.startGestureBarChargeFromBridge(appCtx, durationMs)
+                }
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_ALLOWED, allowed)
+                }
+            }
+
+            METHOD_GESTURE_BAR_CHARGE_CANCEL -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalOverlayService.cancelGestureBarChargeFromBridge(appCtx)
+                Bundle().apply { putBoolean("ok", true) }
+            }
+
+            METHOD_ALLOC_SCREEN_CAPTURE -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalPrefs.init(appCtx)
+                val settings = PortalPrefs.settings.value
+                val allowed = settings.moduleEnabled &&
+                    settings.gestureBarScreenCapture &&
+                    !PortalOverlayController.isAnyOverlayActiveNonCreating()
+                if (!allowed) {
+                    return Bundle().apply {
+                        putBoolean("ok", true)
+                        putBoolean(KEY_ALLOWED, false)
+                    }
+                }
+                PortalOverlayController.hideChargingHaloForCaptureIfInitialized()
+                val dir = captureDir(appCtx)
+                pruneOldCaptures(dir)
+                val filename = "capture_${System.currentTimeMillis()}_${captureSeq.incrementAndGet()}.jpg"
+                val targetFile = File(dir, filename)
+                registerCaptureOwner(filename, Binder.getCallingUid())
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_ALLOWED, true)
+                    putString(KEY_FILENAME, filename)
+                    putString(KEY_PATH, targetFile.absolutePath)
+                    putString(KEY_WRITE_URI, "content://$AUTHORITY/file/$filename")
+                }
+            }
+
+            METHOD_OPEN_SCREEN_CAPTURE -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                val path = extras?.getString(PortalOverlayService.EXTRA_IMAGE_PATH)
+                    ?: extras?.getString(KEY_PATH)
+                val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
+                val captured = extras?.getBoolean(KEY_CAPTURED, false) ?: false
+                PortalOverlayService.openScreenCaptureFromBridge(
+                    appCtx,
+                    path,
+                    sourcePkg,
+                    captured
+                )
+                Bundle().apply { putBoolean("ok", true) }
             }
 
             METHOD_OPEN_PORTAL -> {
@@ -519,7 +602,11 @@ class PortalBridgeProvider : ContentProvider() {
             throw SecurityException("Unsupported mode: $mode")
         }
 
-        if (!filename.startsWith("cap_") && !isPrivilegedUid()) {
+        if (!filename.startsWith("cap_") &&
+            !filename.startsWith("MVIMG_") &&
+            !filename.startsWith("mvimg_") &&
+            !isPrivilegedUid()
+        ) {
             throw SecurityException("Rejected non-capture filename: $filename")
         }
         val dir = captureDir(ctx)
@@ -568,6 +655,10 @@ class PortalBridgeProvider : ContentProvider() {
         val CONTENT_URI: Uri by lazy { Uri.parse("content://$AUTHORITY") }
 
         const val METHOD_ALLOC_CAPTURE = "alloc_capture"
+        const val METHOD_GESTURE_BAR_CHARGE_START = "gesture_bar_charge_start"
+        const val METHOD_GESTURE_BAR_CHARGE_CANCEL = "gesture_bar_charge_cancel"
+        const val METHOD_ALLOC_SCREEN_CAPTURE = "alloc_screen_capture"
+        const val METHOD_OPEN_SCREEN_CAPTURE = "open_screen_capture"
         const val METHOD_OPEN_PORTAL = "open_portal"
         const val METHOD_BEGIN_RECENT_MEDIA = "begin_recent_media"
         const val METHOD_CACHE_RECENT_MEDIA = "cache_recent_media"
@@ -583,7 +674,11 @@ class PortalBridgeProvider : ContentProvider() {
 
         const val KEY_FILENAME = "filename"
         const val KEY_IMAGE_PATH = "image_path"
+        const val KEY_PATH = KEY_IMAGE_PATH
         const val KEY_WRITE_URI = "write_uri"
+        const val KEY_ALLOWED = "allowed"
+        const val KEY_CHARGE_DURATION_MS = "charge_duration_ms"
+        const val KEY_CAPTURED = "captured"
         const val KEY_TOKEN = "token"
         const val KEY_HAS_STASH = "has_stash"
         const val KEY_HOST_PKG = "host_pkg"
@@ -594,9 +689,9 @@ class PortalBridgeProvider : ContentProvider() {
         internal const val OWNER_BY_PACKAGE = -1
         private const val MAX_CAPTURE_OWNERS = 128
         private const val CAPTURE_OWNER_TTL_MS = 120_000L
-        private const val RECENT_MEDIA_TTL_MS = 2200L
+        private const val RECENT_MEDIA_TTL_MS = 3500L
         private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
-        private const val PENDING_WAIT_TIMEOUT_MS = 2200L
+        private const val PENDING_WAIT_TIMEOUT_MS = 3200L
         private const val ON_DEMAND_WAIT_TIMEOUT_MS = 450L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
         private data class ResumedHost(val pkg: String, val uptimeMs: Long)
@@ -604,7 +699,7 @@ class PortalBridgeProvider : ContentProvider() {
 
         private val ON_DEMAND_ANIMATED_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
         private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
-        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr)_\d+(?:_\d+)?\.(jpg|png|gif|webp)$""")
+        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr|capture|crop|mvimg|MVIMG)_\d+(?:_\d+)?\.(jpg|png|gif|webp|heic|heif)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt")
         private val ALLOWED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heif", "heic", "avif")
         private val SHARED_MEDIA_PATH_REGEX = Regex(

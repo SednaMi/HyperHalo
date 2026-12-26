@@ -22,7 +22,8 @@ object GallerySaver {
     data class ImageFormat(
         val ext: String,
         val mimeType: String,
-        val isAnimated: Boolean
+        val isAnimated: Boolean,
+        val isLivePhoto: Boolean = false
     )
 
     private val PNG_SIG = byteArrayOf(
@@ -103,6 +104,15 @@ object GallerySaver {
         }.getOrDefault(ByteArray(0))
     }
 
+    fun detectFileFormat(file: File, fallbackExt: String = file.extension): ImageFormat {
+        val base = detectImageFormat(readFileHeader(file), fallbackExt)
+        return if (base.ext == "jpg" && MotionPhotoMuxer.isMotionPhotoFile(file)) {
+            base.copy(isLivePhoto = true)
+        } else {
+            base
+        }
+    }
+
     fun saveToGallery(
         context: Context,
         imagePath: String?,
@@ -148,11 +158,15 @@ object GallerySaver {
                     showToast(appCtx, "图片文件已失效，请重新抓取")
                     return@execute
                 }
-                val format = detectImageFormat(readFileHeader(sourceFile), originalFile.extension)
+                val format = detectFileFormat(sourceFile, originalFile.extension)
                 runCatching {
                     val resolver = appCtx.contentResolver
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                    val displayName = "HyperHalo_${stamp}_${saveSeq.incrementAndGet()}.${format.ext}"
+                    val displayName = if (format.isLivePhoto) {
+                        "MVIMG_${stamp}_${saveSeq.incrementAndGet()}.jpg"
+                    } else {
+                        "HyperHalo_${stamp}_${saveSeq.incrementAndGet()}.${format.ext}"
+                    }
                     val values = ContentValues().apply {
                         put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
                         put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
@@ -180,7 +194,12 @@ object GallerySaver {
                     }
                 }.onSuccess {
                     succeeded = true
-                    showToast(appCtx, if (format.isAnimated) "动图已保存到相册" else "图片已保存到相册")
+                    val toastMsg = when {
+                        format.isLivePhoto -> "实况图已保存到相册"
+                        format.isAnimated -> "动图已保存到相册"
+                        else -> "图片已保存到相册"
+                    }
+                    showToast(appCtx, toastMsg)
                 }.onFailure { err ->
                     showToast(appCtx, "保存相册失败：${err.message ?: "未知错误"}")
                 }

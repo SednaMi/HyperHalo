@@ -271,6 +271,30 @@ fun SettingsScreen(
                     }
                 )
                 SwitchPreference(
+                    title = "接管时自动关闭原生长按菜单",
+                    summary = "关闭后不会发送返回键收起宿主应用的长按分享/操作菜单（适合短视频应用）",
+                    checked = settings.autoDismissNativePopup,
+                    onCheckedChange = { checked ->
+                        PortalPrefs.update { it.copy(autoDismissNativePopup = checked) }
+                    }
+                )
+                SwitchPreference(
+                    title = "长按手势提示线识屏（接管小爱）",
+                    summary = "长按底部小白条触发流光过渡并震动定格画面，划一道线即可自动框选卡片（保留双击与电源键呼出小爱）",
+                    checked = settings.gestureBarScreenCapture,
+                    onCheckedChange = { checked ->
+                        PortalPrefs.update { it.copy(gestureBarScreenCapture = checked) }
+                        runCatching {
+                            context.sendBroadcast(
+                                Intent(com.hyperhalo.xposed.SystemServerHook.ACTION_CAPTURE_PREFS).apply {
+                                    setPackage(context.packageName)
+                                    putExtra(com.hyperhalo.xposed.SystemServerHook.KEY_GESTURE_BAR_CAPTURE, checked)
+                                }
+                            )
+                        }
+                    }
+                )
+                SwitchPreference(
                     title = "应用内动图与图片抓取（GIF）",
                     summary = "在抖音、微信等已勾选作用域的应用中自动提取原版 GIF 动图，并支持长按横滑抓取",
                     checked = settings.bypassAppLongPressBlock,
