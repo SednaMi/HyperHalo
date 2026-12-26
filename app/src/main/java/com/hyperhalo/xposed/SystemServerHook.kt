@@ -440,11 +440,13 @@ object SystemServerHook {
     private var xposedInstance: XposedInterface? = null
     private val gestureBarLock = Any()
     private val gestureBarTracker = GestureBarHoldTracker(
-        graceMs = 55L,
-        transitionDurationMs = 320L
+        graceMs = 110L,
+        transitionDurationMs = 290L
     )
     @Volatile
     private var gestureBarGraceRunnable: Runnable? = null
+    @Volatile
+    private var gestureBarHoldCompleteRunnable: Runnable? = null
     @Volatile
     private var gestureBarTransitionSent: Boolean = false
     @Volatile
@@ -489,6 +491,26 @@ object SystemServerHook {
         }.orEmpty()
     }
 
+    private fun isInputMethodVisible(): Boolean {
+        val wms = wmsInstanceRef?.get() ?: return false
+        return withWmsGlobalLock(wms) {
+            val windowMap = XposedReflect.getObjectField(wms, "mWindowMap") as? Map<*, *>
+                ?: return@withWmsGlobalLock false
+            for (winState in windowMap.values) {
+                if (winState == null) continue
+                val attrs = runCatching { XposedReflect.getObjectField(winState, "mAttrs") }.getOrNull() ?: continue
+                val type = runCatching { XposedReflect.getIntField(attrs, "type") }.getOrDefault(-1)
+                if (type != WindowManager.LayoutParams.TYPE_INPUT_METHOD) continue
+                if (readWindowVisibility(winState, emptyList()) != 0) continue
+                val isVis = runCatching { XposedReflect.callMethod(winState, "isVisible") as? Boolean }.getOrNull()
+                if (isVis == true) return@withWmsGlobalLock true
+                val hasSurface = runCatching { XposedReflect.getObjectField(winState, "mHasSurface") as? Boolean }.getOrNull()
+                if (isVis == null && hasSurface == true) return@withWmsGlobalLock true
+            }
+            false
+        } ?: false
+    }
+
     private fun resolveDisplayBoundsPx(ctx: Context): Pair<Int, Int> {
         val dm = ctx.resources.displayMetrics
         val maxBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -531,29 +553,35 @@ object SystemServerHook {
     }
 
     private fun cancelGestureBarHold() {
-        val (pending, shouldCancelCharge) = synchronized(gestureBarLock) {
-            val r = gestureBarGraceRunnable
+        val (pendingGrace, pendingHold, shouldCancelCharge) = synchronized(gestureBarLock) {
+            val g = gestureBarGraceRunnable
+            val h = gestureBarHoldCompleteRunnable
             val sent = gestureBarTransitionSent
             gestureBarGraceRunnable = null
+            gestureBarHoldCompleteRunnable = null
             gestureBarTransitionSent = false
             gestureBarTracker.reset()
-            r to sent
+            Triple(g, h, sent)
         }
-        pending?.let { mainHandler.removeCallbacks(it) }
+        pendingGrace?.let { mainHandler.removeCallbacks(it) }
+        pendingHold?.let { mainHandler.removeCallbacks(it) }
         if (shouldCancelCharge) {
             sendGestureBarChargeCancelAsync()
         }
     }
 
     private fun consumeGestureBarHoldForTrigger() {
-        val pending = synchronized(gestureBarLock) {
-            val r = gestureBarGraceRunnable
+        val (pendingGrace, pendingHold) = synchronized(gestureBarLock) {
+            val g = gestureBarGraceRunnable
+            val h = gestureBarHoldCompleteRunnable
             gestureBarGraceRunnable = null
+            gestureBarHoldCompleteRunnable = null
             gestureBarTransitionSent = false
             gestureBarTracker.onTriggerIntercepted()
-            r
+            g to h
         }
-        pending?.let { mainHandler.removeCallbacks(it) }
+        pendingGrace?.let { mainHandler.removeCallbacks(it) }
+        pendingHold?.let { mainHandler.removeCallbacks(it) }
     }
 
     private fun isTrackingGestureBarHold(): Boolean = gestureBarTracker.isTracking()
@@ -569,8 +597,14 @@ object SystemServerHook {
         val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
         val x = rawXAt(event, 0)
         val y = rawYAt(event, 0)
+        // Portrait uses a forgiving 38dp bottom edge strip so hidden gesture lines and
+        // full-bleed bottom-tab apps (e.g. Douyin) trigger reliably without colliding with
+        // higher chat voice buttons; landscape stays compact at 26dp.
+        val barHeightPx = (if (screenH >= screenW) 38f else 26f) * density
+        val slopPx = 18f * density
 
-        var toRemove: Runnable? = null
+        var toRemoveGrace: Runnable? = null
+        var toRemoveHold: Runnable? = null
         var toPost: Pair<Runnable, Long>? = null
         var shouldCancelCharge = false
         synchronized(gestureBarLock) {
@@ -581,20 +615,24 @@ object SystemServerHook {
                 y = y,
                 screenW = screenW,
                 screenH = screenH,
-                barHeightPx = 64f * density,
-                slopPx = 14f * density
+                barHeightPx = barHeightPx,
+                slopPx = slopPx
             )
             when (action) {
                 is GestureBarHoldTracker.Action.Cancel -> {
-                    toRemove = gestureBarGraceRunnable
+                    toRemoveGrace = gestureBarGraceRunnable
+                    toRemoveHold = gestureBarHoldCompleteRunnable
                     gestureBarGraceRunnable = null
+                    gestureBarHoldCompleteRunnable = null
                     if (action.wasTransitioning || gestureBarTransitionSent) {
                         gestureBarTransitionSent = false
                         shouldCancelCharge = true
                     }
                 }
                 is GestureBarHoldTracker.Action.ScheduleGrace -> {
-                    toRemove = gestureBarGraceRunnable
+                    toRemoveGrace = gestureBarGraceRunnable
+                    toRemoveHold = gestureBarHoldCompleteRunnable
+                    gestureBarHoldCompleteRunnable = null
                     val gen = action.generation
                     val graceRunnable = object : Runnable {
                         override fun run() {
@@ -608,17 +646,60 @@ object SystemServerHook {
                             val sysCtx = wmsContext ?: resolveSystemContext()
                             val km = sysCtx?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                             val topPkg = resolveTopFocusedPackage()
-                            if (sysCtx == null || km?.isKeyguardLocked == true || topPkg == HYPER_HALO_PKG) {
+                            if (sysCtx == null ||
+                                km?.isKeyguardLocked == true ||
+                                topPkg == HYPER_HALO_PKG ||
+                                isInputMethodVisible()
+                            ) {
                                 cancelGestureBarHold()
                                 return
                             }
 
-                            synchronized(gestureBarLock) {
-                                if (!gestureBarTracker.isTransitioning()) return@synchronized
-                                gestureBarTransitionSent = true
+                            val durationMs = startAction.durationMs
+                            val holdCompleteRunnable = object : Runnable {
+                                override fun run() {
+                                    val fireAction = synchronized(gestureBarLock) {
+                                        if (gestureBarHoldCompleteRunnable !== this) return@synchronized null
+                                        gestureBarHoldCompleteRunnable = null
+                                        val act = gestureBarTracker.onHoldTimeout(gen)
+                                        if (act is GestureBarHoldTracker.Action.FireTrigger) {
+                                            gestureBarTransitionSent = false
+                                        }
+                                        act
+                                    } ?: return
+                                    if (fireAction !is GestureBarHoldTracker.Action.FireTrigger) return
+                                    if (!gestureBarCaptureEnabled) return
+
+                                    val curCtx = wmsContext ?: resolveSystemContext() ?: return
+                                    val curKm = curCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                                    val curTopPkg = resolveTopFocusedPackage()
+                                    val fireMs = SystemClock.uptimeMillis()
+                                    if (curKm?.isKeyguardLocked == true ||
+                                        curTopPkg == HYPER_HALO_PKG ||
+                                        isInputMethodVisible() ||
+                                        fireMs - gestureBarLastTriggerUptimeMs < 900L
+                                    ) {
+                                        sendGestureBarChargeCancelAsync()
+                                        return
+                                    }
+                                    gestureBarLastTriggerUptimeMs = fireMs
+                                    xposedInstance?.let { pilferActiveGesture(it) }
+                                    triggerGestureBarScreenCaptureFromHook()
+                                }
                             }
 
-                            val durationMs = startAction.durationMs
+                            var prevHold: Runnable? = null
+                            val scheduled = synchronized(gestureBarLock) {
+                                if (!gestureBarTracker.isTransitioning()) return@synchronized false
+                                prevHold = gestureBarHoldCompleteRunnable
+                                gestureBarHoldCompleteRunnable = holdCompleteRunnable
+                                gestureBarTransitionSent = true
+                                true
+                            }
+                            prevHold?.let { mainHandler.removeCallbacks(it) }
+                            if (!scheduled) return
+                            mainHandler.postDelayed(holdCompleteRunnable, durationMs)
+
                             executeSafe(bridgeIpcExecutor, "gestureBarChargeStart") {
                                 val extras = Bundle().apply {
                                     putString(PortalOverlayService.EXTRA_SOURCE_PKG, topPkg)
@@ -651,10 +732,12 @@ object SystemServerHook {
                     toPost = graceRunnable to action.delayMs
                 }
                 is GestureBarHoldTracker.Action.StartTransition,
+                is GestureBarHoldTracker.Action.FireTrigger,
                 is GestureBarHoldTracker.Action.None -> Unit
             }
         }
-        toRemove?.let { mainHandler.removeCallbacks(it) }
+        toRemoveGrace?.let { mainHandler.removeCallbacks(it) }
+        toRemoveHold?.let { mainHandler.removeCallbacks(it) }
         if (shouldCancelCharge) {
             sendGestureBarChargeCancelAsync()
         }
@@ -1642,12 +1725,13 @@ object SystemServerHook {
                                 val topPkg = resolveTopFocusedPackage()
                                 val fireMs = SystemClock.uptimeMillis()
                                 if (km?.isKeyguardLocked != true &&
-                                    topPkg != HYPER_HALO_PKG &&
-                                    fireMs - gestureBarLastTriggerUptimeMs >= 900L
+                                    topPkg != HYPER_HALO_PKG
                                 ) {
-                                    gestureBarLastTriggerUptimeMs = fireMs
-                                    consumeGestureBarHoldForTrigger()
-                                    triggerGestureBarScreenCaptureFromHook()
+                                    if (fireMs - gestureBarLastTriggerUptimeMs >= 900L) {
+                                        gestureBarLastTriggerUptimeMs = fireMs
+                                        consumeGestureBarHoldForTrigger()
+                                        triggerGestureBarScreenCaptureFromHook()
+                                    }
                                     return@hookAllMethods service.component
                                 }
                             }

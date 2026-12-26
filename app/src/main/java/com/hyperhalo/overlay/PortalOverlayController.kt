@@ -6831,17 +6831,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             cancelGestureBarEdgeTransition(animate = false)
             return
         }
-        val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
-        val screenW = metrics.width
         val effectivePkg = sourcePkg.ifBlank { appContext.packageName }
-
-        val resolvePreferredSide: (Float) -> PortalSide = { anchorX ->
-            when (PortalPrefs.settings.value.defaultDockSide) {
-                "LEFT" -> PortalSide.LEFT
-                "RIGHT" -> PortalSide.RIGHT
-                else -> if (anchorX >= screenW * 0.5f) PortalSide.LEFT else PortalSide.RIGHT
-            }
-        }
 
         val presentFrozenCanvas: (String) -> Unit = { resolvedPath ->
             if (Settings.canDrawOverlays(appContext) && !isAnyOverlayActive()) {
@@ -6852,8 +6842,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     imagePath = resolvedPath,
                     onRegionCropped = { croppedPath, screenRect, liveDrag, touchX, touchY ->
                         screenRegionCaptureController = null
-                        val sideAnchorX = if (liveDrag && touchX >= 0f) touchX else screenRect.centerX().toFloat()
-                        val preferredSide = resolvePreferredSide(sideAnchorX)
+                        val preferredSide = when (PortalPrefs.settings.value.defaultDockSide) {
+                            "LEFT" -> PortalSide.LEFT
+                            else -> PortalSide.RIGHT
+                        }
                         showPortal(
                             PortalPayload(
                                 type = PayloadType.SCREENSHOT,
@@ -6869,7 +6861,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 contentBottom = screenRect.bottom,
                                 requireCharge = false
                             ),
-                            overrideSide = preferredSide,
+                            overrideSide = null,
                             startPointerSession = liveDrag,
                             keepCardOnStationaryRelease = liveDrag,
                             suppressDismissPopup = true
@@ -6878,12 +6870,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     onDismissed = {
                         screenRegionCaptureController = null
                     },
-                    ambientEdgeHalo = true,
-                    onRegionOcr = { croppedPath, screenRect ->
-                        screenRegionCaptureController = null
-                        val preferredSide = resolvePreferredSide(screenRect.centerX().toFloat())
-                        runOcrAndOpenBigBang(croppedPath, effectivePkg, preferredSide)
-                    }
+                    ambientEdgeHalo = true
                 )
                 screenRegionCaptureController = controller
                 if (!controller.show()) {
@@ -6910,31 +6897,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     cancelGestureBarEdgeTransition(animate = true)
                     SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
                 }
-            }
-        }
-    }
-
-    private fun runOcrAndOpenBigBang(imagePath: String, sourcePkg: String, side: PortalSide) {
-        ocrJob?.cancel()
-        SystemToastHelper.show(appContext, "正在调用澎湃 AICR 识字…")
-        ocrJob = controllerScope.launch {
-            val res = AicrOcrClient.recognizeImageFile(appContext, imagePath)
-            if (res.status == AicrOcrClient.Status.OK && res.text.isNotBlank()) {
-                showPortal(
-                    PortalPayload(
-                        type = PayloadType.TEXT,
-                        text = res.text,
-                        sourcePackage = sourcePkg.ifBlank { appContext.packageName },
-                        preferredSide = side
-                    ),
-                    overrideSide = side,
-                    openBigBangDirectly = true
-                )
-            } else {
-                SystemToastHelper.show(
-                    appContext,
-                    res.diagnostic.ifBlank { "未在选中区域识别到文字" }
-                )
             }
         }
     }

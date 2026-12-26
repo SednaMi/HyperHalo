@@ -191,4 +191,40 @@ class GestureBarHoldTrackerTest {
             )
         )
     }
+
+    @Test
+    fun `onHoldTimeout fires trigger once and suppresses subsequent cancel from pilfer`() {
+        val tracker = GestureBarHoldTracker(graceMs = 55L, transitionDurationMs = 340L)
+        val gen = (tracker.onTouch(
+            GestureBarHoldTracker.ACTION_DOWN, 1,
+            x = 540f, y = 2360f,
+            screenW = screenW, screenH = screenH,
+            barHeightPx = barHeightPx, slopPx = slopPx
+        ) as GestureBarHoldTracker.Action.ScheduleGrace).generation
+
+        // Cannot fire before grace has transitioned
+        assertEquals(GestureBarHoldTracker.Action.None, tracker.onHoldTimeout(gen))
+
+        tracker.onGraceTimeout(gen)
+        assertTrue(tracker.isTransitioning())
+
+        // Stale generation is ignored
+        assertEquals(GestureBarHoldTracker.Action.None, tracker.onHoldTimeout(gen + 1))
+
+        // Matching generation fires trigger and clears state
+        assertEquals(GestureBarHoldTracker.Action.FireTrigger(gen), tracker.onHoldTimeout(gen))
+        assertFalse(tracker.isTracking())
+        assertFalse(tracker.isTransitioning())
+
+        // Follow-up ACTION_CANCEL emitted by pilferActiveGesture must not cancel capture
+        assertEquals(
+            GestureBarHoldTracker.Action.None,
+            tracker.onTouch(
+                GestureBarHoldTracker.ACTION_CANCEL, 1,
+                x = 540f, y = 2360f,
+                screenW = screenW, screenH = screenH,
+                barHeightPx = barHeightPx, slopPx = slopPx
+            )
+        )
+    }
 }

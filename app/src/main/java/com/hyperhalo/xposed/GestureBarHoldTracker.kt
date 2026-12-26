@@ -16,6 +16,7 @@ class GestureBarHoldTracker(
         object None : Action()
         data class ScheduleGrace(val generation: Int, val delayMs: Long) : Action()
         data class StartTransition(val generation: Int, val durationMs: Long) : Action()
+        data class FireTrigger(val generation: Int) : Action()
         data class Cancel(val wasTransitioning: Boolean) : Action()
     }
 
@@ -97,6 +98,14 @@ class GestureBarHoldTracker(
         }
         transitioning = true
         return Action.StartTransition(generation, transitionDurationMs)
+    }
+
+    fun onHoldTimeout(generation: Int): Action {
+        if (!tracking || !transitioning || this.generation != generation) {
+            return Action.None
+        }
+        clearState()
+        return Action.FireTrigger(generation)
     }
 
     fun onTriggerIntercepted() {

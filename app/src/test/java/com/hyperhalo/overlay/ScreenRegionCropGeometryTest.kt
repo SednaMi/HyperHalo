@@ -135,7 +135,7 @@ class ScreenRegionCropGeometryTest {
     }
 
     @Test
-    fun `computeCanvasRect preserves bitmap aspect ratio and leaves bottom control clearance`() {
+    fun `computeCanvasRect preserves bitmap aspect ratio and centers lifted giant card`() {
         val rect = ScreenRegionCaptureController.computeCanvasRect(
             viewW = 1080,
             viewH = 2400,
@@ -148,7 +148,9 @@ class ScreenRegionCropGeometryTest {
         org.junit.Assert.assertTrue(rect.left > 0f)
         org.junit.Assert.assertTrue(rect.right < 1080f)
         org.junit.Assert.assertTrue(rect.top >= 108f)
-        org.junit.Assert.assertTrue("Bottom stage clearance preserved", 2400f - rect.bottom >= 72f + 94f * 3f - 1f)
+        org.junit.Assert.assertTrue(rect.bottom <= 2400f - 72f)
+        // Symmetrically centered horizontally and balanced vertically inside safe insets
+        assertEquals(rect.left, 1080f - rect.right, 0.5f)
         val expectedAspect = 1080f / 2400f
         val actualAspect = rect.width / rect.height
         assertEquals(expectedAspect, actualAspect, 0.002f)

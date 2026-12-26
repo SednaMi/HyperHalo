@@ -10,30 +10,22 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
-import android.graphics.LinearGradient
 import android.graphics.Matrix
-import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
-import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.SweepGradient
-import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -44,8 +36,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.ImageView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.hyperhalo.core.PortalBridgeProvider
@@ -61,20 +52,25 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Xiaomi HyperOS Super-XiaoAi inspired frozen screen capture & circle-to-card canvas.
+ * Frozen screen capture & circle-to-card canvas presented as a lifted borderless giant card
+ * over a blurred and dimmed backdrop. All downstream actions route through the HyperHalo sidebar.
  *
  * Visual & motion choreography:
- * 1. Confirmation: Zero-blink full-screen freeze -> real GPU water-ripple refraction wave +
- *    full-screen Super-XiaoAi iridescent bezel aura -> smooth float-back into a rounded
- *    floating screen card over a deep obsidian-aurora backdrop with frosted glass bottom pills.
- * 2. Circling (`IDLE` -> `DRAWING`): 120Hz tapered pastel-iridescent comet ribbon trail with
- *    organic liquid morph into the snapped element box (`ScreenRegionSnapper`).
- * 3. Adjusting (`ADJUSTING`): Dimmed cool scrim outside, 100% crisp unobstructed interior,
- *    outward-only multi-color optical aura, sleek white corner L-brackets.
+ * 1. Confirmation: Zero-blink full-screen freeze -> GPU water-ripple confirmation wave +
+ *    brief physical bezel aura -> smooth float-back into a borderless rounded giant screen card
+ *    over a hardware-blurred, dimmed backdrop.
+ * 2. Giant card (`IDLE`):
+ *    - Swipe/circle on the card -> 120Hz tapered pastel-iridescent ribbon trail morphing into a
+ *      snapped selection box (`ScreenRegionSnapper`).
+ *    - Long-press (320ms) on the giant card -> lifts the full-screen card directly under the
+ *      user's finger into the sidebar (honoring the user's sidebar dock mode setting).
+ *    - Tap outside on the blurred backdrop or Back gesture -> smooth exit.
+ * 3. Adjusting (`ADJUSTING`): Dimmed scrim outside, 100% crisp unobstructed interior,
+ *    outward-only optical aura, clean white corner L-brackets.
  *    - Corner / edge drag: smooth clamped resize.
  *    - Center drag: smoothly translates the entire selection box within the floating card.
- *    - Center long-press (340ms): organic press-charge anticipation -> lifts cropped card
- *      directly under the user's finger for continuous 1-finger drag or calm inspection.
+ *    - Center long-press (320ms): organic press-charge anticipation -> lifts cropped card
+ *      directly under the user's finger into the sidebar (honoring sidebar dock mode).
  */
 internal class ScreenRegionCaptureController(
     private val appContext: Context,
@@ -88,8 +84,7 @@ internal class ScreenRegionCaptureController(
         touchY: Float
     ) -> Unit,
     private val onDismissed: () -> Unit,
-    private val ambientEdgeHalo: Boolean = true,
-    private val onRegionOcr: ((croppedPath: String, contentRect: Rect) -> Unit)? = null
+    private val ambientEdgeHalo: Boolean = true
 ) {
 
     internal data class IntBounds(
@@ -130,8 +125,10 @@ internal class ScreenRegionCaptureController(
         private const val MAX_STROKE_POINTS = 512
         private const val SELECTION_CORNER_DP = 18f
         private const val FLOATING_CARD_CORNER_DP = 28f
+        private const val BACKDROP_BLUR_RADIUS_DP = 28f
+        private const val BACKDROP_DIM_MAX_ALPHA = 142
         private const val HOLD_VISUAL_DELAY_MS = 85L
-        private const val LONG_PRESS_LIFT_MS = 340L
+        private const val LONG_PRESS_LIFT_MS = 320L
 
         internal fun computeCropBounds(
             selLeft: Float,
@@ -189,8 +186,8 @@ internal class ScreenRegionCaptureController(
         }
 
         /**
-         * Computes the floating Xiaomi HyperOS screen-card rectangle inside the full-screen canvas,
-         * preserving exact bitmap aspect ratio while leaving dark ambient margins and bottom bar room.
+         * Computes the centered floating giant-card rectangle inside the full-screen canvas,
+         * preserving exact bitmap aspect ratio with balanced blurred+dimmed margins on all sides.
          */
         internal fun computeCanvasRect(
             viewW: Int,
@@ -208,23 +205,24 @@ internal class ScreenRegionCaptureController(
             } else {
                 viewW.toFloat() / viewH.toFloat()
             }
-            val sideMargin = max(18f * d, viewW * 0.068f)
-            val topMargin = max(topInset.toFloat() + 12f * d, 42f * d)
-            val bottomReserve = bottomInset.toFloat() + 94f * d
+            val sideMargin = max(22f * d, viewW * 0.098f)
+            val topMargin = max(topInset.toFloat() + 14f * d, 42f * d)
+            val bottomMargin = max(bottomInset.toFloat() + 18f * d, 32f * d)
             val availW = (viewW - sideMargin * 2f).coerceAtLeast(viewW * 0.55f)
-            val availH = (viewH - topMargin - bottomReserve).coerceAtLeast(viewH * 0.45f)
+            val availH = (viewH - topMargin - bottomMargin).coerceAtLeast(viewH * 0.45f)
+            val maxCardH = min(availH, viewH * 0.805f)
 
             val fitW: Float
             val fitH: Float
-            if (availW / availH > aspect) {
-                fitH = availH
+            if (availW / maxCardH > aspect) {
+                fitH = maxCardH
                 fitW = fitH * aspect
             } else {
                 fitW = availW
                 fitH = fitW / aspect
             }
             val left = (viewW - fitW) * 0.5f
-            val top = topMargin + (availH - fitH) * 0.44f
+            val top = topMargin + (availH - fitH) * 0.5f
             return FloatRect(left, top, left + fitW, top + fitH)
         }
 
@@ -471,14 +469,9 @@ internal class ScreenRegionCaptureController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dialog: Dialog? = null
     private var rootLayout: FrameLayout? = null
+    private var backdropBlurView: ImageView? = null
     private var sourceBitmap: Bitmap? = null
     private var cropView: HaloCropOverlayView? = null
-    private var bottomBarContainer: FrameLayout? = null
-    private var hintLabel: TextView? = null
-    private var ocrPillButton: View? = null
-    private var primaryPillButton: View? = null
-    private var primaryPillText: TextView? = null
-    private var primaryPillBg: FrostedDarkGlassDrawable? = null
     private var backInvokedCallback: Any? = null
     private var dismissing: Boolean = false
 
@@ -486,7 +479,6 @@ internal class ScreenRegionCaptureController(
         get() = dialog?.isShowing == true
 
     private fun dpF(v: Float): Float = v * density
-    private fun dp(v: Int): Int = (v * density).roundToInt()
 
     private fun resolveCornerRadiusPx(): Float {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -540,6 +532,23 @@ internal class ScreenRegionCaptureController(
         }
         rootLayout = root
 
+        val blurView = ImageView(appContext).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.FIT_XY
+            setImageBitmap(bmp)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val radiusPx = dpF(BACKDROP_BLUR_RADIUS_DP)
+                setRenderEffect(
+                    RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+                )
+            }
+        }
+        backdropBlurView = blurView
+        root.addView(blurView)
+
         val view = HaloCropOverlayView(
             context = appContext,
             bitmap = bmp,
@@ -555,10 +564,6 @@ internal class ScreenRegionCaptureController(
         }
         cropView = view
         root.addView(view)
-
-        val controls = buildBottomControls(safeMetrics.bottomInset)
-        bottomBarContainer = controls
-        root.addView(controls)
 
         // Focusable so Back key and gesture Back cancel cleanly with smooth reverse-zoom exit.
         val dlg = object : Dialog(appContext, android.R.style.Theme_Translucent_NoTitleBar) {
@@ -616,13 +621,9 @@ internal class ScreenRegionCaptureController(
             true
         }.getOrDefault(false)
         if (!shown) {
+            backdropBlurView?.setImageDrawable(null)
+            backdropBlurView = null
             cropView = null
-            bottomBarContainer = null
-            hintLabel = null
-            ocrPillButton = null
-            primaryPillButton = null
-            primaryPillText = null
-            primaryPillBg = null
             rootLayout = null
             if (!bmp.isRecycled) bmp.recycle()
             sourceBitmap = null
@@ -636,335 +637,17 @@ internal class ScreenRegionCaptureController(
         return true
     }
 
-    private fun buildBottomControls(bottomInsetPx: Int): FrameLayout {
-        val barBottomPad = bottomInsetPx + dp(18)
-        val container = FrameLayout(appContext).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
-            )
-            setPadding(dp(24), dp(4), dp(24), barBottomPad)
-            alpha = 0f
-            translationY = dpF(20f)
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        val verticalStack = LinearLayout(appContext).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        // Whisper gesture hint above the bottom controls
-        val hint = TextView(appContext).apply {
-            text = "圈选或涂画屏幕内容"
-            setTextColor(0xB8FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setShadowLayer(dpF(4f), 0f, dpF(1f), 0x66000000)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(12)
-            }
-        }
-        hintLabel = hint
-        verticalStack.addView(hint)
-
-        val actionRow = FrameLayout(appContext).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
-            )
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        // Bottom-left Xiaomi frosted circular close button (Screenshot 2 & 3)
-        val closeSize = dp(48)
-        val closeBtn = FrameLayout(appContext).apply {
-            layoutParams = FrameLayout.LayoutParams(closeSize, closeSize, Gravity.START or Gravity.CENTER_VERTICAL)
-            background = FrostedDarkGlassDrawable(
-                cornerRadiusPx = closeSize * 0.5f,
-                density = density,
-                iridescentAccent = false
-            )
-            elevation = dpF(6f)
-            contentDescription = "关闭"
-            addView(
-                CloseCrossIconView(appContext).apply {
-                    layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
-                }
-            )
-        }
-        attachSpringPress(closeBtn) {
-            dismissAnimated(notifyDismissed = true)
-        }
-        actionRow.addView(closeBtn)
-
-        // Bottom-right Xiaomi frosted glass capsule action cluster
-        val rightCluster = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                dp(48),
-                Gravity.END or Gravity.CENTER_VERTICAL
-            )
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        // Secondary compact OCR pill (glides in cleanly when a region is selected)
-        if (onRegionOcr != null) {
-            val ocrPill = LinearLayout(appContext).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(15), 0, dp(16), 0)
-                background = FrostedDarkGlassDrawable(
-                    cornerRadiusPx = dpF(24f),
-                    density = density,
-                    iridescentAccent = false
-                )
-                elevation = dpF(6f)
-                visibility = View.GONE
-                alpha = 0f
-                translationX = dpF(14f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    dp(46)
-                ).apply {
-                    marginEnd = dp(10)
-                }
-                addView(
-                    OcrScanIconView(appContext).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-                            marginEnd = dp(6)
-                        }
-                    }
-                )
-                addView(
-                    TextView(appContext).apply {
-                        text = "识字"
-                        setTextColor(0xEBFFFFFF.toInt())
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    }
-                )
-            }
-            attachSpringPress(ocrPill) {
-                cropView?.triggerOcrAction()
-            }
-            ocrPillButton = ocrPill
-            rightCluster.addView(ocrPill)
-        }
-
-        // Primary frosted glass pill (mirrors Xiaomi's bottom-right pill in Screenshots 2 & 3)
-        val primaryBg = FrostedDarkGlassDrawable(
-            cornerRadiusPx = dpF(24f),
-            density = density,
-            iridescentAccent = false
-        )
-        primaryPillBg = primaryBg
-        val primaryLabel = TextView(appContext).apply {
-            text = "全屏卡片"
-            setTextColor(0xF5FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        primaryPillText = primaryLabel
-
-        val primaryPill = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(18), 0)
-            background = primaryBg
-            elevation = dpF(7f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(48)
-            )
-            addView(
-                HaloRingIconView(appContext).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
-                        marginEnd = dp(7)
-                    }
-                }
-            )
-            addView(primaryLabel)
-        }
-        attachSpringPress(primaryPill) {
-            cropView?.triggerPrimaryPillAction()
-        }
-        primaryPillButton = primaryPill
-        rightCluster.addView(primaryPill)
-
-        actionRow.addView(rightCluster)
-        verticalStack.addView(actionRow)
-        container.addView(verticalStack)
-        return container
-    }
-
-    private fun attachSpringPress(target: View, onClick: () -> Unit) {
-        target.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(0.92f)
-                        .scaleY(0.92f)
-                        .setDuration(95L)
-                        .setInterpolator(DecelerateInterpolator(1.5f))
-                        .start()
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(145L)
-                        .setInterpolator(PathInterpolator(0.2f, 1.15f, 0.35f, 1f))
-                        .start()
-                    if (ev.x in 0f..v.width.toFloat() && ev.y in 0f..v.height.toFloat()) {
-                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onClick()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(120L)
-                        .start()
-                    true
-                }
-                else -> true
-            }
-        }
-    }
-
-    private fun updateBottomControlsForState(state: CanvasState, interacting: Boolean) {
-        val bar = bottomBarContainer ?: return
-        val hint = hintLabel
-        val ocr = ocrPillButton
-        val primaryText = primaryPillText
-        val primaryBg = primaryPillBg
-
-        val targetBarAlpha = when {
-            state == CanvasState.DRAWING -> 0.24f
-            interacting -> 0.42f
-            else -> 1f
-        }
-        bar.animate().cancel()
-        bar.animate()
-            .alpha(targetBarAlpha)
-            .setDuration(150L)
-            .setInterpolator(DecelerateInterpolator(1.3f))
-            .start()
-
-        when (state) {
-            CanvasState.IDLE -> {
-                primaryText?.text = "全屏卡片"
-                primaryBg?.setIridescentAccent(false)
-                hint?.let {
-                    it.text = "圈选或涂画屏幕内容"
-                    it.animate().cancel()
-                    it.animate().alpha(1f).setDuration(160L).start()
-                }
-                ocr?.let { btn ->
-                    if (btn.visibility == View.VISIBLE) {
-                        btn.animate().cancel()
-                        btn.animate()
-                            .alpha(0f)
-                            .translationX(dpF(14f))
-                            .setDuration(140L)
-                            .withEndAction { btn.visibility = View.GONE }
-                            .start()
-                    }
-                }
-            }
-            CanvasState.DRAWING -> {
-                hint?.animate()?.alpha(0f)?.setDuration(110L)?.start()
-            }
-            CanvasState.ADJUSTING -> {
-                primaryText?.text = "浮起卡片"
-                primaryBg?.setIridescentAccent(true)
-                hint?.let {
-                    it.text = "拖动挪动边框 · 长按浮起卡片"
-                    it.animate().cancel()
-                    it.animate().alpha(if (interacting) 0f else 1f).setDuration(150L).start()
-                }
-                ocr?.let { btn ->
-                    if (btn.visibility != View.VISIBLE) {
-                        btn.visibility = View.VISIBLE
-                        btn.alpha = 0f
-                        btn.translationX = dpF(14f)
-                    }
-                    btn.animate().cancel()
-                    btn.animate()
-                        .alpha(1f)
-                        .translationX(0f)
-                        .setDuration(210L)
-                        .setInterpolator(PathInterpolator(0.18f, 0.96f, 0.28f, 1.0f))
-                        .start()
-                }
-            }
-        }
-    }
-
-    private fun pulseHintForTapDiscovery() {
-        val hint = hintLabel ?: return
-        hint.animate().cancel()
-        hint.text = "长按选区浮起卡片 · 拖动可挪动边框"
-        hint.alpha = 1f
-        hint.animate()
-            .scaleX(1.06f)
-            .scaleY(1.06f)
-            .setDuration(110L)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction {
-                hint.animate()
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setDuration(170L)
-                    .setInterpolator(DecelerateInterpolator(1.4f))
-                    .start()
-            }
-            .start()
-    }
-
     private fun dismissAnimated(notifyDismissed: Boolean) {
         if (dismissing) return
         dismissing = true
         cropView?.stopAnimators()
         val view = cropView
-        val bar = bottomBarContainer
         val root = rootLayout
         if (root == null || view == null) {
             dismissImmediate()
             if (notifyDismissed) onDismissed()
             return
         }
-        bar?.animate()?.cancel()
-        bar?.animate()
-            ?.alpha(0f)
-            ?.translationY(dpF(18f))
-            ?.setDuration(140L)
-            ?.setInterpolator(DecelerateInterpolator(1.4f))
-            ?.start()
-
         view.animateExitToFullscreen {
             dismissImmediate()
             if (notifyDismissed) onDismissed()
@@ -975,7 +658,6 @@ internal class ScreenRegionCaptureController(
         dismissing = true
         cropView?.stopAnimators()
         rootLayout?.animate()?.cancel()
-        bottomBarContainer?.animate()?.cancel()
         val dlg = dialog
         dialog = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && dlg != null) {
@@ -987,13 +669,9 @@ internal class ScreenRegionCaptureController(
         } else {
             backInvokedCallback = null
         }
+        backdropBlurView?.setImageDrawable(null)
+        backdropBlurView = null
         cropView = null
-        bottomBarContainer = null
-        hintLabel = null
-        ocrPillButton = null
-        primaryPillButton = null
-        primaryPillText = null
-        primaryPillBg = null
         rootLayout = null
         if (dlg != null) {
             runCatching { dlg.dismiss() }
@@ -1035,15 +713,23 @@ internal class ScreenRegionCaptureController(
         val dst = File(dir, "crop_${System.currentTimeMillis()}.jpg")
         var cropped: Bitmap? = null
         val saved = try {
-            cropped = Bitmap.createBitmap(
-                bmp,
-                cropBounds.left,
-                cropBounds.top,
-                cropBounds.right - cropBounds.left,
-                cropBounds.bottom - cropBounds.top
-            )
+            val isFullBitmap = cropBounds.left == 0 &&
+                cropBounds.top == 0 &&
+                cropBounds.right == bmp.width &&
+                cropBounds.bottom == bmp.height
+            val toSave = if (isFullBitmap) {
+                bmp
+            } else {
+                Bitmap.createBitmap(
+                    bmp,
+                    cropBounds.left,
+                    cropBounds.top,
+                    cropBounds.right - cropBounds.left,
+                    cropBounds.bottom - cropBounds.top
+                ).also { cropped = it }
+            }
             FileOutputStream(dst).use { fos ->
-                cropped.compress(Bitmap.CompressFormat.JPEG, 96, fos)
+                toSave.compress(Bitmap.CompressFormat.JPEG, 96, fos)
                 fos.flush()
             }
             dst.isFile && dst.length() > 0L
@@ -1095,42 +781,6 @@ internal class ScreenRegionCaptureController(
         }
     }
 
-    private fun finalizeOcrWithCrossfade(
-        selection: RectF,
-        canvasRect: FloatRect,
-        viewW: Int,
-        viewH: Int
-    ) {
-        val ocrCb = onRegionOcr ?: return
-        if (dismissing) return
-        dismissing = true
-        cropView?.stopInteractionTimers()
-        val result = saveCroppedBitmap(selection, canvasRect, viewW, viewH)
-        if (result == null) {
-            dismissImmediate()
-            onDismissed()
-            return
-        }
-        val (croppedPath, screenRect) = result
-        dialog?.window?.addFlags(
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        )
-        ocrCb(croppedPath, screenRect)
-        val root = rootLayout
-        if (root != null) {
-            root.animate().cancel()
-            root.animate()
-                .alpha(0f)
-                .setDuration(135L)
-                .setInterpolator(DecelerateInterpolator(1.3f))
-                .withEndAction { dismissImmediate() }
-                .start()
-        } else {
-            dismissImmediate()
-        }
-    }
-
     private inner class HaloCropOverlayView(
         context: Context,
         private val bitmap: Bitmap,
@@ -1143,15 +793,6 @@ internal class ScreenRegionCaptureController(
         private val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val rippleBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val cardShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0x52000000
-        }
-        private val cardRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dpF(1f)
-            color = 0x2EFFFFFF
-        }
         private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0x7A080B14
             style = Paint.Style.FILL
@@ -1198,13 +839,11 @@ internal class ScreenRegionCaptureController(
         }
 
         // API 31-32 fallback paints
-        private val fallbackBackdropPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val fallbackAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val fallbackRippleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val fallbackBezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
         // AGSL GPU Shaders (API 33+)
-        private var backdropShader: Any? = null
         private var waterRippleShader: Any? = null
         private var selectionAuraShader: Any? = null
         private var bezelAuroraShader: Any? = null
@@ -1220,6 +859,7 @@ internal class ScreenRegionCaptureController(
 
         private var targetCanvasRect = FloatRect(0f, 0f, 0f, 0f)
         private val displayCardRect = RectF()
+        private val effectiveCardRect = RectF()
         private val selectionRect = RectF()
         private val morphStartRect = RectF()
         private val activeSelRect = RectF()
@@ -1239,19 +879,23 @@ internal class ScreenRegionCaptureController(
         private var centerDraggingMove = false
         private var centerLongPressFired = false
         private var outsideSwitchedToDraw = false
+        private var idlePendingDraw = false
+        private var idleHoldFired = false
 
         // Choreography & animation state
-        private var floatProgress = 0f          // 0 = full screen, 1 = floating Xiaomi card
+        private var floatProgress = 0f          // 0 = full screen, 1 = floating giant card
         private var rippleProgress = 0f         // 0..1 confirmation water ripple
         private var rippleActive = false
-        private var bezelAuraIntensity = 0f     // Screenshot 1 full-screen confirmation aura
+        private var bezelAuraIntensity = 0f     // Brief entrance confirmation bezel flare
         private var shaderTimeSec = 0f
         private var morphFrac = 1f              // 0..1 stroke-to-box liquid morph
         private var selectionAlpha = 0f         // 0..1 selection scrim & box opacity
         private var trailFadeAlpha = 1f
-        private var holdChargeFrac = 0f         // 0..1 long-press lift anticipation
+        private var holdChargeFrac = 0f         // 0..1 selection long-press lift anticipation
+        private var idleHoldChargeFrac = 0f     // 0..1 giant-card long-press lift anticipation
         private var moveBoostFrac = 0f          // 0..1 subtle aura lift when dragging box
-        private var tapPulseFrac = 0f           // 0..1 gentle discovery pulse on brief center tap
+        private var tapPulseFrac = 0f           // 0..1 gentle pulse on brief center tap
+        private var idleTapPulseFrac = 0f       // 0..1 gentle pulse on brief giant-card tap
 
         private val morphOvershoot = PathInterpolator(0.20f, 1.07f, 0.30f, 1.0f)
         private var ambientTimeAnimator: ValueAnimator? = null
@@ -1264,8 +908,10 @@ internal class ScreenRegionCaptureController(
         private var morphAnimator: ValueAnimator? = null
         private var clearSelectionAnimator: ValueAnimator? = null
         private var holdChargeAnimator: ValueAnimator? = null
+        private var idleHoldChargeAnimator: ValueAnimator? = null
         private var moveBoostAnimator: ValueAnimator? = null
         private var tapPulseAnimator: ValueAnimator? = null
+        private var idleTapPulseAnimator: ValueAnimator? = null
 
         private var holdVisualRunnable: Runnable? = null
         private var holdConfirmRunnable: Runnable? = null
@@ -1277,7 +923,6 @@ internal class ScreenRegionCaptureController(
         init {
             setLayerType(LAYER_TYPE_NONE, null)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                backdropShader = HyperAuroraShaders.createAmbientBackdropShader()
                 waterRippleShader = HyperAuroraShaders.createWaterRippleShader()
                 selectionAuraShader = HyperAuroraShaders.createSelectionOuterAuraShader()
                 bezelAuroraShader = HyperAuroraShaders.createBezelAuroraShader()
@@ -1336,6 +981,19 @@ internal class ScreenRegionCaptureController(
             }
         }
 
+        private fun stopAmbientClockIfIdle() {
+            if (!rippleActive &&
+                bezelAuraIntensity <= 0.005f &&
+                state == CanvasState.IDLE &&
+                strokePoints.isEmpty() &&
+                selectionAlpha <= 0.01f &&
+                idleHoldChargeFrac <= 0.005f
+            ) {
+                ambientTimeAnimator?.cancel()
+                ambientTimeAnimator = null
+            }
+        }
+
         fun startEntranceChoreography() {
             ensureAmbientClock()
 
@@ -1355,12 +1013,13 @@ internal class ScreenRegionCaptureController(
                         rippleActive = false
                         rippleProgress = 1f
                         invalidate()
+                        stopAmbientClockIfIdle()
                     }
                 })
                 start()
             }
 
-            // 2. Super-XiaoAi Screenshot-1 full-screen bezel aura flare -> soft dissolve
+            // 2. Brief full-screen confirmation bezel flare -> soft dissolve
             if (showAmbientEdgeBezel) {
                 bezelAuraIntensity = 0.62f
                 bezelFadeAnimator?.cancel()
@@ -1376,11 +1035,18 @@ internal class ScreenRegionCaptureController(
                         }
                         invalidate()
                     }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            bezelAuraIntensity = 0f
+                            invalidate()
+                            stopAmbientClockIfIdle()
+                        }
+                    })
                     start()
                 }
             }
 
-            // 3. Smooth float-back into Xiaomi floating rounded screen card + bottom glass bar
+            // 3. Smooth float-back into the centered borderless giant card over blurred+dimmed backdrop
             entranceFloatAnimator?.cancel()
             entranceFloatAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 startDelay = 95L
@@ -1389,11 +1055,6 @@ internal class ScreenRegionCaptureController(
                 addUpdateListener { a ->
                     floatProgress = a.animatedValue as Float
                     updateDisplayCardRect()
-                    bottomBarContainer?.let { bar ->
-                        val barT = ((floatProgress - 0.25f) / 0.75f).coerceIn(0f, 1f)
-                        bar.alpha = barT
-                        bar.translationY = (1f - barT) * dpF(20f)
-                    }
                     invalidate()
                 }
                 start()
@@ -1404,15 +1065,17 @@ internal class ScreenRegionCaptureController(
             stopAnimators()
             val startFloat = floatProgress
             val startSel = selectionAlpha
+            val root = rootLayout
             exitAnimator?.cancel()
             exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 195L
-                interpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+                duration = 205L
+                interpolator = PathInterpolator(0.28f, 0f, 0.35f, 1f)
                 addUpdateListener { a ->
                     val t = a.animatedValue as Float
-                    floatProgress = lerp(startFloat, 0.35f, t)
+                    floatProgress = lerp(startFloat, 0f, t)
                     selectionAlpha = startSel * (1f - t)
-                    alpha = 1f - t
+                    val fadeT = ((t - 0.40f) / 0.60f).coerceIn(0f, 1f)
+                    root?.alpha = 1f - fadeT
                     updateDisplayCardRect()
                     invalidate()
                 }
@@ -1423,48 +1086,6 @@ internal class ScreenRegionCaptureController(
                 })
                 start()
             }
-        }
-
-        fun triggerPrimaryPillAction() {
-            if (dismissing || width <= 0 || height <= 0) return
-            val targetRect = if (state == CanvasState.ADJUSTING &&
-                selectionRect.width() > 2f &&
-                selectionRect.height() > 2f
-            ) {
-                RectF(selectionRect)
-            } else {
-                // Full-screen card grab from IDLE
-                RectF(
-                    targetCanvasRect.left,
-                    targetCanvasRect.top,
-                    targetCanvasRect.right,
-                    targetCanvasRect.bottom
-                )
-            }
-            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            finalizeCropWithCrossfade(
-                selection = targetRect,
-                canvasRect = targetCanvasRect,
-                viewW = width,
-                viewH = height,
-                liveDrag = false,
-                touchX = -1f,
-                touchY = -1f
-            )
-        }
-
-        fun triggerOcrAction() {
-            if (dismissing || width <= 0 || height <= 0) return
-            if (state != CanvasState.ADJUSTING || selectionRect.width() <= 2f || selectionRect.height() <= 2f) {
-                return
-            }
-            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            finalizeOcrWithCrossfade(
-                selection = RectF(selectionRect),
-                canvasRect = targetCanvasRect,
-                viewW = width,
-                viewH = height
-            )
         }
 
         fun stopInteractionTimers() {
@@ -1496,10 +1117,14 @@ internal class ScreenRegionCaptureController(
             clearSelectionAnimator = null
             holdChargeAnimator?.cancel()
             holdChargeAnimator = null
+            idleHoldChargeAnimator?.cancel()
+            idleHoldChargeAnimator = null
             moveBoostAnimator?.cancel()
             moveBoostAnimator = null
             tapPulseAnimator?.cancel()
             tapPulseAnimator = null
+            idleTapPulseAnimator?.cancel()
+            idleTapPulseAnimator = null
         }
 
         override fun onDetachedFromWindow() {
@@ -1618,52 +1243,6 @@ internal class ScreenRegionCaptureController(
                 canvas.drawCircle(head.first, head.second, headW * 1.6f, ribbonWidePaint)
                 canvas.drawCircle(head.first, head.second, headW * 0.85f, ribbonMidPaint)
             }
-        }
-
-        private fun drawAmbientBackdrop(canvas: Canvas, w: Float, h: Float, backdropAlpha: Float) {
-            if (backdropAlpha <= 0.004f) return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val rs = backdropShader as? RuntimeShader
-                if (rs != null) {
-                    rs.setFloatUniform("uResolution", w, h)
-                    rs.setFloatUniform("uTime", shaderTimeSec)
-                    rs.setFloatUniform("uAlpha", backdropAlpha)
-                    shaderPaint.shader = rs
-                    canvas.drawRect(0f, 0f, w, h, shaderPaint)
-                    return
-                }
-            }
-            // API 31-32 fallback: deep obsidian slate + soft ambient radial aurora pools
-            val baseA = (255 * backdropAlpha).roundToInt().coerceIn(0, 255)
-            canvas.drawColor(Color.argb(baseA, 12, 15, 25))
-            val r1 = max(w, h) * 0.45f
-            fallbackBackdropPaint.shader = RadialGradient(
-                w * 0.10f, h * 0.14f, r1,
-                intArrayOf(Color.argb((90 * backdropAlpha).roundToInt(), 36, 76, 178), Color.TRANSPARENT),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRect(0f, 0f, w, h, fallbackBackdropPaint)
-
-            fallbackBackdropPaint.shader = RadialGradient(
-                w * 0.92f, h * 0.50f, r1 * 0.9f,
-                intArrayOf(Color.argb((84 * backdropAlpha).roundToInt(), 116, 44, 112), Color.TRANSPARENT),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRect(0f, 0f, w, h, fallbackBackdropPaint)
-
-            fallbackBackdropPaint.shader = RadialGradient(
-                w * 0.52f, h * 1.02f, w * 0.72f,
-                intArrayOf(
-                    Color.argb((115 * backdropAlpha).roundToInt(), 112, 68, 156),
-                    Color.argb((68 * backdropAlpha).roundToInt(), 164, 78, 86),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRect(0f, 0f, w, h, fallbackBackdropPaint)
         }
 
         private fun drawSelectionOutwardAura(
@@ -1843,30 +1422,32 @@ internal class ScreenRegionCaptureController(
             if (w <= 0f || h <= 0f) return
             if (displayCardRect.width() <= 1f) updateDisplayCardRect()
 
-            // 1. Midnight ambient aurora backdrop
-            val backdropAlpha = (floatProgress * 1.18f).coerceIn(0f, 1f)
-            drawAmbientBackdrop(canvas, w, h, backdropAlpha)
+            // 1. Clean dark dim scrim over the GPU-blurred full-screen backdrop
+            val dimAlpha = (BACKDROP_DIM_MAX_ALPHA * floatProgress.coerceIn(0f, 1f))
+                .roundToInt().coerceIn(0, 255)
+            if (dimAlpha > 0) {
+                canvas.drawColor(Color.argb(dimAlpha, 0, 0, 0))
+            }
 
             val cardR = currentCardCornerRadius()
 
-            // 2. Floating card elevation shadow
-            if (floatProgress > 0.05f) {
-                val shadowSpread = dpF(10f) * floatProgress
-                cardShadowPaint.alpha = (88 * floatProgress).roundToInt().coerceIn(0, 255)
-                canvas.drawRoundRect(
-                    displayCardRect.left - shadowSpread * 0.35f,
-                    displayCardRect.top + shadowSpread * 0.45f,
-                    displayCardRect.right + shadowSpread * 0.35f,
-                    displayCardRect.bottom + shadowSpread * 0.95f,
-                    cardR + dpF(4f),
-                    cardR + dpF(4f),
-                    cardShadowPaint
-                )
+            // Compute borderless lifted giant-card rect (subtle press-charge scale when holding full card)
+            val cardScale = 1f -
+                0.032f * idleHoldChargeFrac +
+                0.010f * sin(idleTapPulseFrac * Math.PI).toFloat()
+            if (abs(cardScale - 1f) > 0.0005f) {
+                val cx = displayCardRect.centerX()
+                val cy = displayCardRect.centerY()
+                val hw = displayCardRect.width() * 0.5f * cardScale
+                val hh = displayCardRect.height() * 0.5f * cardScale
+                effectiveCardRect.set(cx - hw, cy - hh, cx + hw, cy + hh)
+            } else {
+                effectiveCardRect.set(displayCardRect)
             }
 
-            // 3. Frozen screenshot clipped cleanly into the floating rounded screen card
+            // 2. Frozen screenshot clipped cleanly into the borderless rounded giant card
             cardClipPath.rewind()
-            cardClipPath.addRoundRect(displayCardRect, cardR, cardR, Path.Direction.CW)
+            cardClipPath.addRoundRect(effectiveCardRect, cardR, cardR, Path.Direction.CW)
             canvas.save()
             canvas.clipPath(cardClipPath)
 
@@ -1876,28 +1457,28 @@ internal class ScreenRegionCaptureController(
                     val rs = waterRippleShader as? RuntimeShader
                     val bs = bitmapShader
                     if (rs != null && bs != null) {
-                        bitmapMatrix.setRectToRect(bitmapSrcRect, displayCardRect, Matrix.ScaleToFit.FILL)
+                        bitmapMatrix.setRectToRect(bitmapSrcRect, effectiveCardRect, Matrix.ScaleToFit.FILL)
                         bs.setLocalMatrix(bitmapMatrix)
                         rs.setInputShader("uContent", bs)
                         rs.setFloatUniform("uResolution", w, h)
-                        rs.setFloatUniform("uOrigin", displayCardRect.centerX(), displayCardRect.bottom - dpF(6f))
+                        rs.setFloatUniform("uOrigin", effectiveCardRect.centerX(), effectiveCardRect.bottom - dpF(6f))
                         rs.setFloatUniform("uProgress", rippleProgress)
                         rs.setFloatUniform("uAmplitude", dpF(13f))
                         rs.setFloatUniform("uTime", shaderTimeSec)
                         rippleBitmapPaint.shader = rs
-                        canvas.drawRect(displayCardRect, rippleBitmapPaint)
+                        canvas.drawRect(effectiveCardRect, rippleBitmapPaint)
                         drewWithRippleShader = true
                     }
                 }
                 if (!drewWithRippleShader) {
-                    canvas.drawBitmap(bitmap, null, displayCardRect, imgPaint)
+                    canvas.drawBitmap(bitmap, null, effectiveCardRect, imgPaint)
                     if (rippleActive) {
-                        drawFallbackWaterRipple(canvas, displayCardRect)
+                        drawFallbackWaterRipple(canvas, effectiveCardRect)
                     }
                 }
             }
 
-            // 3a-e. Selection Scrim, Outward-Only Xiaomi Aura, White Corner Brackets & Hold Charge
+            // 2a-e. Selection Scrim, Outward-Only Aura, White Corner Brackets & Hold Charge
             if (selectionAlpha > 0.01f && selectionRect.width() > 2f && selectionRect.height() > 2f) {
                 val mf = morphOvershoot.getInterpolation(morphFrac.coerceIn(0f, 1f))
                 val rawL = lerp(morphStartRect.left, selectionRect.left, mf)
@@ -1919,11 +1500,11 @@ internal class ScreenRegionCaptureController(
                 // Dimmed cool scrim strictly outside the clear selection cutout
                 scrimPaint.alpha = (0x78 * selectionAlpha).roundToInt().coerceIn(0, 255)
                 scrimPath.rewind()
-                scrimPath.addRect(displayCardRect, Path.Direction.CW)
+                scrimPath.addRect(effectiveCardRect, Path.Direction.CW)
                 scrimPath.addRoundRect(activeSelRect, r, r, Path.Direction.CW)
                 canvas.drawPath(scrimPath, scrimPaint)
 
-                // Outward-only iridescent Xiaomi aura (Screenshot 3!)
+                // Outward-only iridescent aura
                 val auraIntensity = selectionAlpha * (
                     0.96f +
                         0.26f * moveBoostFrac +
@@ -1936,7 +1517,7 @@ internal class ScreenRegionCaptureController(
                 selectionHairlinePaint.alpha = (118 * selectionAlpha).roundToInt().coerceIn(0, 255)
                 canvas.drawRoundRect(activeSelRect, r, r, selectionHairlinePaint)
 
-                // Four clean white Xiaomi rounded corner L-brackets
+                // Four clean white rounded corner L-brackets
                 drawXiaomiCornerBrackets(canvas, activeSelRect, r, selectionAlpha)
 
                 // Subtle converging luminous ring around fingertip while long-pressing to lift card
@@ -1950,18 +1531,22 @@ internal class ScreenRegionCaptureController(
                 }
             }
 
-            // 3f. Silky Xiaomi pastel-iridescent circling ribbon trail
+            // 2f. Silky pastel-iridescent circling ribbon trail
             drawXiaomiLiquidRibbon(canvas, trailFadeAlpha)
+
+            // 2g. Subtle converging fingertip ring while long-pressing the giant card to lift full screen
+            if (idleHoldChargeFrac > 0.02f) {
+                val ringR = lerp(dpF(38f), dpF(14f), idleHoldChargeFrac)
+                val ringAlpha = (sin(idleHoldChargeFrac * Math.PI).toFloat().coerceIn(0f, 1f) * 215f)
+                    .roundToInt().coerceIn(0, 255)
+                holdRipplePaint.shader = updateRibbonShader(lastMoveX, lastMoveY, shaderTimeSec * 90f)
+                holdRipplePaint.alpha = ringAlpha
+                canvas.drawCircle(lastMoveX, lastMoveY, ringR, holdRipplePaint)
+            }
 
             canvas.restore()
 
-            // 4. Subtle glass rim around floated screen card
-            if (floatProgress > 0.1f) {
-                cardRimPaint.alpha = (46 * floatProgress).roundToInt().coerceIn(0, 255)
-                canvas.drawRoundRect(displayCardRect, cardR, cardR, cardRimPaint)
-            }
-
-            // 5. Full-screen Super-XiaoAi confirmation bezel aura (Screenshot 1)
+            // 3. Brief entrance confirmation bezel aura (fades completely to 0)
             drawBezelConfirmationAura(canvas, w, h)
         }
 
@@ -1980,6 +1565,7 @@ internal class ScreenRegionCaptureController(
                         strokePoints.clear()
                         trailFadeAlpha = 1f
                         invalidate()
+                        stopAmbientClockIfIdle()
                     }
                 })
                 start()
@@ -1991,7 +1577,6 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             state = CanvasState.IDLE
             activeHandle = SelectionHandle.OUTSIDE
-            updateBottomControlsForState(CanvasState.IDLE, interacting = false)
             val startA = selectionAlpha
             clearSelectionAnimator?.cancel()
             clearSelectionAnimator = ValueAnimator.ofFloat(startA, 0f).apply {
@@ -2001,11 +1586,19 @@ internal class ScreenRegionCaptureController(
                     selectionAlpha = a.animatedValue as Float
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        selectionAlpha = 0f
+                        invalidate()
+                        stopAmbientClockIfIdle()
+                    }
+                })
                 start()
             }
         }
 
         private fun enterAdjustingState(snapped: RectF, fromBounds: RectF) {
+            ensureAmbientClock()
             clearSelectionAnimator?.cancel()
             state = CanvasState.ADJUSTING
             morphStartRect.set(fromBounds)
@@ -2015,7 +1608,6 @@ internal class ScreenRegionCaptureController(
             holdChargeFrac = 0f
             moveBoostFrac = 0f
             performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            updateBottomControlsForState(CanvasState.ADJUSTING, interacting = false)
 
             trailFadeOutAnimator?.cancel()
             val startTrail = trailFadeAlpha
@@ -2053,6 +1645,7 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             val visualRunnable = Runnable {
                 if (!trackingFreshDown || centerDraggingMove || centerLongPressFired || dismissing) return@Runnable
+                ensureAmbientClock()
                 holdChargeAnimator?.cancel()
                 val remaining = (LONG_PRESS_LIFT_MS - HOLD_VISUAL_DELAY_MS).coerceAtLeast(120L)
                 holdChargeAnimator = ValueAnimator.ofFloat(holdChargeFrac, 1f).apply {
@@ -2102,6 +1695,73 @@ internal class ScreenRegionCaptureController(
             }
         }
 
+        private fun startIdleCardLongPressTimers() {
+            stopInteractionTimers()
+            val visualRunnable = Runnable {
+                if (!trackingFreshDown || !idlePendingDraw || idleHoldFired || dismissing) return@Runnable
+                ensureAmbientClock()
+                idleHoldChargeAnimator?.cancel()
+                val remaining = (LONG_PRESS_LIFT_MS - HOLD_VISUAL_DELAY_MS).coerceAtLeast(120L)
+                idleHoldChargeAnimator = ValueAnimator.ofFloat(idleHoldChargeFrac, 1f).apply {
+                    duration = remaining
+                    interpolator = PathInterpolator(0.25f, 0.85f, 0.35f, 1.0f)
+                    addUpdateListener { a ->
+                        idleHoldChargeFrac = a.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
+                }
+            }
+            val confirmRunnable = Runnable {
+                if (!trackingFreshDown || !idlePendingDraw || idleHoldFired || dismissing) return@Runnable
+                idleHoldFired = true
+                idlePendingDraw = false
+                trackingFreshDown = false
+                triggerStrongHaptic(this)
+                finalizeCropWithCrossfade(
+                    selection = RectF(
+                        targetCanvasRect.left,
+                        targetCanvasRect.top,
+                        targetCanvasRect.right,
+                        targetCanvasRect.bottom
+                    ),
+                    canvasRect = targetCanvasRect,
+                    viewW = width,
+                    viewH = height,
+                    liveDrag = true,
+                    touchX = lastRawX,
+                    touchY = lastRawY
+                )
+            }
+            holdVisualRunnable = visualRunnable
+            holdConfirmRunnable = confirmRunnable
+            mainHandler.postDelayed(visualRunnable, HOLD_VISUAL_DELAY_MS)
+            mainHandler.postDelayed(confirmRunnable, LONG_PRESS_LIFT_MS)
+        }
+
+        private fun cancelIdleCardLongPressTimers() {
+            stopInteractionTimers()
+            if (idleHoldChargeFrac > 0.005f) {
+                idleHoldChargeAnimator?.cancel()
+                idleHoldChargeAnimator = ValueAnimator.ofFloat(idleHoldChargeFrac, 0f).apply {
+                    duration = 120L
+                    interpolator = DecelerateInterpolator(1.4f)
+                    addUpdateListener { a ->
+                        idleHoldChargeFrac = a.animatedValue as Float
+                        invalidate()
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            idleHoldChargeFrac = 0f
+                            invalidate()
+                            stopAmbientClockIfIdle()
+                        }
+                    })
+                    start()
+                }
+            }
+        }
+
         private fun animateMoveBoost(active: Boolean) {
             moveBoostAnimator?.cancel()
             moveBoostAnimator = ValueAnimator.ofFloat(moveBoostFrac, if (active) 1f else 0f).apply {
@@ -2116,10 +1776,9 @@ internal class ScreenRegionCaptureController(
         }
 
         private fun triggerTapDiscoveryPulse() {
-            pulseHintForTapDiscovery()
             tapPulseAnimator?.cancel()
             tapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 280L
+                duration = 260L
                 interpolator = DecelerateInterpolator(1.2f)
                 addUpdateListener { a ->
                     tapPulseFrac = a.animatedValue as Float
@@ -2128,6 +1787,25 @@ internal class ScreenRegionCaptureController(
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         tapPulseFrac = 0f
+                        invalidate()
+                    }
+                })
+                start()
+            }
+        }
+
+        private fun triggerIdleCardTapPulse() {
+            idleTapPulseAnimator?.cancel()
+            idleTapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 220L
+                interpolator = DecelerateInterpolator(1.3f)
+                addUpdateListener { a ->
+                    idleTapPulseFrac = a.animatedValue as Float
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        idleTapPulseFrac = 0f
                         invalidate()
                     }
                 })
@@ -2192,7 +1870,7 @@ internal class ScreenRegionCaptureController(
             invalidate()
         }
 
-        private fun isInsideFloatingCard(x: Float, y: Float, marginPx: Float = dpF(14f)): Boolean =
+        private fun isInsideFloatingCard(x: Float, y: Float, marginPx: Float = 0f): Boolean =
             x >= targetCanvasRect.left - marginPx &&
                 x <= targetCanvasRect.right + marginPx &&
                 y >= targetCanvasRect.top - marginPx &&
@@ -2213,6 +1891,8 @@ internal class ScreenRegionCaptureController(
                     centerDraggingMove = false
                     centerLongPressFired = false
                     outsideSwitchedToDraw = false
+                    idlePendingDraw = false
+                    idleHoldFired = false
 
                     if (state == CanvasState.ADJUSTING) {
                         val effectiveSlop = min(
@@ -2230,7 +1910,7 @@ internal class ScreenRegionCaptureController(
                         )
                         when (activeHandle) {
                             SelectionHandle.CENTER -> {
-                                // Hold still -> lift card under finger; drag -> translate box position!
+                                // Hold still -> lift circled card under finger; drag -> move selection box.
                                 startCenterLongPressTimers()
                             }
                             SelectionHandle.OUTSIDE -> Unit
@@ -2240,41 +1920,30 @@ internal class ScreenRegionCaptureController(
                                 morphFrac = 1f
                                 selectionAlpha = 1f
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                updateBottomControlsForState(CanvasState.ADJUSTING, interacting = true)
                                 invalidate()
                             }
                         }
                         return true
                     }
 
-                    // IDLE: tap outside floating card in dark margin will exit on UP
+                    // IDLE: tap outside floating giant card on blurred+dimmed backdrop exits on UP
                     if (!isInsideFloatingCard(event.x, event.y)) {
                         activeHandle = SelectionHandle.OUTSIDE
                         return true
                     }
 
-                    // IDLE -> start DRAWING smoothly on the floating card
-                    clearSelectionAnimator?.cancel()
-                    clearSelectionAnimator = null
-                    morphAnimator?.cancel()
-                    morphAnimator = null
-                    selectionAlpha = 0f
-                    missFadeAnimator?.cancel()
-                    missFadeAnimator = null
-                    trailFadeOutAnimator?.cancel()
-                    trailFadeOutAnimator = null
-                    trailFadeAlpha = 1f
-                    state = CanvasState.DRAWING
-                    updateBottomControlsForState(CanvasState.DRAWING, interacting = true)
-                    strokePoints.clear()
-                    applySmoothedPoint(event.x, event.y)
-                    invalidate()
+                    // IDLE inside giant card: hold still -> lift full-screen card; swipe -> draw circle
+                    activeHandle = SelectionHandle.CENTER
+                    idlePendingDraw = true
+                    startIdleCardLongPressTimers()
                     return true
                 }
 
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     trackingFreshDown = false
+                    idlePendingDraw = false
                     cancelCenterLongPressTimers()
+                    cancelIdleCardLongPressTimers()
                     if (centerDraggingMove) {
                         centerDraggingMove = false
                         animateMoveBoost(false)
@@ -2282,14 +1951,18 @@ internal class ScreenRegionCaptureController(
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE
                         strokePoints.clear()
-                        updateBottomControlsForState(CanvasState.IDLE, interacting = false)
                         invalidate()
+                        stopAmbientClockIfIdle()
                     }
                     return true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
                     if (!trackingFreshDown || event.pointerCount != 1) return true
+                    val prevMoveX = lastMoveX
+                    val prevMoveY = lastMoveY
+                    lastMoveX = event.x
+                    lastMoveY = event.y
                     lastRawX = event.rawX
                     lastRawY = event.rawY
 
@@ -2298,7 +1971,7 @@ internal class ScreenRegionCaptureController(
                             SelectionHandle.CENTER -> {
                                 val totalDist = hypot(event.x - downX, event.y - downY)
                                 if (!centerDraggingMove && totalDist >= dpF(CENTER_MOVE_SLOP_DP)) {
-                                    // Transition cleanly into box-translation mode & cancel lift hold!
+                                    // Transition cleanly into box-translation mode & cancel lift hold
                                     centerDraggingMove = true
                                     morphAnimator?.cancel()
                                     morphAnimator = null
@@ -2307,11 +1980,10 @@ internal class ScreenRegionCaptureController(
                                     cancelCenterLongPressTimers()
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                     animateMoveBoost(true)
-                                    updateBottomControlsForState(CanvasState.ADJUSTING, interacting = true)
                                 }
                                 if (centerDraggingMove) {
-                                    val dx = event.x - lastMoveX
-                                    val dy = event.y - lastMoveY
+                                    val dx = event.x - prevMoveX
+                                    val dy = event.y - prevMoveY
                                     val moved = translateSelectionClamped(
                                         selLeft = selectionRect.left,
                                         selTop = selectionRect.top,
@@ -2327,8 +1999,6 @@ internal class ScreenRegionCaptureController(
                                     selectionRect.set(moved.left, moved.top, moved.right, moved.bottom)
                                     invalidate()
                                 }
-                                lastMoveX = event.x
-                                lastMoveY = event.y
                             }
                             SelectionHandle.OUTSIDE -> {
                                 val dist = hypot(event.x - downX, event.y - downY)
@@ -2338,9 +2008,9 @@ internal class ScreenRegionCaptureController(
                                     clearSelectionAnimator = null
                                     morphAnimator?.cancel()
                                     morphAnimator = null
+                                    ensureAmbientClock()
                                     state = CanvasState.DRAWING
                                     selectionAlpha = 0f
-                                    updateBottomControlsForState(CanvasState.DRAWING, interacting = true)
                                     trailFadeAlpha = 1f
                                     strokePoints.clear()
                                     applySmoothedPoint(downX, downY)
@@ -2352,6 +2022,34 @@ internal class ScreenRegionCaptureController(
                                 }
                             }
                             else -> resizeSelection(activeHandle, event.x, event.y)
+                        }
+                        return true
+                    }
+
+                    if (state == CanvasState.IDLE && idlePendingDraw) {
+                        val dist = hypot(event.x - downX, event.y - downY)
+                        if (dist >= dpF(CENTER_MOVE_SLOP_DP)) {
+                            idlePendingDraw = false
+                            cancelIdleCardLongPressTimers()
+                            clearSelectionAnimator?.cancel()
+                            clearSelectionAnimator = null
+                            morphAnimator?.cancel()
+                            morphAnimator = null
+                            selectionAlpha = 0f
+                            missFadeAnimator?.cancel()
+                            missFadeAnimator = null
+                            trailFadeOutAnimator?.cancel()
+                            trailFadeOutAnimator = null
+                            trailFadeAlpha = 1f
+                            ensureAmbientClock()
+                            state = CanvasState.DRAWING
+                            strokePoints.clear()
+                            applySmoothedPoint(downX, downY)
+                            for (h in 0 until event.historySize) {
+                                applySmoothedPoint(event.getHistoricalX(h), event.getHistoricalY(h))
+                            }
+                            applySmoothedPoint(event.x, event.y)
+                            invalidate()
                         }
                         return true
                     }
@@ -2377,9 +2075,8 @@ internal class ScreenRegionCaptureController(
                                 if (centerDraggingMove) {
                                     centerDraggingMove = false
                                     animateMoveBoost(false)
-                                    updateBottomControlsForState(CanvasState.ADJUSTING, interacting = false)
                                 } else if (!centerLongPressFired) {
-                                    // Brief tap inside center: keep box intact & subtly nudge long-press discovery!
+                                    // Brief tap inside center: keep box intact with gentle tactile pulse
                                     triggerTapDiscoveryPulse()
                                 }
                                 activeHandle = SelectionHandle.OUTSIDE
@@ -2387,7 +2084,7 @@ internal class ScreenRegionCaptureController(
                             SelectionHandle.OUTSIDE -> {
                                 val dist = hypot(event.x - downX, event.y - downY)
                                 if (!outsideSwitchedToDraw && dist < dpF(OUTSIDE_REDRAW_SLOP_DP)) {
-                                    if (isInsideFloatingCard(downX, downY, marginPx = 0f)) {
+                                    if (isInsideFloatingCard(downX, downY)) {
                                         clearSelectionToIdle()
                                     } else {
                                         dismissAnimated(notifyDismissed = true)
@@ -2396,7 +2093,6 @@ internal class ScreenRegionCaptureController(
                             }
                             else -> {
                                 activeHandle = SelectionHandle.OUTSIDE
-                                updateBottomControlsForState(CanvasState.ADJUSTING, interacting = false)
                                 invalidate()
                             }
                         }
@@ -2404,10 +2100,21 @@ internal class ScreenRegionCaptureController(
                     }
 
                     if (state == CanvasState.IDLE) {
-                        val dist = hypot(event.x - downX, event.y - downY)
-                        if (dist < dpF(MIN_STROKE_TRAVEL_DP)) {
-                            dismissAnimated(notifyDismissed = true)
+                        cancelIdleCardLongPressTimers()
+                        val wasPendingDraw = idlePendingDraw
+                        idlePendingDraw = false
+                        if (!idleHoldFired) {
+                            val dist = hypot(event.x - downX, event.y - downY)
+                            if (activeHandle == SelectionHandle.OUTSIDE) {
+                                if (dist < dpF(MIN_STROKE_TRAVEL_DP)) {
+                                    dismissAnimated(notifyDismissed = true)
+                                }
+                            } else if (wasPendingDraw) {
+                                // Brief tap inside giant card: stay open with gentle card bounce
+                                triggerIdleCardTapPulse()
+                            }
                         }
+                        activeHandle = SelectionHandle.OUTSIDE
                         return true
                     }
 
@@ -2415,7 +2122,8 @@ internal class ScreenRegionCaptureController(
                         applySmoothedPoint(event.x, event.y)
                         val travel = computeStrokeTravelPx()
                         if (travel < dpF(MIN_STROKE_TRAVEL_DP)) {
-                            dismissAnimated(notifyDismissed = true)
+                            state = CanvasState.IDLE
+                            fadeOutMissedStroke()
                             return true
                         }
                         val mappedPoints = strokePoints.map { (sx, sy) ->
@@ -2436,7 +2144,6 @@ internal class ScreenRegionCaptureController(
                         }
                         if (snappedFull == null) {
                             state = CanvasState.IDLE
-                            updateBottomControlsForState(CanvasState.IDLE, interacting = false)
                             fadeOutMissedStroke()
                         } else {
                             val mappedCanvas = mapFullScreenToCanvasRect(
@@ -2462,7 +2169,9 @@ internal class ScreenRegionCaptureController(
 
                 MotionEvent.ACTION_CANCEL -> {
                     trackingFreshDown = false
+                    idlePendingDraw = false
                     cancelCenterLongPressTimers()
+                    cancelIdleCardLongPressTimers()
                     if (centerDraggingMove) {
                         centerDraggingMove = false
                         animateMoveBoost(false)
@@ -2470,209 +2179,14 @@ internal class ScreenRegionCaptureController(
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE
                         strokePoints.clear()
-                        updateBottomControlsForState(CanvasState.IDLE, interacting = false)
                         invalidate()
-                    } else if (state == CanvasState.ADJUSTING) {
-                        updateBottomControlsForState(CanvasState.ADJUSTING, interacting = false)
+                        stopAmbientClockIfIdle()
                     }
                     activeHandle = SelectionHandle.OUTSIDE
                     return true
                 }
             }
             return super.onTouchEvent(event)
-        }
-    }
-
-    /** Xiaomi HyperOS dark translucent glass pill / circle drawable with optional iridescent accent rim. */
-    private class FrostedDarkGlassDrawable(
-        private val cornerRadiusPx: Float,
-        private val density: Float,
-        private var iridescentAccent: Boolean
-    ) : Drawable() {
-
-        private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x99202534.toInt()
-            style = Paint.Style.FILL
-        }
-        private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = (1.0f * density).coerceAtLeast(1.5f)
-        }
-        private val bodyRect = RectF()
-        private val rimRect = RectF()
-
-        fun setIridescentAccent(enabled: Boolean) {
-            if (iridescentAccent == enabled) return
-            iridescentAccent = enabled
-            bodyPaint.color = if (enabled) 0xB8252B3D.toInt() else 0x99202534.toInt()
-            updateRimShader(bounds)
-            invalidateSelf()
-        }
-
-        private fun updateRimShader(b: Rect) {
-            val w = b.width().toFloat()
-            val h = b.height().toFloat()
-            if (w <= 0f || h <= 0f) return
-            rimPaint.shader = if (iridescentAccent) {
-                LinearGradient(
-                    0f, 0f, w, h,
-                    intArrayOf(0xB8FF9E70.toInt(), 0xA8C084FC.toInt(), 0xB860B4FF.toInt()),
-                    floatArrayOf(0f, 0.5f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-            } else {
-                LinearGradient(
-                    0f, 0f, w, h,
-                    intArrayOf(0x4CFFFFFF, 0x1AFFFFFF, 0x30FFFFFF),
-                    floatArrayOf(0f, 0.5f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-            }
-        }
-
-        override fun onBoundsChange(bounds: Rect) {
-            super.onBoundsChange(bounds)
-            val w = bounds.width().toFloat()
-            val h = bounds.height().toFloat()
-            if (w <= 0f || h <= 0f) return
-            bodyRect.set(0f, 0f, w, h)
-            val inset = 0.6f * density
-            rimRect.set(inset, inset, w - inset, h - inset)
-            sheenPaint.shader = LinearGradient(
-                0f, 0f, 0f, h,
-                intArrayOf(0x26FFFFFF, Color.TRANSPARENT, 0x0EFFFFFF),
-                floatArrayOf(0f, 0.52f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            updateRimShader(bounds)
-        }
-
-        override fun getOutline(outline: Outline) {
-            val w = bounds.width()
-            val h = bounds.height()
-            if (w > 0 && h > 0) {
-                val r = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
-                outline.setRoundRect(bounds, r)
-            } else {
-                outline.setRoundRect(0, 0, 1, 1, cornerRadiusPx.coerceAtLeast(0f))
-            }
-            outline.alpha = 0.85f
-        }
-
-        override fun draw(canvas: Canvas) {
-            val w = bodyRect.width()
-            val h = bodyRect.height()
-            if (w <= 0f || h <= 0f) return
-            val r = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
-            canvas.drawRoundRect(bodyRect, r, r, bodyPaint)
-            canvas.drawRoundRect(bodyRect, r, r, sheenPaint)
-            val rimR = (r - 0.6f * density).coerceAtLeast(0f)
-            canvas.drawRoundRect(rimRect, rimR, rimR, rimPaint)
-        }
-
-        override fun setAlpha(alpha: Int) {
-            bodyPaint.alpha = alpha
-            sheenPaint.alpha = alpha
-            rimPaint.alpha = alpha
-            invalidateSelf()
-        }
-
-        override fun setColorFilter(colorFilter: ColorFilter?) {
-            bodyPaint.colorFilter = colorFilter
-            sheenPaint.colorFilter = colorFilter
-            rimPaint.colorFilter = colorFilter
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-    }
-
-    /** Crisp vector close '×' icon matching Xiaomi HyperOS circular glass close button. */
-    private class CloseCrossIconView(context: Context) : View(context) {
-        private val d = context.resources.displayMetrics.density
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xF2FFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 2.0f * d
-            strokeCap = Paint.Cap.ROUND
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val pad = 2.6f * d
-            val w = width.toFloat()
-            val h = height.toFloat()
-            canvas.drawLine(pad, pad, w - pad, h - pad, paint)
-            canvas.drawLine(w - pad, pad, pad, h - pad, paint)
-        }
-    }
-
-    /** Minimalist iridescent HyperHalo ring icon for the bottom-right primary glass pill. */
-    private class HaloRingIconView(context: Context) : View(context) {
-        private val d = context.resources.displayMetrics.density
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.3f * d
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0xE6FFFFFF.toInt()
-        }
-        private var ringShader: SweepGradient? = null
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            if (w > 0 && h > 0) {
-                ringShader = SweepGradient(
-                    w * 0.5f, h * 0.5f,
-                    HyperAuroraShaders.AURORA_COLORS,
-                    HyperAuroraShaders.AURORA_POSITIONS
-                )
-                ringPaint.shader = ringShader
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val cx = width * 0.5f
-            val cy = height * 0.5f
-            val r = min(cx, cy) - 2.2f * d
-            if (r <= 1f) return
-            canvas.drawCircle(cx, cy, r, ringPaint)
-            canvas.drawCircle(cx, cy, 2.2f * d, corePaint)
-        }
-    }
-
-    /** Clean minimalist scan-text icon for the compact OCR glass pill. */
-    private class OcrScanIconView(context: Context) : View(context) {
-        private val d = context.resources.displayMetrics.density
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xEBFFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 1.6f * d
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val p = 1.5f * d
-            val c = 3.5f * d
-            // 4 tiny scan frame corners
-            canvas.drawLine(p, p + c, p, p, paint)
-            canvas.drawLine(p, p, p + c, p, paint)
-            canvas.drawLine(w - p - c, p, w - p, p, paint)
-            canvas.drawLine(w - p, p, w - p, p + c, paint)
-            canvas.drawLine(p, h - p - c, p, h - p, paint)
-            canvas.drawLine(p, h - p, p + c, h - p, paint)
-            canvas.drawLine(w - p - c, h - p, w - p, h - p, paint)
-            canvas.drawLine(w - p, h - p - c, w - p, h - p, paint)
-            // Two minimalist text lines inside
-            val tx1 = w * 0.30f
-            val tx2 = w * 0.70f
-            canvas.drawLine(tx1, h * 0.40f, tx2, h * 0.40f, paint)
-            canvas.drawLine(tx1, h * 0.62f, w * 0.58f, h * 0.62f, paint)
         }
     }
 

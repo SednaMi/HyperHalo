@@ -36,7 +36,6 @@ import kotlin.math.sin
  *   subtle chromatic dispersion and iridescent wavefront sheen.
  * - [SELECTION_OUTER_AURA_AGSL]: Outward-only Gaussian iridescent aura around the cropped
  *   selection box, keeping interior pixels 100% crisp and unobstructed.
- * - [AMBIENT_BACKDROP_AGSL]: Deep obsidian-aurora spatial backdrop behind the floating canvas.
  */
 internal object HyperAuroraShaders {
 
@@ -273,43 +272,6 @@ half4 main(float2 fragCoord) {
 }
 """
 
-    private const val AMBIENT_BACKDROP_AGSL = """
-uniform float2 uResolution;
-uniform float uTime;
-uniform float uAlpha;
-
-half4 main(float2 fragCoord) {
-    if (uAlpha <= 0.002) return half4(0.0);
-    float2 res = max(uResolution, float2(2.0));
-    float2 uv = fragCoord / res;
-
-    // Deep velvety HyperOS obsidian slate
-    half3 col = half3(0.047, 0.059, 0.098);
-
-    // Upper-left deep sapphire aura
-    float2 c1 = float2(0.08 + 0.04 * sin(uTime * 0.55), 0.14 + 0.04 * cos(uTime * 0.45));
-    float d1 = length((uv - c1) * float2(1.15, 0.85));
-    col += half3(0.11, 0.22, 0.46) * half(exp(-d1 * d1 * 4.4) * 0.72);
-
-    // Mid-right soft amethyst-plum aura
-    float2 c2 = float2(0.95 + 0.03 * cos(uTime * 0.48), 0.48 + 0.06 * sin(uTime * 0.42));
-    float d2 = length((uv - c2) * float2(1.25, 0.80));
-    col += half3(0.32, 0.13, 0.30) * half(exp(-d2 * d2 * 4.8) * 0.68);
-
-    // Bottom horizon soft Super-XiaoAi twilight bloom (indigo + warm coral hint)
-    float2 c3 = float2(0.46 + 0.12 * sin(uTime * 0.62), 0.99);
-    float d3 = length((uv - c3) * float2(0.95, 2.35));
-    col += half3(0.27, 0.21, 0.52) * half(exp(-d3 * d3 * 2.8) * 0.82);
-
-    float2 c4 = float2(0.76 + 0.08 * cos(uTime * 0.52), 0.96);
-    float d4 = length((uv - c4) * float2(1.15, 2.55));
-    col += half3(0.46, 0.22, 0.24) * half(exp(-d4 * d4 * 3.4) * 0.52);
-
-    half a = half(clamp(uAlpha, 0.0, 1.0));
-    return half4(col * a, a);
-}
-"""
-
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun createBezelAuroraShader(): RuntimeShader? = runCatching {
         RuntimeShader(BEZEL_AURORA_AGSL)
@@ -323,11 +285,6 @@ half4 main(float2 fragCoord) {
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun createSelectionOuterAuraShader(): RuntimeShader? = runCatching {
         RuntimeShader(SELECTION_OUTER_AURA_AGSL)
-    }.getOrNull()
-
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    fun createAmbientBackdropShader(): RuntimeShader? = runCatching {
-        RuntimeShader(AMBIENT_BACKDROP_AGSL)
     }.getOrNull()
 }
 
