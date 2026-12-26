@@ -345,14 +345,49 @@ class PortalBridgeProvider : ContentProvider() {
                     if (hostMessenger != null) {
                         var onDemandToken: String? = null
                         mediaLock.withLock {
-                            if (recentMediaEntry == null && pendingMediaEntry == null) {
+                            val nowCheck = SystemClock.uptimeMillis()
+                            recentMediaEntry?.let { entry ->
+                                if (nowCheck - entry.timestampMs > RECENT_MEDIA_TTL_MS || !File(entry.imagePath).exists()) {
+                                    recentMediaEntry = null
+                                }
+                            }
+                            pendingMediaEntry?.let { pending ->
+                                if (nowCheck - pending.timestampMs > PENDING_MEDIA_MAX_AGE_MS) {
+                                    pendingMediaEntry = null
+                                }
+                            }
+                            val hasMatchingRecent = recentMediaEntry?.let { entry ->
+                                matchesMediaRequest(
+                                    entry.sourcePkg,
+                                    entry.touchX,
+                                    entry.touchY,
+                                    reqPkg,
+                                    reqX,
+                                    reqY,
+                                    maxDistPx,
+                                    nowCheck - entry.timestampMs
+                                )
+                            } == true
+                            val hasMatchingPending = pendingMediaEntry?.let { pending ->
+                                matchesMediaRequest(
+                                    pending.sourcePkg,
+                                    pending.touchX,
+                                    pending.touchY,
+                                    reqPkg,
+                                    reqX,
+                                    reqY,
+                                    maxDistPx,
+                                    nowCheck - pending.timestampMs
+                                )
+                            } == true
+                            if (!hasMatchingRecent && !hasMatchingPending) {
                                 val tok = "ondemand:${captureSeq.incrementAndGet()}"
                                 pendingMediaEntry = PendingMediaEntry(
                                     sourcePkg = reqPkg,
                                     touchX = reqX,
                                     touchY = reqY,
                                     token = tok,
-                                    timestampMs = SystemClock.uptimeMillis()
+                                    timestampMs = nowCheck
                                 )
                                 onDemandToken = tok
                             }
@@ -691,13 +726,21 @@ class PortalBridgeProvider : ContentProvider() {
         private const val CAPTURE_OWNER_TTL_MS = 120_000L
         private const val RECENT_MEDIA_TTL_MS = 3500L
         private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
-        private const val PENDING_WAIT_TIMEOUT_MS = 3200L
-        private const val ON_DEMAND_WAIT_TIMEOUT_MS = 450L
+        private const val PENDING_WAIT_TIMEOUT_MS = 1050L
+        private const val ON_DEMAND_WAIT_TIMEOUT_MS = 500L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
         private data class ResumedHost(val pkg: String, val uptimeMs: Long)
         private data class CaptureOwner(val uid: Int, val allocatedAtMs: Long)
 
-        private val ON_DEMAND_ANIMATED_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+        private val ON_DEMAND_ANIMATED_PKGS = setOf(
+            "com.tencent.mobileqq",
+            "com.tencent.tim",
+            "com.xingin.xhs",
+            "com.ss.android.ugc.aweme",
+            "com.ss.android.ugc.aweme.lite",
+            "com.coolapk.market",
+            "com.tencent.mm"
+        )
         private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
         private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr|capture|crop|mvimg|MVIMG)_\d+(?:_\d+)?\.(jpg|png|gif|webp|heic|heif)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt")

@@ -517,6 +517,9 @@ object ContentCaptureHook {
             }.onFailure {
                 XposedReflect.logWarn(xposed, TAG, "live photo hooks skipped in $pkgName: ${it.message}")
             }
+            if (LivePhotoExtractor.isSupportedPackage(pkgName)) {
+                hookApplicationCreateForLazyLivePhotoHooks(xposed, pkgName)
+            }
             hookWindowTouchPreExtract(xposed, pkgName)
             hookActivityResumeForTapCapture(xposed, pkgName)
             if (enableLongPressDrag) {
@@ -739,13 +742,19 @@ object ContentCaptureHook {
         downX: Float,
         downY: Float
     ) {
-        val candidates = findHitImageCandidates(decor, downX, downY)
+        val appCtx = decor.context?.applicationContext ?: decor.context ?: return
+        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        val isLivePkg = LivePhotoExtractor.isSupportedPackage(hostPkg)
+        val candidates = findHitImageCandidates(decor, downX, downY, hostPkg)
         val hasImageCandidate = candidates.isNotEmpty() &&
-            candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
+            candidates.any {
+                it is ImageView ||
+                    AnimatedMediaExtractor.isLikelyAnimatedView(it) ||
+                    (isLivePkg && LivePhotoExtractor.isLikelyLivePhotoView(it, hostPkg))
+            }
         if (!hasImageCandidate) {
             if (hasSentRecentMedia.compareAndSet(true, false)) {
                 mediaTokenSeq.incrementAndGet()
-                val appCtx = decor.context?.applicationContext ?: decor.context ?: return
                 mediaRelayExecutor.execute {
                     clearRecentMediaOnBridge(appCtx)
                 }
@@ -753,8 +762,6 @@ object ContentCaptureHook {
             return
         }
 
-        val appCtx = decor.context?.applicationContext ?: decor.context ?: return
-        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
         dispatchAsyncPreExtract(
             xposed = xposed,
             appCtx = appCtx,
@@ -791,43 +798,61 @@ object ContentCaptureHook {
 
             var relayed = false
             val diags = ArrayList<String>(3)
+            val isLivePkg = LivePhotoExtractor.isSupportedPackage(hostPkg)
+            var deferredStaticView: View? = null
+            var livePhotoAttempts = 0
+            var firstLiveElapsedMs = 0L
             try {
                 for ((idx, ref) in candidateRefs.withIndex()) {
                     if (mediaTokenSeq.get() != seq) break
                     val view = ref.get() ?: continue
-                    val res = runCatching {
-                        AnimatedMediaExtractor.extractFromViewWithDiagnostics(view) {
-                            mediaTokenSeq.get() != seq
+                    val canExtractImage = view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)
+                    if (canExtractImage) {
+                        val res = runCatching {
+                            AnimatedMediaExtractor.extractFromViewWithDiagnostics(view) {
+                                mediaTokenSeq.get() != seq
+                            }
+                        }.onFailure { err ->
+                            if (diags.size < 3) diags += "err:${err.javaClass.simpleName}:${err.message}"
+                        }.getOrNull()
+                        if (res != null) {
+                            if (diags.size < 3 && res.diagnostic.isNotEmpty()) {
+                                diags += res.diagnostic
+                            }
+                            val media = res.media
+                            if (media != null) {
+                                if (mediaTokenSeq.get() != seq) break
+                                relayed = runCatching {
+                                    relayAnimatedMediaToBridge(appCtx, media, hostPkg, downX, downY, token)
+                                }.getOrDefault(false)
+                                if (relayed && BuildConfig.DEBUG) {
+                                    XposedReflect.logInfo(
+                                        xposed,
+                                        TAG,
+                                        "relayed ${media.ext} (${media.bytes.size}B) via ${res.diagnostic} in $hostPkg"
+                                    )
+                                }
+                                break
+                            }
                         }
-                    }.getOrElse { err ->
-                        if (diags.size < 3) diags += "err:${err.javaClass.simpleName}:${err.message}"
-                        continue
                     }
-                    if (diags.size < 3 && res.diagnostic.isNotEmpty()) {
-                        diags += res.diagnostic
-                    }
-                    val media = res.media
-                    if (media != null) {
-                        if (mediaTokenSeq.get() != seq) break
-                        relayed = runCatching {
-                            relayAnimatedMediaToBridge(appCtx, media, hostPkg, downX, downY, token)
-                        }.getOrDefault(false)
-                        if (relayed && BuildConfig.DEBUG) {
-                            XposedReflect.logInfo(
-                                xposed,
-                                TAG,
-                                "relayed ${media.ext} (${media.bytes.size}B) via ${res.diagnostic} in $hostPkg"
-                            )
-                        }
-                        break
-                    }
-                    // Try Live Photo (Motion Photo JPEG+MP4) if animated extraction missed.
-                    if (mediaTokenSeq.get() == seq) {
+                    // Try Live Photo (Motion Photo JPEG+MP4): allow a 2nd attempt if this hit is a dedicated
+                    // player view OR the 1st candidate returned quickly (<80ms, e.g. non-live overlay ImageView).
+                    val shouldTryLive = isLivePkg && mediaTokenSeq.get() == seq && (
+                        livePhotoAttempts == 0 ||
+                            (livePhotoAttempts == 1 && (LivePhotoExtractor.isLikelyLivePhotoView(view, hostPkg) || firstLiveElapsedMs < 80L))
+                        )
+                    if (shouldTryLive) {
+                        livePhotoAttempts++
+                        val liveStartMs = SystemClock.uptimeMillis()
                         val live = runCatching {
                             LivePhotoExtractor.extractFromView(view, coverBitmapHint = null) {
                                 mediaTokenSeq.get() != seq
                             }
                         }.getOrNull()
+                        if (livePhotoAttempts == 1) {
+                            firstLiveElapsedMs = SystemClock.uptimeMillis() - liveStartMs
+                        }
                         if (live != null && mediaTokenSeq.get() == seq) {
                             relayed = runCatching {
                                 relayLivePhotoToBridge(appCtx, live, hostPkg, downX, downY, token)
@@ -842,32 +867,60 @@ object ContentCaptureHook {
                             break
                         }
                     }
-                    // Try original full-resolution static image before breaking on isStatic.
-                    if (mediaTokenSeq.get() == seq) {
-                        val staticMedia = runCatching {
-                            AnimatedMediaExtractor.extractOriginalStaticImageFromView(view) {
-                                mediaTokenSeq.get() != seq
+                    if (canExtractImage && deferredStaticView == null) {
+                        deferredStaticView = view
+                    }
+                    // For non-live-photo apps, try static original immediately and allow early exit on static idx=0.
+                    if (!isLivePkg && canExtractImage) {
+                        if (mediaTokenSeq.get() == seq) {
+                            val staticMedia = runCatching {
+                                AnimatedMediaExtractor.extractOriginalStaticImageFromView(view) {
+                                    mediaTokenSeq.get() != seq
+                                }
+                            }.getOrNull()
+                            if (staticMedia != null && mediaTokenSeq.get() == seq) {
+                                relayed = runCatching {
+                                    relayStaticImageToBridge(appCtx, staticMedia, hostPkg, downX, downY, token)
+                                }.getOrDefault(false)
+                                if (relayed && BuildConfig.DEBUG) {
+                                    XposedReflect.logInfo(
+                                        xposed,
+                                        TAG,
+                                        "relayed static ${staticMedia.ext} (${staticMedia.bytes.size}B) in $hostPkg"
+                                    )
+                                }
+                                break
                             }
-                        }.getOrNull()
-                        if (staticMedia != null && mediaTokenSeq.get() == seq) {
-                            relayed = runCatching {
-                                relayStaticImageToBridge(appCtx, staticMedia, hostPkg, downX, downY, token)
-                            }.getOrDefault(false)
-                            if (relayed && BuildConfig.DEBUG) {
-                                XposedReflect.logInfo(
-                                    xposed,
-                                    TAG,
-                                    "relayed static ${staticMedia.ext} (${staticMedia.bytes.size}B) in $hostPkg"
-                                )
-                            }
+                        }
+                        val isStatic = runCatching {
+                            AnimatedMediaExtractor.isLoadedStaticImageView(view)
+                        }.getOrDefault(false)
+                        if (idx == 0 && isStatic) {
                             break
                         }
-                    }
-                    val isStatic = runCatching {
-                        AnimatedMediaExtractor.isLoadedStaticImageView(view)
-                    }.getOrDefault(false)
-                    if (idx == 0 && isStatic) {
+                    } else if (isLivePkg && idx >= 2) {
+                        // Cap live-photo candidate checks to the top 3 overlapping hit views.
                         break
+                    }
+                }
+                // Fall back to original full-resolution static image after live-photo candidates miss.
+                if (!relayed && isLivePkg && deferredStaticView != null && mediaTokenSeq.get() == seq) {
+                    val staticMedia = runCatching {
+                        AnimatedMediaExtractor.extractOriginalStaticImageFromView(deferredStaticView) {
+                            mediaTokenSeq.get() != seq
+                        }
+                    }.getOrNull()
+                    if (staticMedia != null && mediaTokenSeq.get() == seq) {
+                        relayed = runCatching {
+                            relayStaticImageToBridge(appCtx, staticMedia, hostPkg, downX, downY, token)
+                        }.getOrDefault(false)
+                        if (relayed && BuildConfig.DEBUG) {
+                            XposedReflect.logInfo(
+                                xposed,
+                                TAG,
+                                "relayed static ${staticMedia.ext} (${staticMedia.bytes.size}B) in $hostPkg"
+                            )
+                        }
                     }
                 }
             } catch (t: Throwable) {
@@ -910,11 +963,32 @@ object ContentCaptureHook {
         return false
     }
 
-    private fun findHitImageCandidates(root: View, rawX: Float, rawY: Float): List<View> {
+    private fun findHitImageCandidates(root: View, rawX: Float, rawY: Float, hostPkg: String = ""): List<View> {
         val imageHits = ArrayList<View>(6)
+        val liveHits = ArrayList<View>(4)
+        val smallImageHits = ArrayList<View>(4)
         val leafHits = ArrayList<View>(3)
         val loc = IntArray(2)
         val minLeafPx = (48f * root.resources.displayMetrics.density).roundToInt()
+        val isLivePkg = LivePhotoExtractor.isSupportedPackage(hostPkg)
+
+        fun isDecorativeImageOverlay(iv: ImageView): Boolean {
+            val d = iv.drawable
+            if (d is ColorDrawable) return true
+            val cls = iv.javaClass.name
+            if (cls.contains("Mask", ignoreCase = true) ||
+                cls.contains("Scrim", ignoreCase = true) ||
+                cls.contains("Shadow", ignoreCase = true) ||
+                cls.contains("Background", ignoreCase = true)
+            ) {
+                return true
+            }
+            if (iv.id != View.NO_ID) {
+                val entryName = runCatching { iv.resources.getResourceEntryName(iv.id) }.getOrNull()
+                if (isDecorativeImageResourceName(entryName)) return true
+            }
+            return false
+        }
 
         fun visit(view: View) {
             if (imageHits.size >= 6 || view.visibility != View.VISIBLE || view.alpha <= 0.01f) return
@@ -932,9 +1006,25 @@ object ContentCaptureHook {
                     if (imageHits.size >= 6) return
                 }
             }
-            if (view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
+            if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
                 imageHits += view
+            } else if (view is ImageView) {
+                if (isDecorativeImageOverlay(view)) {
+                    return
+                }
+                if (view.width >= minLeafPx && view.height >= minLeafPx) {
+                    imageHits += view
+                } else if (smallImageHits.size < 4) {
+                    smallImageHits += view
+                }
+            } else if (isLivePkg &&
+                liveHits.size < 4 &&
+                view.width >= minLeafPx && view.height >= minLeafPx &&
+                LivePhotoExtractor.isLikelyLivePhotoView(view, hostPkg)
+            ) {
+                liveHits += view
             } else if (imageHits.isEmpty() &&
+                liveHits.isEmpty() &&
                 leafHits.size < 3 &&
                 (view is android.view.TextureView || view is android.view.SurfaceView) &&
                 view.width >= minLeafPx && view.height >= minLeafPx
@@ -946,7 +1036,7 @@ object ContentCaptureHook {
         }
 
         visit(root)
-        return imageHits + leafHits
+        return imageHits + liveHits + smallImageHits + leafHits
     }
 
     private fun hookLongPressDrag(
@@ -969,6 +1059,10 @@ object ContentCaptureHook {
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
                     if (view is ViewGroup) return@hookMethod chain.proceed()
                     val state = getTouchState(view) ?: return@hookMethod chain.proceed()
+                    if (event.pointerCount > 1) {
+                        removeTouchState(view)
+                        return@hookMethod chain.proceed()
+                    }
                     if (state.triggered) {
                         return@hookMethod true
                     }
@@ -1016,13 +1110,17 @@ object ContentCaptureHook {
                 }
 
                 MotionEvent.ACTION_DOWN -> {
+                    if (event.pointerCount > 1) return@hookMethod chain.proceed()
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
                     if (view is ViewGroup) return@hookMethod chain.proceed()
                     val isText = view is TextView
                     val isImage = !isText && view is ImageView
                     val isAnimatedCustom = !isText && !isImage &&
                         AnimatedMediaExtractor.isLikelyAnimatedViewClass(view.javaClass)
-                    if (!isText && !isImage && !isAnimatedCustom) {
+                    val isLiveCustom = !isText && !isImage && !isAnimatedCustom &&
+                        LivePhotoExtractor.isSupportedPackage(pkgName) &&
+                        LivePhotoExtractor.isLikelyLivePhotoView(view, pkgName)
+                    if (!isText && !isImage && !isAnimatedCustom && !isLiveCustom) {
                         return@hookMethod chain.proceed()
                     }
                     if (isText) {
@@ -1053,8 +1151,20 @@ object ContentCaptureHook {
                         )
                     )
                     // Fallback for PopupWindows where DecorView did not observe ACTION_DOWN
-                    if (pendingDownTimeMs != event.downTime && (isImage || isAnimatedCustom)) {
+                    if (pendingDownTimeMs != event.downTime && (isImage || isAnimatedCustom || isLiveCustom)) {
                         scheduleDelayedSingleViewPreExtract(xposed, pkgName, view, event)
+                    }
+                }
+
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (activeTrackedCount > 0) {
+                        val view = chain.thisObject as? View
+                        if (view != null && view !is ViewGroup) {
+                            removeTouchState(view)
+                        }
+                    }
+                    if (pendingPreExtractRunnable != null && pendingDownTimeMs == event.downTime) {
+                        cancelPendingPreExtract()
                     }
                 }
 
@@ -1153,8 +1263,10 @@ object ContentCaptureHook {
                 }
             }
 
-            view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view) -> {
-                val snapshot = captureStaticBitmapOnUiThread(view)
+            view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
+                (LivePhotoExtractor.isSupportedPackage(pkgName) && LivePhotoExtractor.isLikelyLivePhotoView(view, pkgName)) -> {
+                val isVideoSurface = view is android.view.TextureView || view is android.view.SurfaceView
+                val snapshot = if (isVideoSurface) null else captureStaticBitmapOnUiThread(view)
                 val viewRef = WeakReference(view)
                 // Cancel any in-flight pre-extract on this view so we don't decode the same animation twice.
                 mediaTokenSeq.incrementAndGet()
@@ -1162,7 +1274,7 @@ object ContentCaptureHook {
                     try {
                         val v = viewRef.get()
                         if (v != null) {
-                            val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v)
+                            val gifPath = if (!isVideoSurface) tryWriteAnimatedMediaViaBridge(appCtx, v) else null
                             if (gifPath != null) {
                                 sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
                                 return@execute
@@ -1173,7 +1285,7 @@ object ContentCaptureHook {
                                 return@execute
                             }
                         }
-                        val imgPath = if (snapshot != null && !snapshot.first.isRecycled) {
+                        val imgPath = if (!isVideoSurface && snapshot != null && !snapshot.first.isRecycled) {
                             writeRawBitmapViaBridge(appCtx, snapshot.first)
                         } else {
                             null
@@ -1658,6 +1770,25 @@ object ContentCaptureHook {
         }
     }
 
+    private fun hookApplicationCreateForLazyLivePhotoHooks(xposed: XposedInterface, pkgName: String) {
+        runCatching {
+            XposedReflect.hookMethod(xposed, Application::class.java, "onCreate") { chain ->
+                val res = chain.proceed()
+                val app = chain.thisObject as? Application
+                if (app != null) {
+                    LivePhotoExtractor.initAppContext(app)
+                    runCatching {
+                        LivePhotoExtractor.ensureRuntimeHooks(xposed, pkgName, app.javaClass.classLoader)
+                    }
+                    runCatching {
+                        LivePhotoExtractor.ensureRuntimeHooks(xposed, pkgName, app.classLoader)
+                    }
+                }
+                res
+            }
+        }
+    }
+
     private fun hookActivityResumeForTapCapture(xposed: XposedInterface, pkgName: String) {
         runCatching {
             XposedReflect.hookMethod(xposed, Activity::class.java, "onResume") { chain ->
@@ -1665,6 +1796,12 @@ object ContentCaptureHook {
                 val activity = chain.thisObject as? Activity
                 if (activity != null) {
                     latestResumedActivityRef = WeakReference(activity)
+                    if (LivePhotoExtractor.isSupportedPackage(pkgName)) {
+                        LivePhotoExtractor.initAppContext(activity)
+                        runCatching {
+                            LivePhotoExtractor.ensureRuntimeHooks(xposed, pkgName, activity.javaClass.classLoader)
+                        }
+                    }
                 }
                 val decor = activity?.window?.decorView
                 if (decor != null) {
@@ -2171,9 +2308,14 @@ object ContentCaptureHook {
             r.getLocationOnScreen(loc)
             touchX >= loc[0] && touchX <= loc[0] + r.width && touchY >= loc[1] && touchY <= loc[1] + r.height
         }
-        val candidates = if (root != null) findHitImageCandidates(root, touchX, touchY) else emptyList()
+        val isLivePkg = LivePhotoExtractor.isSupportedPackage(hostPkg)
+        val candidates = if (root != null) findHitImageCandidates(root, touchX, touchY, hostPkg) else emptyList()
         val hasImageCandidate = candidates.isNotEmpty() &&
-            candidates.any { it is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(it) }
+            candidates.any {
+                it is ImageView ||
+                    AnimatedMediaExtractor.isLikelyAnimatedView(it) ||
+                    (isLivePkg && LivePhotoExtractor.isLikelyLivePhotoView(it, hostPkg))
+            }
         if (!hasImageCandidate) {
             mediaRelayExecutor.execute {
                 abortRecentMediaOnBridge(appCtx, hostPkg, token)
@@ -2183,23 +2325,50 @@ object ContentCaptureHook {
         val candidateRefs = candidates.map { WeakReference(it) }
         mediaRelayExecutor.execute {
             var relayed = false
+            var livePhotoAttempts = 0
+            var firstLiveElapsedMs = 0L
             try {
                 for ((idx, ref) in candidateRefs.withIndex()) {
                     val view = ref.get() ?: continue
-                    val res = runCatching {
-                        AnimatedMediaExtractor.extractFromViewWithDiagnostics(view) { false }
-                    }.getOrNull() ?: continue
-                    val media = res.media
-                    if (media != null) {
-                        relayed = runCatching {
-                            relayAnimatedMediaToBridge(appCtx, media, hostPkg, touchX, touchY, token)
-                        }.getOrDefault(false)
-                        break
+                    val canExtractImage = view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view)
+                    if (canExtractImage) {
+                        val res = runCatching {
+                            AnimatedMediaExtractor.extractFromViewWithDiagnostics(view) { false }
+                        }.getOrNull()
+                        val media = res?.media
+                        if (media != null) {
+                            relayed = runCatching {
+                                relayAnimatedMediaToBridge(appCtx, media, hostPkg, touchX, touchY, token)
+                            }.getOrDefault(false)
+                            break
+                        }
                     }
-                    val isStatic = runCatching {
+                    val shouldTryLive = isLivePkg && (
+                        livePhotoAttempts == 0 ||
+                            (livePhotoAttempts == 1 && (LivePhotoExtractor.isLikelyLivePhotoView(view, hostPkg) || firstLiveElapsedMs < 80L))
+                        )
+                    if (shouldTryLive) {
+                        livePhotoAttempts++
+                        val liveStartMs = SystemClock.uptimeMillis()
+                        val live = runCatching {
+                            LivePhotoExtractor.extractFromView(view, coverBitmapHint = null) { false }
+                        }.getOrNull()
+                        if (livePhotoAttempts == 1) {
+                            firstLiveElapsedMs = SystemClock.uptimeMillis() - liveStartMs
+                        }
+                        if (live != null) {
+                            relayed = runCatching {
+                                relayLivePhotoToBridge(appCtx, live, hostPkg, touchX, touchY, token)
+                            }.getOrDefault(false)
+                            break
+                        }
+                    }
+                    val isStatic = canExtractImage && runCatching {
                         AnimatedMediaExtractor.isLoadedStaticImageView(view)
                     }.getOrDefault(false)
-                    if (idx == 0 && isStatic) {
+                    if (!isLivePkg && idx == 0 && isStatic) {
+                        break
+                    } else if (isLivePkg && idx >= 2) {
                         break
                     }
                 }
@@ -2420,7 +2589,10 @@ object ContentCaptureHook {
                     }
                 }
             }
-            if (AnimatedMediaExtractor.isLikelyAnimatedView(view) && view.width >= minImgPx && view.height >= minImgPx) {
+            if ((AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
+                    (LivePhotoExtractor.isSupportedPackage(hostPkg) && LivePhotoExtractor.isLikelyLivePhotoView(view, hostPkg))) &&
+                view.width >= minImgPx && view.height >= minImgPx
+            ) {
                 val tightRect = computeTightViewRect(view, l, t, r, b)
                 if (isLargeContainerBounds(tightRect.width(), tightRect.height(), screenW, screenH)) {
                     if (largeImageFallback == null) {
@@ -2466,19 +2638,27 @@ object ContentCaptureHook {
 
         val targetView = hit.view
         val capturedRect = hit.rect
-        val uiSnapshot = captureStaticBitmapOnUiThread(targetView)
+        val isVideoSurface = targetView is android.view.TextureView || targetView is android.view.SurfaceView
+        val uiSnapshot = if (isVideoSurface) null else captureStaticBitmapOnUiThread(targetView)
         val viewRef = WeakReference(targetView)
         mediaRelayExecutor.execute {
             try {
                 val v = viewRef.get()
                 if (v != null) {
-                    val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v) }.getOrNull()
+                    val gifPath = if (!isVideoSurface) runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v) }.getOrNull() else null
                     if (gifPath != null) {
                         sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", gifPath, hostPkg, tapX, tapY, capturedRect)
                         return@execute
                     }
+                    if (LivePhotoExtractor.isSupportedPackage(hostPkg)) {
+                        val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, uiSnapshot?.first) }.getOrNull()
+                        if (livePath != null) {
+                            sendCollectedItemToBridge(appCtx, PayloadType.LIVE_PHOTO, "", livePath, hostPkg, tapX, tapY, capturedRect)
+                            return@execute
+                        }
+                    }
                 }
-                val imgPath = if (uiSnapshot != null && !uiSnapshot.first.isRecycled) {
+                val imgPath = if (!isVideoSurface && uiSnapshot != null && !uiSnapshot.first.isRecycled) {
                     writeRawBitmapViaBridge(appCtx, uiSnapshot.first)
                 } else {
                     null
