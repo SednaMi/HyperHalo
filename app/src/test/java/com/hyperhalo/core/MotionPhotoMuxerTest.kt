@@ -208,4 +208,208 @@ class MotionPhotoMuxerTest {
         assertTrue(fragInfo.isFragmented)
         assertFalse(fragInfo.isPlayableMotionPhotoMp4)
     }
+
+    private fun writeU32Be(dst: ByteArray, off: Int, value: Long) {
+        dst[off] = ((value ushr 24) and 0xFFL).toByte()
+        dst[off + 1] = ((value ushr 16) and 0xFFL).toByte()
+        dst[off + 2] = ((value ushr 8) and 0xFFL).toByte()
+        dst[off + 3] = (value and 0xFFL).toByte()
+    }
+
+    private fun buildRichTrack(
+        handler: String = "vide",
+        codecFourcc: String = "avc1",
+        sampleCount: Int = 60,
+        timescale: Long = 30_000L,
+        sampleDelta: Long = 1_000L,
+        width: Int = 1080,
+        height: Int = 1920,
+        rotationDeg: Int = 0
+    ): ByteArray {
+        val tkhdPayload = ByteArray(84)
+        // Matrix at offset 40: [a, b, 0, c, d, 0, 0, 0, 1<<30]
+        val fixedOne = 0x00010000L
+        val fixedNegOne = 0xFFFF0000L
+        val (a, b, c, d) = when (rotationDeg) {
+            90 -> arrayOf(0L, fixedOne, fixedNegOne, 0L)
+            180 -> arrayOf(fixedNegOne, 0L, 0L, fixedNegOne)
+            270 -> arrayOf(0L, fixedNegOne, fixedOne, 0L)
+            else -> arrayOf(fixedOne, 0L, 0L, fixedOne)
+        }
+        writeU32Be(tkhdPayload, 40, a)
+        writeU32Be(tkhdPayload, 44, b)
+        writeU32Be(tkhdPayload, 52, c)
+        writeU32Be(tkhdPayload, 56, d)
+        writeU32Be(tkhdPayload, 76, width.toLong() shl 16)
+        writeU32Be(tkhdPayload, 80, height.toLong() shl 16)
+        val tkhd = box("tkhd", tkhdPayload)
+
+        val mdhdPayload = ByteArray(24)
+        writeU32Be(mdhdPayload, 12, timescale)
+        writeU32Be(mdhdPayload, 16, sampleCount.toLong() * sampleDelta)
+        val mdhd = box("mdhd", mdhdPayload)
+
+        val hdlrPayload = ByteArray(24)
+        handler.toByteArray(Charsets.US_ASCII).copyInto(hdlrPayload, 8)
+        val hdlr = box("hdlr", hdlrPayload)
+
+        val stsdPayload = ByteArray(48)
+        writeU32Be(stsdPayload, 4, 1L) // entry_count = 1
+        writeU32Be(stsdPayload, 8, 40L) // VisualSampleEntry size
+        codecFourcc.toByteArray(Charsets.US_ASCII).copyInto(stsdPayload, 12)
+        stsdPayload[40] = ((width ushr 8) and 0xFF).toByte()
+        stsdPayload[41] = (width and 0xFF).toByte()
+        stsdPayload[42] = ((height ushr 8) and 0xFF).toByte()
+        stsdPayload[43] = (height and 0xFF).toByte()
+        val stsd = box("stsd", stsdPayload)
+
+        val sttsPayload = ByteArray(16)
+        writeU32Be(sttsPayload, 4, 1L)
+        writeU32Be(sttsPayload, 8, sampleCount.toLong())
+        writeU32Be(sttsPayload, 12, sampleDelta)
+        val stts = box("stts", sttsPayload)
+
+        val stszPayload = ByteArray(12)
+        writeU32Be(stszPayload, 8, sampleCount.toLong())
+        val stsz = box("stsz", stszPayload)
+
+        val stbl = box("stbl", stsd + stts + stsz)
+        val minf = box("minf", stbl)
+        val mdia = box("mdia", mdhd + hdlr + minf)
+        return box("trak", tkhd + mdia)
+    }
+
+    @Test
+    fun `inspectMp4 parses mvhd mdhd tkhd dimensions rotation matrix and stts fps`() {
+        val ftyp = box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.ISO_8859_1))
+        val mvhdPayload = ByteArray(24)
+        writeU32Be(mvhdPayload, 12, 1000L)
+        writeU32Be(mvhdPayload, 16, 2500L)
+        val mvhd = box("mvhd", mvhdPayload)
+
+        // 75 samples at 30 fps => 2500ms, 1920x1080 rotated 90 degrees
+        val trak = buildRichTrack(
+            codecFourcc = "hvc1",
+            sampleCount = 75,
+            timescale = 30_000L,
+            sampleDelta = 1_000L,
+            width = 1920,
+            height = 1080,
+            rotationDeg = 90
+        )
+        val moov = box("moov", mvhd + trak)
+        val mdatPayload = ByteArray(4096) { ((it % 251) + 1).toByte() }
+        val mp4 = ftyp + moov + box("mdat", mdatPayload)
+
+        val info = MotionPhotoMuxer.inspectMp4(mp4)
+        assertTrue(info.isPlayableMotionPhotoMp4)
+        assertEquals("hvc1", info.videoCodecFourcc)
+        assertEquals(75, info.videoSampleCount)
+        assertEquals(2500L, info.durationMs)
+        assertEquals(1920, info.videoWidth)
+        assertEquals(1080, info.videoHeight)
+        assertEquals(90, info.rotationDeg)
+        assertEquals(30f, info.videoFps, 0.5f)
+    }
+
+    @Test
+    fun `inspectMp4 prefers playable multi-frame video track over preceding 1-frame thumbnail track`() {
+        val ftyp = box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.ISO_8859_1))
+        val thumbTrack = buildRichTrack(
+            codecFourcc = "jpeg",
+            sampleCount = 1,
+            timescale = 1000L,
+            sampleDelta = 100L,
+            width = 320,
+            height = 240
+        )
+        val mainTrack = buildRichTrack(
+            codecFourcc = "avc1",
+            sampleCount = 60,
+            timescale = 30_000L,
+            sampleDelta = 1_000L,
+            width = 1080,
+            height = 1440,
+            rotationDeg = 270
+        )
+        val moov = box("moov", thumbTrack + mainTrack)
+        val mdatPayload = ByteArray(4096) { ((it % 251) + 1).toByte() }
+        val mp4 = ftyp + moov + box("mdat", mdatPayload)
+
+        val info = MotionPhotoMuxer.inspectMp4(mp4)
+        assertTrue(info.isPlayableMotionPhotoMp4)
+        assertEquals("avc1", info.videoCodecFourcc)
+        assertEquals(60, info.videoSampleCount)
+        assertEquals(1080, info.videoWidth)
+        assertEquals(1440, info.videoHeight)
+        assertEquals(270, info.rotationDeg)
+        assertEquals(2000L, info.durationMs)
+    }
+
+    @Test
+    fun `inspectMp4File with maxLength cleanly handles 1MB preallocated XHS slot with size-0 mdat`() {
+        val ftyp = box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.ISO_8859_1))
+        val trak = buildRichTrack(codecFourcc = "hvc1", sampleCount = 45, width = 720, height = 960)
+        val moov = box("moov", trak)
+        val mdatPayload = ByteArray(8192) { ((it % 251) + 1).toByte() }
+        // size32 == 0 means mdat extends to logical EOF
+        val openEndedMdat = ByteArray(8 + mdatPayload.size).apply {
+            "mdat".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+            mdatPayload.copyInto(this, 8)
+        }
+        val logicalMp4 = ftyp + moov + openEndedMdat
+        val preallocated = ByteArray(1_048_576).also { logicalMp4.copyInto(it) }
+
+        val tmp = File.createTempFile("xhs_1mb_slot_", ".mp4")
+        try {
+            tmp.writeBytes(preallocated)
+            // Without maxLength, size32==0 mdat swallows trailing zeros -> rejected as truncated
+            assertTrue(MotionPhotoMuxer.inspectMp4File(tmp).isTruncated)
+            // With declared logical total_file_size from XHS -map -> accepted cleanly!
+            val bounded = MotionPhotoMuxer.inspectMp4File(tmp, logicalMp4.size.toLong())
+            assertTrue(bounded.isPlayableMotionPhotoMp4)
+            assertEquals("hvc1", bounded.videoCodecFourcc)
+            assertEquals(logicalMp4.size.toLong(), bounded.validByteLength)
+            assertEquals(1500L, bounded.durationMs)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun `muxFromFile and muxToStream match mux byte-for-byte with trailing zero trim`() {
+        val jpg = makeFakeJpeg(512)
+        val mp4Clean = buildMinimalMp4(codecFourcc = "hvc1", mdatSize = 8192, trailingZeroPad = 0)
+        val mp4Padded = mp4Clean + ByteArray(65536)
+
+        val expected = MotionPhotoMuxer.mux(jpg, mp4Clean, presentationTimestampUs = 42_000L)
+        assertNotNull(expected)
+
+        val tmpMp4 = File.createTempFile("mux_file_src_", ".mp4")
+        try {
+            tmpMp4.writeBytes(mp4Padded)
+            val fromFile = MotionPhotoMuxer.muxFromFile(
+                coverJpegBytes = jpg,
+                mp4File = tmpMp4,
+                mp4ValidLength = mp4Clean.size.toLong(),
+                presentationTimestampUs = 42_000L
+            )
+            assertNotNull(fromFile)
+            assertArrayEquals(expected, fromFile)
+
+            val streamed = ByteArrayOutputStream()
+            assertTrue(
+                MotionPhotoMuxer.muxToStream(
+                    coverJpegBytes = jpg,
+                    mp4File = tmpMp4,
+                    mp4ValidLength = mp4Clean.size.toLong(),
+                    out = streamed,
+                    presentationTimestampUs = 42_000L
+                )
+            )
+            assertArrayEquals(expected, streamed.toByteArray())
+        } finally {
+            tmpMp4.delete()
+        }
+    }
 }
