@@ -515,4 +515,66 @@ class PerformanceGuardTest {
         assertFalse(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = false, hasValidBitmap = false, sourcePkg = "com.xingin.xhs"))
         assertFalse(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = true, hasValidBitmap = false, sourcePkg = "com.example.other"))
     }
+
+    @Test
+    fun `Douyin small comment or sticker view blocks idx 1 fallback while main content slides remain allowed`() {
+        val douyin = "com.ss.android.ugc.aweme"
+        val density = 3.0f
+
+        // Small sticker (160dp x 160dp = 480px) -> NEVER fall through to idx=1 background feed TextureView
+        assertTrue(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = douyin,
+                idx = 0,
+                viewWidth = 480,
+                viewHeight = 480,
+                density = density,
+                inCommentContainer = false
+            )
+        )
+        // Larger image inside a comment bottom-sheet container -> NEVER fall through to idx=1
+        assertTrue(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = douyin,
+                idx = 0,
+                viewWidth = 900,
+                viewHeight = 900,
+                density = density,
+                inCommentContainer = true
+            )
+        )
+        // Douyin main content slide (360dp x 480dp = 1080x1440px, NOT in comment container) -> allowed!
+        assertFalse(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = douyin,
+                idx = 0,
+                viewWidth = 1080,
+                viewHeight = 1440,
+                density = density,
+                inCommentContainer = false
+            )
+        )
+        // Non-Douyin apps are unaffected
+        assertFalse(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = "com.xingin.xhs",
+                idx = 0,
+                viewWidth = 300,
+                viewHeight = 300,
+                density = density,
+                inCommentContainer = true
+            )
+        )
+
+        // Comment container class / resource entry name classifier
+        assertTrue(isDouyinCommentContainerClassOrResName("com.ss.android.ugc.aweme.comment.ui.CommentListFragment"))
+        assertTrue(isDouyinCommentContainerClassOrResName("comment_bottom_sheet_root"))
+        assertTrue(isDouyinCommentContainerClassOrResName("emoji_sticker_container"))
+        assertTrue(isDouyinCommentContainerClassOrResName("com.bytedance.dux.sheet.DuxBottomSheetDialog"))
+        assertFalse(isDouyinCommentContainerClassOrResName("com.ss.android.ugc.aweme.feed.widget.FeedSwipeRefreshLayout"))
+
+        // AssembleScaleView is recognized as an extractable custom content image view & not decorative
+        assertTrue(isCustomContentImageViewClassName("com.ss.android.ugc.aweme.feed.widget.AssembleScaleView"))
+        assertFalse(isDecorativeImageClassName("com.ss.android.ugc.aweme.feed.widget.AssembleScaleView"))
+    }
 }

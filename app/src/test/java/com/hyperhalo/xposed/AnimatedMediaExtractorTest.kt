@@ -478,4 +478,71 @@ class AnimatedMediaExtractorTest {
         assertEquals(1, cache.size())
         assertEquals(4, cache.totalBytes)
     }
+
+    @Test
+    fun `isConfirmedAnimatedObjectForTest unwraps Fresco RootDrawable ForwardingDrawable and FadeDrawable`() {
+        class FakeAnimatedDrawable2
+        class FakeAutoRotateDrawable
+        class FakeStaticBitmapDrawable
+
+        class FakeForwardingDrawable(private val current: Any?) {
+            @Suppress("unused")
+            fun getCurrent(): Any? = current
+        }
+
+        class FakeRootDrawable(private val wrapped: Any?) {
+            @Suppress("unused")
+            fun getDrawable(): Any? = wrapped
+        }
+
+        class FakeFadeDrawable(
+            private val layers: Array<Any?>,
+            @Suppress("unused") private val mIsLayerOn: BooleanArray,
+            @Suppress("unused") private val mAlphas: IntArray
+        ) {
+            @Suppress("unused")
+            fun getNumberOfLayers(): Int = layers.size
+
+            @Suppress("unused")
+            fun getDrawable(index: Int): Any? = layers.getOrNull(index)
+        }
+
+        class FakeObfuscatedFadeDrawable(
+            @Suppress("unused") private val a: Array<Any?>,
+            @Suppress("unused") private val mIsLayerOn: BooleanArray,
+            @Suppress("unused") private val mAlphas: IntArray
+        )
+
+        // Deep Fresco hierarchy: RootDrawable -> FadeDrawable(6 layers) -> ForwardingDrawable -> AnimatedDrawable2
+        val animActual = FakeForwardingDrawable(FakeForwardingDrawable(FakeAnimatedDrawable2()))
+        val fadeAnimated = FakeFadeDrawable(
+            layers = arrayOf(null, null, animActual, FakeAutoRotateDrawable(), null, null),
+            mIsLayerOn = booleanArrayOf(false, false, true, true, false, false),
+            mAlphas = intArrayOf(0, 0, 255, 255, 0, 0)
+        )
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeRootDrawable(fadeAnimated)))
+
+        // Loading spinner on layer 3 must NOT falsely report animated when layer 2 is static or off
+        val fadeStatic = FakeFadeDrawable(
+            layers = arrayOf(null, null, FakeStaticBitmapDrawable(), FakeAnimatedDrawable2(), null, null),
+            mIsLayerOn = booleanArrayOf(false, false, true, true, false, false),
+            mAlphas = intArrayOf(0, 0, 255, 255, 0, 0)
+        )
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeRootDrawable(fadeStatic)))
+
+        // Obfuscated FadeDrawable.mLayers array still picks index 2
+        val obfFade = FakeObfuscatedFadeDrawable(
+            a = arrayOf(null, null, FakeAnimatedDrawable2(), null, null, null),
+            mIsLayerOn = booleanArrayOf(false, false, true, false, false, false),
+            mAlphas = intArrayOf(0, 0, 255, 0, 0, 0)
+        )
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(obfFade))
+
+        // Direct self-cycle ForwardingDrawable must terminate cleanly
+        lateinit var cycle: FakeForwardingDrawable
+        cycle = FakeForwardingDrawable(null)
+        val selfCycleField = FakeForwardingDrawable::class.java.getDeclaredField("current").apply { isAccessible = true }
+        selfCycleField.set(cycle, cycle)
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(cycle))
+    }
 }

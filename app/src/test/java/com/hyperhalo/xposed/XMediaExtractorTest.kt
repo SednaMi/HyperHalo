@@ -609,4 +609,82 @@ class XMediaExtractorTest {
         assertNotNull(hit)
         assertEquals(listOf(pbsUrl), hit?.imageUrls)
     }
+
+    @Test
+    fun `ExoPlayerCacheIndex table matcher lookup keys and 15_6s GIF MP4 acceptance work cleanly`() {
+        assertTrue(XMediaExtractor.matchExoCacheIndexTableName("ExoPlayerCacheIndex1f7c6d2a46e7b81d"))
+        assertTrue(XMediaExtractor.matchExoCacheIndexTableName("ExoPlayerCacheIndex_abc_123"))
+        assertTrue(XMediaExtractor.matchExoCacheIndexTableName("ExoPlayerCacheIndex"))
+        assertFalse(XMediaExtractor.matchExoCacheIndexTableName("ExoPlayerVersions"))
+        assertFalse(XMediaExtractor.matchExoCacheIndexTableName("ExoPlayerCacheIndex1; DROP TABLE x"))
+        assertFalse(XMediaExtractor.matchExoCacheIndexTableName(null))
+
+        val (exact, like) = XMediaExtractor.buildExoLookupKeys("https://video.twimg.com/tweet_video/Hai-r7Oa8AAq3Xv.mp4?tag=1")
+        assertEquals(
+            listOf(
+                "https://video.twimg.com/tweet_video/Hai-r7Oa8AAq3Xv.mp4?tag=1",
+                "https://video.twimg.com/tweet_video/Hai-r7Oa8AAq3Xv.mp4"
+            ),
+            exact
+        )
+        assertEquals("%/tweet_video/Hai-r7Oa8AAq3Xv.mp4%", like)
+
+        // 15.59s X GIF MP4 (Hai-r7Oa8AAq3Xv.mp4) MUST be accepted (must NOT hit LivePhoto 12s limit!)
+        val longGifInspection = com.hyperhalo.core.MotionPhotoMuxer.Mp4Inspection(
+            hasFtyp = true,
+            hasMoov = true,
+            hasMdat = true,
+            hasVideoTrack = true,
+            videoCodecFourcc = "avc1",
+            isGalleryPlayableCodec = true,
+            isFragmented = false,
+            videoSampleCount = 234,
+            validByteLength = 337094L,
+            isTruncated = false,
+            durationMs = 15_590L
+        )
+        assertTrue(XMediaExtractor.isAcceptableGifMp4Inspection(longGifInspection))
+        assertFalse(XMediaExtractor.isAcceptableGifMp4Inspection(longGifInspection.copy(durationMs = 31_000L)))
+        assertFalse(XMediaExtractor.isAcceptableGifMp4Inspection(longGifInspection.copy(isTruncated = true)))
+
+        // discoverAllVideoCacheDirs finds video-cache dirs even without a .uid file
+        val cacheDir = tempFolder.newFolder("x_no_uid_cache")
+        val noUidVideoCache = File(cacheDir, "1499020417755148291/video-cache").apply { mkdirs() }
+        val dirs = XMediaExtractor.discoverAllVideoCacheDirs(cacheDir)
+        assertEquals(1, dirs.size)
+        assertEquals(noUidVideoCache.absolutePath, dirs[0].absolutePath)
+
+        val bucket2 = File(noUidVideoCache, "2").apply { mkdirs() }
+        val mp4Bytes = buildPlayableTweetVideoMp4(minSizeBytes = 6 * 1024)
+        val exoFile = File(bucket2, "16650.0.1798391983969.v3.exo").apply { writeBytes(mp4Bytes) }
+        val (found, reason) = XMediaExtractor.findExoCacheFileForIdWithReason(noUidVideoCache, 16650L, mp4Bytes.size.toLong())
+        assertEquals(exoFile.absolutePath, found?.absolutePath)
+        assertEquals("", reason)
+
+        val (miss, missReason) = XMediaExtractor.findExoCacheFileForIdWithReason(noUidVideoCache, 16651L, -1L)
+        assertNull(miss)
+        assertEquals("exoMiss:16651", missReason)
+
+        val (trunc, truncReason) = XMediaExtractor.findExoCacheFileForIdWithReason(noUidVideoCache, 16650L, mp4Bytes.size.toLong() + 1024L)
+        assertNull(trunc)
+        assertTrue(truncReason.startsWith("inspectFail:trunc="))
+
+        // GIF89a validation requires header + >= 64 bytes
+        val validGif = ByteArray(72).apply {
+            "GIF89a".toByteArray(Charsets.US_ASCII).copyInto(this)
+        }
+        assertTrue(XMediaExtractor.isValidGif89aBytes(validGif))
+        assertFalse(XMediaExtractor.isValidGif89aBytes(validGif.copyOf(32)))
+        assertFalse(XMediaExtractor.isValidGif89aBytes(ByteArray(72).apply {
+            "GIF87a".toByteArray(Charsets.US_ASCII).copyInto(this)
+        }))
+
+        // gifErr diagnostic accessor
+        XMediaExtractor.clearTweetVideoUrlCacheForTest()
+        assertEquals("", XMediaExtractor.lastGifError())
+        XMediaExtractor.setGifErrorForTest("mmrOpen:RuntimeException|dlFail:null")
+        assertEquals("mmrOpen:RuntimeException|dlFail:null", XMediaExtractor.lastGifError())
+        XMediaExtractor.clearTweetVideoUrlCacheForTest()
+        assertEquals("", XMediaExtractor.lastGifError())
+    }
 }
