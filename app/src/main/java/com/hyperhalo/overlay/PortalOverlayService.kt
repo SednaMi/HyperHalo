@@ -76,6 +76,22 @@ class PortalOverlayService : Service() {
                 }
             }
 
+            ACTION_UPGRADE_PORTAL -> {
+                val sourcePkg = intent.getStringExtra(EXTRA_SOURCE_PKG).orEmpty()
+                val rawImagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)
+                val safeImagePath = rawImagePath?.takeIf {
+                    com.hyperhalo.core.PortalBridgeProvider.isAllowedImagePath(applicationContext, it)
+                }
+                if (!safeImagePath.isNullOrBlank()) {
+                    val type = runCatching {
+                        PayloadType.valueOf(intent.getStringExtra(EXTRA_TYPE) ?: PayloadType.LIVE_PHOTO.name)
+                    }.getOrDefault(PayloadType.LIVE_PHOTO)
+                    val touchX = intent.getFloatExtra(EXTRA_TOUCH_X, -1f)
+                    val touchY = intent.getFloatExtra(EXTRA_TOUCH_Y, -1f)
+                    controller.upgradeActivePayload(sourcePkg, touchX, touchY, type, safeImagePath)
+                }
+            }
+
             ACTION_CLOSE_PORTAL -> controller.dismissOverlay()
         }
         stopSelf(startId)
@@ -86,8 +102,11 @@ class PortalOverlayService : Service() {
 
     companion object {
         const val ACTION_OPEN_PORTAL = "com.hyperhalo.action.OPEN_PORTAL"
+        const val ACTION_UPGRADE_PORTAL = "com.hyperhalo.action.UPGRADE_PORTAL"
         const val ACTION_CLOSE_PORTAL = "com.hyperhalo.action.CLOSE_PORTAL"
         const val ACTION_CAPTURE_SCREEN = "com.hyperhalo.action.CAPTURE_SCREEN"
+
+        const val ANCHOR_OFFSET_UPGRADE_ONLY = Int.MAX_VALUE
 
         const val EXTRA_TYPE = "extra_type"
         const val EXTRA_TEXT = "extra_text"

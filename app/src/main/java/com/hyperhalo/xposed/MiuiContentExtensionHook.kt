@@ -202,7 +202,35 @@ object MiuiContentExtensionHook {
                         val appCtx = svc.applicationContext ?: svc
                         runCatching {
                             taplusDispatchExecutor.execute {
+                                var sentInstantHalo = false
                                 try {
+                                    // 0ms halo start: immediately write the captured bitmap & launch the charging halo
+                                    // when a bitmap is available, then resolve Live Photo / GIF in parallel and upgrade in place.
+                                    val bmpPath = asyncBmp?.takeIf { !it.isRecycled }?.let { bmp ->
+                                        ContentCaptureHook.writeRawBitmapViaBridge(appCtx, bmp)
+                                    }
+                                    // Recycle asyncBmp promptly once written to bridge so memory is reclaimed immediately.
+                                    asyncBmp?.let {
+                                        if (!it.isRecycled) {
+                                            runCatching { it.recycle() }
+                                        }
+                                    }
+                                    if (bmpPath != null) {
+                                        ContentCaptureHook.sendToPortal(
+                                            context = appCtx,
+                                            type = PayloadType.IMAGE,
+                                            text = "",
+                                            imagePath = bmpPath,
+                                            sourcePkg = sourcePkg,
+                                            side = side,
+                                            touchX = touchX,
+                                            touchY = touchY,
+                                            contentRect = contentRect,
+                                            requireCharge = true
+                                        )
+                                        sentInstantHalo = true
+                                    }
+
                                     val consumeStartMs = SystemClock.uptimeMillis()
                                     val recentMedia = consumeRecentAnimatedMedia(
                                         xposed = xposed,
@@ -213,32 +241,53 @@ object MiuiContentExtensionHook {
                                         callerOnMainThread = false
                                     )
                                     val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
-                                    val resolved = recentMedia ?: run {
-                                        val fallbackBmp = asyncBmp ?: return@run null
-                                        if (fallbackBmp.isRecycled) return@run null
-                                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(appCtx, fallbackBmp)
-                                            ?: return@run null
-                                        PayloadType.IMAGE to bmpPath
-                                    } ?: return@execute
-                                    val (payloadType, imagePath) = resolved
-                                    ContentCaptureHook.sendToPortal(
-                                        context = appCtx,
-                                        type = payloadType,
-                                        text = "",
-                                        imagePath = imagePath,
-                                        sourcePkg = sourcePkg,
-                                        side = side,
-                                        touchX = touchX,
-                                        touchY = touchY,
-                                        contentRect = contentRect,
-                                        requireCharge = true
-                                    )
-                                    if (BuildConfig.DEBUG) {
-                                        XposedReflect.logInfo(
-                                            xposed,
-                                            TAG,
-                                            "routed Taplus ${payloadType.name} async (recentHit=${recentMedia != null}, wait=${consumeWaitMs}ms) from $sourcePkg -> $side"
+
+                                    if (sentInstantHalo) {
+                                        if (recentMedia != null &&
+                                            (recentMedia.first == PayloadType.LIVE_PHOTO || recentMedia.first == PayloadType.GIF)
+                                        ) {
+                                            ContentCaptureHook.sendToPortal(
+                                                context = appCtx,
+                                                type = recentMedia.first,
+                                                text = "",
+                                                imagePath = recentMedia.second,
+                                                sourcePkg = sourcePkg,
+                                                side = side,
+                                                touchX = touchX,
+                                                touchY = touchY,
+                                                contentRect = contentRect,
+                                                requireCharge = true,
+                                                anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                            )
+                                        }
+                                        if (BuildConfig.DEBUG) {
+                                            XposedReflect.logInfo(
+                                                xposed,
+                                                TAG,
+                                                "routed Taplus instant IMAGE + upgrade=${recentMedia?.first?.name ?: "none"} (wait=${consumeWaitMs}ms) from $sourcePkg -> $side"
+                                            )
+                                        }
+                                    } else if (recentMedia != null) {
+                                        val (payloadType, imagePath) = recentMedia
+                                        ContentCaptureHook.sendToPortal(
+                                            context = appCtx,
+                                            type = payloadType,
+                                            text = "",
+                                            imagePath = imagePath,
+                                            sourcePkg = sourcePkg,
+                                            side = side,
+                                            touchX = touchX,
+                                            touchY = touchY,
+                                            contentRect = contentRect,
+                                            requireCharge = true
                                         )
+                                        if (BuildConfig.DEBUG) {
+                                            XposedReflect.logInfo(
+                                                xposed,
+                                                TAG,
+                                                "routed Taplus ${payloadType.name} async (recentHit=true, wait=${consumeWaitMs}ms) from $sourcePkg -> $side"
+                                            )
+                                        }
                                     }
                                 } catch (err: Throwable) {
                                     XposedReflect.logWarn(xposed, TAG, "async startPickImageTask error: ${err.message}")

@@ -355,4 +355,155 @@ class XMediaExtractorTest {
         assertEquals(listOf("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"), hints.imageUrls)
         assertEquals(2, hints.files.size)
     }
+
+    @Test
+    fun `X 12_53 R8 SemanticsOwner SemanticsNode Rect LayoutNode NodeChain ModifierNode hit-test extracts pbs URL`() {
+        // Exact X 12.53 R8 shape:
+        // Rect: 4 float fields a,b,c,d
+        class R8Rect(val a: Float, val b: Float, val c: Float, val d: Float)
+
+        // Coil painter payload inside an attached Modifier.Node
+        class FakeCoilRequest(val url: String)
+        class FakeImageModifierNode(
+            @Suppress("unused") val n: Boolean,          // attached
+            @Suppress("unused") val f: Any?,             // next Modifier.Node child
+            @Suppress("unused") val request: Any?        // Coil ImageRequest / AsyncImagePainter
+        )
+        class R8Coordinator(
+            val w: Int,
+            val h: Int,
+            val measuredSize: Long = (w.toLong() shl 32) or (h.toLong() and 0xFFFFFFFFL)
+        )
+        class R8NodeChain(
+            val d: Any, // outerCoordinator (node/n1)
+            val f: Any  // head Modifier.Node (ui/s)
+        )
+        class R8LayoutNode(
+            val H: Any  // NodeChain (node/j1)
+        ) {
+            @Suppress("unused")
+            fun isPlaced(): Boolean = true
+        }
+        class R8SemanticsNode(
+            val c: Any,                     // LayoutNode (node/i0)
+            private val parentRect: R8Rect, // boundsInParent (0,0)
+            private val rootRect: R8Rect,   // boundsInRoot
+            private val winRect: R8Rect,    // boundsInWindow
+            private val children: List<Any>
+        ) {
+            @Suppress("unused")
+            fun g(): R8Rect = winRect
+            @Suppress("unused")
+            fun h(): R8Rect = rootRect
+            @Suppress("unused")
+            fun m(): R8Rect = parentRect
+            @Suppress("unused")
+            fun i(includeReplaced: Boolean, includeFake: Boolean): List<Any> = children
+        }
+        class R8SemanticsOwner(
+            val a: Any, // root LayoutNode (node/i0)
+            private val rootSemNode: Any
+        ) {
+            @Suppress("unused")
+            fun a(): Any = rootSemNode
+        }
+
+        val pbsUrl = "https://pbs.twimg.com/media/X1253RealTest?format=jpg&name=900x900"
+        val detachedMod = FakeImageModifierNode(
+            n = false,
+            f = null,
+            request = FakeCoilRequest("https://pbs.twimg.com/media/DetachedIgnore?format=jpg&name=900x900")
+        )
+        val attachedImgMod = FakeImageModifierNode(
+            n = true,
+            f = detachedMod,
+            request = FakeCoilRequest(pbsUrl)
+        )
+        val headerMod = FakeImageModifierNode(
+            n = true,
+            f = attachedImgMod,
+            request = null
+        )
+        val imgLayoutNode = R8LayoutNode(H = R8NodeChain(d = R8Coordinator(800, 600), f = headerMod))
+        val rootLayoutNode = R8LayoutNode(H = R8NodeChain(d = R8Coordinator(1080, 2400), f = FakeImageModifierNode(true, null, null)))
+
+        val imgSemNode = R8SemanticsNode(
+            c = imgLayoutNode,
+            parentRect = R8Rect(0f, 0f, 800f, 600f),
+            rootRect = R8Rect(100f, 500f, 900f, 1100f),
+            winRect = R8Rect(100f, 620f, 900f, 1220f),
+            children = emptyList()
+        )
+        val rootSemNode = R8SemanticsNode(
+            c = rootLayoutNode,
+            parentRect = R8Rect(0f, 0f, 1080f, 2400f),
+            rootRect = R8Rect(0f, 0f, 1080f, 2400f),
+            winRect = R8Rect(0f, 120f, 1080f, 2520f),
+            children = listOf(imgSemNode)
+        )
+        val owner = R8SemanticsOwner(a = rootLayoutNode, rootSemNode = rootSemNode)
+
+        // Touch inside window-space rect (100,620)-(900,1220) hits the image node!
+        val hit = XMediaExtractor.hitTestComposeSemanticsForTest(
+            composeHostOrOwner = owner,
+            touchX = 500f,
+            touchY = 900f,
+            hostScreenX = 0f,
+            hostScreenY = 120f,
+            checkDiskFiles = false
+        )
+        assertNotNull(hit)
+        assertEquals(listOf(pbsUrl), hit?.imageUrls)
+
+        // Touch outside window-space rect (e.g. y=540 is inside rootRect 500..1100 but above winRect 620..1220) misses!
+        val miss = XMediaExtractor.hitTestComposeSemanticsForTest(
+            composeHostOrOwner = owner,
+            touchX = 500f,
+            touchY = 540f,
+            hostScreenX = 0f,
+            hostScreenY = 120f,
+            checkDiskFiles = false
+        )
+        assertNull(miss)
+    }
+
+    @Test
+    fun `X 12_53 R8 AsyncSurfaceTextureView PlayerView ExoPlayer MediaItem LocalConfiguration extracts tweet_video GIF only`() {
+        class R8LocalConfig(val a: String)
+        class R8MediaItem(val b: R8LocalConfig)
+        class FakeExoPlayer(private val item: R8MediaItem) {
+            @Suppress("unused")
+            fun i1(): R8MediaItem = item
+        }
+        class R8VideoOutputB(val c: Any)
+        class R8VideoOutputC(val b: Any?, val c: Any?)
+        class FakeAsyncSurfaceView(val a: Any)
+        class FakePlayerView(val s: Any)
+
+        val gifUrl = "https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.mp4"
+        val normalVideoUrl = "https://video.twimg.com/amplify_video/123456/vid/avc1/720x720/abc.mp4"
+
+        // 1. AsyncSurfaceTextureView.a -> videooutput/c.b -> ExoPlayer.i1() -> x0.b -> s0.a
+        val gifPlayer = FakeExoPlayer(R8MediaItem(R8LocalConfig(gifUrl)))
+        val asyncViewDirect = FakeAsyncSurfaceView(R8VideoOutputC(b = gifPlayer, c = null))
+        val extractedDirect = XMediaExtractor.extractExoPlayerFromAsyncSurfaceView(asyncViewDirect)
+        assertNotNull(extractedDirect)
+        assertEquals(gifUrl, XMediaExtractor.extractTweetVideoUrlFromExoPlayer(extractedDirect!!))
+
+        // 2. AsyncSurfaceTextureView.a -> videooutput/c.c (videooutput/b).c -> ExoPlayer
+        val asyncViewNested = FakeAsyncSurfaceView(R8VideoOutputC(b = null, c = R8VideoOutputB(c = gifPlayer)))
+        val extractedNested = XMediaExtractor.extractExoPlayerFromAsyncSurfaceView(asyncViewNested)
+        assertNotNull(extractedNested)
+        assertEquals(gifUrl, XMediaExtractor.extractTweetVideoUrlFromExoPlayer(extractedNested!!))
+
+        // 3. PlayerView.s -> ExoPlayer
+        val playerView = FakePlayerView(s = gifPlayer)
+        val fromPlayerView = XMediaExtractor.findExoPlayerFieldValue(playerView)
+        assertNotNull(fromPlayerView)
+        assertEquals(gifUrl, XMediaExtractor.extractTweetVideoUrlFromExoPlayer(fromPlayerView!!))
+
+        // 4. Regular amplify_video must be strictly rejected (never misclassified as GIF!)
+        val videoPlayer = FakeExoPlayer(R8MediaItem(R8LocalConfig(normalVideoUrl)))
+        assertNull(XMediaExtractor.extractTweetVideoUrlFromExoPlayer(videoPlayer))
+    }
 }
