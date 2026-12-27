@@ -2,8 +2,11 @@ package com.hyperhalo.core
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import kotlin.math.atan2
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin muxer and detector for Google / HyperOS Motion Photo (`MVIMG_*.jpg`) files:
@@ -43,7 +46,12 @@ object MotionPhotoMuxer {
         val isFragmented: Boolean = false,
         val videoSampleCount: Int = 0,
         val validByteLength: Long = 0L,
-        val isTruncated: Boolean = false
+        val isTruncated: Boolean = false,
+        val durationMs: Long = 0L,
+        val videoWidth: Int = 0,
+        val videoHeight: Int = 0,
+        val rotationDeg: Int = 0,
+        val videoFps: Float = 0f
     ) {
         val isPlayableMotionPhotoMp4: Boolean
             get() = hasFtyp &&
@@ -85,12 +93,24 @@ object MotionPhotoMuxer {
 
     /**
      * Fast O(1)-memory disk inspection: seeks over `mdat` without loading video payload into RAM,
-     * parses `moov` for video codec fourcc & sample count, verifies `mdat` tail is non-zero,
-     * and computes the exact trimmed byte length excluding trailing pre-allocated zero padding.
+     * parses `moov` for video codec fourcc, sample count, duration, dimensions, rotation & fps,
+     * verifies `mdat` tail is non-zero, and computes the exact trimmed byte length excluding
+     * trailing pre-allocated zero padding.
      */
-    fun inspectMp4File(file: File): Mp4Inspection {
+    fun inspectMp4File(file: File): Mp4Inspection = inspectMp4File(file, -1L)
+
+    /**
+     * Overload accepting a declared logical [maxLength] (e.g. from XHS `*-map` `total_file_size`
+     * or Douyin `.mdlnodeconf` `total_size`) so pre-allocated files with trailing zero padding
+     * (such as XHS 1,048,576-byte cache slots) are bounded cleanly even if a final box has size 0.
+     */
+    fun inspectMp4File(file: File, maxLength: Long): Mp4Inspection {
         if (!file.isFile) return Mp4Inspection()
-        val totalLen = file.length()
+        val rawLen = file.length()
+        if (maxLength > 0L && maxLength > rawLen) {
+            return Mp4Inspection(isTruncated = true)
+        }
+        val totalLen = if (maxLength in 16L..rawLen) maxLength else rawLen
         if (totalLen < 16L) return Mp4Inspection()
         return runCatching {
             RandomAccessFile(file, "r").use { raf ->
@@ -144,16 +164,52 @@ object MotionPhotoMuxer {
             bytes[7] == 'p'.code.toByte()
     }
 
-    /**
-     * Muxes a cover JPEG and raw MP4 video bytes into a HyperOS/Google Motion Photo JPEG.
-     * Strips any stale XMP APP1 marker right after SOI and trims trailing bytes after the final EOI.
-     */
-    fun mux(
+    private data class PreparedMotionPrefix(
+        val app1LenField: Int,
+        val xmpBytes: ByteArray,
+        val strippedBody: ByteArray
+    ) {
+        val prefixLength: Int
+            get() = 2 + 2 + app1LenField + strippedBody.size
+
+        fun writeInto(dst: ByteArray): Int {
+            var pos = 0
+            // SOI
+            dst[pos++] = 0xFF.toByte()
+            dst[pos++] = 0xD8.toByte()
+            // XMP APP1
+            dst[pos++] = 0xFF.toByte()
+            dst[pos++] = 0xE1.toByte()
+            dst[pos++] = ((app1LenField ushr 8) and 0xFF).toByte()
+            dst[pos++] = (app1LenField and 0xFF).toByte()
+            System.arraycopy(XMP_HEADER_BYTES, 0, dst, pos, XMP_HEADER_BYTES.size)
+            pos += XMP_HEADER_BYTES.size
+            System.arraycopy(xmpBytes, 0, dst, pos, xmpBytes.size)
+            pos += xmpBytes.size
+            System.arraycopy(strippedBody, 0, dst, pos, strippedBody.size)
+            pos += strippedBody.size
+            return pos
+        }
+
+        fun writeToStream(out: OutputStream) {
+            out.write(0xFF)
+            out.write(0xD8)
+            out.write(0xFF)
+            out.write(0xE1)
+            out.write((app1LenField ushr 8) and 0xFF)
+            out.write(app1LenField and 0xFF)
+            out.write(XMP_HEADER_BYTES)
+            out.write(xmpBytes)
+            out.write(strippedBody)
+        }
+    }
+
+    private fun prepareMotionPrefix(
         coverJpegBytes: ByteArray,
-        mp4Bytes: ByteArray,
-        presentationTimestampUs: Long = 0L
-    ): ByteArray? {
-        if (!isJpegSoi(coverJpegBytes) || !hasValidMp4Header(mp4Bytes)) {
+        mp4LengthBytes: Long,
+        presentationTimestampUs: Long
+    ): PreparedMotionPrefix? {
+        if (!isJpegSoi(coverJpegBytes) || mp4LengthBytes < 16L) {
             return null
         }
         val trimmedJpeg = trimAfterLastEoi(coverJpegBytes)
@@ -162,30 +218,112 @@ object MotionPhotoMuxer {
         }
         val strippedBody = stripStaleXmpAfterSoi(trimmedJpeg)
         val xmpXml = buildMotionPhotoXmp(
-            videoLengthBytes = mp4Bytes.size.toLong(),
+            videoLengthBytes = mp4LengthBytes,
             presentationTimestampUs = presentationTimestampUs
         )
         val xmpBytes = xmpXml.toByteArray(Charsets.UTF_8)
         val app1PayloadLen = XMP_HEADER_BYTES.size + xmpBytes.size
         val app1LenField = app1PayloadLen + 2
         if (app1LenField > MAX_APP1_LENGTH) return null
+        return PreparedMotionPrefix(
+            app1LenField = app1LenField,
+            xmpBytes = xmpBytes,
+            strippedBody = strippedBody
+        )
+    }
 
-        val out = ByteArrayOutputStream(2 + 2 + app1LenField + strippedBody.size + mp4Bytes.size)
-        // SOI
-        out.write(0xFF)
-        out.write(0xD8)
-        // XMP APP1
-        out.write(0xFF)
-        out.write(0xE1)
-        out.write((app1LenField ushr 8) and 0xFF)
-        out.write(app1LenField and 0xFF)
-        out.write(XMP_HEADER_BYTES)
-        out.write(xmpBytes)
-        // Remaining cover JPEG (without SOI)
-        out.write(strippedBody)
-        // Trailing raw MP4
-        out.write(mp4Bytes)
-        return out.toByteArray()
+    /**
+     * Muxes a cover JPEG and raw MP4 video bytes into a HyperOS/Google Motion Photo JPEG
+     * using a single exact output buffer allocation (avoiding ByteArrayOutputStream double-copy).
+     */
+    fun mux(
+        coverJpegBytes: ByteArray,
+        mp4Bytes: ByteArray,
+        presentationTimestampUs: Long = 0L
+    ): ByteArray? {
+        if (!hasValidMp4Header(mp4Bytes)) return null
+        val prefix = prepareMotionPrefix(coverJpegBytes, mp4Bytes.size.toLong(), presentationTimestampUs)
+            ?: return null
+        val totalLen = prefix.prefixLength.toLong() + mp4Bytes.size.toLong()
+        if (totalLen > Int.MAX_VALUE.toLong()) return null
+        val out = ByteArray(totalLen.toInt())
+        val mp4Offset = prefix.writeInto(out)
+        System.arraycopy(mp4Bytes, 0, out, mp4Offset, mp4Bytes.size)
+        return out
+    }
+
+    /**
+     * Single-allocation disk mux: reads [mp4ValidLength] bytes from [mp4File] directly into the
+     * final Motion Photo byte array without allocating an intermediate MP4 ByteArray.
+     */
+    fun muxFromFile(
+        coverJpegBytes: ByteArray,
+        mp4File: File,
+        mp4ValidLength: Long = mp4File.length(),
+        presentationTimestampUs: Long = 0L
+    ): ByteArray? {
+        if (!mp4File.isFile) return null
+        val rawLen = mp4File.length()
+        val effectiveLen = if (mp4ValidLength in 16L..rawLen) mp4ValidLength else rawLen
+        if (effectiveLen < 16L || effectiveLen > Int.MAX_VALUE.toLong()) return null
+        val prefix = prepareMotionPrefix(coverJpegBytes, effectiveLen, presentationTimestampUs)
+            ?: return null
+        val totalLen = prefix.prefixLength.toLong() + effectiveLen
+        if (totalLen > Int.MAX_VALUE.toLong()) return null
+        return runCatching {
+            RandomAccessFile(mp4File, "r").use { raf ->
+                val peek = ByteArray(16)
+                raf.readFully(peek, 0, 16)
+                if (!hasValidMp4Header(peek)) return@use null
+                val out = ByteArray(totalLen.toInt())
+                val mp4Offset = prefix.writeInto(out)
+                System.arraycopy(peek, 0, out, mp4Offset, 16)
+                val remaining = (effectiveLen - 16L).toInt()
+                if (remaining > 0) {
+                    raf.readFully(out, mp4Offset + 16, remaining)
+                }
+                out
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Zero-RAM-copy streaming mux: writes Motion Photo JPEG + XMP + trailing MP4 prefix directly
+     * into [out] using a fixed 32 KB transfer buffer.
+     */
+    fun muxToStream(
+        coverJpegBytes: ByteArray,
+        mp4File: File,
+        mp4ValidLength: Long = mp4File.length(),
+        out: OutputStream,
+        presentationTimestampUs: Long = 0L
+    ): Boolean {
+        if (!mp4File.isFile) return false
+        val rawLen = mp4File.length()
+        val effectiveLen = if (mp4ValidLength in 16L..rawLen) mp4ValidLength else rawLen
+        if (effectiveLen < 16L) return false
+        val prefix = prepareMotionPrefix(coverJpegBytes, effectiveLen, presentationTimestampUs)
+            ?: return false
+        return runCatching {
+            RandomAccessFile(mp4File, "r").use { raf ->
+                val peek = ByteArray(16)
+                raf.readFully(peek, 0, 16)
+                if (!hasValidMp4Header(peek)) return@use false
+                prefix.writeToStream(out)
+                out.write(peek, 0, 16)
+                var remaining = effectiveLen - 16L
+                val buf = ByteArray(32 * 1024)
+                while (remaining > 0L) {
+                    val toRead = min(remaining, buf.size.toLong()).toInt()
+                    val n = raf.read(buf, 0, toRead)
+                    if (n <= 0) return@use false
+                    out.write(buf, 0, n)
+                    remaining -= n.toLong()
+                }
+                out.flush()
+                true
+            }
+        }.getOrDefault(false)
     }
 
     /**
@@ -365,8 +503,8 @@ object MotionPhotoMuxer {
         var hasMoof = false
         var hasMvex = false
         var hasVideoTrack = false
-        var videoCodec: String? = null
-        var videoSampleCount = 0
+        var bestVideoTrack: TrakParseResult? = null
+        var movieDurationMs = 0L
         var isTruncated = false
         var validEnd = 0L
         var mdatPayloadStart = -1L
@@ -447,13 +585,14 @@ object MotionPhotoMuxer {
                         if (readAt(pos + headerLen, moovBuf, moovBuf.size)) {
                             val parsed = parseMoovBox(moovBuf)
                             if (parsed.hasMvex) hasMvex = true
+                            if (parsed.movieDurationMs > movieDurationMs) {
+                                movieDurationMs = parsed.movieDurationMs
+                            }
                             if (parsed.hasVideoTrack) {
                                 hasVideoTrack = true
-                                if (videoCodec == null && parsed.videoCodecFourcc != null) {
-                                    videoCodec = parsed.videoCodecFourcc
-                                }
-                                if (parsed.videoSampleCount > videoSampleCount) {
-                                    videoSampleCount = parsed.videoSampleCount
+                                val cand = parsed.bestVideoTrack
+                                if (cand != null && isBetterVideoTrack(cand, bestVideoTrack)) {
+                                    bestVideoTrack = cand
                                 }
                             }
                         }
@@ -483,6 +622,21 @@ object MotionPhotoMuxer {
             }
         }
 
+        val chosen = bestVideoTrack
+        val videoCodec = chosen?.codecFourcc
+        val videoSampleCount = chosen?.sampleCount ?: 0
+        val resolvedDurationMs = when {
+            chosen != null && chosen.durationMs > 0L -> chosen.durationMs
+            movieDurationMs > 0L -> movieDurationMs
+            else -> 0L
+        }
+        val resolvedFps = when {
+            chosen != null && chosen.fps > 0f -> chosen.fps
+            videoSampleCount > 0 && resolvedDurationMs > 0L ->
+                (videoSampleCount.toDouble() * 1000.0 / resolvedDurationMs.toDouble()).toFloat()
+            else -> 0f
+        }
+
         return Mp4Inspection(
             hasFtyp = hasFtyp,
             hasMoov = hasMoov,
@@ -493,35 +647,53 @@ object MotionPhotoMuxer {
             isFragmented = hasMoof || hasMvex,
             videoSampleCount = videoSampleCount,
             validByteLength = validEnd,
-            isTruncated = isTruncated
+            isTruncated = isTruncated,
+            durationMs = resolvedDurationMs,
+            videoWidth = chosen?.width ?: 0,
+            videoHeight = chosen?.height ?: 0,
+            rotationDeg = chosen?.rotationDeg ?: 0,
+            videoFps = resolvedFps
         )
     }
 
     private data class MoovParseResult(
         val hasMvex: Boolean = false,
         val hasVideoTrack: Boolean = false,
-        val videoCodecFourcc: String? = null,
-        val videoSampleCount: Int = 0
+        val bestVideoTrack: TrakParseResult? = null,
+        val movieDurationMs: Long = 0L
     )
+
+    private fun isBetterVideoTrack(candidate: TrakParseResult, current: TrakParseResult?): Boolean {
+        if (current == null) return true
+        val candPlayable = isGalleryPlayableVideoCodec(candidate.codecFourcc)
+        val currPlayable = isGalleryPlayableVideoCodec(current.codecFourcc)
+        if (candPlayable != currPlayable) return candPlayable
+        val candMulti = candidate.sampleCount > 1
+        val currMulti = current.sampleCount > 1
+        if (candMulti != currMulti) return candMulti
+        if (candidate.sampleCount != current.sampleCount) return candidate.sampleCount > current.sampleCount
+        return candidate.durationMs > current.durationMs
+    }
 
     private fun parseMoovBox(moovPayload: ByteArray): MoovParseResult {
         var hasMvex = false
         var hasVideoTrack = false
-        var videoCodec: String? = null
-        var videoSamples = 0
+        var bestVideo: TrakParseResult? = null
+        var movieDurationMs = 0L
 
         forEachChildBox(moovPayload, 0, moovPayload.size) { type, payloadStart, payloadEnd ->
             when (type) {
                 "mvex" -> hasMvex = true
+                "mvhd" -> {
+                    val dur = parseHeaderDurationMs(moovPayload, payloadStart, payloadEnd)
+                    if (dur > movieDurationMs) movieDurationMs = dur
+                }
                 "trak" -> {
                     val trak = parseTrakBox(moovPayload, payloadStart, payloadEnd)
                     if (trak.isVideo) {
                         hasVideoTrack = true
-                        if (videoCodec == null && trak.codecFourcc != null) {
-                            videoCodec = trak.codecFourcc
-                        }
-                        if (trak.sampleCount > videoSamples) {
-                            videoSamples = trak.sampleCount
+                        if (isBetterVideoTrack(trak, bestVideo)) {
+                            bestVideo = trak
                         }
                     }
                 }
@@ -530,66 +702,138 @@ object MotionPhotoMuxer {
         return MoovParseResult(
             hasMvex = hasMvex,
             hasVideoTrack = hasVideoTrack,
-            videoCodecFourcc = videoCodec,
-            videoSampleCount = videoSamples
+            bestVideoTrack = bestVideo,
+            movieDurationMs = movieDurationMs
         )
     }
 
     private data class TrakParseResult(
         val isVideo: Boolean = false,
         val codecFourcc: String? = null,
-        val sampleCount: Int = 0
+        val sampleCount: Int = 0,
+        val durationMs: Long = 0L,
+        val width: Int = 0,
+        val height: Int = 0,
+        val rotationDeg: Int = 0,
+        val fps: Float = 0f
     )
 
     private fun parseTrakBox(buf: ByteArray, start: Int, end: Int): TrakParseResult {
         var isVideo = false
         var codecFourcc: String? = null
         var sampleCount = 0
+        var tkhdWidth = 0
+        var tkhdHeight = 0
+        var rotationDeg = 0
+        var stsdWidth = 0
+        var stsdHeight = 0
+        var mdhdTimescale = 0L
+        var mdhdDurationTicks = 0L
+        var sttsSamples = 0L
+        var sttsTicks = 0L
 
         forEachChildBox(buf, start, end) { type, pStart, pEnd ->
-            if (type != "mdia") return@forEachChildBox
-            forEachChildBox(buf, pStart, pEnd) { mType, mpStart, mpEnd ->
-                when (mType) {
-                    "hdlr" -> {
-                        // FullBox: version(1)+flags(3)+pre_defined(4)+handler_type(4)
-                        if (mpStart + 12 <= mpEnd) {
-                            val handler = fourccString(
-                                buf[mpStart + 8].toInt() and 0xFF,
-                                buf[mpStart + 9].toInt() and 0xFF,
-                                buf[mpStart + 10].toInt() and 0xFF,
-                                buf[mpStart + 11].toInt() and 0xFF
-                            )
-                            if (handler == "vide") {
-                                isVideo = true
+            when (type) {
+                "tkhd" -> {
+                    if (pStart + 4 <= pEnd) {
+                        val version = buf[pStart].toInt() and 0xFF
+                        val matrixOff = if (version == 1) pStart + 52 else pStart + 40
+                        val dimOff = if (version == 1) pStart + 88 else pStart + 76
+                        if (dimOff + 8 <= pEnd) {
+                            rotationDeg = parseRotationFromMatrix(buf, matrixOff)
+                            val w = (readU32Be(buf, dimOff) ushr 16).toInt()
+                            val h = (readU32Be(buf, dimOff + 4) ushr 16).toInt()
+                            if (w in 1..16384 && h in 1..16384) {
+                                tkhdWidth = w
+                                tkhdHeight = h
                             }
                         }
                     }
-                    "minf" -> {
-                        forEachChildBox(buf, mpStart, mpEnd) { minfType, stStart, stEnd ->
-                            if (minfType != "stbl") return@forEachChildBox
-                            forEachChildBox(buf, stStart, stEnd) { stType, sStart, sEnd ->
-                                when (stType) {
-                                    "stsd" -> {
-                                        // FullBox: version(1)+flags(3)+entry_count(4) + SampleEntry[size(4)+fourcc(4)]
-                                        if (sStart + 16 <= sEnd) {
-                                            val entryCount = readU32Be(buf, sStart + 4)
-                                            if (entryCount >= 1L) {
-                                                val b0 = buf[sStart + 12].toInt() and 0xFF
-                                                val b1 = buf[sStart + 13].toInt() and 0xFF
-                                                val b2 = buf[sStart + 14].toInt() and 0xFF
-                                                val b3 = buf[sStart + 15].toInt() and 0xFF
-                                                if (isPrintableFourcc(b0, b1, b2, b3)) {
-                                                    codecFourcc = fourccString(b0, b1, b2, b3)
+                }
+                "mdia" -> {
+                    forEachChildBox(buf, pStart, pEnd) { mType, mpStart, mpEnd ->
+                        when (mType) {
+                            "mdhd" -> {
+                                val (ts, dur) = parseHeaderTimescaleAndDuration(buf, mpStart, mpEnd)
+                                if (ts > 0L) {
+                                    mdhdTimescale = ts
+                                    mdhdDurationTicks = dur
+                                }
+                            }
+                            "hdlr" -> {
+                                // FullBox: version(1)+flags(3)+pre_defined(4)+handler_type(4)
+                                if (mpStart + 12 <= mpEnd) {
+                                    val handler = fourccString(
+                                        buf[mpStart + 8].toInt() and 0xFF,
+                                        buf[mpStart + 9].toInt() and 0xFF,
+                                        buf[mpStart + 10].toInt() and 0xFF,
+                                        buf[mpStart + 11].toInt() and 0xFF
+                                    )
+                                    if (handler == "vide") {
+                                        isVideo = true
+                                    }
+                                }
+                            }
+                            "minf" -> {
+                                forEachChildBox(buf, mpStart, mpEnd) { minfType, stStart, stEnd ->
+                                    if (minfType != "stbl") return@forEachChildBox
+                                    forEachChildBox(buf, stStart, stEnd) { stType, sStart, sEnd ->
+                                        when (stType) {
+                                            "stsd" -> {
+                                                // FullBox: version(1)+flags(3)+entry_count(4) + SampleEntry[size(4)+fourcc(4)+...]
+                                                if (sStart + 16 <= sEnd) {
+                                                    val entryCount = readU32Be(buf, sStart + 4)
+                                                    if (entryCount >= 1L) {
+                                                        val b0 = buf[sStart + 12].toInt() and 0xFF
+                                                        val b1 = buf[sStart + 13].toInt() and 0xFF
+                                                        val b2 = buf[sStart + 14].toInt() and 0xFF
+                                                        val b3 = buf[sStart + 15].toInt() and 0xFF
+                                                        if (isPrintableFourcc(b0, b1, b2, b3)) {
+                                                            codecFourcc = fourccString(b0, b1, b2, b3)
+                                                        }
+                                                        // VisualSampleEntry width/height at +32/+34 from entry start (+8)
+                                                        val entrySize = readU32Be(buf, sStart + 8)
+                                                        if (entrySize >= 36L && sStart + 44 <= sEnd) {
+                                                            val vw = ((buf[sStart + 40].toInt() and 0xFF) shl 8) or
+                                                                (buf[sStart + 41].toInt() and 0xFF)
+                                                            val vh = ((buf[sStart + 42].toInt() and 0xFF) shl 8) or
+                                                                (buf[sStart + 43].toInt() and 0xFF)
+                                                            if (vw in 16..16384 && vh in 16..16384) {
+                                                                stsdWidth = vw
+                                                                stsdHeight = vh
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    }
-                                    "stsz" -> {
-                                        // FullBox: version(1)+flags(3)+sample_size(4)+sample_count(4)
-                                        if (sStart + 12 <= sEnd) {
-                                            val cnt = readU32Be(buf, sStart + 8)
-                                            if (cnt > 0L && cnt <= Int.MAX_VALUE) {
-                                                sampleCount = cnt.toInt()
+                                            "stsz", "stz2" -> {
+                                                // FullBox: version(1)+flags(3)+sample_size(4)+sample_count(4)
+                                                if (sStart + 12 <= sEnd) {
+                                                    val cnt = readU32Be(buf, sStart + 8)
+                                                    if (cnt > 0L && cnt <= Int.MAX_VALUE) {
+                                                        sampleCount = cnt.toInt()
+                                                    }
+                                                }
+                                            }
+                                            "stts" -> {
+                                                // FullBox: version(1)+flags(3)+entry_count(4) + [count(4)+delta(4)]*
+                                                if (sStart + 8 <= sEnd) {
+                                                    val entryCount = min(readU32Be(buf, sStart + 4), 4096L).toInt()
+                                                    var off = sStart + 8
+                                                    var totalCnt = 0L
+                                                    var totalDelta = 0L
+                                                    var i = 0
+                                                    while (i < entryCount && off + 8 <= sEnd) {
+                                                        val c = readU32Be(buf, off)
+                                                        val d = readU32Be(buf, off + 4)
+                                                        totalCnt += c
+                                                        totalDelta += c * d
+                                                        off += 8
+                                                        i++
+                                                    }
+                                                    sttsSamples = totalCnt
+                                                    sttsTicks = totalDelta
+                                                }
                                             }
                                         }
                                     }
@@ -600,7 +844,79 @@ object MotionPhotoMuxer {
                 }
             }
         }
-        return TrakParseResult(isVideo = isVideo, codecFourcc = codecFourcc, sampleCount = sampleCount)
+
+        val effectiveSamples = if (sampleCount > 0) sampleCount else min(sttsSamples, Int.MAX_VALUE.toLong()).toInt()
+        val mdhdDurMs = ticksToDurationMs(mdhdDurationTicks, mdhdTimescale)
+        val sttsDurMs = ticksToDurationMs(sttsTicks, mdhdTimescale)
+        val trackDurMs = if (mdhdDurMs > 0L) mdhdDurMs else sttsDurMs
+        val fps = when {
+            sttsSamples > 0L && sttsTicks > 0L && mdhdTimescale > 0L ->
+                ((sttsSamples.toDouble() * mdhdTimescale.toDouble()) / sttsTicks.toDouble()).toFloat()
+            effectiveSamples > 0 && trackDurMs > 0L ->
+                ((effectiveSamples.toDouble() * 1000.0) / trackDurMs.toDouble()).toFloat()
+            else -> 0f
+        }
+        val finalW = if (tkhdWidth > 0 && tkhdHeight > 0) tkhdWidth else stsdWidth
+        val finalH = if (tkhdWidth > 0 && tkhdHeight > 0) tkhdHeight else stsdHeight
+
+        return TrakParseResult(
+            isVideo = isVideo,
+            codecFourcc = codecFourcc,
+            sampleCount = effectiveSamples,
+            durationMs = trackDurMs,
+            width = finalW,
+            height = finalH,
+            rotationDeg = rotationDeg,
+            fps = fps
+        )
+    }
+
+    private fun parseHeaderTimescaleAndDuration(buf: ByteArray, start: Int, end: Int): Pair<Long, Long> {
+        if (start + 20 > end) return 0L to 0L
+        val version = buf[start].toInt() and 0xFF
+        return if (version == 1) {
+            if (start + 32 > end) return 0L to 0L
+            val timescale = readU32Be(buf, start + 20)
+            val duration = readU64Be(buf, start + 24)
+            val validDur = if (duration < 0L || duration == Long.MAX_VALUE) 0L else duration
+            timescale to validDur
+        } else {
+            val timescale = readU32Be(buf, start + 12)
+            val duration = readU32Be(buf, start + 16)
+            val validDur = if (duration == 0xFFFFFFFFL) 0L else duration
+            timescale to validDur
+        }
+    }
+
+    private fun parseHeaderDurationMs(buf: ByteArray, start: Int, end: Int): Long {
+        val (ts, dur) = parseHeaderTimescaleAndDuration(buf, start, end)
+        return ticksToDurationMs(dur, ts)
+    }
+
+    private fun ticksToDurationMs(ticks: Long, timescale: Long): Long {
+        if (ticks <= 0L || timescale <= 0L) return 0L
+        val wholeSec = ticks / timescale
+        val rem = ticks % timescale
+        return wholeSec * 1000L + (rem * 1000L) / timescale
+    }
+
+    private fun parseRotationFromMatrix(buf: ByteArray, matrixOff: Int): Int {
+        val a = readS32Be(buf, matrixOff)
+        val b = readS32Be(buf, matrixOff + 4)
+        val c = readS32Be(buf, matrixOff + 12)
+        val d = readS32Be(buf, matrixOff + 16)
+        return when {
+            a > 0 && d > 0 && b == 0 && c == 0 -> 0
+            b > 0 && c < 0 && a == 0 && d == 0 -> 90
+            a < 0 && d < 0 && b == 0 && c == 0 -> 180
+            b < 0 && c > 0 && a == 0 && d == 0 -> 270
+            a == 0 && b == 0 -> 0
+            else -> {
+                val deg = Math.toDegrees(atan2(b.toDouble(), a.toDouble()))
+                val snapped = (deg / 90.0).roundToInt() * 90
+                ((snapped % 360) + 360) % 360
+            }
+        }
     }
 
     private inline fun forEachChildBox(
@@ -641,6 +957,12 @@ object MotionPhotoMuxer {
             pos = nextPos
         }
     }
+
+    private fun readS32Be(buf: ByteArray, off: Int): Int =
+        ((buf[off].toInt() and 0xFF) shl 24) or
+            ((buf[off + 1].toInt() and 0xFF) shl 16) or
+            ((buf[off + 2].toInt() and 0xFF) shl 8) or
+            (buf[off + 3].toInt() and 0xFF)
 
     private fun readU32Be(buf: ByteArray, off: Int): Long =
         ((buf[off].toLong() and 0xFFL) shl 24) or

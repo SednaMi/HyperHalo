@@ -232,4 +232,238 @@ class LivePhotoExtractorTest {
             )
         )
     }
+
+    @Test
+    fun `XposedReflect non-throwing helpers return null on missing fields and methods`() {
+        class SampleTarget {
+            @Suppress("unused")
+            private val count: Int = 7
+
+            @Suppress("unused")
+            private val label: String = "ok"
+
+            @Suppress("unused")
+            private fun greet(name: String): String = "hi:$name"
+        }
+
+        val target = SampleTarget()
+        assertEquals("ok", XposedReflect.getObjectFieldOrNull(target, "label"))
+        assertEquals(7, XposedReflect.getIntFieldOrNull(target, "count"))
+        assertEquals("hi:halo", XposedReflect.callMethodOrNull(target, "greet", "halo"))
+
+        // Repeated missing probes hit cached MISSING_SENTINEL without throwing
+        repeat(3) {
+            assertNull(XposedReflect.getObjectFieldOrNull(target, "nonExistentField"))
+            assertNull(XposedReflect.getIntFieldOrNull(target, "nonExistentInt"))
+            assertNull(XposedReflect.callMethodOrNull(target, "nonExistentMethod"))
+            assertNull(XposedReflect.findMethodExactOrNull(SampleTarget::class.java, "missing", String::class.java))
+        }
+    }
+
+    @Test
+    fun `parseDouyinMdlNodeConf detects complete and partial ttmd headers`() {
+        fun writeU64Le(buf: ByteArray, off: Int, value: Long) {
+            for (i in 0 until 8) {
+                buf[off + i] = ((value ushr (i * 8)) and 0xFFL).toByte()
+            }
+        }
+
+        val completeBytes = ByteArray(0x48).apply {
+            "ttmd".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
+            writeU64Le(this, 0x10, 533_568L)
+            writeU64Le(this, 0x38, 533_568L)
+            writeU64Le(this, 0x40, 533_568L)
+        }
+        val complete = LivePhotoExtractor.parseDouyinMdlNodeConf(completeBytes)
+        assertNotNull(complete)
+        assertEquals(533_568L, complete!!.totalSize)
+        assertTrue(complete.isComplete)
+
+        val partialBytes = ByteArray(0x48).apply {
+            "ttmd".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
+            writeU64Le(this, 0x10, 900_000L)
+            writeU64Le(this, 0x38, 102_400L)
+            writeU64Le(this, 0x40, 102_400L)
+        }
+        val partial = LivePhotoExtractor.parseDouyinMdlNodeConf(partialBytes)
+        assertNotNull(partial)
+        assertFalse(partial!!.isComplete)
+
+        val bogus = ByteArray(0x48).apply { "xxxx".toByteArray(Charsets.US_ASCII).copyInto(this, 0) }
+        assertNull(LivePhotoExtractor.parseDouyinMdlNodeConf(bogus))
+    }
+
+    @Test
+    fun `isAudioOnlyFtypHeader rejects Douyin M4A BGM while accepting video ftyp`() {
+        val m4a = ByteArray(16).apply {
+            "ftypM4A ".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+        }
+        val mp42 = ByteArray(16).apply {
+            "ftypmp42".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+        }
+        val isom = ByteArray(16).apply {
+            "ftypisom".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+        }
+        assertTrue(LivePhotoExtractor.isAudioOnlyFtypHeader(m4a))
+        assertFalse(LivePhotoExtractor.isAudioOnlyFtypHeader(mp42))
+        assertFalse(LivePhotoExtractor.isAudioOnlyFtypHeader(isom))
+    }
+
+    @Test
+    fun `recordDouyinUrlModelOnce processes setBitRate after setUrlList without dropping playable streams`() {
+        class FakeBitRate(
+            @Suppress("unused") val isBytevc1: Int,
+            @Suppress("unused") val gearName: String,
+            @Suppress("unused") val urlList: List<String>
+        )
+        class FakeVideoUrlModel(
+            @Suppress("unused") val uri: String,
+            @Suppress("unused") var urlList: List<String>?,
+            @Suppress("unused") var bitRate: List<FakeBitRate>?
+        )
+
+        val testVid = "v0d00fg10000unitbitratetest99999"
+        val bytevc2Url = "https://v3-dy-o.zjcdn.com/douyinvod/${testVid}_bytevc2_720p.mp4"
+        val h264Url = "https://v3-dy-o.zjcdn.com/douyinvod/${testVid}_h264_720p.mp4"
+
+        // Step 1: setUrlList runs first with unplayable ByteVC2 URL (bitRate still null)
+        val model = FakeVideoUrlModel(uri = testVid, urlList = listOf(bytevc2Url), bitRate = null)
+        LivePhotoExtractor.recordDouyinUrlModelOnce(model)
+        assertTrue(LivePhotoExtractor.lookupDouyinPlayableUrls(testVid).isEmpty())
+
+        // Step 2: setBitRate runs next on the SAME model instance with playable H.264 stream
+        model.bitRate = listOf(FakeBitRate(isBytevc1 = 0, gearName = "normal_720", urlList = listOf(h264Url)))
+        LivePhotoExtractor.recordDouyinUrlModelOnce(model)
+        val resolved = LivePhotoExtractor.lookupDouyinPlayableUrls(testVid)
+        assertTrue("Expected playable H.264 URL after setBitRate", resolved.contains(h264Url))
+    }
+
+    @Test
+    fun `XHS per-instance player WeakHashMap binds nested R8 child preserves across local calls and clears on reset`() {
+        class ObfuscatedCore
+        class ObfuscatedPlayerView(@Suppress("unused") val a: ObfuscatedCore)
+
+        val core = ObfuscatedCore()
+        val view = ObfuscatedPlayerView(core)
+        val urlSlide1 = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_slide1.mp4"
+        val localCache = "/sdcard/Android/data/com.xingin.xhs/files/rescache/live_photo_netcache/preload/stream_slide1"
+        val urlSlide2 = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_slide2.mp4"
+
+        LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(urlSlide1))
+        assertEquals(listOf(urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Empty shallow scan or non-HTTP proxy must NOT wipe bound slide-1 HTTPS URLs
+        LivePhotoExtractor.recordXhsPlayerUrls(core, emptyList())
+        assertEquals(listOf(urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Follow-up _setDataSource(localCache) prepends local file while retaining HTTPS fallback
+        LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(localCache))
+        assertEquals(listOf(localCache, urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Overwrite cleanly when recycled to slide 2's HTTPS URL
+        LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(urlSlide2))
+        assertEquals(listOf(urlSlide2), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Explicit reset (e.g. setRedPlayerDataSource(null)) clears bound URLs
+        LivePhotoExtractor.recordXhsPlayerUrls(core, emptyList(), clearIfEmpty = true)
+        assertTrue(LivePhotoExtractor.lookupXhsPlayerBoundUrls(view).isEmpty())
+    }
+
+    private open class FakeBaseViewPager
+    private open class IntermediatePager : FakeBaseViewPager()
+    private class ObscuredX123 : IntermediatePager()
+    private open class FakeBaseRecyclerView
+    private class ObscuredFeedList : FakeBaseRecyclerView()
+    private class NormalSlideFrame
+
+    @Test
+    fun `isPagerOrListClass walks superclass hierarchy to detect R8-obfuscated ViewPager and RecyclerView`() {
+        assertTrue(LivePhotoExtractor.isPagerOrListClass(ObscuredX123::class.java))
+        assertTrue(LivePhotoExtractor.isPagerOrListClass(ObscuredFeedList::class.java))
+        assertFalse(LivePhotoExtractor.isPagerOrListClass(NormalSlideFrame::class.java))
+    }
+
+    @Test
+    fun `snapshotVideoCacheFiles does not drop newest file past 320 entries and sorts newest first`() {
+        val dir = java.nio.file.Files.createTempDirectory("hh_snap_test_").toFile()
+        try {
+            val payload = ByteArray(25 * 1024)
+            val baseTime = System.currentTimeMillis() - 600_000L
+            for (i in 0 until 360) {
+                val f = File(dir, "v0300fg10000file_${"%04d".format(i)}.mdl")
+                f.writeBytes(payload)
+                f.setLastModified(baseTime + i * 100L)
+            }
+            val newest = File(dir, "zzz_newest_livephoto.mdl")
+            newest.writeBytes(payload)
+            newest.setLastModified(System.currentTimeMillis())
+
+            val snap = LivePhotoExtractor.snapshotVideoCacheFiles(listOf(dir))
+            assertEquals(361, snap.size)
+            assertEquals(newest.name, snap.first().name)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `assembleExoChunksToFile handles overlapping chunks and rejects gaps`() {
+        val dir = java.nio.file.Files.createTempDirectory("hh_exo_test_").toFile()
+        try {
+            val c0 = File(dir, "10.0.1000.v3.exo").apply {
+                writeBytes(ByteArray(20_000) { 1 })
+            }
+            // Overlaps c0 by 4000 bytes (starts at 16000, ends at 36000)
+            val c1 = File(dir, "10.16000.2000.v3.exo").apply {
+                writeBytes(ByteArray(20_000) { 2 })
+            }
+            val groups = LivePhotoExtractor.groupContiguousExoChunks(listOf(c1, c0))
+            val outFile = File(dir, "assembled.mp4")
+            val total = LivePhotoExtractor.assembleExoChunksToFile(groups["10"]!!, outFile)
+            assertEquals(36_000L, total)
+            assertEquals(36_000L, outFile.length())
+            val outBytes = outFile.readBytes()
+            assertEquals(1.toByte(), outBytes[0])
+            assertEquals(1.toByte(), outBytes[19_999])
+            assertEquals(2.toByte(), outBytes[20_000])
+            assertEquals(2.toByte(), outBytes[35_999])
+
+            // Gap test: chunk starts at 25000 > 20000 -> stops at 20000 (< MIN_MP4_BYTES 24KB -> returns 0)
+            val cGap = File(dir, "11.25000.2000.v3.exo").apply { writeBytes(ByteArray(20_000) { 3 }) }
+            val c0b = File(dir, "11.0.1000.v3.exo").apply { writeBytes(ByteArray(20_000) { 1 }) }
+            val gapGroups = LivePhotoExtractor.groupContiguousExoChunks(listOf(c0b, cGap))
+            val gapOut = File(dir, "gap.mp4")
+            assertEquals(0L, LivePhotoExtractor.assembleExoChunksToFile(gapGroups["11"]!!, gapOut))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `validateInspectionMetadataInMemory enforces duration aspect ratio and fps`() {
+        val valid = com.hyperhalo.core.MotionPhotoMuxer.Mp4Inspection(
+            hasFtyp = true,
+            hasMoov = true,
+            hasMdat = true,
+            hasVideoTrack = true,
+            videoCodecFourcc = "hvc1",
+            isGalleryPlayableCodec = true,
+            isFragmented = false,
+            videoSampleCount = 60,
+            validByteLength = 500_000L,
+            isTruncated = false,
+            durationMs = 2_000L,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            rotationDeg = 90,
+            videoFps = 30f
+        )
+        assertNotNull(LivePhotoExtractor.validateInspectionMetadataInMemory(valid, 1080, 1920))
+        // Incompatible aspect ratio (landscape video vs portrait view without rotation)
+        assertNull(LivePhotoExtractor.validateInspectionMetadataInMemory(valid.copy(rotationDeg = 0), 1080, 1920))
+        // Duration too long (>12s)
+        assertNull(LivePhotoExtractor.validateInspectionMetadataInMemory(valid.copy(durationMs = 15_000L), 0, 0))
+        // FPS too high (>125)
+        assertNull(LivePhotoExtractor.validateInspectionMetadataInMemory(valid.copy(videoFps = 240f), 0, 0))
+    }
 }

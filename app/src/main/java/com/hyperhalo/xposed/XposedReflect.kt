@@ -2,11 +2,13 @@ package com.hyperhalo.xposed
 
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.SoftReference
+import java.lang.ref.WeakReference
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
-import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -16,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal object XposedReflect {
 
     private const val MAX_CLASS_CACHE_ENTRIES = 128
+    private const val MAX_CACHED_CLASSES = 512
     private val MISSING_SENTINEL = Any()
     private const val NULL_ARG_TYPE_NAME = "<null>"
 
@@ -36,14 +39,53 @@ internal object XposedReflect {
         val bestCtors = ConcurrentHashMap<List<String>, Any>()
     }
 
-    // Weakly-keyed by Class<*> with SoftReference values so strong Field/Method/Constructor ->
-    // declaringClass back-references never permanently pin dynamic ClassLoaders (WeChat Tinker, AICR).
-    private val classCacheLock = Any()
-    private val classCaches = WeakHashMap<Class<*>, java.lang.ref.SoftReference<ClassMemberCache>>()
+    private class WeakClassKey(
+        clazz: Class<*>,
+        queue: ReferenceQueue<Class<*>>?
+    ) : WeakReference<Class<*>>(clazz, queue) {
+        private val hash: Int = System.identityHashCode(clazz)
 
-    private fun cacheFor(clazz: Class<*>): ClassMemberCache = synchronized(classCacheLock) {
-        classCaches[clazz]?.get() ?: ClassMemberCache().also {
-            classCaches[clazz] = java.lang.ref.SoftReference(it)
+        override fun hashCode(): Int = hash
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is WeakClassKey) return false
+            val target = get() ?: return false
+            return target === other.get()
+        }
+    }
+
+    // Lock-free weakly-keyed per-Class cache with SoftReference values (API 31+ safe, no ClassValue)
+    // so strong Field/Method/Constructor -> declaringClass back-references never permanently pin
+    // dynamic ClassLoaders (WeChat Tinker, CoolApk unpacked loaders, AICR).
+    private val classCacheRefQueue = ReferenceQueue<Class<*>>()
+    private val classCaches = ConcurrentHashMap<WeakClassKey, SoftReference<ClassMemberCache>>(64)
+
+    private fun purgeClearedClassKeys() {
+        while (true) {
+            val stale = classCacheRefQueue.poll() ?: break
+            classCaches.remove(stale)
+        }
+    }
+
+    private fun cacheFor(clazz: Class<*>): ClassMemberCache {
+        val lookupKey = WeakClassKey(clazz, null)
+        classCaches[lookupKey]?.get()?.let { return it }
+
+        purgeClearedClassKeys()
+        if (classCaches.size >= MAX_CACHED_CLASSES) {
+            classCaches.clear()
+        }
+        val created = ClassMemberCache()
+        val storedKey = WeakClassKey(clazz, classCacheRefQueue)
+        val storedRef = SoftReference(created)
+        while (true) {
+            val prevRef = classCaches.putIfAbsent(storedKey, storedRef)
+            if (prevRef == null) return created
+            prevRef.get()?.let { return it }
+            if (classCaches.replace(storedKey, prevRef, storedRef)) {
+                return created
+            }
         }
     }
 
@@ -83,59 +125,68 @@ internal object XposedReflect {
         return xposed.hook(method).intercept(hooker)
     }
 
-    fun findMethodExact(clazz: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method {
+    fun findMethodExact(clazz: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method =
+        findMethodExactOrNull(clazz, methodName, *paramTypes)
+            ?: throw NoSuchMethodException("${clazz.name}#$methodName(${paramTypes.joinToString { it.name }})")
+
+    fun findMethodExactOrNull(clazz: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method? {
         val exactMethodCache = cacheFor(clazz).exactMethods
         val key = MethodSubKey(methodName, paramTypes.map { it.name })
         val cached = exactMethodCache[key]
         if (cached != null) {
-            if (cached === MISSING_SENTINEL) {
-                throw NoSuchMethodException("${clazz.name}#$methodName(${paramTypes.joinToString { it.name }})")
-            }
-            return cached as Method
+            return if (cached === MISSING_SENTINEL) null else cached as Method
         }
         var cur: Class<*>? = clazz
         while (cur != null) {
-            runCatching {
-                val m = cur.getDeclaredMethod(methodName, *paramTypes)
-                m.isAccessible = true
-                if (exactMethodCache.size >= MAX_CLASS_CACHE_ENTRIES) exactMethodCache.clear()
-                exactMethodCache[key] = m
-                return m
+            for (m in cur.declaredMethods) {
+                if (m.name == methodName && m.parameterTypes.contentEquals(paramTypes)) {
+                    m.isAccessible = true
+                    if (exactMethodCache.size >= MAX_CLASS_CACHE_ENTRIES) exactMethodCache.clear()
+                    exactMethodCache[key] = m
+                    return m
+                }
             }
             cur = cur.superclass
         }
         if (exactMethodCache.size >= MAX_CLASS_CACHE_ENTRIES) exactMethodCache.clear()
         exactMethodCache[key] = MISSING_SENTINEL
-        throw NoSuchMethodException("${clazz.name}#$methodName(${paramTypes.joinToString { it.name }})")
+        return null
     }
 
-    private fun findField(clazz: Class<*>, fieldName: String): Field {
+    private fun findFieldOrNull(clazz: Class<*>, fieldName: String): Field? {
         val fieldCache = cacheFor(clazz).fields
         val cached = fieldCache[fieldName]
         if (cached != null) {
-            if (cached === MISSING_SENTINEL) {
-                throw NoSuchFieldException("${clazz.name}#$fieldName")
-            }
-            return cached as Field
+            return if (cached === MISSING_SENTINEL) null else cached as Field
         }
         var cur: Class<*>? = clazz
         while (cur != null) {
-            runCatching {
-                val f = cur.getDeclaredField(fieldName)
-                f.isAccessible = true
-                if (fieldCache.size >= MAX_CLASS_CACHE_ENTRIES) fieldCache.clear()
-                fieldCache[fieldName] = f
-                return f
+            for (f in cur.declaredFields) {
+                if (f.name == fieldName) {
+                    f.isAccessible = true
+                    if (fieldCache.size >= MAX_CLASS_CACHE_ENTRIES) fieldCache.clear()
+                    fieldCache[fieldName] = f
+                    return f
+                }
             }
             cur = cur.superclass
         }
         if (fieldCache.size >= MAX_CLASS_CACHE_ENTRIES) fieldCache.clear()
         fieldCache[fieldName] = MISSING_SENTINEL
-        throw NoSuchFieldException("${clazz.name}#$fieldName")
+        return null
     }
+
+    private fun findField(clazz: Class<*>, fieldName: String): Field =
+        findFieldOrNull(clazz, fieldName)
+            ?: throw NoSuchFieldException("${clazz.name}#$fieldName")
 
     fun getObjectField(obj: Any, fieldName: String): Any? =
         findField(obj.javaClass, fieldName).get(obj)
+
+    fun getObjectFieldOrNull(obj: Any, fieldName: String): Any? {
+        val field = findFieldOrNull(obj.javaClass, fieldName) ?: return null
+        return runCatching { field.get(obj) }.getOrNull()
+    }
 
     fun setObjectField(obj: Any, fieldName: String, value: Any?) {
         findField(obj.javaClass, fieldName).set(obj, value)
@@ -148,8 +199,24 @@ internal object XposedReflect {
     fun getIntField(obj: Any, fieldName: String): Int =
         findField(obj.javaClass, fieldName).getInt(obj)
 
+    fun getIntFieldOrNull(obj: Any, fieldName: String): Int? {
+        val field = findFieldOrNull(obj.javaClass, fieldName) ?: return null
+        return runCatching {
+            if (field.type == Integer.TYPE) {
+                field.getInt(obj)
+            } else {
+                (field.get(obj) as? Number)?.toInt()
+            }
+        }.getOrNull()
+    }
+
     fun getStaticObjectField(clazz: Class<*>, fieldName: String): Any? =
         findField(clazz, fieldName).get(null)
+
+    fun getStaticObjectFieldOrNull(clazz: Class<*>, fieldName: String): Any? {
+        val field = findFieldOrNull(clazz, fieldName) ?: return null
+        return runCatching { field.get(null) }.getOrNull()
+    }
 
     fun setStaticObjectField(clazz: Class<*>, fieldName: String, value: Any?) {
         findField(clazz, fieldName).set(null, value)
@@ -164,9 +231,19 @@ internal object XposedReflect {
         return method.invoke(obj, *args)
     }
 
+    fun callMethodOrNull(obj: Any, methodName: String, vararg args: Any?): Any? {
+        val method = findBestMethodOrNull(obj.javaClass, methodName, args, staticOnly = false) ?: return null
+        return runCatching { method.invoke(obj, *args) }.getOrNull()
+    }
+
     fun callStaticMethod(clazz: Class<*>, methodName: String, vararg args: Any?): Any? {
         val method = findBestMethod(clazz, methodName, args, staticOnly = true)
         return method.invoke(null, *args)
+    }
+
+    fun callStaticMethodOrNull(clazz: Class<*>, methodName: String, vararg args: Any?): Any? {
+        val method = findBestMethodOrNull(clazz, methodName, args, staticOnly = true) ?: return null
+        return runCatching { method.invoke(null, *args) }.getOrNull()
     }
 
     fun newInstance(clazz: Class<*>, vararg args: Any?): Any {
@@ -174,19 +251,18 @@ internal object XposedReflect {
         return ctor.newInstance(*args)
     }
 
-    private fun findBestMethod(
+    private fun findBestMethodOrNull(
         clazz: Class<*>,
         methodName: String,
         args: Array<out Any?>,
         staticOnly: Boolean
-    ): Method {
+    ): Method? {
         val bestMethodCache = cacheFor(clazz).bestMethods
         val argTypeNames = if (args.isEmpty()) emptyList() else args.map { it?.javaClass?.name ?: NULL_ARG_TYPE_NAME }
         val key = BestMethodSubKey(methodName, staticOnly, argTypeNames)
         val cached = bestMethodCache[key]
         if (cached != null) {
-            if (cached === MISSING_SENTINEL) throw NoSuchMethodException("${clazz.name}#$methodName")
-            return cached as Method
+            return if (cached === MISSING_SENTINEL) null else cached as Method
         }
         var cur: Class<*>? = clazz
         while (cur != null) {
@@ -204,8 +280,17 @@ internal object XposedReflect {
         }
         if (bestMethodCache.size >= MAX_CLASS_CACHE_ENTRIES) bestMethodCache.clear()
         bestMethodCache[key] = MISSING_SENTINEL
-        throw NoSuchMethodException("${clazz.name}#$methodName")
+        return null
     }
+
+    private fun findBestMethod(
+        clazz: Class<*>,
+        methodName: String,
+        args: Array<out Any?>,
+        staticOnly: Boolean
+    ): Method =
+        findBestMethodOrNull(clazz, methodName, args, staticOnly)
+            ?: throw NoSuchMethodException("${clazz.name}#$methodName")
 
     private fun findBestConstructor(clazz: Class<*>, args: Array<out Any?>): Constructor<*> {
         val bestCtorCache = cacheFor(clazz).bestCtors
@@ -246,14 +331,14 @@ internal object XposedReflect {
     }
 
     private fun primitiveWrapperOf(primitive: Class<*>): Class<*>? = when (primitive) {
-        java.lang.Boolean.TYPE -> java.lang.Boolean::class.java
-        java.lang.Integer.TYPE -> java.lang.Integer::class.java
-        java.lang.Long.TYPE -> java.lang.Long::class.java
-        java.lang.Float.TYPE -> java.lang.Float::class.java
-        java.lang.Double.TYPE -> java.lang.Double::class.java
-        java.lang.Byte.TYPE -> java.lang.Byte::class.java
-        java.lang.Short.TYPE -> java.lang.Short::class.java
-        java.lang.Character.TYPE -> java.lang.Character::class.java
+        Boolean::class.javaPrimitiveType -> Boolean::class.javaObjectType
+        Int::class.javaPrimitiveType -> Int::class.javaObjectType
+        Long::class.javaPrimitiveType -> Long::class.javaObjectType
+        Float::class.javaPrimitiveType -> Float::class.javaObjectType
+        Double::class.javaPrimitiveType -> Double::class.javaObjectType
+        Byte::class.javaPrimitiveType -> Byte::class.javaObjectType
+        Short::class.javaPrimitiveType -> Short::class.javaObjectType
+        Char::class.javaPrimitiveType -> Char::class.javaObjectType
         else -> null
     }
 
