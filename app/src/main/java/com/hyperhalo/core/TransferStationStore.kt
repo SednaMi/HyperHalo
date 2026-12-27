@@ -114,16 +114,30 @@ object TransferStationStore {
         preferHardLink: Boolean = true
     ): Boolean {
         if (!src.isFile || src.length() <= 0L) return false
+        val sameFile = runCatching {
+            dst.exists() && src.canonicalPath == dst.canonicalPath
+        }.getOrDefault(false)
+        if (sameFile) {
+            runCatching { dst.setLastModified(System.currentTimeMillis()) }
+            return true
+        }
         dst.parentFile?.mkdirs()
         if (dst.exists()) {
             runCatching { dst.delete() }
         }
         if (preferHardLink) {
-            val linked = runCatching {
+            val linkedAndFresh = runCatching {
                 Files.createLink(dst.toPath(), src.toPath())
-                dst.exists() && dst.length() > 0L
+                if (!dst.exists() || dst.length() <= 0L) return@runCatching false
+                // Refresh mtime so downstream LRU/10s orphan pruners never delete a newly linked
+                // file that inherited an old source inode timestamp. Fall back to copy if denied.
+                val touched = dst.setLastModified(System.currentTimeMillis())
+                if (!touched) {
+                    runCatching { dst.delete() }
+                }
+                touched
             }.getOrDefault(false)
-            if (linked) return true
+            if (linkedAndFresh) return true
         }
         return runCatching {
             src.inputStream().use { input ->

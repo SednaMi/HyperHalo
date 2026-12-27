@@ -6334,11 +6334,20 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     Triple(fmt, anim, bmp)
                 } ?: return@launch
 
-                if (overlaySessionToken != sessionTok) {
+                val isStale = dismissing ||
+                    overlaySessionToken != sessionTok ||
+                    activeDragCard !== views.cardView ||
+                    bigBangController != null
+                if (isStale) {
                     decoded.second?.first?.stop()
+                    decoded.third?.let { if (!it.isRecycled) it.recycle() }
                     return@launch
                 }
-                val imgView = imgViewRef ?: return@launch
+                val imgView = imgViewRef ?: run {
+                    decoded.second?.first?.stop()
+                    decoded.third?.let { if (!it.isRecycled) it.recycle() }
+                    return@launch
+                }
                 val (fmt, animPreview, thumbBitmap) = decoded
                 val decodedW: Int
                 val decodedH: Int
@@ -6374,6 +6383,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         haloLp.height = targetH + pad * 2
                         views.haloView.layoutParams = haloLp
                     }
+                    activeVisibleCardW = targetW
+                    activeVisibleCardH = targetH
+                    activeDragCardW = targetW + pad * 2
+                    activeDragCardH = targetH + pad * 2
                     views.rootView.requestLayout()
                 }
             }

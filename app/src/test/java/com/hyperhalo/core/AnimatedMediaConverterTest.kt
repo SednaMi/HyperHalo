@@ -101,7 +101,11 @@ class AnimatedMediaConverterTest {
     fun prepareMotionPhotoInDir_cachesPreparedAliasAndReusesOnMainThread() {
         val srcDir = tempFolder.newFolder("src_cache")
         val outDir = tempFolder.newFolder("out_cache")
-        val src = File(srcDir, "stash_55_1234.jpg").apply { writeBytes(ByteArray(1024) { it.toByte() }) }
+        val src = File(srcDir, "stash_55_1234.jpg").apply {
+            writeBytes(ByteArray(1024) { it.toByte() })
+            // Simulate a stale stash file whose inode mtime will be refreshed by hardlink.
+            setLastModified(System.currentTimeMillis() - 120_000L)
+        }
         val pruneCalls = AtomicInteger(0)
         val liveFmt = GallerySaver.ImageFormat("jpg", "image/jpeg", isAnimated = false, isLivePhoto = true)
 

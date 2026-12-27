@@ -120,7 +120,10 @@ object AnimatedMediaConverter {
         val targetFile = if (allowBlockingTranscode && !onMainThread) {
             linkOrCopyAsMotionPhotoFile(sourceFile, targetDir, onPruneDir)?.also { created ->
                 if (preparedMotionPhotoCache.size >= 32) preparedMotionPhotoCache.clear()
-                preparedMotionPhotoCache[key] = created
+                // Re-read cacheKey after hardlink mtime refresh so the shared inode mtime matches subsequent lookups.
+                val postKey = cacheKeyFor(sourceFile)
+                preparedMotionPhotoCache[postKey] = created
+                if (postKey != key) preparedMotionPhotoCache[key] = created
             } ?: sourceFile
         } else {
             sourceFile
@@ -160,7 +163,9 @@ object AnimatedMediaConverter {
             val targetFile = if (allowBlockingTranscode && !onMainThread) {
                 copyAsGifFile(context, sourceFile)?.also { created ->
                     if (preparedGifAliasCache.size >= 32) preparedGifAliasCache.clear()
-                    preparedGifAliasCache[key] = created
+                    val postKey = cacheKeyFor(sourceFile)
+                    preparedGifAliasCache[postKey] = created
+                    if (postKey != key) preparedGifAliasCache[key] = created
                 } ?: sourceFile
             } else {
                 sourceFile
@@ -359,36 +364,44 @@ object AnimatedMediaConverter {
 
         val waitLock = ReentrantLock()
         val frameReadyCond = waitLock.newCondition()
-        val nextScheduledUptimeMs = AtomicLong(0L)
+        var frameInvalidated = false
+        var scheduledUptimeMs = 0L
         drawable.callback = object : Drawable.Callback {
             override fun invalidateDrawable(who: Drawable) {
-                waitLock.withLock { frameReadyCond.signalAll() }
+                waitLock.withLock {
+                    frameInvalidated = true
+                    frameReadyCond.signalAll()
+                }
             }
 
             override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
-                nextScheduledUptimeMs.set(`when`)
-                waitLock.withLock { frameReadyCond.signalAll() }
+                waitLock.withLock {
+                    scheduledUptimeMs = `when`
+                    frameReadyCond.signalAll()
+                }
             }
 
             override fun unscheduleDrawable(who: Drawable, what: Runnable) = Unit
         }
 
         fun waitUntilNextFrame(prevDrawUptimeMs: Long): Int {
-            val now = SystemClock.uptimeMillis()
-            val scheduled = nextScheduledUptimeMs.getAndSet(0L)
-            val desiredTarget = if (scheduled > now) {
-                min(scheduled, now + 120L)
-            } else {
-                now + fallbackStepDelayMs
-            }
-            val targetUptime = min(desiredTarget, deadlineMs)
             waitLock.withLock {
-                while (!isCancelled()) {
-                    val rem = targetUptime - SystemClock.uptimeMillis()
+                val fallbackTarget = min(SystemClock.uptimeMillis() + fallbackStepDelayMs, deadlineMs)
+                while (!isCancelled() && !frameInvalidated) {
+                    val now = SystemClock.uptimeMillis()
+                    val sched = scheduledUptimeMs
+                    val targetUptime = if (sched > 0L) {
+                        min(min(sched, prevDrawUptimeMs + 120L), deadlineMs)
+                    } else {
+                        fallbackTarget
+                    }
+                    val rem = targetUptime - now
                     if (rem <= 0L) break
                     val slice = min(rem, 20L)
                     runCatching { frameReadyCond.await(slice, TimeUnit.MILLISECONDS) }
                 }
+                frameInvalidated = false
+                scheduledUptimeMs = 0L
             }
             return (SystemClock.uptimeMillis() - prevDrawUptimeMs).toInt().coerceIn(20, 2000)
         }
@@ -405,6 +418,10 @@ object AnimatedMediaConverter {
                     fallbackStepDelayMs.toInt()
                 }
                 if (isCancelled()) return null
+                waitLock.withLock {
+                    frameInvalidated = false
+                    scheduledUptimeMs = 0L
+                }
                 lastDrawUptimeMs = SystemClock.uptimeMillis()
                 scratch.eraseColor(Color.TRANSPARENT)
                 drawable.draw(canvas)

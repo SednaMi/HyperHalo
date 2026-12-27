@@ -238,4 +238,43 @@ class TransferStationStoreTest {
         // Missing source fails cleanly.
         assertFalse(TransferStationStore.linkOrCopyFile(File(dir, "missing.jpg"), File(dir, "out.jpg")))
     }
+
+    @Test
+    fun linkOrCopyFile_refreshesStaleMtimeAndProtectsSameCanonicalPath() {
+        val dir = tempFolder.newFolder("stash_mtime_test")
+        val payload = ByteArray(1024) { 0x5A }
+        val staleMs = System.currentTimeMillis() - 120_000L
+        val src = File(dir, "MVIMG_old.jpg").apply {
+            writeBytes(payload)
+            setLastModified(staleMs)
+        }
+
+        // Same canonical path must NOT delete src.
+        assertTrue(TransferStationStore.linkOrCopyFile(src, File(dir, "./MVIMG_old.jpg")))
+        assertTrue(src.isFile)
+        assertArrayEquals(payload, src.readBytes())
+
+        // Reset src to stale mtime and link to a staged destination; destination mtime must be fresh
+        // so pruneOldCapturesSync cannot delete it mid-drag.
+        src.setLastModified(staleMs)
+        val outDir = tempFolder.newFolder("portal_prune_guard")
+        // Create 2 slightly older files and link src as the 3rd file with maxFiles = 1.
+        val newer1 = File(outDir, "cap_1.jpg").apply {
+            writeBytes(byteArrayOf(1))
+            setLastModified(System.currentTimeMillis() - 30_000L)
+        }
+        val newer2 = File(outDir, "cap_2.jpg").apply {
+            writeBytes(byteArrayOf(2))
+            setLastModified(System.currentTimeMillis() - 20_000L)
+        }
+        val staged = File(outDir, "MVIMG_staged.jpg")
+        val beforeLinkMs = System.currentTimeMillis() - 2_000L
+        assertTrue(TransferStationStore.linkOrCopyFile(src, staged, preferHardLink = true))
+        assertTrue("Expected refreshed mtime on hardlink", staged.lastModified() >= beforeLinkMs)
+
+        PortalBridgeProvider.pruneOldCapturesSync(outDir, maxFiles = 1)
+        assertTrue("Newly staged hardlink must survive prune", staged.exists())
+        assertFalse(newer1.exists())
+        assertFalse(newer2.exists())
+    }
 }

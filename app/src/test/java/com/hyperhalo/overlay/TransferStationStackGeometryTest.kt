@@ -288,4 +288,27 @@ class TransferStationStackGeometryTest {
             PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.IMAGE, "/cache/cap_3.png")
         )
     }
+
+    @Test
+    fun buildRowContentSignatureChangesOnAsyncFormatRefinement() {
+        val initial = com.hyperhalo.core.StashItem(
+            id = 7L,
+            kind = com.hyperhalo.core.StashItemKind.IMAGE,
+            imagePath = "/cache/portal_images/cap_7.jpg",
+            payloadType = com.hyperhalo.core.PayloadType.IMAGE,
+            mimeType = "image/jpeg"
+        )
+        val refinedLive = initial.copy(
+            imagePath = "/cache/transfer_stash/MVIMG_stash_7.jpg",
+            payloadType = com.hyperhalo.core.PayloadType.LIVE_PHOTO
+        )
+        val refinedGif = initial.copy(
+            payloadType = com.hyperhalo.core.PayloadType.GIF,
+            mimeType = "image/gif"
+        )
+        val initialSig = TransferStationController.buildRowContentSignature(initial)
+        assertTrue(initialSig != TransferStationController.buildRowContentSignature(refinedLive))
+        assertTrue(initialSig != TransferStationController.buildRowContentSignature(refinedGif))
+        assertEquals(initialSig, TransferStationController.buildRowContentSignature(initial.copy()))
+    }
 }

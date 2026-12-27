@@ -198,6 +198,7 @@ internal class TransferStationController(
 
     private val selectedIds = linkedSetOf<Long>()
     private val itemRowViews = linkedMapOf<Long, View>()
+    private val itemRowSignatures = linkedMapOf<Long, String>()
     private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
@@ -1086,12 +1087,14 @@ internal class TransferStationController(
                     view.animate().cancel()
                     list.removeView(view)
                     iterator.remove()
+                    itemRowSignatures.remove(id)
                 }
             }
             items.forEachIndexed { idx, item ->
                 val desiredBottom = if (idx == items.lastIndex) 0 else dp(8)
+                val sig = buildRowContentSignature(item)
                 val existing = itemRowViews[item.id]
-                if (existing != null) {
+                if (existing != null && itemRowSignatures[item.id] == sig) {
                     val curIdx = list.indexOfChild(existing)
                     if (curIdx != idx) {
                         list.removeView(existing)
@@ -1110,6 +1113,10 @@ internal class TransferStationController(
                         }
                     }
                 } else {
+                    if (existing != null) {
+                        existing.animate().cancel()
+                        list.removeView(existing)
+                    }
                     val row = buildItemRow(item)
                     val lp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1119,6 +1126,7 @@ internal class TransferStationController(
                     }
                     list.addView(row, idx, lp)
                     itemRowViews[item.id] = row
+                    itemRowSignatures[item.id] = sig
                 }
             }
             refreshSelectionVisuals()
@@ -1235,12 +1243,14 @@ internal class TransferStationController(
         panelScrollView = null
         selectedIds.clear()
         itemRowViews.clear()
+        itemRowSignatures.clear()
     }
 
     private fun populateItems(items: List<StashItem>) {
         val list = panelListLayout ?: return
         list.removeAllViews()
         itemRowViews.clear()
+        itemRowSignatures.clear()
         items.forEachIndexed { idx, item ->
             val row = buildItemRow(item)
             val lp = LinearLayout.LayoutParams(
@@ -1251,6 +1261,7 @@ internal class TransferStationController(
             }
             list.addView(row, lp)
             itemRowViews[item.id] = row
+            itemRowSignatures[item.id] = buildRowContentSignature(item)
         }
         refreshSelectionVisuals()
     }
@@ -4110,6 +4121,9 @@ internal class TransferStationController(
 
         internal fun buildThumbCacheKey(path: String, requestedPx: Int, density: Float): String =
             "$path@${resolveThumbBucketPx(requestedPx, density)}"
+
+        internal fun buildRowContentSignature(item: StashItem): String =
+            "${item.kind}:${item.payloadType}:${item.mimeType}:${item.imagePath.orEmpty()}:${item.text.hashCode()}"
 
         internal fun inferFormatWithoutDiskIo(
             item: StashItem,
