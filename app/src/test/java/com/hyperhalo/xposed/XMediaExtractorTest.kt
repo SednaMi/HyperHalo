@@ -506,4 +506,107 @@ class XMediaExtractorTest {
         val videoPlayer = FakeExoPlayer(R8MediaItem(R8LocalConfig(normalVideoUrl)))
         assertNull(XMediaExtractor.extractTweetVideoUrlFromExoPlayer(videoPlayer))
     }
+
+    @Test
+    fun `UI-thread cached tweet_video URL is reused off-main-thread without invoking player lookup and expires after TTL`() {
+        XMediaExtractor.clearTweetVideoUrlCacheForTest()
+        val view = android.view.View(null)
+        val gifUrl = "https://video.twimg.com/tweet_video/CachedGif123.mp4"
+        val normalVideoUrl = "https://video.twimg.com/amplify_video/111/vid/720x720/nope.mp4"
+
+        // Non-tweet_video URLs must never be cached
+        XMediaExtractor.cacheTweetVideoUrlForView(view, normalVideoUrl, nowMs = 1_000L)
+        assertNull(XMediaExtractor.getCachedTweetVideoUrl(view, nowMs = 1_000L))
+
+        // Cache valid tweet_video URL on UI thread
+        XMediaExtractor.cacheTweetVideoUrlForView(view, gifUrl, nowMs = 1_000L)
+        assertEquals(gifUrl, XMediaExtractor.getCachedTweetVideoUrl(view, nowMs = 10_000L))
+
+        // Reusing on background thread must NOT invoke mainThreadLookup (no ExoPlayer off-thread touch!)
+        var lookupCalls = 0
+        val reused = XMediaExtractor.resolveTweetVideoUrlForExtract(view, nowMs = 12_000L) {
+            lookupCalls++
+            throw AssertionError("Player lookup must not run when UI-thread cache is fresh")
+        }
+        assertEquals(gifUrl, reused)
+        assertEquals(0, lookupCalls)
+
+        // After 15s TTL expires, stale URL is evicted and lookup runs cleanly
+        val refreshedUrl = "https://video.twimg.com/tweet_video/RefreshedGif456.mp4"
+        val refreshed = XMediaExtractor.resolveTweetVideoUrlForExtract(view, nowMs = 16_001L) {
+            lookupCalls++
+            refreshedUrl
+        }
+        assertEquals(refreshedUrl, refreshed)
+        assertEquals(1, lookupCalls)
+        assertEquals(refreshedUrl, XMediaExtractor.getCachedTweetVideoUrl(view, nowMs = 17_000L))
+        XMediaExtractor.clearTweetVideoUrlCacheForTest()
+    }
+
+    @Test
+    fun `extractComposeBoundsRect orders fields deterministically for a-b-c-d and left-top-right-bottom`() {
+        // Deliberately declare fields out of LTRB order
+        class ShuffledR8Rect(val d: Float, val b: Float, val c: Float, val a: Float)
+        class ShuffledNamedRect(val bottom: Float, val right: Float, val top: Float, val left: Float)
+
+        val r1 = XMediaExtractor.extractComposeBoundsRect(ShuffledR8Rect(d = 900f, b = 200f, c = 800f, a = 100f))
+        assertEquals(XMediaExtractor.BoundsRect(100f, 200f, 800f, 900f), r1)
+
+        val r2 = XMediaExtractor.extractComposeBoundsRect(ShuffledNamedRect(bottom = 1200f, right = 950f, top = 300f, left = 50f))
+        assertEquals(XMediaExtractor.BoundsRect(50f, 300f, 950f, 1200f), r2)
+
+        // Inverted bounds rejected
+        assertNull(XMediaExtractor.extractComposeBoundsRect(ShuffledR8Rect(d = 100f, b = 200f, c = 80f, a = 100f)))
+    }
+
+    @Test
+    fun `SemanticsNode unpaired root-relative 4-float Rect matches touch via host screen offset`() {
+        class R8Rect(val a: Float, val b: Float, val c: Float, val d: Float)
+        class FakeCoilRequest(val url: String)
+        class FakeImgMod(
+            @Suppress("unused") val n: Boolean,
+            @Suppress("unused") val f: Any?,
+            @Suppress("unused") val request: Any?
+        )
+        class R8NodeChain(val f: Any)
+        class R8LayoutNode(val H: Any) {
+            @Suppress("unused")
+            fun isPlaced(): Boolean = true
+        }
+        // Only returns root-relative bounds (no matching winRect pair)
+        class RootOnlySemNode(
+            val c: Any,
+            private val rootRect: R8Rect,
+            private val children: List<Any>
+        ) {
+            @Suppress("unused")
+            fun g(): R8Rect = rootRect
+            @Suppress("unused")
+            fun i(includeReplaced: Boolean, includeFake: Boolean): List<Any> = children
+        }
+        class R8Owner(val a: Any, private val rootSem: Any) {
+            @Suppress("unused")
+            fun a(): Any = rootSem
+        }
+
+        val pbsUrl = "https://pbs.twimg.com/media/RootOffsetTest?format=jpg&name=orig"
+        val imgLayout = R8LayoutNode(H = R8NodeChain(f = FakeImgMod(true, null, FakeCoilRequest(pbsUrl))))
+        val rootLayout = R8LayoutNode(H = R8NodeChain(f = FakeImgMod(true, null, null)))
+
+        val imgSem = RootOnlySemNode(c = imgLayout, rootRect = R8Rect(100f, 500f, 900f, 1100f), children = emptyList())
+        val rootSem = RootOnlySemNode(c = rootLayout, rootRect = R8Rect(0f, 0f, 1080f, 2400f), children = listOf(imgSem))
+        val owner = R8Owner(a = rootLayout, rootSem = rootSem)
+
+        // With hostScreenY = 120f, rootRect (100,500)-(900,1100) maps to screen (100,620)-(900,1220)
+        val hit = XMediaExtractor.hitTestComposeSemanticsForTest(
+            composeHostOrOwner = owner,
+            touchX = 500f,
+            touchY = 1150f,
+            hostScreenX = 0f,
+            hostScreenY = 120f,
+            checkDiskFiles = false
+        )
+        assertNotNull(hit)
+        assertEquals(listOf(pbsUrl), hit?.imageUrls)
+    }
 }

@@ -734,8 +734,8 @@ class PortalBridgeProvider : ContentProvider() {
         private const val CAPTURE_OWNER_TTL_MS = 120_000L
         internal const val RECENT_MEDIA_TTL_MS = 5500L
         internal const val PENDING_MEDIA_MAX_AGE_MS = 5500L
-        internal const val PENDING_WAIT_TIMEOUT_MS = 1800L
-        internal const val ON_DEMAND_WAIT_TIMEOUT_MS = 1800L
+        internal const val PENDING_WAIT_TIMEOUT_MS = 3000L
+        internal const val ON_DEMAND_WAIT_TIMEOUT_MS = 3000L
         internal const val MAIN_THREAD_MAX_WAIT_TIMEOUT_MS = 350L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
         internal const val PRUNE_MIN_INTERVAL_MS = 30_000L
