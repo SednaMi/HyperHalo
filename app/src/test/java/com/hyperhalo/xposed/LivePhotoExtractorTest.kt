@@ -195,7 +195,7 @@ class LivePhotoExtractorTest {
         val dyUri = "tos-cn-i-0813/oA1b2c3d4e5f6g7h8i9j0"
         val dyUrl = "https://p3-sign.douyinpic.com/tos-cn-i-0813/oA1b2c3d4e5f6g7h8i9j0~tplv-dy-resize-w:1080.image?x-expires=999"
         assertEquals(
-            setOf("oA1b2c3d4e5f6g7h8i9j0"),
+            setOf("tos-cn-i-0813/oA1b2c3d4e5f6g7h8i9j0", "oA1b2c3d4e5f6g7h8i9j0"),
             LivePhotoExtractor.extractDouyinCoverTokens(dyUri)
         )
         assertEquals(
@@ -577,7 +577,10 @@ class LivePhotoExtractorTest {
             ObfuscatedHolder(ObfuscatedReq(listOf(coverUrl)))
         )
         assertEquals(listOf(coverUrl), extracted)
-        assertEquals(setOf("oTypedFallbackToken8888"), LivePhotoExtractor.extractDouyinCoverTokens(extracted.first()))
+        assertEquals(
+            setOf("tos-cn-i-0813/oTypedFallbackToken8888", "oTypedFallbackToken8888"),
+            LivePhotoExtractor.extractDouyinCoverTokens(extracted.first())
+        )
     }
 
     // --- XHS fixes tests ---
@@ -797,5 +800,132 @@ class LivePhotoExtractorTest {
 
         val found = LivePhotoExtractor.scanXhsPlayerStreamUrlsShallow(core, maxDepth = 2)
         assertEquals(setOf(goodUrl), found)
+    }
+
+    @Test
+    fun `Douyin tos-cn-i cover token normalization matches encoded tplv heic URLs with ImageUrlStruct uri`() {
+        val uri = "tos-cn-i-0813c001/o8ABCDefgh123456"
+        val frescoHeic = "https://p3-sign.douyinpic.com/tos-cn-i-0813c001/o8ABCDefgh123456~tplv-dy-resize-origshort-autoq-75:330:q75.heic?x-expires=999"
+        val encodedTplv = "https://p9-sign.douyinpic.com/obj/tos-cn-i-0813c001/o8ABCDefgh123456%7Etplv-dy-resize-w:1080.webp?from=feed"
+
+        val expected = setOf("tos-cn-i-0813c001/o8ABCDefgh123456", "o8ABCDefgh123456")
+        assertEquals(expected, LivePhotoExtractor.extractDouyinCoverTokens(uri))
+        assertEquals(expected, LivePhotoExtractor.extractDouyinCoverTokens(frescoHeic))
+        assertEquals(expected, LivePhotoExtractor.extractDouyinCoverTokens(encodedTplv))
+        assertTrue(
+            LivePhotoExtractor.extractDouyinCoverTokens(frescoHeic)
+                .any { it in LivePhotoExtractor.extractDouyinCoverTokens(uri) }
+        )
+    }
+
+    @Test
+    fun `miss-cover fallback allows keyframe extraction whenever a valid matched MP4 exists`() {
+        assertTrue(LivePhotoExtractor.shouldAllowMp4KeyframeFallback(isMp4ViewBound = true, hasMatchedMp4 = false))
+        assertTrue(LivePhotoExtractor.shouldAllowMp4KeyframeFallback(isMp4ViewBound = false, hasMatchedMp4 = true))
+        assertTrue(LivePhotoExtractor.shouldAllowMp4KeyframeFallback(isMp4ViewBound = true, hasMatchedMp4 = true))
+        assertFalse(LivePhotoExtractor.shouldAllowMp4KeyframeFallback(isMp4ViewBound = false, hasMatchedMp4 = false))
+    }
+
+    @Test
+    fun `XHS cover-matched ImageInfo scan isolates slide N from slide 1 and ignores static slides`() {
+        class FakeStream(@Suppress("unused") val h265: String)
+        class FakeImageInfo(
+            @Suppress("unused") val urlDefault: String,
+            @Suppress("unused") val stream: FakeStream? = null
+        )
+        class FakeNoteDetail(@Suppress("unused") val imageInfoList: List<FakeImageInfo>)
+
+        val slide1Cover = "https://sns-webpic-qc.xhscdn.com/20261228/aaa/1040g008slide1token0001!nd_dft_wlteh_webp_3"
+        val slide1Video = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_slide1_16.mp4?sign=1"
+        val slide2Cover = "https://sns-webpic-qc.xhscdn.com/20261228/bbb/1040g008slide2token0002!nd_dft_wlteh_webp_3"
+        val slide2Video = "https://sns-video-qc.xhscdn.com/stream/1/12/16/01eb2fbb_slide2_16.mp4?sign=2"
+        val slide3StaticCover = "https://sns-webpic-qc.xhscdn.com/20261228/ccc/1040g008slide3static003!nd_dft_wlteh_webp_3"
+
+        val note = FakeNoteDetail(
+            listOf(
+                FakeImageInfo(slide1Cover, FakeStream(slide1Video)),
+                FakeImageInfo(slide2Cover, FakeStream(slide2Video)),
+                FakeImageInfo(slide3StaticCover, null)
+            )
+        )
+
+        val slide2Tokens = LivePhotoExtractor.extractXhsCoverTokens(slide2Cover)
+        assertTrue("1040g008slide2token0002" in slide2Tokens)
+        assertEquals(
+            setOf(slide2Video),
+            LivePhotoExtractor.findXhsImageInfoLivePhotoByCoverToken(listOf(note), slide2Tokens)
+        )
+
+        val slide3Tokens = LivePhotoExtractor.extractXhsCoverTokens(slide3StaticCover)
+        assertTrue(
+            LivePhotoExtractor.findXhsImageInfoLivePhotoByCoverToken(listOf(note), slide3Tokens).isEmpty()
+        )
+
+        // Empty tokens must NEVER leak slide 1
+        assertTrue(
+            LivePhotoExtractor.findXhsImageInfoLivePhotoByCoverToken(listOf(note), emptySet()).isEmpty()
+        )
+    }
+
+    @Test
+    fun `Douyin safe fallback MDL filter strictly enforces 10s window and complete mdlnodeconf`() {
+        fun writeU64Le(buf: ByteArray, off: Int, value: Long) {
+            for (i in 0 until 8) {
+                buf[off + i] = ((value ushr (i * 8)) and 0xFFL).toByte()
+            }
+        }
+        fun writeConf(mdl: File, total: Long, cached: Long) {
+            val conf = File(mdl.absolutePath.removeSuffix(".mdl") + ".mdlnodeconf")
+            conf.writeBytes(ByteArray(0x48).apply {
+                "ttmd".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
+                writeU64Le(this, 0x10, total)
+                writeU64Le(this, 0x38, cached)
+                writeU64Le(this, 0x40, cached)
+            })
+        }
+        val mp4Payload = ByteArray(32 * 1024).apply {
+            this[3] = 24
+            "ftypisom".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+        }
+        val dir = java.nio.file.Files.createTempDirectory("hh_dy_safe_fb_").toFile()
+        try {
+            val now = System.currentTimeMillis()
+            val good = File(dir, "v0300fg1_good_h264_540p.mdl").apply {
+                writeBytes(mp4Payload)
+                setLastModified(now - 3_000L)
+            }
+            writeConf(good, mp4Payload.size.toLong(), mp4Payload.size.toLong())
+
+            val stale = File(dir, "v0300fg1_stale_h264_540p.mdl").apply {
+                writeBytes(mp4Payload)
+                setLastModified(now - 15_000L)
+            }
+            writeConf(stale, mp4Payload.size.toLong(), mp4Payload.size.toLong())
+
+            val partial = File(dir, "v0300fg1_partial_h264_540p.mdl").apply {
+                writeBytes(mp4Payload)
+                setLastModified(now - 1_000L)
+            }
+            writeConf(partial, 900_000L, mp4Payload.size.toLong())
+
+            val noConf = File(dir, "v0300fg1_noconf_h264_540p.mdl").apply {
+                writeBytes(mp4Payload)
+                setLastModified(now - 1_000L)
+            }
+
+            val bvc2 = File(dir, "v0300fg1_bad_bytevc2_540p.mdl").apply {
+                writeBytes(mp4Payload)
+                setLastModified(now - 1_000L)
+            }
+            writeConf(bvc2, mp4Payload.size.toLong(), mp4Payload.size.toLong())
+
+            val result = LivePhotoExtractor.filterDouyinSafeFallbackMdlFiles(
+                snapshot = listOf(good, stale, partial, noConf, bvc2),
+                wallNowMs = now
+            )
+            assertEquals(listOf(good), result)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
