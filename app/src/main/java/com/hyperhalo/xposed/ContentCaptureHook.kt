@@ -318,7 +318,8 @@ object ContentCaptureHook {
         val touchY: Float,
         val payloadType: PayloadType,
         val imagePath: String,
-        val timestampMs: Long
+        val timestampMs: Long,
+        val reusableOnConfirmedCapture: Boolean
     )
 
     private val mediaSignalExecutor = ThreadPoolExecutor(
@@ -330,14 +331,26 @@ object ContentCaptureHook {
     ) { runnable ->
         Thread(runnable, "pool-media-sig").apply { isDaemon = true }
     }
-    private val mediaRelayExecutor = ThreadPoolExecutor(
+    // Strictly serialized 1-thread executor for passive pre-extract BEGIN -> CACHE/ABORT ordering.
+    private val preExtractExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "pool-media-pre").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+
+    // Separate executor for confirmed user captures so they never queue behind a slow pre-extract.
+    private val captureExecutor = ThreadPoolExecutor(
         2,
         2,
         15L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue()
     ) { runnable ->
-        Thread(runnable, "pool-media-rel").apply { isDaemon = true }
+        Thread(runnable, "pool-media-cap").apply { isDaemon = true }
     }.apply { allowCoreThreadTimeOut(true) }
 
     @Volatile
@@ -346,6 +359,10 @@ object ContentCaptureHook {
     private var activePreExtractLatch: CountDownLatch? = null
     @Volatile
     private var activePreExtractDownTimeMs: Long = -1L
+    @Volatile
+    private var lastPreExtractHitDownTimeMs: Long = -1L
+    @Volatile
+    private var lastPreExtractMissDownTimeMs: Long = -1L
 
     private val decorativeResIdCache = ConcurrentHashMap<Long, Boolean>()
     private val loadingResIdCache = ConcurrentHashMap<Int, Boolean>()
@@ -1034,7 +1051,7 @@ object ContentCaptureHook {
         if (!hasImageCandidate) {
             if (hasSentRecentMedia.compareAndSet(true, false)) {
                 mediaTokenSeq.incrementAndGet()
-                mediaRelayExecutor.execute {
+                preExtractExecutor.execute {
                     clearRecentMediaOnBridge(appCtx)
                 }
             }
@@ -1059,7 +1076,8 @@ object ContentCaptureHook {
         touchX: Float,
         touchY: Float,
         payloadType: PayloadType,
-        imagePath: String?
+        imagePath: String?,
+        reusableOnConfirmedCapture: Boolean
     ) {
         if (imagePath.isNullOrBlank()) return
         lastPreExtractedMedia = LastPreExtractedMedia(
@@ -1070,7 +1088,8 @@ object ContentCaptureHook {
             touchY = touchY,
             payloadType = payloadType,
             imagePath = imagePath,
-            timestampMs = SystemClock.uptimeMillis()
+            timestampMs = SystemClock.uptimeMillis(),
+            reusableOnConfirmedCapture = reusableOnConfirmedCapture
         )
     }
 
@@ -1083,6 +1102,7 @@ object ContentCaptureHook {
         density: Float
     ): LastPreExtractedMedia? {
         val cached = lastPreExtractedMedia ?: return null
+        if (!cached.reusableOnConfirmedCapture) return null
         if (cached.hostPkg != pkgName || cached.imagePath.isBlank()) return null
         if (SystemClock.uptimeMillis() - cached.timestampMs > 4000L) return null
         if (eventDownTime > 0L && cached.eventDownTime > 0L && cached.eventDownTime != eventDownTime) {
@@ -1111,7 +1131,7 @@ object ContentCaptureHook {
         activePreExtractLatch = preExtractLatch
         activePreExtractDownTimeMs = eventDownTime
 
-        mediaRelayExecutor.execute {
+        preExtractExecutor.execute {
             if (mediaTokenSeq.get() != seq) {
                 preExtractLatch.countDown()
                 return@execute
@@ -1162,7 +1182,10 @@ object ContentCaptureHook {
                                     )
                                     if (path != null) {
                                         relayed = true
-                                        recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.GIF, path)
+                                        recordPreExtractedMedia(
+                                            hostPkg, view, eventDownTime, downX, downY,
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                        )
                                         break
                                     }
                                 }
@@ -1177,7 +1200,11 @@ object ContentCaptureHook {
                                     )
                                     if (path != null) {
                                         relayed = true
-                                        recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.IMAGE, path)
+                                        // Only reuse on confirmed drag if already full/high-res (not low-res thumb needing orig upgrade)
+                                        recordPreExtractedMedia(
+                                            hostPkg, view, eventDownTime, downX, downY,
+                                            PayloadType.IMAGE, path, reusableOnConfirmedCapture = !xRes.isLowRes
+                                        )
                                         break
                                     }
                                 }
@@ -1211,7 +1238,10 @@ object ContentCaptureHook {
                                 val path = relayLivePhotoToBridgeReturningPath(appCtx, live, hostPkg, downX, downY, token)
                                 if (path != null) {
                                     relayed = true
-                                    recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.LIVE_PHOTO, path)
+                                    recordPreExtractedMedia(
+                                        hostPkg, view, eventDownTime, downX, downY,
+                                        PayloadType.LIVE_PHOTO, path, reusableOnConfirmedCapture = true
+                                    )
                                     if (BuildConfig.DEBUG) {
                                         XposedReflect.logInfo(
                                             xposed,
@@ -1255,7 +1285,10 @@ object ContentCaptureHook {
                                     val path = relayAnimatedMediaToBridgeReturningPath(appCtx, media, hostPkg, downX, downY, token)
                                     if (path != null) {
                                         relayed = true
-                                        recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.GIF, path)
+                                        recordPreExtractedMedia(
+                                            hostPkg, view, eventDownTime, downX, downY,
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                        )
                                         if (BuildConfig.DEBUG) {
                                             XposedReflect.logInfo(
                                                 xposed,
@@ -1288,7 +1321,10 @@ object ContentCaptureHook {
                                     val path = relayAnimatedMediaToBridgeReturningPath(appCtx, media, hostPkg, downX, downY, token)
                                     if (path != null) {
                                         relayed = true
-                                        recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.GIF, path)
+                                        recordPreExtractedMedia(
+                                            hostPkg, view, eventDownTime, downX, downY,
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                        )
                                         break
                                     }
                                 }
@@ -1305,7 +1341,12 @@ object ContentCaptureHook {
                                 val path = relayStaticImageToBridgeReturningPath(appCtx, staticMedia, hostPkg, downX, downY, token)
                                 if (path != null) {
                                     relayed = true
-                                    recordPreExtractedMedia(hostPkg, view, eventDownTime, downX, downY, PayloadType.IMAGE, path)
+                                    val isConfirmedStatic = !AnimatedMediaExtractor.isLikelyAnimatedView(view) &&
+                                        runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(view) }.getOrDefault(false)
+                                    recordPreExtractedMedia(
+                                        hostPkg, view, eventDownTime, downX, downY,
+                                        PayloadType.IMAGE, path, reusableOnConfirmedCapture = isConfirmedStatic
+                                    )
                                     break
                                 }
                             }
@@ -1327,7 +1368,12 @@ object ContentCaptureHook {
                         val path = relayStaticImageToBridgeReturningPath(appCtx, staticMedia, hostPkg, downX, downY, token)
                         if (path != null) {
                             relayed = true
-                            recordPreExtractedMedia(hostPkg, deferredStaticView, eventDownTime, downX, downY, PayloadType.IMAGE, path)
+                            val isConfirmedStatic = !AnimatedMediaExtractor.isLikelyAnimatedView(deferredStaticView) &&
+                                runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(deferredStaticView) }.getOrDefault(false)
+                            recordPreExtractedMedia(
+                                hostPkg, deferredStaticView, eventDownTime, downX, downY,
+                                PayloadType.IMAGE, path, reusableOnConfirmedCapture = isConfirmedStatic
+                            )
                             if (BuildConfig.DEBUG) {
                                 XposedReflect.logInfo(
                                     xposed,
@@ -1341,6 +1387,13 @@ object ContentCaptureHook {
             } catch (t: Throwable) {
                 XposedReflect.logWarn(xposed, TAG, "pre-extract failed in $hostPkg: ${t.message}")
             } finally {
+                if (eventDownTime > 0L) {
+                    if (relayed) {
+                        lastPreExtractHitDownTimeMs = eventDownTime
+                    } else if (!isCancelled()) {
+                        lastPreExtractMissDownTimeMs = eventDownTime
+                    }
+                }
                 if (!relayed) {
                     runCatching { abortRecentMediaOnBridge(appCtx, hostPkg, token) }
                 }
@@ -1757,7 +1810,25 @@ object ContentCaptureHook {
                 } else {
                     null
                 }
-                mediaRelayExecutor.execute {
+
+                // For X Compose host (entire screen is one AndroidComposeView), NEVER consume/cancel
+                // non-media drags on blank timeline areas, text, or buttons!
+                val isXComposeOnlyHost = isXPkg &&
+                    XMediaExtractor.isXComposeHostView(view) &&
+                    !XMediaExtractor.isXVideoOutputView(view)
+                if (isXComposeOnlyHost) {
+                    if (eventDownTime > 0L && lastPreExtractMissDownTimeMs == eventDownTime) {
+                        return false
+                    }
+                    val confirmedPreHit = eventDownTime > 0L && lastPreExtractHitDownTimeMs == eventDownTime
+                    if (!confirmedPreHit && inflightLatch == null &&
+                        !XMediaExtractor.hasComposeMediaAtPoint(view, hitX, hitY)
+                    ) {
+                        return false
+                    }
+                }
+
+                captureExecutor.execute {
                     var deferredSnapshot: Pair<Bitmap, Boolean>? = null
                     try {
                         // If a pre-extract for this exact touch is already running, wait briefly to reuse it
@@ -3010,7 +3081,7 @@ object ContentCaptureHook {
                     (isXPkg && XMediaExtractor.isXCaptureTargetView(it))
             }
         if (!hasImageCandidate) {
-            mediaRelayExecutor.execute {
+            captureExecutor.execute {
                 abortRecentMediaOnBridge(appCtx, hostPkg, token)
             }
             return
@@ -3021,7 +3092,7 @@ object ContentCaptureHook {
         val isCancelled: () -> Boolean = {
             mediaTokenSeq.get() != seq || SystemClock.uptimeMillis() > deadlineMs
         }
-        mediaRelayExecutor.execute {
+        captureExecutor.execute {
             var relayed = false
             var deferredStaticView: View? = null
             var livePhotoAttempts = 0
@@ -3464,7 +3535,7 @@ object ContentCaptureHook {
         val viewRef = WeakReference(targetView)
         val tapSeq = mediaTokenSeq.incrementAndGet()
         val isCancelled: () -> Boolean = { mediaTokenSeq.get() != tapSeq }
-        mediaRelayExecutor.execute {
+        captureExecutor.execute {
             var deferredSnapshot: Pair<Bitmap, Boolean>? = null
             try {
                 val v = viewRef.get()

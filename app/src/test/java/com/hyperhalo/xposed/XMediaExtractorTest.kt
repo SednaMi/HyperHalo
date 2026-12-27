@@ -262,4 +262,66 @@ class XMediaExtractorTest {
         assertEquals(listOf("https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq.jpg"), hints.thumbUrls)
         assertEquals(listOf("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"), hints.imageUrls)
     }
+
+    @Test
+    fun `R8-minified Compose Placeable size position Rect isPlaced and MutableVector helpers work without field names`() {
+        // R8-minified Placeable subclass: fields renamed a, b, c, d, e
+        open class ObfPlaceable(
+            val a: Int,   // width
+            val b: Int,   // height
+            val c: Long,  // measuredSize = (width << 32) | height
+            val d: Long   // constraints
+        )
+        class ObfCoordinator(
+            w: Int,
+            h: Int,
+            val e: Long   // packed IntOffset position = (x << 32) | (y & 0xFFFFFFFF)
+        ) : ObfPlaceable(
+            a = w,
+            b = h,
+            c = (w.toLong() shl 32) or (h.toLong() and 0xFFFFFFFFL),
+            d = 0x7FFF_0000_7FFF_0000L
+        )
+
+        val coord = ObfCoordinator(
+            w = 1080,
+            h = 720,
+            e = (24L shl 32) or (480L and 0xFFFFFFFFL)
+        )
+        assertEquals(1080 to 720, XMediaExtractor.readCoordinatorSize(coord))
+        val packedSize = (1080L shl 32) or (720L and 0xFFFFFFFFL)
+        assertEquals(24f to 480f, XMediaExtractor.readCoordinatorPosition(coord, packedSize))
+
+        // R8-minified Compose Rect with 4 float fields
+        class ObfRect(val a: Float, val b: Float, val c: Float, val d: Float)
+        // Note: on local JVM Android RectF constructor is mocked/default, so just verify non-null
+        // return for valid bounds and null for inverted bounds.
+        assertNotNull(XMediaExtractor.extractComposeRect(ObfRect(10f, 20f, 500f, 400f)))
+        assertNull(XMediaExtractor.extractComposeRect(ObfRect(500f, 20f, 10f, 400f)))
+
+        // isPlaced filter
+        class UnplacedNode {
+            @Suppress("unused")
+            fun isPlaced(): Boolean = false
+        }
+        class PlacedNode {
+            @Suppress("unused")
+            fun isPlaced(): Boolean = true
+        }
+        assertFalse(XMediaExtractor.isLayoutNodePlaced(UnplacedNode()))
+        assertTrue(XMediaExtractor.isLayoutNodePlaced(PlacedNode()))
+
+        // MutableVector with multiple unrelated Int fields must NOT truncate using wrong Int field!
+        class ObfMutableVectorWithExtraInts(
+            val a: Int,        // unrelated mutation counter = 0
+            val b: Array<Any?>,
+            val c: Int         // actual size = 2
+        )
+        val vec = ObfMutableVectorWithExtraInts(
+            a = 0,
+            b = arrayOf("n1", "n2", null, null),
+            c = 2
+        )
+        assertEquals(listOf("n1", "n2"), XMediaExtractor.extractListFromComposeCollection(vec))
+    }
 }

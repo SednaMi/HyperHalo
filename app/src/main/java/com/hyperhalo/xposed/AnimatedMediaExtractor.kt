@@ -2299,31 +2299,33 @@ object AnimatedMediaExtractor {
             }
         }
 
-        var scannedDirs = 0
-        fun dirPriority(name: String): Int {
-            val lower = name.lowercase()
-            return when {
-                "fresco" in lower -> 0
-                "image" in lower || "picture" in lower || "pic" in lower || "img" in lower -> 1
-                else -> 2
-            }
-        }
-        fun scanDir(dir: File?, depth: Int) {
-            if (dir == null || !dir.isDirectory || depth > 4 || scannedDirs >= 384) return
-            scannedDirs++
-            val children = dir.listFiles()?.filter { it.isDirectory } ?: return
-            val ordered = children.sortedBy { dirPriority(it.name) }
-            for (child in ordered) {
-                if (child.name == "v2.ols100.1") {
-                    roots += dir
-                } else if (depth < 4 && scannedDirs < 384) {
-                    scanDir(child, depth + 1)
+        if (roots.isEmpty()) {
+            var scannedDirs = 0
+            fun dirPriority(name: String): Int {
+                val lower = name.lowercase()
+                return when {
+                    "fresco" in lower -> 0
+                    "image" in lower || "picture" in lower || "pic" in lower || "img" in lower -> 1
+                    else -> 2
                 }
             }
-        }
+            fun scanDir(dir: File?, depth: Int) {
+                if (dir == null || !dir.isDirectory || depth > 4 || scannedDirs >= 384) return
+                scannedDirs++
+                val children = dir.listFiles()?.filter { it.isDirectory } ?: return
+                val ordered = children.sortedBy { dirPriority(it.name) }
+                for (child in ordered) {
+                    if (child.name == "v2.ols100.1") {
+                        roots += dir
+                    } else if (depth < 4 && scannedDirs < 384) {
+                        scanDir(child, depth + 1)
+                    }
+                }
+            }
 
-        for (base in baseDirs) {
-            scanDir(base, 0)
+            for (base in baseDirs) {
+                scanDir(base, 0)
+            }
         }
         val list = roots.toList()
         frescoRootsCache[pkg] = CachedRoots(now, list)

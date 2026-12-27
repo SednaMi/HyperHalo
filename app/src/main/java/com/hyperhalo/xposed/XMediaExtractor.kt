@@ -47,7 +47,12 @@ object XMediaExtractor {
 
     sealed class XMediaResult {
         data class Gif(val bytes: ByteArray, val source: String) : XMediaResult()
-        data class Image(val ext: String, val bytes: ByteArray, val source: String) : XMediaResult()
+        data class Image(
+            val ext: String,
+            val bytes: ByteArray,
+            val source: String,
+            val isLowRes: Boolean = false
+        ) : XMediaResult()
     }
 
     private const val MIN_IMAGE_BYTES = 512L
@@ -116,6 +121,16 @@ object XMediaExtractor {
 
     fun isXCaptureTargetView(view: View): Boolean =
         isXVideoOutputView(view) || isXComposeHostView(view)
+
+    /**
+     * Fast non-I/O check whether an X Compose host has a placed media node at `(touchX, touchY)`.
+     */
+    fun hasComposeMediaAtPoint(view: View, touchX: Float, touchY: Float): Boolean {
+        val composeHost = findComposeHostForView(view) ?: return false
+        return runCatching {
+            hitTestComposeMedia(composeHost, touchX, touchY) { false } != null
+        }.getOrDefault(false)
+    }
 
     /**
      * Main entry point for X (`com.twitter.android`) extraction at screen coordinates `(touchX, touchY)`.
@@ -452,34 +467,41 @@ object XMediaExtractor {
 
         // Fall back cleanly to local cached file (works offline / without proxy)
         if (bestCachedFile != null && !isCancelled()) {
-            readCachedImageFile(bestCachedFile, "x-coil-cache:${bestCachedUrl.substringAfter("name=", "cached")}")
-                ?.let { return it }
+            readCachedImageFile(
+                bestCachedFile,
+                "x-coil-cache:${bestCachedUrl.substringAfter("name=", "cached")}",
+                isLowRes = bestCachedIsLowRes
+            )?.let { return it }
         }
 
         // Final fallback: in-memory Compose Bitmap
         if (fallbackBitmap != null && !isCancelled()) {
-            return encodeBitmapToImageResult(fallbackBitmap, "x-compose-bitmap")
+            return encodeBitmapToImageResult(fallbackBitmap, "x-compose-bitmap", isLowRes = true)
         }
         return null
     }
 
-    private fun readCachedImageFile(file: File, source: String): XMediaResult? {
+    private fun readCachedImageFile(file: File, source: String, isLowRes: Boolean = false): XMediaResult? {
         if (!file.isFile || file.length() !in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES) return null
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        return parseImageOrGifBytes(bytes, source)
+        return parseImageOrGifBytes(bytes, source, isLowRes)
     }
 
-    internal fun parseImageOrGifBytes(bytes: ByteArray, source: String): XMediaResult? {
+    internal fun parseImageOrGifBytes(bytes: ByteArray, source: String, isLowRes: Boolean = false): XMediaResult? {
         if (bytes.size < 16) return null
         val animFmt = AnimatedMediaExtractor.detectContainerFormat(bytes)
         if (animFmt == "gif") {
             return XMediaResult.Gif(bytes, "$source:gif")
         }
         val staticExt = AnimatedMediaExtractor.detectStaticOriginalImageExt(bytes) ?: return null
-        return XMediaResult.Image(staticExt, bytes, source)
+        return XMediaResult.Image(staticExt, bytes, source, isLowRes = isLowRes)
     }
 
-    private fun encodeBitmapToImageResult(bitmap: Bitmap, source: String): XMediaResult? {
+    private fun encodeBitmapToImageResult(
+        bitmap: Bitmap,
+        source: String,
+        isLowRes: Boolean = false
+    ): XMediaResult? {
         if (bitmap.isRecycled || bitmap.width <= 1 || bitmap.height <= 1) return null
         return runCatching {
             val (outW, outH) = computeCaptureTargetSize(bitmap.width, bitmap.height)
@@ -503,7 +525,7 @@ object XMediaExtractor {
                 if (!ok) return@runCatching null
                 val bytes = baos.toByteArray()
                 if (bytes.size < MIN_IMAGE_BYTES) return@runCatching null
-                XMediaResult.Image("jpg", bytes, source)
+                XMediaResult.Image("jpg", bytes, source, isLowRes = isLowRes)
             } finally {
                 scaled?.let { if (!it.isRecycled) it.recycle() }
                 swCopy?.let { if (!it.isRecycled) it.recycle() }
@@ -578,7 +600,11 @@ object XMediaExtractor {
 
         var db: SQLiteDatabase? = null
         return try {
-            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+            db = SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
             val urlVariants = if ('?' in tweetVideoUrl) {
                 listOf(tweetVideoUrl, tweetVideoUrl.substringBefore('?'))
             } else {
@@ -865,6 +891,12 @@ object XMediaExtractor {
             return null
         }
 
+        // Strategy 1 (Primary): Compose SemanticsOwner -> SemanticsNode boundsInWindow
+        // Already accounts for LazyColumn scroll offsets, clipping, and modifier transforms.
+        hitTestComposeSemantics(composeHost, touchX, touchY, loc[0].toFloat(), loc[1].toFloat(), isCancelled)
+            ?.let { return it }
+
+        // Strategy 2 (Fallback): R8-proof LayoutNode tree walk with isPlaced filter + LayoutCoordinates/Placeable geometry
         val rootLayoutNode = findComposeRootLayoutNode(composeHost) ?: return null
         val hits = ArrayList<ComposeMediaHit>(6)
         val visitedNodes = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
@@ -872,8 +904,9 @@ object XMediaExtractor {
         fun walkLayoutNode(node: Any, parentOffsetX: Float, parentOffsetY: Float, depth: Int) {
             if (depth > 40 || visitedNodes.size >= COMPOSE_VISIT_LIMIT || isCancelled()) return
             if (!visitedNodes.add(node)) return
+            if (depth > 0 && !isLayoutNodePlaced(node)) return
 
-            val bounds = readLayoutNodeBounds(node, parentOffsetX, parentOffsetY)
+            val bounds = readLayoutNodeBounds(node, parentOffsetX, parentOffsetY, loc[0].toFloat(), loc[1].toFloat())
             val nodeX = bounds?.left ?: parentOffsetX
             val nodeY = bounds?.top ?: parentOffsetY
 
@@ -902,6 +935,162 @@ object XMediaExtractor {
         if (hits.isEmpty()) return null
         // Smallest bounding media node containing (touchX, touchY) wins (exact in multi-photo grids)
         return hits.minByOrNull { it.area }?.hints
+    }
+
+    private fun hitTestComposeSemantics(
+        composeHost: View,
+        touchX: Float,
+        touchY: Float,
+        hostScreenX: Float,
+        hostScreenY: Float,
+        isCancelled: () -> Boolean
+    ): ExtractedXMediaHints? {
+        val owner = findComposeSemanticsOwner(composeHost) ?: return null
+        val rootNode = findRootSemanticsNode(owner) ?: return null
+        val hits = ArrayList<ComposeMediaHit>(6)
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+
+        fun walkSemantics(semNode: Any, depth: Int) {
+            if (depth > 40 || visited.size >= COMPOSE_VISIT_LIMIT || isCancelled()) return
+            if (!visited.add(semNode)) return
+
+            val bounds = readSemanticsBoundsInWindow(semNode, hostScreenX, hostScreenY)
+            if (bounds != null &&
+                bounds.width() >= MIN_COMPOSE_NODE_PX &&
+                bounds.height() >= MIN_COMPOSE_NODE_PX &&
+                touchX >= bounds.left && touchX <= bounds.right &&
+                touchY >= bounds.top && touchY <= bounds.bottom
+            ) {
+                val layoutNode = findLayoutNodeFromSemanticsNode(semNode)
+                if (layoutNode != null && isLayoutNodePlaced(layoutNode)) {
+                    val hints = extractXMediaFromLayoutNode(layoutNode)
+                    if (hints.hasAny) {
+                        hits += ComposeMediaHit(area = bounds.width() * bounds.height(), hints = hints)
+                    }
+                }
+            }
+
+            val children = readSemanticsChildren(semNode)
+            for (child in children) {
+                walkSemantics(child, depth + 1)
+            }
+        }
+
+        walkSemantics(rootNode, 0)
+        return hits.minByOrNull { it.area }?.hints
+    }
+
+    private fun findComposeSemanticsOwner(composeHost: View): Any? {
+        runCatching {
+            composeHost.javaClass.getMethod("getSemanticsOwner").invoke(composeHost)
+        }.getOrNull()?.let { return it }
+
+        var cls: Class<*>? = composeHost.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(composeHost)
+                }.getOrNull() ?: continue
+                if (v.javaClass.name.contains("SemanticsOwner")) return v
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun findRootSemanticsNode(owner: Any): Any? {
+        for (mName in listOf("getUnmergedRootSemanticsNode", "getRootSemanticsNode")) {
+            runCatching { owner.javaClass.getMethod(mName).invoke(owner) }.getOrNull()?.let { return it }
+        }
+        for (field in owner.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(owner)
+            }.getOrNull() ?: continue
+            if (v.javaClass.name.contains("SemanticsNode")) return v
+        }
+        return null
+    }
+
+    private fun readSemanticsBoundsInWindow(semNode: Any, hostScreenX: Float, hostScreenY: Float): RectF? {
+        runCatching { semNode.javaClass.getMethod("getBoundsInWindow").invoke(semNode) }.getOrNull()?.let { rectObj ->
+            extractComposeRect(rectObj)?.let { return it }
+        }
+        runCatching { semNode.javaClass.getMethod("getBoundsInRoot").invoke(semNode) }.getOrNull()?.let { rectObj ->
+            extractComposeRect(rectObj)?.let { r ->
+                return RectF(r.left + hostScreenX, r.top + hostScreenY, r.right + hostScreenX, r.bottom + hostScreenY)
+            }
+        }
+        return null
+    }
+
+    internal fun extractComposeRect(rectObj: Any?): RectF? {
+        if (rectObj == null) return null
+        if (rectObj is RectF) return rectObj
+        // Try standard Compose Rect getters first
+        val l = runCatching { (rectObj.javaClass.getMethod("getLeft").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
+        val t = runCatching { (rectObj.javaClass.getMethod("getTop").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
+        val r = runCatching { (rectObj.javaClass.getMethod("getRight").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
+        val b = runCatching { (rectObj.javaClass.getMethod("getBottom").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
+        if (l != null && t != null && r != null && b != null && r > l && b > t) {
+            return RectF(l, t, r, b)
+        }
+        // R8-proof: androidx.compose.ui.geometry.Rect has exactly 4 float fields (left, top, right, bottom)
+        val floats = ArrayList<Float>(4)
+        for (field in rectObj.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type != java.lang.Float.TYPE) continue
+            val f = runCatching {
+                field.isAccessible = true
+                field.getFloat(rectObj)
+            }.getOrNull() ?: continue
+            if (!f.isFinite()) return null
+            floats += f
+        }
+        if (floats.size == 4 && floats[2] > floats[0] && floats[3] > floats[1]) {
+            return RectF(floats[0], floats[1], floats[2], floats[3])
+        }
+        return null
+    }
+
+    private fun readSemanticsChildren(semNode: Any): List<Any> {
+        for (mName in listOf("getChildren", "getReplacedChildren\$ui_release")) {
+            val res = runCatching { semNode.javaClass.getMethod(mName).invoke(semNode) }.getOrNull() ?: continue
+            if (res is List<*>) return res.filterNotNull()
+        }
+        return emptyList()
+    }
+
+    private fun findLayoutNodeFromSemanticsNode(semNode: Any): Any? {
+        runCatching { semNode.javaClass.getMethod("getLayoutNode\$ui_release").invoke(semNode) }.getOrNull()?.let { return it }
+        for (field in semNode.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(semNode)
+            }.getOrNull() ?: continue
+            if (v.javaClass.name.contains("LayoutNode")) return v
+        }
+        return null
+    }
+
+    internal fun isLayoutNodePlaced(node: Any): Boolean {
+        runCatching {
+            val res = node.javaClass.getMethod("isPlaced").invoke(node)
+            if (res is Boolean) return res
+        }
+        val coordinator = findNodeCoordinator(node)
+        if (coordinator != null) {
+            runCatching {
+                val res = coordinator.javaClass.getMethod("isAttached").invoke(coordinator)
+                if (res is Boolean && !res) return false
+            }
+        }
+        return true
     }
 
     private fun findComposeRootLayoutNode(composeHost: View): Any? {
@@ -950,7 +1139,7 @@ object XMediaExtractor {
         return emptyList()
     }
 
-    private fun extractListFromComposeCollection(obj: Any): List<Any>? {
+    internal fun extractListFromComposeCollection(obj: Any): List<Any>? {
         if (obj is List<*>) return obj.filterNotNull()
         if (obj is Array<*>) return obj.filterNotNull()
         // Compose MutableVector / MutableVectorWithMutationTracking wraps an Object[] + int size
@@ -958,7 +1147,8 @@ object XMediaExtractor {
         var steps = 0
         while (cls != null && cls != Any::class.java && steps < 3) {
             var arr: Array<*>? = null
-            var size = -1
+            var namedSize = -1
+            val intValues = ArrayList<Int>(2)
             for (field in cls.declaredFields) {
                 if (Modifier.isStatic(field.modifiers)) continue
                 val v = runCatching {
@@ -967,7 +1157,13 @@ object XMediaExtractor {
                 }.getOrNull() ?: continue
                 when {
                     v is Array<*> && arr == null -> arr = v
-                    v is Int && size < 0 -> size = v
+                    v is Int -> {
+                        if (field.name == "size") {
+                            namedSize = v
+                        } else {
+                            intValues += v
+                        }
+                    }
                     v is List<*> -> return v.filterNotNull()
                     v.javaClass.name.contains("MutableVector") -> {
                         extractListFromComposeCollection(v)?.let { return it }
@@ -975,7 +1171,17 @@ object XMediaExtractor {
                 }
             }
             if (arr != null) {
-                val limit = if (size in 0..arr.size) size else arr.size
+                // Avoid picking an unrelated Int field when multiple Int fields exist on a wrapper:
+                // MutableVector packs non-null elements contiguously at [0..size).
+                val limit = when {
+                    namedSize in 0..arr.size -> namedSize
+                    intValues.size == 1 && intValues[0] in 0..arr.size -> intValues[0]
+                    else -> {
+                        var count = 0
+                        while (count < arr.size && arr[count] != null) count++
+                        count
+                    }
+                }
                 val out = ArrayList<Any>(limit)
                 for (i in 0 until limit) {
                     arr[i]?.let { out += it }
@@ -988,15 +1194,55 @@ object XMediaExtractor {
         return null
     }
 
-    private fun readLayoutNodeBounds(node: Any, parentX: Float, parentY: Float): RectF? {
-        // Look for outerCoordinator / NodeCoordinator holding packed IntOffset position & IntSize measuredSize
+    private fun readLayoutNodeBounds(
+        node: Any,
+        parentX: Float,
+        parentY: Float,
+        hostScreenX: Float,
+        hostScreenY: Float
+    ): RectF? {
+        // Look for outerCoordinator / NodeCoordinator holding LayoutCoordinates / Placeable geometry
         val coordinator = findNodeCoordinator(node) ?: return null
         val (w, h) = readCoordinatorSize(coordinator) ?: return null
         if (w <= 0 || h <= 0) return null
-        val (relX, relY) = readCoordinatorPosition(coordinator)
+
+        // Prefer exact LayoutCoordinates.localToRoot / localToWindow when unobfuscated
+        readCoordinatorLocalPositionInRoot(coordinator, hostScreenX, hostScreenY)?.let { (absX, absY) ->
+            return RectF(absX, absY, absX + w, absY + h)
+        }
+
+        val (relX, relY) = readCoordinatorPosition(coordinator, (w.toLong() shl 32) or (h.toLong() and 0xFFFFFFFFL))
         val left = parentX + relX
         val top = parentY + relY
         return RectF(left, top, left + w, top + h)
+    }
+
+    private fun readCoordinatorLocalPositionInRoot(
+        coordinator: Any,
+        hostScreenX: Float,
+        hostScreenY: Float
+    ): Pair<Float, Float>? {
+        val methods = coordinator.javaClass.methods
+        for (m in methods) {
+            if (m.parameterTypes.size != 1 || m.parameterTypes[0] != java.lang.Long.TYPE || m.returnType != java.lang.Long.TYPE) {
+                continue
+            }
+            val name = m.name
+            val isRoot = name.startsWith("localToRoot")
+            val isWindow = !isRoot && name.startsWith("localToWindow")
+            if (!isRoot && !isWindow) continue
+            val packed = runCatching { m.invoke(coordinator, 0L) as? Long }.getOrNull() ?: continue
+            val x = java.lang.Float.intBitsToFloat((packed shr 32).toInt())
+            val y = java.lang.Float.intBitsToFloat((packed and 0xFFFFFFFFL).toInt())
+            if (x.isFinite() && y.isFinite() && x in -16384f..16384f && y in -16384f..16384f) {
+                return if (isWindow) {
+                    (x - hostScreenX) to (y - hostScreenY)
+                } else {
+                    x to y
+                }
+            }
+        }
+        return null
     }
 
     private fun findNodeCoordinator(node: Any): Any? {
@@ -1028,13 +1274,23 @@ object XMediaExtractor {
         return null
     }
 
-    private fun readCoordinatorSize(coordinator: Any): Pair<Int, Int>? {
-        // Placeable stores width & height as Int fields OR packed Long measuredSize (w << 32 | h)
+    internal fun readCoordinatorSize(coordinator: Any): Pair<Int, Int>? {
+        // 1. Try unobfuscated Placeable getters first
+        val mw = runCatching { (coordinator.javaClass.getMethod("getWidth").invoke(coordinator) as? Number)?.toInt() }.getOrNull()
+        val mh = runCatching { (coordinator.javaClass.getMethod("getHeight").invoke(coordinator) as? Number)?.toInt() }.getOrNull()
+        if (mw != null && mh != null && mw in 1..16384 && mh in 1..16384) {
+            return mw to mh
+        }
+
+        // 2. Field scan (handles both unminified names AND R8-minified Placeable fields!)
+        // Placeable stores width: Int, height: Int, and measuredSize: Long == (width << 32) | height.
         var cls: Class<*>? = coordinator.javaClass
         var steps = 0
         while (cls != null && cls != Any::class.java && steps < 6) {
             var widthFieldVal = -1
             var heightFieldVal = -1
+            val ints = ArrayList<Int>(4)
+            val longs = ArrayList<Long>(4)
             for (field in cls.declaredFields) {
                 if (Modifier.isStatic(field.modifiers)) continue
                 val fname = field.name.lowercase(Locale.US)
@@ -1045,20 +1301,32 @@ object XMediaExtractor {
                     }.getOrDefault(-1)
                     if (fname == "width" || fname == "measuredwidth") widthFieldVal = v
                     else if (fname == "height" || fname == "measuredheight") heightFieldVal = v
-                } else if (field.type == java.lang.Long.TYPE &&
-                    (fname.contains("size") || fname.contains("measured"))
-                ) {
+                    if (v in 1..16384) ints += v
+                } else if (field.type == java.lang.Long.TYPE) {
                     val packed = runCatching {
                         field.isAccessible = true
                         field.getLong(coordinator)
                     }.getOrDefault(0L)
-                    val w = (packed shr 32).toInt()
-                    val h = (packed and 0xFFFFFFFFL).toInt()
-                    if (w in 1..16384 && h in 1..16384) return w to h
+                    if (fname.contains("size") || fname.contains("measured")) {
+                        val w = (packed shr 32).toInt()
+                        val h = (packed and 0xFFFFFFFFL).toInt()
+                        if (w in 1..16384 && h in 1..16384) return w to h
+                    }
+                    longs += packed
                 }
             }
             if (widthFieldVal in 1..16384 && heightFieldVal in 1..16384) {
                 return widthFieldVal to heightFieldVal
+            }
+            // R8-minified Placeable invariant: packed Long measuredSize matches two Int fields (w, h)
+            if (ints.size >= 2 && longs.isNotEmpty()) {
+                for (packed in longs) {
+                    val w = (packed shr 32).toInt()
+                    val h = (packed and 0xFFFFFFFFL).toInt()
+                    if (w in 1..16384 && h in 1..16384 && w in ints && h in ints) {
+                        return w to h
+                    }
+                }
             }
             cls = cls.superclass
             steps++
@@ -1066,29 +1334,50 @@ object XMediaExtractor {
         return null
     }
 
-    private fun readCoordinatorPosition(coordinator: Any): Pair<Float, Float> {
+    internal fun readCoordinatorPosition(coordinator: Any, measuredSizePacked: Long = 0L): Pair<Float, Float> {
+        // 1. Named getters/fields first
+        for (m in coordinator.javaClass.methods) {
+            if (m.parameterTypes.isEmpty() && m.returnType == java.lang.Long.TYPE && m.name.startsWith("getPosition")) {
+                val packed = runCatching { m.invoke(coordinator) as? Long }.getOrNull() ?: continue
+                val x = (packed shr 32).toInt()
+                val y = (packed and 0xFFFFFFFFL).toInt()
+                if (x in -16384..16384 && y in -16384..16384) {
+                    return x.toFloat() to y.toFloat()
+                }
+            }
+        }
         var cls: Class<*>? = coordinator.javaClass
         var steps = 0
+        var r8Fallback: Pair<Float, Float>? = null
         while (cls != null && cls != Any::class.java && steps < 5) {
+            val isPlaceableClass = cls.name.endsWith(".Placeable") || cls.declaredFields.count {
+                !Modifier.isStatic(it.modifiers) && it.type == java.lang.Integer.TYPE
+            } >= 2 && cls.declaredFields.count {
+                !Modifier.isStatic(it.modifiers) && it.type == java.lang.Long.TYPE
+            } >= 2
             for (field in cls.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || field.type != java.lang.Long.TYPE) continue
+                val packed = runCatching {
+                    field.isAccessible = true
+                    field.getLong(coordinator)
+                }.getOrDefault(0L)
+                val x = (packed shr 32).toInt()
+                val y = (packed and 0xFFFFFFFFL).toInt()
                 val fname = field.name.lowercase(Locale.US)
                 if (fname.contains("position") || fname.contains("offset")) {
-                    val packed = runCatching {
-                        field.isAccessible = true
-                        field.getLong(coordinator)
-                    }.getOrDefault(0L)
-                    val x = (packed shr 32).toInt()
-                    val y = (packed and 0xFFFFFFFFL).toInt()
                     if (x in -16384..16384 && y in -16384..16384) {
                         return x.toFloat() to y.toFloat()
+                    }
+                } else if (!isPlaceableClass && r8Fallback == null && packed != 0L && packed != measuredSizePacked) {
+                    if (x in -16384..16384 && y in -16384..16384) {
+                        r8Fallback = x.toFloat() to y.toFloat()
                     }
                 }
             }
             cls = cls.superclass
             steps++
         }
-        return 0f to 0f
+        return r8Fallback ?: (0f to 0f)
     }
 
     private fun extractXMediaFromLayoutNode(node: Any): ExtractedXMediaHints {
