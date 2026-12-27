@@ -928,4 +928,192 @@ class LivePhotoExtractorTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `isCoolapkViewerActivity accepts PhotoViewV16Activity and excludes FeedDetailActivity`() {
+        assertTrue(LivePhotoExtractor.isCoolapkViewerActivity("com.coolapk.market.view.photo.PhotoViewV16Activity"))
+        assertTrue(LivePhotoExtractor.isCoolapkViewerActivity("com.coolapk.market.view.photo.PhotoPreviewActivity"))
+        assertTrue(LivePhotoExtractor.isCoolapkViewerActivity("com.coolapk.market.view.photo.ImageViewerActivity"))
+        assertFalse(LivePhotoExtractor.isCoolapkViewerActivity("com.coolapk.market.view.feed.FeedDetailActivity"))
+        assertFalse(LivePhotoExtractor.isCoolapkViewerActivity("com.coolapk.market.view.main.MainActivity"))
+    }
+
+    @Test
+    fun `fresco wrappers unwrap forwarding and fade drawables for animated stickers`() {
+        open class BaseFakeDrawable : android.graphics.drawable.Drawable() {
+            override fun draw(canvas: android.graphics.Canvas) {}
+            override fun setAlpha(alpha: Int) {}
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+        class FakeGifDrawable : BaseFakeDrawable()
+        class FakeAnimatedDrawable2 : BaseFakeDrawable()
+        class FakeStaticBitmapDrawable : BaseFakeDrawable()
+
+        class FakeForwardingDrawable(private val inner: android.graphics.drawable.Drawable?) : BaseFakeDrawable() {
+            override fun getCurrent(): android.graphics.drawable.Drawable = inner ?: this
+        }
+
+        class FakeFadeDrawable(private val mLayers: Array<android.graphics.drawable.Drawable?>) : BaseFakeDrawable()
+
+        class FakeArrayDrawable(private val layers: List<android.graphics.drawable.Drawable?>) : BaseFakeDrawable() {
+            @Suppress("unused")
+            fun getNumberOfLayers(): Int = layers.size
+            @Suppress("unused")
+            fun getDrawable(index: Int): android.graphics.drawable.Drawable? = layers.getOrNull(index)
+        }
+
+        // Direct ForwardingDrawable -> FadeDrawable (mLayers[2]) -> GifDrawable
+        val nestedGif = FakeForwardingDrawable(
+            FakeFadeDrawable(arrayOf(FakeStaticBitmapDrawable(), null, FakeGifDrawable()))
+        )
+        assertTrue(LivePhotoExtractor.isConfirmedAnimatedGifDrawable(nestedGif))
+
+        // ArrayDrawable API (getNumberOfLayers / getDrawable) -> AnimatedDrawable2
+        val arrayAnim = FakeForwardingDrawable(
+            FakeArrayDrawable(listOf(null, FakeStaticBitmapDrawable(), FakeAnimatedDrawable2()))
+        )
+        assertTrue(LivePhotoExtractor.isConfirmedAnimatedGifDrawable(arrayAnim))
+
+        // Static image wrapped in Fresco hierarchy stays false
+        val nestedStatic = FakeForwardingDrawable(
+            FakeFadeDrawable(arrayOf(null, null, FakeStaticBitmapDrawable()))
+        )
+        assertFalse(LivePhotoExtractor.isConfirmedAnimatedGifDrawable(nestedStatic))
+
+        // Cycle safety: self-referencing ForwardingDrawable terminates cleanly
+        class CyclicDrawable : BaseFakeDrawable() {
+            override fun getCurrent(): android.graphics.drawable.Drawable = this
+        }
+        assertFalse(LivePhotoExtractor.isConfirmedAnimatedGifDrawable(CyclicDrawable()))
+    }
+
+    @Test
+    fun `Douyin comment context, sticker URI, small view and oversized player ratio guards work`() {
+        assertTrue(LivePhotoExtractor.isDouyinCommentIdentifier("com.ss.android.ugc.aweme.comment.ui.CommentInputView"))
+        assertTrue(LivePhotoExtractor.isDouyinCommentIdentifier("emoji_panel_container"))
+        assertTrue(LivePhotoExtractor.isDouyinCommentIdentifier("sticker_bottom_sheet"))
+        assertTrue(LivePhotoExtractor.isDouyinCommentIdentifier("cmt_reply_holder"))
+        assertTrue(LivePhotoExtractor.isDouyinCommentIdentifier("emoticon_grid"))
+        assertFalse(LivePhotoExtractor.isDouyinCommentIdentifier("com.ss.android.ugc.aweme.feed.widget.AssembleScaleView"))
+
+        // 150x150dp sticker on 1080x2400 @ 3x screen -> small
+        assertTrue(LivePhotoExtractor.isDouyinSmallView(450, 450, 3.0f, 1080, 2400))
+        // Fullscreen feed photo -> not small
+        assertFalse(LivePhotoExtractor.isDouyinSmallView(1080, 1440, 3.0f, 1080, 2400))
+
+        // Sticker URIs
+        assertTrue(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://p3-sign.douyinpic.com/tos-cn-i-p14lwwcsbr/abc123.image", false))
+        assertTrue(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://cdn.example.com/emoji/smile.png", false))
+        assertTrue(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://cdn.example.com/sticker/123.png", false))
+        assertTrue(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://cdn.example.com/a.gif", false))
+        assertTrue(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://cdn.example.com/a.webp", isSmallView = true))
+        assertFalse(LivePhotoExtractor.isDouyinStickerOrEmojiUri("https://p3-sign.douyinpic.com/tos-cn-i-0813/photo.webp", isSmallView = false))
+
+        // Oversized background feed player over small comment sticker (target < 25% screen AND playerArea > targetArea * 4)
+        val screenArea = 1080L * 2400L
+        val stickerArea = 300L * 300L // ~3.5% of screen
+        assertTrue(LivePhotoExtractor.isPlayerAreaOversizedForTarget(stickerArea, screenArea, screenArea))
+        // Same-size live photo player over fullscreen photo -> allowed
+        val fullPhotoArea = 1080L * 1440L
+        assertFalse(LivePhotoExtractor.isPlayerAreaOversizedForTarget(fullPhotoArea, screenArea, screenArea))
+        // Modest player over small view (<= 4x) -> allowed
+        assertFalse(LivePhotoExtractor.isPlayerAreaOversizedForTarget(stickerArea, stickerArea * 4L, screenArea))
+    }
+
+    @Test
+    fun `isAudioOnlyUrl filters BGM and M4A while preserving playable MP4 URLs`() {
+        assertTrue(LivePhotoExtractor.isAudioOnlyUrl("https://v3-dy-o.zjcdn.com/obj/tos/bgm_track.m4a?sign=1"))
+        assertTrue(LivePhotoExtractor.isAudioOnlyUrl("https://sf3-cdn.douyin.com/obj/music/12345.mp3"))
+        assertTrue(LivePhotoExtractor.isAudioOnlyUrl("https://v3-dy-o.zjcdn.com/audio/v0300fg10000"))
+        assertTrue(LivePhotoExtractor.isAudioOnlyUrl("https://v3-dy-o.zjcdn.com/video/tos/abc?mime_type=audio_mp4"))
+        assertFalse(LivePhotoExtractor.isAudioOnlyUrl("https://v3-dy-o.zjcdn.com/video/tos/v0300fg10000.mp4?mime_type=video_mp4"))
+
+        assertFalse(LivePhotoExtractor.isLikelyLivePhotoVideoUrl("https://v3-dy-o.zjcdn.com/video/tos/bgm_123.mp4"))
+        assertFalse(LivePhotoExtractor.isLikelyLivePhotoVideoUrl("https://v3-dy-o.zjcdn.com/audio/v0300fg10000.mp4"))
+        assertTrue(LivePhotoExtractor.isLikelyLivePhotoVideoUrl("https://v3-dy-o.zjcdn.com/video/tos/v0300fg10000_540p.mp4?mime_type=video_mp4"))
+
+        // Resolution ranking prefers 540p < 720p < unknown < 1080p
+        assertEquals(0, LivePhotoExtractor.douyinResolutionDownloadRank("https://v3.zjcdn.com/live_540p.mp4"))
+        assertEquals(1, LivePhotoExtractor.douyinResolutionDownloadRank("https://v3.zjcdn.com/live_720p.mp4"))
+        assertEquals(2, LivePhotoExtractor.douyinResolutionDownloadRank("https://v3.zjcdn.com/live.mp4"))
+        assertEquals(3, LivePhotoExtractor.douyinResolutionDownloadRank("https://v3.zjcdn.com/live_1080p.mp4"))
+    }
+
+    @Test
+    fun `describeMetadataValidationFailure returns exact meta failure tags`() {
+        fun insp(
+            durationMs: Long = 2000L,
+            width: Int = 1080,
+            height: Int = 1920,
+            rotationDeg: Int = 0,
+            fps: Float = 30f
+        ) = com.hyperhalo.core.MotionPhotoMuxer.Mp4Inspection(
+            hasFtyp = true,
+            hasMoov = true,
+            hasMdat = true,
+            hasVideoTrack = true,
+            videoCodecFourcc = "avc1",
+            isGalleryPlayableCodec = true,
+            isFragmented = false,
+            videoSampleCount = 60,
+            validByteLength = 128_000L,
+            isTruncated = false,
+            durationMs = durationMs,
+            videoWidth = width,
+            videoHeight = height,
+            rotationDeg = rotationDeg,
+            videoFps = fps
+        )
+
+        assertNull(LivePhotoExtractor.describeMetadataValidationFailure(insp(), 1080, 1920))
+        assertEquals("meta:dur=15200", LivePhotoExtractor.describeMetadataValidationFailure(insp(durationMs = 15_200L), 0, 0))
+        assertEquals("meta:dim=5000x1080", LivePhotoExtractor.describeMetadataValidationFailure(insp(width = 5000, height = 1080), 0, 0))
+        assertEquals("meta:fps=240", LivePhotoExtractor.describeMetadataValidationFailure(insp(fps = 240f), 0, 0))
+        assertEquals(
+            "meta:ar=1080x1920/1920x1080",
+            LivePhotoExtractor.describeMetadataValidationFailure(insp(width = 1920, height = 1080, rotationDeg = 0), 1080, 1920)
+        )
+    }
+
+    @Test
+    fun `findDouyinCommentLivePhotoInObject binds matching CommentImageStruct and ignores ambiguous fallback`() {
+        class FakeUrlModel(@Suppress("unused") val urlList: List<String>)
+        class CommentImageLiveVideoStruct(
+            @Suppress("unused") val a: String,
+            @Suppress("unused") val b: List<String>
+        )
+        class CommentImageStruct(
+            @Suppress("unused") val a: FakeUrlModel,
+            @Suppress("unused") val g: CommentImageLiveVideoStruct?
+        )
+
+        val tok1 = "tos-cn-i-0813/cmtcover111111111"
+        val vid1 = "v0300fg10000cmt11111111111111"
+        val url1 = "https://v3-dy-o.zjcdn.com/video/tos/${vid1}_540p.mp4"
+        val tok2 = "tos-cn-i-0813/cmtcover222222222"
+        val vid2 = "v0300fg10000cmt22222222222222"
+        val url2 = "https://v3-dy-o.zjcdn.com/video/tos/${vid2}_540p.mp4"
+
+        val c1 = CommentImageStruct(FakeUrlModel(listOf("https://p3-sign.douyinpic.com/$tok1.image")), CommentImageLiveVideoStruct(vid1, listOf(url1)))
+        val c2 = CommentImageStruct(FakeUrlModel(listOf("https://p3-sign.douyinpic.com/$tok2.image")), CommentImageLiveVideoStruct(vid2, listOf(url2)))
+
+        val matched = LivePhotoExtractor.findDouyinCommentLivePhotoInObject(
+            roots = listOf(listOf(c1, c2)),
+            ownCoverTokens = LivePhotoExtractor.extractDouyinCoverTokens("https://p3-sign.douyinpic.com/$tok2.image")
+        )
+        assertNotNull(matched)
+        assertTrue(matched!!.exactTokenMatch)
+        assertTrue(vid2 in matched.vids)
+        assertTrue(matched.playableUrls.any { it.first == url2 })
+        assertFalse(vid1 in matched.vids)
+
+        val ambiguous = LivePhotoExtractor.findDouyinCommentLivePhotoInObject(
+            roots = listOf(listOf(c1, c2)),
+            ownCoverTokens = emptySet()
+        )
+        assertNull(ambiguous)
+    }
 }

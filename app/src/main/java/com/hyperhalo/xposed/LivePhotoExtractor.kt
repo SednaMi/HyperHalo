@@ -146,10 +146,10 @@ object LivePhotoExtractor {
     private const val CACHE_RECENT_WINDOW_MS = 120_000L
     private const val EXO_RECENT_WINDOW_MS = 30_000L
     private const val MIN_MP4_BYTES = 24L * 1024L
-    private const val MAX_MP4_BYTES = 18L * 1024L * 1024L
-    private const val MAX_DOWNLOAD_BYTES = 14L * 1024L * 1024L
+    private const val MAX_MP4_BYTES = 22L * 1024L * 1024L
+    private const val MAX_DOWNLOAD_BYTES = 20L * 1024L * 1024L
     private const val DL_CACHE_MAX_ENTRIES = 6
-    private const val DL_CACHE_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+    private const val DL_CACHE_MAX_TOTAL_BYTES = 6 * 1024 * 1024
     private const val XHS_PREFETCH_MAX_BYTES = (2.5 * 1024 * 1024).toLong()
     private const val DOUYIN_SAFE_FALLBACK_TTL_MS = 10_000L
     private const val MIN_DURATION_MS = 300L
@@ -1872,16 +1872,69 @@ object LivePhotoExtractor {
         return out
     }
 
+    internal fun isDouyinCommentIdentifier(name: String): Boolean {
+        if (name.isBlank()) return false
+        val lower = name.lowercase(Locale.ROOT)
+        return lower.contains("comment") ||
+            lower.contains("reply") ||
+            lower.contains("emoji") ||
+            lower.contains("sticker") ||
+            lower.contains("emoticon") ||
+            lower.contains("bottom_sheet") ||
+            lower.contains("sheet") ||
+            lower.contains("cmt_")
+    }
+
+    internal fun isDouyinSmallView(
+        widthPx: Int,
+        heightPx: Int,
+        density: Float,
+        screenWidthPx: Int,
+        screenHeightPx: Int
+    ): Boolean {
+        val maxSidePx = max(widthPx, heightPx)
+        val under260Dp = maxSidePx > 0 && density > 0f && maxSidePx < (260f * density)
+        val area = widthPx.toLong() * heightPx.toLong()
+        val screenArea = screenWidthPx.toLong() * screenHeightPx.toLong()
+        val under15Pct = area > 0L && screenArea > 0L && area * 100L < screenArea * 15L
+        return under260Dp || under15Pct
+    }
+
+    internal fun isDouyinStickerOrEmojiUri(raw: String, isSmallView: Boolean): Boolean {
+        if (raw.isBlank()) return false
+        val lower = raw.lowercase(Locale.ROOT)
+        val path = lower.substringBefore('?').substringBefore('#')
+        if (lower.contains("p14lwwcsbr") ||
+            lower.contains("/emoji") ||
+            lower.contains("/sticker") ||
+            lower.contains("/emoticon") ||
+            path.endsWith(".gif")
+        ) {
+            return true
+        }
+        return isSmallView && path.endsWith(".webp")
+    }
+
     private fun isDouyinCommentContext(view: View, activity: Activity?): Boolean {
         val actName = activity?.javaClass?.name.orEmpty()
-        if (actName.contains("Comment", ignoreCase = true)) return true
+        if (isDouyinCommentIdentifier(actName)) return true
+        val dm = view.resources?.displayMetrics
+        val isSmall = isDouyinSmallView(
+            view.width,
+            view.height,
+            dm?.density ?: 0f,
+            dm?.widthPixels ?: 0,
+            dm?.heightPixels ?: 0
+        )
         var cur: View? = view
         var up = 0
-        while (cur != null && up < 8) {
-            if (cur.javaClass.name.contains("Comment", ignoreCase = true)) return true
+        while (cur != null && up < 16) {
+            val cn = cur.javaClass.name
+            if (isDouyinCommentIdentifier(cn)) return true
+            if (isSmall && (cn.contains("RecyclerView") || cn.endsWith("ListView"))) return true
             if (cur.id != View.NO_ID) {
                 val entry = runCatching { cur.resources?.getResourceEntryName(cur.id) }.getOrNull()
-                if (!entry.isNullOrBlank() && entry.contains("comment", ignoreCase = true)) return true
+                if (!entry.isNullOrBlank() && isDouyinCommentIdentifier(entry)) return true
             }
             cur = cur.parent as? View
             up++
@@ -2230,7 +2283,7 @@ object LivePhotoExtractor {
     }
 
     private fun registerDouyinPlayableUrl(vid: String, url: String, preferFront: Boolean) {
-        if (vid.isBlank() || url.isBlank()) return
+        if (vid.isBlank() || url.isBlank() || isAudioOnlyUrl(url)) return
         val nowMs = safeUptimeMillis()
         synchronized(douyinVidMapLock) {
             lastDouyinVidMapUpdateMs = nowMs
@@ -2720,8 +2773,10 @@ object LivePhotoExtractor {
         return simple == "GifDrawable" ||
             simple == "AnimatedImageDrawable" ||
             simple == "MovieDrawable" ||
+            simple == "AnimatedDrawable2" ||
             className.contains("GifDrawable") ||
             className.contains("MovieDrawable") ||
+            className.contains("AnimatedDrawable2") ||
             className == "android.graphics.drawable.AnimatedImageDrawable"
     }
 
@@ -2732,17 +2787,104 @@ object LivePhotoExtractor {
         return path.endsWith(".gif")
     }
 
-    private fun isConfirmedAnimatedGifDrawable(drawable: Drawable?, depth: Int = 0): Boolean {
-        if (drawable == null || depth > 3) return false
+    internal fun collectFrescoChildDrawables(drawable: Any): List<Drawable> {
+        val out = ArrayList<Drawable>(4)
+        val cls = drawable.javaClass
+
+        fun invokeNoArg(methodName: String): Any? {
+            var cur: Class<*>? = cls
+            while (cur != null && cur != Any::class.java) {
+                val m = runCatching { cur.getDeclaredMethod(methodName) }.getOrNull()
+                if (m != null) {
+                    return runCatching {
+                        m.isAccessible = true
+                        m.invoke(drawable)
+                    }.getOrNull()
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        fun invokeIntArg(methodName: String, index: Int): Any? {
+            var cur: Class<*>? = cls
+            while (cur != null && cur != Any::class.java) {
+                val m = runCatching { cur.getDeclaredMethod(methodName, Int::class.javaPrimitiveType) }.getOrNull()
+                if (m != null) {
+                    return runCatching {
+                        m.isAccessible = true
+                        m.invoke(drawable, index)
+                    }.getOrNull()
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        fun readField(fieldName: String): Any? {
+            var cur: Class<*>? = cls
+            while (cur != null && cur != Any::class.java) {
+                val f = runCatching { cur.getDeclaredField(fieldName) }.getOrNull()
+                if (f != null) {
+                    return runCatching {
+                        f.isAccessible = true
+                        f.get(drawable)
+                    }.getOrNull()
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        // Fresco ForwardingDrawable / RootDrawable / ScaleTypeDrawable / OrientedDrawable
+        (invokeNoArg("getCurrent") as? Drawable)?.let { out += it }
+        (invokeNoArg("getDrawable") as? Drawable)?.let { if (it !in out) out += it }
+        (readField("mCurrentDrawable") as? Drawable)?.let { if (it !in out) out += it }
+
+        // Fresco ArrayDrawable / FadeDrawable (layer index 2 is typically the actual image in Drawee hierarchies)
+        val layerCount = (invokeNoArg("getNumberOfLayers") as? Int) ?: 0
+        if (layerCount > 0) {
+            val capped = min(layerCount, 8)
+            if (capped > 2) {
+                (invokeIntArg("getDrawable", 2) as? Drawable)?.let { if (it !in out) out += it }
+            }
+            for (i in 0 until capped) {
+                if (i == 2) continue
+                (invokeIntArg("getDrawable", i) as? Drawable)?.let { if (it !in out) out += it }
+            }
+        } else {
+            val layers = readField("mLayers") as? Array<*>
+            if (layers != null && layers.isNotEmpty()) {
+                val capped = min(layers.size, 8)
+                if (capped > 2) {
+                    (layers[2] as? Drawable)?.let { if (it !in out) out += it }
+                }
+                for (i in 0 until capped) {
+                    if (i == 2) continue
+                    (layers[i] as? Drawable)?.let { if (it !in out) out += it }
+                }
+            }
+        }
+        return out
+    }
+
+    internal fun isConfirmedAnimatedGifDrawable(
+        drawable: Drawable?,
+        depth: Int = 0,
+        visited: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
+    ): Boolean {
+        if (drawable == null || depth > 6 || !visited.add(drawable)) return false
         if (isAnimatedGifDrawableClassName(drawable.javaClass.name)) return true
         return when (drawable) {
-            is DrawableWrapper -> isConfirmedAnimatedGifDrawable(drawable.drawable, depth + 1)
-            is DrawableContainer -> isConfirmedAnimatedGifDrawable(drawable.current, depth + 1)
+            is DrawableWrapper -> isConfirmedAnimatedGifDrawable(drawable.drawable, depth + 1, visited)
+            is DrawableContainer -> isConfirmedAnimatedGifDrawable(drawable.current, depth + 1, visited)
             is LayerDrawable -> {
-                val count = min(drawable.numberOfLayers, 4)
-                (0 until count).any { isConfirmedAnimatedGifDrawable(drawable.getDrawable(it), depth + 1) }
+                val count = min(drawable.numberOfLayers, 6)
+                (0 until count).any { isConfirmedAnimatedGifDrawable(drawable.getDrawable(it), depth + 1, visited) }
             }
-            else -> false
+            else -> collectFrescoChildDrawables(drawable).any {
+                isConfirmedAnimatedGifDrawable(it, depth + 1, visited)
+            }
         }
     }
 
@@ -3012,6 +3154,151 @@ object LivePhotoExtractor {
         return if (ownCoverTokens.isEmpty() && liveStructCount == 1) singleFallback else null
     }
 
+    internal fun findDouyinCommentLivePhotoInObject(
+        roots: List<Any>,
+        ownCoverTokens: Set<String>,
+        maxVisited: Int = 96
+    ): SlideImageUrlMatch? {
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        val exactVids = LinkedHashSet<String>(4)
+        val exactPlayable = ArrayList<Pair<String, CodecHint>>(8)
+        val exactTokens = LinkedHashSet<String>(6)
+        var singleFallback: SlideImageUrlMatch? = null
+        var liveStructCount = 0
+
+        fun handleCommentStruct(obj: Any) {
+            val liveVid = XposedReflect.getObjectFieldOrNull(obj, "g") ?: return
+            val vids = LinkedHashSet<String>(4)
+            val playable = ArrayList<Pair<String, CodecHint>>(6)
+            extractFromDouyinCommentLiveVideoStruct(liveVid, vids, playable)
+            if (vids.isEmpty() && playable.isEmpty()) return
+            val coverTokens = LinkedHashSet<String>(8)
+            for (fname in listOf("a", "b", "d", "e", "f", "i", "localUrl")) {
+                val um = XposedReflect.getObjectFieldOrNull(obj, fname) ?: continue
+                collectDouyinCoverTokensFromUrlModel(um, coverTokens)
+            }
+            recordDouyinCommentImageStruct(obj, liveVid)
+            liveStructCount++
+            if (ownCoverTokens.isNotEmpty() && coverTokens.any { it in ownCoverTokens }) {
+                exactVids.addAll(vids)
+                exactPlayable.addAll(playable)
+                exactTokens.addAll(coverTokens)
+            } else if (singleFallback == null) {
+                singleFallback = SlideImageUrlMatch(
+                    vids = vids.toSet(),
+                    playableUrls = playable.distinctBy { it.first }
+                        .sortedWith(compareBy<Pair<String, CodecHint>> { codecDownloadRank(it.second) }.thenBy { douyinResolutionDownloadRank(it.first) }),
+                    coverTokens = coverTokens,
+                    exactTokenMatch = false
+                )
+            }
+        }
+
+        fun handleLiveVideoStruct(obj: Any) {
+            val vids = LinkedHashSet<String>(4)
+            val playable = ArrayList<Pair<String, CodecHint>>(6)
+            extractFromDouyinCommentLiveVideoStruct(obj, vids, playable)
+            if (vids.isEmpty() && playable.isEmpty()) return
+            liveStructCount++
+            if (singleFallback == null) {
+                singleFallback = SlideImageUrlMatch(
+                    vids = vids.toSet(),
+                    playableUrls = playable.distinctBy { it.first }
+                        .sortedWith(compareBy<Pair<String, CodecHint>> { codecDownloadRank(it.second) }.thenBy { douyinResolutionDownloadRank(it.first) }),
+                    coverTokens = emptySet(),
+                    exactTokenMatch = false
+                )
+            }
+        }
+
+        fun walk(raw: Any?, depth: Int) {
+            if (raw == null || depth > 5 || visited.size >= maxVisited) return
+            val obj = when (raw) {
+                is Reference<*> -> raw.get() ?: return
+                is AtomicReference<*> -> raw.get() ?: return
+                is Lazy<*> -> if (raw.isInitialized()) runCatching { raw.value }.getOrNull() ?: return else return
+                else -> raw
+            }
+            if (!visited.add(obj)) return
+            when (obj) {
+                is String, is Number, is Boolean, is Uri, is File, is Drawable, is Context -> return
+                is Array<*> -> {
+                    for (i in 0 until min(obj.size, 24)) {
+                        walk(obj[i], depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+                is SparseArray<*> -> {
+                    for (i in 0 until min(obj.size(), 20)) {
+                        walk(obj.valueAt(i), depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+                is Map<*, *> -> {
+                    for (v in obj.values.take(20)) {
+                        walk(v, depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+                is Iterable<*> -> {
+                    for (item in obj.take(24)) {
+                        walk(item, depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+            }
+            val cn = obj.javaClass.name
+            if (cn.endsWith("CommentImageStruct")) {
+                handleCommentStruct(obj)
+                return
+            }
+            if (cn.endsWith("CommentImageLiveVideoStruct")) {
+                handleLiveVideoStruct(obj)
+                return
+            }
+            if (cn.startsWith("java.lang.") || cn.startsWith("android.graphics.") || cn.startsWith("android.content.")) {
+                return
+            }
+            if (depth > 0 && cn.startsWith("android.view.")) return
+            if (depth > 0 && isPagerOrListClass(obj.javaClass)) return
+
+            var cur: Class<*>? = obj.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.view.") && steps < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(obj)
+                    }.getOrNull() ?: continue
+                    walk(v, depth + 1)
+                    if (visited.size >= maxVisited) return
+                }
+                cur = cur.superclass
+                steps++
+            }
+        }
+
+        for (r in roots) {
+            walk(r, 0)
+            if (exactVids.isNotEmpty() || exactPlayable.isNotEmpty()) break
+        }
+        if (exactVids.isNotEmpty() || exactPlayable.isNotEmpty()) {
+            return SlideImageUrlMatch(
+                vids = exactVids,
+                playableUrls = exactPlayable.distinctBy { it.first }
+                    .sortedWith(compareBy<Pair<String, CodecHint>> { codecDownloadRank(it.second) }.thenBy { douyinResolutionDownloadRank(it.first) }),
+                coverTokens = exactTokens,
+                exactTokenMatch = true
+            )
+        }
+        return if (liveStructCount == 1) singleFallback else null
+    }
+
     fun extractFromView(
         view: View,
         coverBitmapHint: Bitmap? = null,
@@ -3061,6 +3348,14 @@ object LivePhotoExtractor {
         // Douyin fast-path: match touchedView's own cover tokens SEPARATELY from siblingCoverImages
         // so a recycled/hidden sibling cover NEVER overrides a non-live static slide!
         val isDouyinPkg = pkg == PKG_DOUYIN || pkg == PKG_DOUYIN_LITE
+        val viewDm = view.resources?.displayMetrics
+        val isSmallDouyinView = isDouyinPkg && isDouyinSmallView(
+            view.width,
+            view.height,
+            viewDm?.density ?: 0f,
+            viewDm?.widthPixels ?: 0,
+            viewDm?.heightPixels ?: 0
+        )
         val isDouyinComment = isDouyinPkg && isDouyinCommentContext(view, activity)
         var douyinExactBound = false
         var earlyIdentityKey = ""
@@ -3077,12 +3372,16 @@ object LivePhotoExtractor {
                 douyinOwnCoverTokens.addAll(extractDouyinCoverTokens(u))
             }
             var bound = lookupDouyinBoundByCoverTokens(douyinOwnCoverTokens)
+            val hasStickerUri = frescoUris.any { isDouyinStickerOrEmojiUri(it, isSmallDouyinView) }
+            if (hasStickerUri && bound?.isComment != true) {
+                return null
+            }
             val isTouchedImageWithOwnUri = douyinOwnCoverTokens.isNotEmpty() &&
                 (view is ImageView || view.javaClass.name.contains("Drawee"))
             // Only consult siblingCoverImages tokens when touchedView has NO own Fresco URI
-            // (e.g. touchedView is a TextureView/player surface rather than an ImageView).
+            // (e.g. touchedView is a TextureView/player surface rather than an ImageView) and NOT in comment/small-view context.
             val matchedTokens = LinkedHashSet<String>(douyinOwnCoverTokens)
-            if (bound == null && !isTouchedImageWithOwnUri) {
+            if (bound == null && !isTouchedImageWithOwnUri && !isDouyinComment && !isSmallDouyinView) {
                 val siblingTokens = LinkedHashSet<String>(6)
                 for (cv in siblingCoverImages) {
                     for (u in extractFrescoSourceUrisFast(cv)) {
@@ -3094,12 +3393,14 @@ object LivePhotoExtractor {
                     matchedTokens.addAll(siblingTokens)
                 }
             }
-            if (bound != null) {
+            if (bound != null && (!isDouyinComment || bound.isComment)) {
                 douyinExactBound = true
                 evidence = true
                 discoveredDouyinVids.addAll(bound.vids)
                 for ((u, hint) in bound.playableUrls) {
-                    foundUrls += CandidateUrl(u, hint, priority = 100)
+                    if (!isAudioOnlyUrl(u)) {
+                        foundUrls += CandidateUrl(u, hint, priority = 100)
+                    }
                 }
                 val idSeed = bound.vids.sorted().joinToString(",").ifEmpty {
                     matchedTokens.sorted().joinToString(",")
@@ -3110,7 +3411,8 @@ object LivePhotoExtractor {
             }
             // Fallback 1b: direct TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder binding
             // Intentionally NOT gated on `evidence` so a bound TTVideoEngine surface supplies evidence itself.
-            if (!douyinExactBound) {
+            // Never bind a background feed surface onto a comment/small view!
+            if (!douyinExactBound && !isDouyinComment && !isSmallDouyinView) {
                 val surfaceCandidates = ArrayList<View>(overlappingPlayers.size + 4)
                 if (view is TextureView || view is SurfaceView || isPlayerLikeView(view)) {
                     surfaceCandidates += view
@@ -3142,7 +3444,9 @@ object LivePhotoExtractor {
                     evidence = true
                     discoveredDouyinVids.addAll(playerHit.vids)
                     for ((u, hint) in playerHit.playableUrls) {
-                        foundUrls += CandidateUrl(u, hint, priority = 100)
+                        if (!isAudioOnlyUrl(u)) {
+                            foundUrls += CandidateUrl(u, hint, priority = 100)
+                        }
                     }
                     val idSeed = playerHit.vids.sorted().joinToString(",")
                     if (idSeed.isNotEmpty()) {
@@ -3243,12 +3547,15 @@ object LivePhotoExtractor {
             up++
         }
 
-        // Douyin fallback 1c: capture-time slide-scoped ImageUrlStruct scan (works even when Wire/Gson skipped hooks)
+        // Douyin fallback 1c: capture-time slide-scoped ImageUrlStruct / CommentImageStruct scan
+        // (works even when Wire/Gson skipped hooks). Comment holders strictly stop at RecyclerView!
         if (isDouyinPkg && !douyinExactBound && !isCancelled()) {
             val slideRoots = ArrayList<Any>(16)
             slideRoots.addAll(collectKeyedTags(view))
             view.tag?.let { slideRoots += it }
-            slideRoots.addAll(overlappingPlayers)
+            if (!isDouyinComment && !isSmallDouyinView) {
+                slideRoots.addAll(overlappingPlayers)
+            }
             var anc = view.parent as? ViewGroup
             var hops = 0
             while (anc != null && hops < maxAncestorHops) {
@@ -3259,14 +3566,22 @@ object LivePhotoExtractor {
                 anc = anc.parent as? ViewGroup
                 hops++
             }
-            val iusMatch = findDouyinImageUrlStructInObject(slideRoots, douyinOwnCoverTokens)
+            val iusMatch = if (isDouyinComment) {
+                findDouyinCommentLivePhotoInObject(slideRoots, douyinOwnCoverTokens)
+            } else if (!isSmallDouyinView) {
+                findDouyinImageUrlStructInObject(slideRoots, douyinOwnCoverTokens)
+            } else {
+                null
+            }
             if (iusMatch != null && (iusMatch.vids.isNotEmpty() || iusMatch.playableUrls.isNotEmpty())) {
                 dySlideIusHit = true
                 douyinExactBound = iusMatch.exactTokenMatch
                 evidence = true
                 discoveredDouyinVids.addAll(iusMatch.vids)
                 for ((u, hint) in iusMatch.playableUrls) {
-                    foundUrls += CandidateUrl(u, hint, priority = if (iusMatch.exactTokenMatch) 100 else 80)
+                    if (!isAudioOnlyUrl(u)) {
+                        foundUrls += CandidateUrl(u, hint, priority = if (iusMatch.exactTokenMatch) 100 else 80)
+                    }
                 }
                 if (earlyIdentityKey.isEmpty() && iusMatch.vids.isNotEmpty()) {
                     earlyIdentityKey = "dy:${iusMatch.vids.sorted().joinToString(",")}"
@@ -3313,17 +3628,16 @@ object LivePhotoExtractor {
             }
         }
 
-        // Bounded Activity inspection ONLY for CoolApk PhotoPreview/ImageViewer (when view has NO distinct own image) & WeChat Gallery.
+        // Bounded Activity inspection ONLY for CoolApk PhotoPreview/PhotoView/ImageViewer (when view has NO distinct own image) & WeChat Gallery.
         // NEVER scan Douyin Feed Activity, XHS NoteDetailActivity, or CoolApk Feed/Detail Activity!
         if (activity != null && !isCancelled() && !douyinExactBound) {
             val actName = activity.javaClass.name
-            val isCoolapkViewerActivity = actName.contains("PhotoPreview", ignoreCase = true) ||
-                actName.contains("ImageViewer", ignoreCase = true)
+            val coolapkViewer = isCoolapkViewerActivity(actName)
             val coolapkViewHasDistinctImage = pkg == PKG_COOLAPK &&
                 coolapkStaticUrls.isEmpty() &&
                 hasCoolapkDistinctNonLiveImageOnView(view)
             val shouldScanActivity = when (pkg) {
-                PKG_COOLAPK -> isCoolapkViewerActivity &&
+                PKG_COOLAPK -> coolapkViewer &&
                     coolapkStaticUrls.isEmpty() &&
                     !coolapkViewHasDistinctImage
                 PKG_WECHAT -> wechatImagePaths.isEmpty() && foundFiles.isEmpty() && evidence
@@ -3586,7 +3900,8 @@ object LivePhotoExtractor {
 
             // Strictly scoped recent-source matching (NEVER dump unrelated Douyin/WeChat/XHS/CoolApk posts!)
             val allowGlobalRecent = when {
-                isDouyinPkg -> !douyinExactBound && (discoveredDouyinVids.isNotEmpty() || viewBoundTokens.isNotEmpty())
+                isDouyinPkg -> !isDouyinComment && !isSmallDouyinView && !douyinExactBound &&
+                    (discoveredDouyinVids.isNotEmpty() || viewBoundTokens.isNotEmpty())
                 pkg == PKG_WECHAT -> evidence || wechatImageStems.isNotEmpty()
                 pkg == PKG_XIAOHONGSHU -> evidence && viewBoundUrls.isEmpty()
                 pkg == PKG_COOLAPK -> viewBoundTokens.isNotEmpty()
@@ -3675,7 +3990,7 @@ object LivePhotoExtractor {
                     mp4Candidates.addAll(prioritized)
                 }
             }
-            if (isDouyinPkg && evidence && !isDouyinComment && !douyinExactBound &&
+            if (isDouyinPkg && evidence && !isDouyinComment && !isSmallDouyinView && !douyinExactBound &&
                 mp4Candidates.isEmpty() && foundUrls.isEmpty()
             ) {
                 val wallNow = System.currentTimeMillis()
@@ -3727,7 +4042,8 @@ object LivePhotoExtractor {
                     val checkW = if (isDirectExactFile) 0 else viewW
                     val checkH = if (isDirectExactFile) 0 else viewH
                     if (!validateInspectionMetadata(candidate, inspection, checkW, checkH)) {
-                        lastCacheRej = "meta(${checkW}x${checkH},dur=${inspection.durationMs})"
+                        lastCacheRej = describeMetadataValidationFailure(inspection, checkW, checkH)
+                            ?: "meta(${checkW}x${checkH},dur=${inspection.durationMs})"
                         continue
                     }
                     val validLen = inspection.validByteLength.takeIf { it in MIN_MP4_BYTES..candidate.length() }
@@ -3770,7 +4086,7 @@ object LivePhotoExtractor {
                         matchedSource = "dl-exact:${matchedCanonicalKey.takeLast(12)}(${downloaded.second})"
                         isMp4ViewBound = isExactBound
                         break
-                    } else if (err.startsWith("codec:") || err == "meta" || err == "cachedMeta") {
+                    } else if (err.startsWith("codec:") || err.startsWith("meta") || err.startsWith("cachedMeta")) {
                         rejectedContentKeys += key
                     }
                 }
@@ -3796,7 +4112,7 @@ object LivePhotoExtractor {
                     if (classifyCodecHint(candidate.name) == CodecHint.UNPLAYABLE) {
                         skippedUnplayableCodecs++
                         extractDouyinVideoId(candidate.name)?.let { vid ->
-                            if (vid in discoveredDouyinVids || !isDouyinComment) {
+                            if (vid in discoveredDouyinVids || (!isDouyinComment && !isSmallDouyinView)) {
                                 discoveredDouyinVids += vid
                                 for (playableUrl in lookupDouyinPlayableUrls(vid)) {
                                     foundUrls += CandidateUrl(playableUrl, classifyCodecHint(playableUrl), priority = 70)
@@ -3829,7 +4145,7 @@ object LivePhotoExtractor {
                         skippedUnplayableCodecs++
                         if (isDouyinPkg) {
                             extractDouyinVideoId(candidate.name)?.let { vid ->
-                                if (vid in discoveredDouyinVids || !isDouyinComment) {
+                                if (vid in discoveredDouyinVids || (!isDouyinComment && !isSmallDouyinView)) {
                                     discoveredDouyinVids += vid
                                     for (playableUrl in lookupDouyinPlayableUrls(vid)) {
                                         foundUrls += CandidateUrl(playableUrl, classifyCodecHint(playableUrl), priority = 70)
@@ -3845,7 +4161,8 @@ object LivePhotoExtractor {
                 val checkH = if (isDirectExactFile) 0 else viewH
                 val metadataValid = validateInspectionMetadata(candidate, inspection, checkW, checkH)
                 if (!metadataValid) {
-                    lastCacheRej = "meta(${checkW}x${checkH},dur=${inspection.durationMs})"
+                    lastCacheRej = describeMetadataValidationFailure(inspection, checkW, checkH)
+                        ?: "meta(${checkW}x${checkH},dur=${inspection.durationMs})"
                     continue
                 }
                 val validLen = inspection.validByteLength.takeIf { it in MIN_MP4_BYTES..candidate.length() }
@@ -3885,23 +4202,30 @@ object LivePhotoExtractor {
             // Bounded HTTPS download fallback when evidence is true (or explicit playable video URL found)
             if (matchedMp4Bytes == null && matchedMp4File == null && (evidence || foundUrls.isNotEmpty()) && !isCancelled()) {
                 val maxAttempts = 3
+                val maxSkips = 8
                 val dlDeadlineMs = safeUptimeMillis() + 1600L
                 val baseCandidates = if (pkg == PKG_XIAOHONGSHU && xhsPlayerBoundUrls.isNotEmpty()) {
                     // Strictly prioritize view-bound XHS RedPlayerView URLs over unrelated feed/note URLs
                     xhsPlayerBoundUrls
                 } else {
-                    foundUrls.filter { it.codecHint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(it.url) }
+                    foundUrls.filter {
+                        it.codecHint != CodecHint.UNPLAYABLE &&
+                            isLikelyLivePhotoVideoUrl(it.url)
+                    }
                 }
                 val orderedCandidates = baseCandidates
                     .sortedWith(
                         compareByDescending<CandidateUrl> { isVideoCachedInMemory(canonicalMediaCacheKey(pkg, it.url)) }
                             .thenByDescending { it.priority }
                             .thenBy { codecDownloadRank(it.codecHint) }
+                            .thenBy { if (isDouyinPkg) douyinResolutionDownloadRank(it.url) else 0 }
                     )
                     .distinctBy { it.url }
-                    .take(maxAttempts)
 
+                var attemptsUsed = 0
+                var skippedCount = 0
                 for (cu in orderedCandidates) {
+                    if (attemptsUsed >= maxAttempts || skippedCount >= maxSkips) break
                     if (isCancelled() || safeUptimeMillis() > dlDeadlineMs) break
                     val key = canonicalMediaCacheKey(pkg, cu.url)
                     if (key in rejectedContentKeys) continue
@@ -3919,8 +4243,14 @@ object LivePhotoExtractor {
                         matchedSource = "dl:${matchedCanonicalKey.takeLast(12)}(${downloaded.second})"
                         isMp4ViewBound = isExactBound
                         break
-                    } else if (err.startsWith("codec:") || err == "meta" || err == "cachedMeta") {
-                        rejectedContentKeys += key
+                    } else if (err == "tooBig" || err == "notMp4" || err.startsWith("codec:")) {
+                        if (err.startsWith("codec:")) rejectedContentKeys += key
+                        skippedCount++
+                    } else {
+                        if (err.startsWith("meta") || err.startsWith("cachedMeta")) {
+                            rejectedContentKeys += key
+                        }
+                        attemptsUsed++
                     }
                 }
             }
@@ -4018,6 +4348,33 @@ object LivePhotoExtractor {
         CodecHint.PLAYABLE_HEVC -> 1
         CodecHint.UNKNOWN -> 2
         CodecHint.UNPLAYABLE -> 9
+    }
+
+    internal fun douyinResolutionDownloadRank(url: String): Int {
+        val lower = url.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("540p") || lower.contains("480p") || lower.contains("lower_") ||
+                lower.contains("ratio=540") || lower.contains("ratio=480") -> 0
+            lower.contains("720p") || lower.contains("normal_") || lower.contains("ratio=720") -> 1
+            lower.contains("1080p") || lower.contains("ratio=1080") || lower.contains("2k") ||
+                lower.contains("4k") || lower.contains("adapt_lowest_1080") -> 3
+            else -> 2
+        }
+    }
+
+    internal fun isCoolapkViewerActivity(actName: String): Boolean =
+        actName.contains("PhotoPreview", ignoreCase = true) ||
+            actName.contains("ImageViewer", ignoreCase = true) ||
+            actName.contains("PhotoView", ignoreCase = true)
+
+    internal fun isPlayerAreaOversizedForTarget(
+        targetArea: Long,
+        playerArea: Long,
+        screenArea: Long
+    ): Boolean {
+        if (targetArea <= 0L || playerArea <= 0L) return false
+        val isSmallTarget = screenArea > 0L && targetArea * 100L < screenArea * 25L
+        return isSmallTarget && playerArea > targetArea * 4L
     }
 
     private fun selectPrimaryCoverView(touchedView: View, siblingCoverImages: List<View>): View {
@@ -4319,6 +4676,12 @@ object LivePhotoExtractor {
         if (!hasTargetRect) return foundEvidence
 
         val targetArea = targetRect.width().toLong() * targetRect.height().toLong()
+        val dm = target.resources?.displayMetrics
+        val screenArea = if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
+            dm.widthPixels.toLong() * dm.heightPixels.toLong()
+        } else {
+            0L
+        }
         val seenViews = Collections.newSetFromMap(IdentityHashMap<View, Boolean>())
         seenViews += target
         val goneXhsPlayers = ArrayList<View>(2)
@@ -4337,13 +4700,18 @@ object LivePhotoExtractor {
 
             // Require View.VISIBLE + alpha > 0.05f + visible on-screen overlap >= 40% for players
             // (eliminates false evidence from INVISIBLE/recycled feed players in Douyin/XHS!).
+            // Reject fullscreen background feed players overlapping small comment stickers (`playerArea > targetArea * 4`).
             if (isPlayer && isVisible) {
                 val nr = Rect()
                 if (node.getGlobalVisibleRect(nr) && !nr.isEmpty && node.width >= 64 && node.height >= 64) {
                     val ix = max(0, min(targetRect.right, nr.right) - max(targetRect.left, nr.left))
                     val iy = max(0, min(targetRect.bottom, nr.bottom) - max(targetRect.top, nr.top))
                     val interArea = ix.toLong() * iy.toLong()
-                    if (targetArea > 0L && interArea * 100L >= targetArea * 40L) {
+                    val playerArea = nr.width().toLong() * nr.height().toLong()
+                    if (targetArea > 0L &&
+                        interArea * 100L >= targetArea * 40L &&
+                        !isPlayerAreaOversizedForTarget(targetArea, playerArea, screenArea)
+                    ) {
                         outOverlappingPlayers += node
                         foundEvidence = true
                     }
@@ -4409,12 +4777,6 @@ object LivePhotoExtractor {
             }
         }
 
-        val dm = target.resources?.displayMetrics
-        val screenArea = if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
-            dm.widthPixels.toLong() * dm.heightPixels.toLong()
-        } else {
-            0L
-        }
         val maxUp = if (isDouyinPkg || pkg == PKG_XIAOHONGSHU) 3 else 4
         var cur: ViewGroup? = target.parent as? ViewGroup
         var prev: View = target
@@ -4535,9 +4897,34 @@ object LivePhotoExtractor {
     internal fun extractCoolapkLivePicStaticUrl(text: String): String? =
         COOLAPK_LIVEPIC_STATIC_REGEX.find(text)?.value
 
+    internal fun isAudioOnlyUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val lower = url.lowercase(Locale.ROOT)
+        val path = lower.substringBefore('?').substringBefore('#')
+        if (path.endsWith(".m4a") || path.endsWith(".mp3") || path.endsWith(".aac") ||
+            path.endsWith(".ogg") || path.endsWith(".flac") || path.endsWith(".wav") ||
+            path.endsWith(".m4s")
+        ) {
+            return true
+        }
+        return lower.contains(".m4a") ||
+            lower.contains(".mp3") ||
+            lower.contains("/audio") ||
+            lower.contains("bgm") ||
+            lower.contains("music") ||
+            lower.contains("audio_only") ||
+            lower.contains("only_audio=1") ||
+            lower.contains("mime_type=audio") ||
+            lower.contains("content_type=audio") ||
+            lower.contains("media_type=audio") ||
+            lower.contains("type=audio") ||
+            lower.contains("ftype=audio")
+    }
+
     internal fun isLikelyLivePhotoVideoUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if (isAudioOnlyUrl(lower)) return false
         val path = lower.substringBefore('?').substringBefore('#')
 
         // Explicitly reject non-video image / audio / manifest assets
@@ -5122,25 +5509,41 @@ object LivePhotoExtractor {
      * eliminating temp-file writes and dual `MediaMetadataRetriever` + `MediaExtractor` IPC.
      * Falls back to a single `MediaMetadataRetriever` probe ONLY when `moov` reported `durationMs == 0`.
      */
+    internal fun describeMetadataValidationFailure(
+        inspection: MotionPhotoMuxer.Mp4Inspection,
+        viewW: Int,
+        viewH: Int
+    ): String? {
+        if (!inspection.isPlayableMotionPhotoMp4) return "unplayable"
+        if (inspection.videoWidth > MAX_PLAYABLE_VIDEO_SIDE || inspection.videoHeight > MAX_PLAYABLE_VIDEO_SIDE) {
+            return "meta:dim=${inspection.videoWidth}x${inspection.videoHeight}"
+        }
+        if (inspection.videoFps > 0f && inspection.videoFps > MAX_PLAYABLE_FPS.toFloat()) {
+            return "meta:fps=${inspection.videoFps.roundToInt()}"
+        }
+        if (inspection.durationMs > 0L) {
+            if (!isLivePhotoDurationValid(inspection.durationMs)) {
+                return "meta:dur=${inspection.durationMs}"
+            }
+            if (viewW > 0 && viewH > 0 && inspection.videoWidth > 0 && inspection.videoHeight > 0) {
+                if (!isAspectRatioCompatible(viewW, viewH, inspection.videoWidth, inspection.videoHeight, inspection.rotationDeg)) {
+                    val normRot = ((inspection.rotationDeg % 360) + 360) % 360
+                    val effW = if (normRot == 90 || normRot == 270) inspection.videoHeight else inspection.videoWidth
+                    val effH = if (normRot == 90 || normRot == 270) inspection.videoWidth else inspection.videoHeight
+                    return "meta:ar=${viewW}x${viewH}/${effW}x${effH}"
+                }
+            }
+        }
+        return null
+    }
+
     internal fun validateInspectionMetadataInMemory(
         inspection: MotionPhotoMuxer.Mp4Inspection,
         viewW: Int,
         viewH: Int
     ): CachedMp4Meta? {
-        if (!inspection.isPlayableMotionPhotoMp4) return null
-        if (inspection.videoWidth > MAX_PLAYABLE_VIDEO_SIDE || inspection.videoHeight > MAX_PLAYABLE_VIDEO_SIDE) {
-            return null
-        }
-        if (inspection.videoFps > 0f && inspection.videoFps > MAX_PLAYABLE_FPS.toFloat()) {
-            return null
-        }
+        if (describeMetadataValidationFailure(inspection, viewW, viewH) != null) return null
         if (inspection.durationMs > 0L) {
-            if (!isLivePhotoDurationValid(inspection.durationMs)) return null
-            if (viewW > 0 && viewH > 0 && inspection.videoWidth > 0 && inspection.videoHeight > 0) {
-                if (!isAspectRatioCompatible(viewW, viewH, inspection.videoWidth, inspection.videoHeight, inspection.rotationDeg)) {
-                    return null
-                }
-            }
             return CachedMp4Meta(
                 fourcc = inspection.videoCodecFourcc ?: "mp4",
                 durationMs = inspection.durationMs,
@@ -5179,13 +5582,21 @@ object LivePhotoExtractor {
         val cachedBytes = synchronized(downloadCacheLock) { downloadedVideoCache[cacheKey] }
         val cachedMeta = synchronized(downloadCacheLock) { validatedDownloadMeta[cacheKey] }
         if (cachedBytes != null && cachedMeta != null) {
-            if (isLivePhotoDurationValid(cachedMeta.durationMs) &&
-                (viewW <= 0 || viewH <= 0 || cachedMeta.width <= 0 || cachedMeta.height <= 0 ||
-                    isAspectRatioCompatible(viewW, viewH, cachedMeta.width, cachedMeta.height, cachedMeta.rotation))
-            ) {
+            val cachedReason = when {
+                !isLivePhotoDurationValid(cachedMeta.durationMs) -> "cachedMeta:dur=${cachedMeta.durationMs}"
+                viewW > 0 && viewH > 0 && cachedMeta.width > 0 && cachedMeta.height > 0 &&
+                    !isAspectRatioCompatible(viewW, viewH, cachedMeta.width, cachedMeta.height, cachedMeta.rotation) -> {
+                    val normRot = ((cachedMeta.rotation % 360) + 360) % 360
+                    val effW = if (normRot == 90 || normRot == 270) cachedMeta.height else cachedMeta.width
+                    val effH = if (normRot == 90 || normRot == 270) cachedMeta.width else cachedMeta.height
+                    "cachedMeta:ar=${viewW}x${viewH}/${effW}x${effH}"
+                }
+                else -> null
+            }
+            if (cachedReason == null) {
                 return cachedBytes to cachedMeta.fourcc
             }
-            onError?.invoke("cachedMeta")
+            onError?.invoke(cachedReason)
             return null
         }
 
@@ -5312,13 +5723,21 @@ object LivePhotoExtractor {
         // Fast pure-RAM check from moov-parsed metadata populated during download
         val postMeta = synchronized(downloadCacheLock) { validatedDownloadMeta[cacheKey] }
         if (postMeta != null) {
-            if (isLivePhotoDurationValid(postMeta.durationMs) &&
-                (viewW <= 0 || viewH <= 0 || postMeta.width <= 0 || postMeta.height <= 0 ||
-                    isAspectRatioCompatible(viewW, viewH, postMeta.width, postMeta.height, postMeta.rotation))
-            ) {
+            val postReason = when {
+                !isLivePhotoDurationValid(postMeta.durationMs) -> "cachedMeta:dur=${postMeta.durationMs}"
+                viewW > 0 && viewH > 0 && postMeta.width > 0 && postMeta.height > 0 &&
+                    !isAspectRatioCompatible(viewW, viewH, postMeta.width, postMeta.height, postMeta.rotation) -> {
+                    val normRot = ((postMeta.rotation % 360) + 360) % 360
+                    val effW = if (normRot == 90 || normRot == 270) postMeta.height else postMeta.width
+                    val effH = if (normRot == 90 || normRot == 270) postMeta.width else postMeta.height
+                    "cachedMeta:ar=${viewW}x${viewH}/${effW}x${effH}"
+                }
+                else -> null
+            }
+            if (postReason == null) {
                 return bytes to postMeta.fourcc
             }
-            onError?.invoke("cachedMeta")
+            onError?.invoke(postReason)
             return null
         }
 
@@ -5356,7 +5775,7 @@ object LivePhotoExtractor {
         }
         if (inspection.durationMs > 0L) {
             // `moov` had duration/dims and explicitly failed duration/aspect/fps rules
-            onError?.invoke("meta")
+            onError?.invoke(describeMetadataValidationFailure(inspection, viewW, viewH) ?: "meta")
             return null
         }
 
