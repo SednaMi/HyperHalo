@@ -122,15 +122,55 @@ object XMediaExtractor {
     fun isXCaptureTargetView(view: View): Boolean =
         isXVideoOutputView(view) || isXComposeHostView(view)
 
+    internal data class MediaProbeResult(
+        val hit: Boolean,
+        val strategy: String,
+        val summary: String
+    )
+
+    /**
+     * Fast non-I/O probe returning whether an X Compose host has a placed media node at
+     * `(touchX, touchY)` plus a compact single-line diagnostic summary.
+     */
+    internal fun probeComposeMediaAtPoint(view: View, touchX: Float, touchY: Float): MediaProbeResult {
+        val composeHost = findComposeHostForView(view)
+            ?: return MediaProbeResult(false, "none", "composeHost=null")
+        return runCatching {
+            val stats = ComposeProbeStats()
+            val hints = hitTestComposeMedia(
+                composeHost = composeHost,
+                touchX = touchX,
+                touchY = touchY,
+                isCancelled = { false },
+                checkDiskFiles = false,
+                probeStats = stats
+            )
+            val summary = stats.toSummary(hints)
+            MediaProbeResult(
+                hit = hints != null,
+                strategy = stats.hitStrategy,
+                summary = summary
+            )
+        }.getOrElse { err ->
+            MediaProbeResult(false, "error", "err=${err.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Fast non-I/O check whether an X video/GIF output view hierarchy exposes a `tweet_video` GIF URL.
+     */
+    fun hasTweetVideoGifAtView(view: View): Boolean {
+        if (!isXVideoOutputView(view)) return false
+        return runCatching {
+            extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = false) != null
+        }.getOrDefault(false)
+    }
+
     /**
      * Fast non-I/O check whether an X Compose host has a placed media node at `(touchX, touchY)`.
      */
-    fun hasComposeMediaAtPoint(view: View, touchX: Float, touchY: Float): Boolean {
-        val composeHost = findComposeHostForView(view) ?: return false
-        return runCatching {
-            hitTestComposeMedia(composeHost, touchX, touchY) { false } != null
-        }.getOrDefault(false)
-    }
+    fun hasComposeMediaAtPoint(view: View, touchX: Float, touchY: Float): Boolean =
+        probeComposeMediaAtPoint(view, touchX, touchY).hit
 
     /**
      * Main entry point for X (`com.twitter.android`) extraction at screen coordinates `(touchX, touchY)`.
@@ -165,7 +205,7 @@ object XMediaExtractor {
         // 2. Jetpack Compose host view hit-test path (timeline + fullscreen gallery + paused GIF thumb)
         val composeHost = findComposeHostForView(view)
         if (composeHost != null) {
-            val hit = hitTestComposeMedia(composeHost, touchX, touchY, isCancelled)
+            val hit = hitTestComposeMedia(composeHost, touchX, touchY, isCancelled = isCancelled)
             if (hit != null && !isCancelled()) {
                 // 2a. Direct tweet_video URL or paused tweet_video_thumb -> X GIF pipeline
                 val gifUrl = hit.tweetVideoUrls.firstOrNull()
@@ -764,7 +804,10 @@ object XMediaExtractor {
 
     // ---- R8-Proof PlayerView / ExoPlayer Inspection ----
 
-    private fun extractTweetVideoUrlFromPlayerHierarchy(view: View): String? {
+    private fun extractTweetVideoUrlFromPlayerHierarchy(
+        view: View,
+        checkDiskFiles: Boolean = true
+    ): String? {
         // Walk up to find PlayerView or VideoOutputSurfaceHost, scanning self & ancestors
         val inspectedRoots = ArrayList<Any>(6)
         var cur: View? = view
@@ -774,7 +817,8 @@ object XMediaExtractor {
             if (clsName == "androidx.media3.ui.PlayerView") {
                 findExoPlayerFieldValue(cur)?.let { player ->
                     // Prioritize PlayerView's bound ExoPlayer instance first
-                    scanObjectForXMedia(player, maxDepth = 5).tweetVideoUrls.firstOrNull()?.let { return it }
+                    scanObjectForXMedia(player, maxDepth = 5, checkDiskFiles = checkDiskFiles)
+                        .tweetVideoUrls.firstOrNull()?.let { return it }
                 }
                 inspectedRoots += cur
                 break
@@ -791,13 +835,14 @@ object XMediaExtractor {
                 val child = view.getChildAt(i) ?: continue
                 if (child.javaClass.name == "androidx.media3.ui.PlayerView") {
                     findExoPlayerFieldValue(child)?.let { player ->
-                        scanObjectForXMedia(player, maxDepth = 5).tweetVideoUrls.firstOrNull()?.let { return it }
+                        scanObjectForXMedia(player, maxDepth = 5, checkDiskFiles = checkDiskFiles)
+                            .tweetVideoUrls.firstOrNull()?.let { return it }
                     }
                 }
             }
         }
         for (root in inspectedRoots) {
-            val res = scanObjectForXMedia(root, maxDepth = 4)
+            val res = scanObjectForXMedia(root, maxDepth = 4, checkDiskFiles = checkDiskFiles)
             res.tweetVideoUrls.firstOrNull()?.let { return it }
             res.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }?.let { return it }
         }
@@ -861,6 +906,26 @@ object XMediaExtractor {
         val hints: ExtractedXMediaHints
     )
 
+    private class ComposeProbeStats {
+        var semOwnerFound: Boolean = false
+        var semRootFound: Boolean = false
+        var semNodesVisited: Int = 0
+        var semHits: Int = 0
+        var layRootFound: Boolean = false
+        var layNodesVisited: Int = 0
+        var layHits: Int = 0
+        var hitStrategy: String = "none"
+
+        fun toSummary(hints: ExtractedXMediaHints?): String {
+            val h = hints
+            return "sem=$semOwnerFound/$semRootFound(n=$semNodesVisited,h=$semHits) " +
+                "lay=$layRootFound(n=$layNodesVisited,h=$layHits) " +
+                "strat=$hitStrategy gif=${h?.tweetVideoUrls?.size ?: 0} " +
+                "th=${h?.thumbUrls?.size ?: 0} img=${h?.imageUrls?.size ?: 0} " +
+                "file=${h?.files?.size ?: 0} bmp=${if (h?.bitmap != null) 1 else 0}"
+        }
+    }
+
     private fun findComposeHostForView(view: View): View? {
         if (view.javaClass.name.contains("AndroidComposeView")) return view
         if (view.javaClass.name == "androidx.compose.ui.platform.ComposeView" && view is ViewGroup) {
@@ -880,6 +945,8 @@ object XMediaExtractor {
         composeHost: View,
         touchX: Float,
         touchY: Float,
+        checkDiskFiles: Boolean = true,
+        probeStats: ComposeProbeStats? = null,
         isCancelled: () -> Boolean
     ): ExtractedXMediaHints? {
         if (isCancelled()) return null
@@ -893,11 +960,23 @@ object XMediaExtractor {
 
         // Strategy 1 (Primary): Compose SemanticsOwner -> SemanticsNode boundsInWindow
         // Already accounts for LazyColumn scroll offsets, clipping, and modifier transforms.
-        hitTestComposeSemantics(composeHost, touchX, touchY, loc[0].toFloat(), loc[1].toFloat(), isCancelled)
-            ?.let { return it }
+        hitTestComposeSemantics(
+            composeHost = composeHost,
+            touchX = touchX,
+            touchY = touchY,
+            hostScreenX = loc[0].toFloat(),
+            hostScreenY = loc[1].toFloat(),
+            checkDiskFiles = checkDiskFiles,
+            probeStats = probeStats,
+            isCancelled = isCancelled
+        )?.let {
+            probeStats?.hitStrategy = "semantics"
+            return it
+        }
 
         // Strategy 2 (Fallback): R8-proof LayoutNode tree walk with isPlaced filter + LayoutCoordinates/Placeable geometry
         val rootLayoutNode = findComposeRootLayoutNode(composeHost) ?: return null
+        probeStats?.layRootFound = true
         val hits = ArrayList<ComposeMediaHit>(6)
         val visitedNodes = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
@@ -923,7 +1002,7 @@ object XMediaExtractor {
                 val w = bounds.width()
                 val h = bounds.height()
                 if (w >= MIN_COMPOSE_NODE_PX && h >= MIN_COMPOSE_NODE_PX) {
-                    val hints = extractXMediaFromLayoutNode(node)
+                    val hints = extractXMediaFromLayoutNode(node, checkDiskFiles = checkDiskFiles)
                     if (hints.hasAny) {
                         hits += ComposeMediaHit(area = w * h, hints = hints)
                     }
@@ -932,7 +1011,10 @@ object XMediaExtractor {
         }
 
         walkLayoutNode(rootLayoutNode, 0f, 0f, 0)
+        probeStats?.layNodesVisited = visitedNodes.size
+        probeStats?.layHits = hits.size
         if (hits.isEmpty()) return null
+        probeStats?.hitStrategy = "layout"
         // Smallest bounding media node containing (touchX, touchY) wins (exact in multi-photo grids)
         return hits.minByOrNull { it.area }?.hints
     }
@@ -943,10 +1025,14 @@ object XMediaExtractor {
         touchY: Float,
         hostScreenX: Float,
         hostScreenY: Float,
+        checkDiskFiles: Boolean = true,
+        probeStats: ComposeProbeStats? = null,
         isCancelled: () -> Boolean
     ): ExtractedXMediaHints? {
         val owner = findComposeSemanticsOwner(composeHost) ?: return null
+        probeStats?.semOwnerFound = true
         val rootNode = findRootSemanticsNode(owner) ?: return null
+        probeStats?.semRootFound = true
         val hits = ArrayList<ComposeMediaHit>(6)
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
@@ -963,7 +1049,7 @@ object XMediaExtractor {
             ) {
                 val layoutNode = findLayoutNodeFromSemanticsNode(semNode)
                 if (layoutNode != null && isLayoutNodePlaced(layoutNode)) {
-                    val hints = extractXMediaFromLayoutNode(layoutNode)
+                    val hints = extractXMediaFromLayoutNode(layoutNode, checkDiskFiles = checkDiskFiles)
                     if (hints.hasAny) {
                         hits += ComposeMediaHit(area = bounds.width() * bounds.height(), hints = hints)
                     }
@@ -977,6 +1063,8 @@ object XMediaExtractor {
         }
 
         walkSemantics(rootNode, 0)
+        probeStats?.semNodesVisited = visited.size
+        probeStats?.semHits = hits.size
         return hits.minByOrNull { it.area }?.hints
     }
 
@@ -1380,7 +1468,7 @@ object XMediaExtractor {
         return r8Fallback ?: (0f to 0f)
     }
 
-    private fun extractXMediaFromLayoutNode(node: Any): ExtractedXMediaHints {
+    private fun extractXMediaFromLayoutNode(node: Any, checkDiskFiles: Boolean = true): ExtractedXMediaHints {
         val hints = ExtractedXMediaHints()
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         // Inspect the node's Modifier / NodeChain head (do not walk into child LayoutNodes)
@@ -1393,17 +1481,21 @@ object XMediaExtractor {
             val clsName = value.javaClass.name
             if (clsName.contains("LayoutNode") || clsName.contains("MutableVector")) continue
             if (clsName.contains("Modifier") || clsName.contains("NodeChain") || clsName.contains("Painter")) {
-                scanObjectIntoHints(value, depth = 0, maxDepth = 5, visited = visited, hints = hints)
+                scanObjectIntoHints(value, depth = 0, maxDepth = 5, visited = visited, hints = hints, checkDiskFiles = checkDiskFiles)
             }
         }
         return hints
     }
 
-    internal fun scanObjectForXMedia(root: Any?, maxDepth: Int = 4): ExtractedXMediaHints {
+    internal fun scanObjectForXMedia(
+        root: Any?,
+        maxDepth: Int = 4,
+        checkDiskFiles: Boolean = true
+    ): ExtractedXMediaHints {
         val hints = ExtractedXMediaHints()
         if (root == null) return hints
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        scanObjectIntoHints(root, depth = 0, maxDepth = maxDepth, visited = visited, hints = hints)
+        scanObjectIntoHints(root, depth = 0, maxDepth = maxDepth, visited = visited, hints = hints, checkDiskFiles = checkDiskFiles)
         return hints
     }
 
@@ -1412,7 +1504,8 @@ object XMediaExtractor {
         depth: Int,
         maxDepth: Int,
         visited: MutableSet<Any>,
-        hints: ExtractedXMediaHints
+        hints: ExtractedXMediaHints,
+        checkDiskFiles: Boolean = true
     ) {
         if (rawObj == null || depth > maxDepth || visited.size >= OBJECT_SCAN_LIMIT) return
         val obj = when (rawObj) {
@@ -1425,15 +1518,18 @@ object XMediaExtractor {
 
         when (obj) {
             is String -> {
-                recordStringHint(obj, hints)
+                recordStringHint(obj, hints, checkDiskFiles = checkDiskFiles)
                 return
             }
             is Uri -> {
-                recordStringHint(obj.toString(), hints)
+                recordStringHint(obj.toString(), hints, checkDiskFiles = checkDiskFiles)
                 return
             }
             is File -> {
-                if (obj.isFile && obj.path.contains("/image_cache/") && obj.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES) {
+                val normalizedPath = obj.path.replace('\\', '/')
+                if ("/image_cache/" in normalizedPath &&
+                    (!checkDiskFiles || (obj.isFile && obj.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES))
+                ) {
                     if (obj !in hints.files) hints.files += obj
                 }
                 return
@@ -1465,19 +1561,19 @@ object XMediaExtractor {
 
         if (obj is Iterable<*>) {
             for (item in obj.take(10)) {
-                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints)
+                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints, checkDiskFiles = checkDiskFiles)
             }
             return
         }
         if (obj is Array<*>) {
             for (item in obj.take(10)) {
-                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints)
+                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints, checkDiskFiles = checkDiskFiles)
             }
             return
         }
         if (obj is Map<*, *>) {
             for (v in obj.values.take(10)) {
-                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints)
+                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints, checkDiskFiles = checkDiskFiles)
             }
             return
         }
@@ -1495,20 +1591,29 @@ object XMediaExtractor {
                     field.isAccessible = true
                     field.get(obj)
                 }.getOrNull() ?: continue
-                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints)
+                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints, checkDiskFiles = checkDiskFiles)
             }
             cur = cur.superclass
             hops++
         }
     }
 
-    private fun recordStringHint(raw: String, hints: ExtractedXMediaHints) {
+    private fun recordStringHint(
+        raw: String,
+        hints: ExtractedXMediaHints,
+        checkDiskFiles: Boolean = true
+    ) {
         if (raw.length < 18 || raw.length > 2048) return
         if ("twimg.com" !in raw && !raw.startsWith("/")) return
         if (raw.startsWith("/")) {
             if ("/image_cache/" in raw && raw.endsWith(".1")) {
                 val f = File(raw)
-                if (f.isFile && f.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES && f !in hints.files) {
+                val valid = if (checkDiskFiles) {
+                    f.isFile && f.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES
+                } else {
+                    true
+                }
+                if (valid && f !in hints.files) {
                     hints.files += f
                 }
             }

@@ -263,7 +263,7 @@ class PortalBridgeProvider : ContentProvider() {
                 val callerPkgs = getCallingPackages(ctx)
                 mediaLock.withLock {
                     val pending = pendingMediaEntry
-                    if (token.isNotBlank() && (pending == null || pending.token != token)) {
+                    if (!shouldAcceptCacheRecentMedia(pending?.token, token)) {
                         return Bundle().apply { putBoolean("ok", false) }
                     }
                     if (!privileged) {
@@ -734,8 +734,8 @@ class PortalBridgeProvider : ContentProvider() {
         private const val CAPTURE_OWNER_TTL_MS = 120_000L
         internal const val RECENT_MEDIA_TTL_MS = 5500L
         internal const val PENDING_MEDIA_MAX_AGE_MS = 5500L
-        internal const val PENDING_WAIT_TIMEOUT_MS = 1100L
-        internal const val ON_DEMAND_WAIT_TIMEOUT_MS = 1400L
+        internal const val PENDING_WAIT_TIMEOUT_MS = 1800L
+        internal const val ON_DEMAND_WAIT_TIMEOUT_MS = 1800L
         internal const val MAIN_THREAD_MAX_WAIT_TIMEOUT_MS = 350L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
         internal const val PRUNE_MIN_INTERVAL_MS = 30_000L
@@ -743,15 +743,23 @@ class PortalBridgeProvider : ContentProvider() {
         private data class ResumedHost(val pkg: String, val uptimeMs: Long)
         private data class CaptureOwner(val uid: Int, val allocatedAtMs: Long)
 
-        private val ON_DEMAND_ANIMATED_PKGS = setOf(
+        internal val ON_DEMAND_ANIMATED_PKGS = setOf(
             "com.tencent.mobileqq",
             "com.tencent.tim",
             "com.xingin.xhs",
             "com.ss.android.ugc.aweme",
             "com.ss.android.ugc.aweme.lite",
             "com.coolapk.market",
-            "com.tencent.mm"
+            "com.tencent.mm",
+            "com.twitter.android"
         )
+
+        internal fun isOnDemandAnimatedPackage(pkg: String): Boolean = pkg in ON_DEMAND_ANIMATED_PKGS
+
+        internal fun shouldAcceptCacheRecentMedia(
+            pendingToken: String?,
+            incomingToken: String
+        ): Boolean = !(pendingToken != null && incomingToken.isNotBlank() && pendingToken != incomingToken)
         private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
         private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr|capture|crop|mvimg|MVIMG)_\d+(?:_\d+)?\.(jpg|png|gif|webp|heic|heif)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt")

@@ -419,4 +419,47 @@ class PerformanceGuardTest {
             )
         )
     }
+
+    @Test
+    fun `X stationary hold timeout beats Android Compose 400ms long press timeout`() {
+        assertEquals(350L, resolveXHoldTimeoutMs(680L))
+        assertEquals(350L, resolveXHoldTimeoutMs(400L))
+        assertEquals(260L, resolveXHoldTimeoutMs(260L))
+        assertEquals(150L, resolveXHoldTimeoutMs(50L))
+        assertTrue(X_STATIONARY_HOLD_MAX_MS <= 350L)
+    }
+
+    @Test
+    fun `resolveInflightPreExtractWaitMs gives live photo and X captures 1400ms budget`() {
+        assertEquals(1400L, resolveInflightPreExtractWaitMs(isLivePkg = true, isXPkg = false))
+        assertEquals(1400L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = true))
+        assertEquals(320L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = false))
+    }
+
+    @Test
+    fun `CoolApk confirmed animated GIF prioritizes AnimatedMediaExtractor over LivePhotoExtractor`() {
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("com.bumptech.glide.load.resource.gif.GifDrawable"))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("android.graphics.drawable.AnimatedImageDrawable"))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("com.facebook.fresco.animation.drawable.AnimatedDrawable2"))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("com.example.MovieDrawable"))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("com.tencent.mm.plugin.gif.MMGIFDrawable"))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("android.graphics.drawable.Animatable2"))
+
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("android.graphics.drawable.AnimatedVectorDrawable"))
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("android.graphics.drawable.BitmapDrawable"))
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedDrawableClassName("com.example.LoadingDrawable"))
+
+        assertTrue(shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji = false, isConfirmedAnimatedDrawable = true))
+        assertTrue(shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji = true, isConfirmedAnimatedDrawable = false))
+        assertFalse(shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji = false, isConfirmedAnimatedDrawable = false))
+    }
+
+    @Test
+    fun `MiuiContentExtensionHook dispatches async for on-demand animated packages even without bitmap`() {
+        assertTrue(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = true, hasValidBitmap = false, sourcePkg = "com.xingin.xhs"))
+        assertTrue(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = true, hasValidBitmap = false, sourcePkg = "com.twitter.android"))
+        assertTrue(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = true, hasValidBitmap = true, sourcePkg = "com.example.other"))
+        assertFalse(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = false, hasValidBitmap = false, sourcePkg = "com.xingin.xhs"))
+        assertFalse(MiuiContentExtensionHook.shouldDispatchTaplusImageAsync(takeover = true, hasValidBitmap = false, sourcePkg = "com.example.other"))
+    }
 }

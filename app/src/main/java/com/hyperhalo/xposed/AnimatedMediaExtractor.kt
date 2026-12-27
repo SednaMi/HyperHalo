@@ -1370,6 +1370,66 @@ object AnimatedMediaExtractor {
         return result
     }
 
+    internal fun isConfirmedAnimatedDrawableClassName(clsName: String): Boolean {
+        if (clsName.isBlank()) return false
+        if (isLikelyLoadingOrPlaceholderClassName(clsName)) return false
+        return clsName.contains("GifDrawable") ||
+            clsName.contains("AnimatedImageDrawable") ||
+            clsName.contains("MovieDrawable") ||
+            clsName.contains("AnimatedDrawable2") ||
+            clsName.contains("MMGIFDrawable") ||
+            clsName.contains("Animatable2")
+    }
+
+    /**
+     * Fast, zero-reflection, zero-UI-frame-sampling check for whether [view] holds a confirmed
+     * animated drawable (e.g. a real comment GIF) so live-photo apps never hijack it with a main
+     * post's Live Photo.
+     */
+    fun isConfirmedAnimatedDrawable(view: View): Boolean {
+        if (view is android.view.ViewGroup) return false
+        val iv = view as? ImageView ?: return false
+        val drawable = iv.drawable ?: return false
+        return isConfirmedAnimatedDrawableInternal(drawable, 0)
+    }
+
+    private fun isConfirmedAnimatedDrawableInternal(drawable: Drawable, depth: Int): Boolean {
+        if (depth > 4) return false
+        val clsName = drawable.javaClass.name
+        if (isLikelyLoadingOrPlaceholderClassName(clsName)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && drawable is AnimatedImageDrawable) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && drawable is android.graphics.drawable.Animatable2) {
+            return true
+        }
+        if (isConfirmedAnimatedDrawableClassName(clsName)) {
+            return true
+        }
+        if (drawable in drawableSourceBytes) {
+            return true
+        }
+        drawableSourceFiles[drawable]?.let { cachedFile ->
+            if (cachedFile.name.endsWith(".gif", ignoreCase = true)) {
+                return true
+            }
+        }
+        if (drawable is DrawableWrapper) {
+            drawable.drawable?.let { if (isConfirmedAnimatedDrawableInternal(it, depth + 1)) return true }
+        }
+        if (drawable is DrawableContainer) {
+            val curr = drawable.current
+            if (curr !== drawable && isConfirmedAnimatedDrawableInternal(curr, depth + 1)) return true
+        }
+        if (drawable is LayerDrawable) {
+            for (i in 0 until drawable.numberOfLayers) {
+                val child = drawable.getDrawable(i)
+                if (child != null && isConfirmedAnimatedDrawableInternal(child, depth + 1)) return true
+            }
+        }
+        return false
+    }
+
     fun isLikelyAnimatedView(view: View): Boolean {
         if (view is android.view.ViewGroup) {
             return false

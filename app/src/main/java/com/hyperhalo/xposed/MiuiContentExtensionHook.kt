@@ -40,6 +40,12 @@ object MiuiContentExtensionHook {
         Thread(runnable, "HyperHalo-TaplusDispatch").apply { isDaemon = true }
     }
 
+    internal fun shouldDispatchTaplusImageAsync(
+        takeover: Boolean,
+        hasValidBitmap: Boolean,
+        sourcePkg: String
+    ): Boolean = takeover && (hasValidBitmap || PortalBridgeProvider.isOnDemandAnimatedPackage(sourcePkg))
+
     private fun isMainThread(): Boolean =
         runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
 
@@ -172,19 +178,21 @@ object MiuiContentExtensionHook {
                     val side = resolvePreferredSide(svc, touchX, prefs)
                     val contentRect = readContentRect(svcClass, svc)
 
-                    if (takeover && validBmp != null) {
+                    if (shouldDispatchTaplusImageAsync(takeover, validBmp != null, sourcePkg)) {
                         // Detach from MIUI ContentExtension's UI/service thread immediately so
                         // consume_recent_media never blocks Taplus with a 1s+ Binder wait.
                         // Copy validBmp before suppressing so MIUI's recycleBitmaps()/clearResult()
                         // can cleanly reclaim its own bitmaps without racing our background worker.
                         markTriggered()
-                        val ownedCopy = runCatching {
-                            val cfg = validBmp.config ?: Bitmap.Config.ARGB_8888
-                            val targetCfg = if (cfg == Bitmap.Config.HARDWARE) Bitmap.Config.ARGB_8888 else cfg
-                            validBmp.copy(targetCfg, false)
-                        }.getOrNull()
+                        val ownedCopy = validBmp?.let { src ->
+                            runCatching {
+                                val cfg = src.config ?: Bitmap.Config.ARGB_8888
+                                val targetCfg = if (cfg == Bitmap.Config.HARDWARE) Bitmap.Config.ARGB_8888 else cfg
+                                src.copy(targetCfg, false)
+                            }.getOrNull()
+                        }
                         val asyncBmp = ownedCopy ?: validBmp
-                        val borrowedFromService = ownedCopy == null
+                        val borrowedFromService = validBmp != null && ownedCopy == null
                         suppressLegacyTaplus(
                             svc = svc,
                             svcClass = svcClass,
@@ -206,8 +214,9 @@ object MiuiContentExtensionHook {
                                     )
                                     val consumeWaitMs = SystemClock.uptimeMillis() - consumeStartMs
                                     val resolved = recentMedia ?: run {
-                                        if (asyncBmp.isRecycled) return@run null
-                                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(appCtx, asyncBmp)
+                                        val fallbackBmp = asyncBmp ?: return@run null
+                                        if (fallbackBmp.isRecycled) return@run null
+                                        val bmpPath = ContentCaptureHook.writeRawBitmapViaBridge(appCtx, fallbackBmp)
                                             ?: return@run null
                                         PayloadType.IMAGE to bmpPath
                                     } ?: return@execute
@@ -234,14 +243,18 @@ object MiuiContentExtensionHook {
                                 } catch (err: Throwable) {
                                     XposedReflect.logWarn(xposed, TAG, "async startPickImageTask error: ${err.message}")
                                 } finally {
-                                    if (!asyncBmp.isRecycled) {
-                                        runCatching { asyncBmp.recycle() }
+                                    asyncBmp?.let {
+                                        if (!it.isRecycled) {
+                                            runCatching { it.recycle() }
+                                        }
                                     }
                                 }
                             }
                         }.onFailure { err ->
-                            if (!asyncBmp.isRecycled) {
-                                runCatching { asyncBmp.recycle() }
+                            asyncBmp?.let {
+                                if (!it.isRecycled) {
+                                    runCatching { it.recycle() }
+                                }
                             }
                             XposedReflect.logWarn(xposed, TAG, "taplusDispatchExecutor rejected: ${err.message}")
                         }
