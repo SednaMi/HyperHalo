@@ -3684,27 +3684,51 @@ internal class TransferStationController(
             return if (mergedText.isNotBlank()) ClipData.newPlainText("HyperHaloStash", mergedText) else null
         }
 
-        val mimeTypes = mutableListOf<String>()
-        if (mergedText.isNotBlank()) mimeTypes += ClipDescription.MIMETYPE_TEXT_PLAIN
-        uris.forEach { (_, rawMime) ->
-            val mime = rawMime.trim().takeIf { it.startsWith("image/", ignoreCase = true) } ?: "image/jpeg"
-            if (mime !in mimeTypes) mimeTypes += mime
+        val grantPkgs = resolveDragGrantPackages(targetPkg)
+        if (grantPkgs.isNotEmpty()) {
+            for ((uri, _) in uris) {
+                for (pkg in grantPkgs) {
+                    runCatching {
+                        appContext.grantUriPermission(
+                            pkg,
+                            uri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }.onFailure { err ->
+                        DiagnosticLogger.w(
+                            "TransferStation",
+                            "grantUriPermission failed pkg=$pkg uri=$uri err=${err.message}"
+                        )
+                    }
+                }
+            }
         }
-        val desc = ClipDescription("HyperHaloStash", mimeTypes.toTypedArray())
-        val firstClipItem = if (mergedText.isNotBlank()) {
-            ClipData.Item(mergedText, null, uris.first().first)
-        } else {
-            ClipData.Item(uris.first().first)
+
+        val mimeTypes = buildDragMimeTypes(
+            hasText = mergedText.isNotBlank(),
+            imageMimes = uris.map { it.second }
+        )
+        val desc = ClipDescription("HyperHaloStash", mimeTypes)
+        val entries = buildDragClipEntries(
+            uris = uris.map { it.first },
+            mergedText = mergedText
+        )
+        val clipItems = entries.map { entry ->
+            if (entry.uri != null) {
+                ClipData.Item(entry.uri)
+            } else {
+                ClipData.Item(entry.text)
+            }
         }
-        val clip = ClipData(desc, firstClipItem)
-        for (i in 1 until uris.size) {
-            clip.addItem(ClipData.Item(uris[i].first))
+        val clip = ClipData(desc, clipItems.first())
+        for (i in 1 until clipItems.size) {
+            clip.addItem(clipItems[i])
         }
         val authorities = uris.mapNotNull { it.first.authority }.distinct().joinToString(",")
         activeDragLeaseTokens = tokens
         DiagnosticLogger.i(
             "TransferStation",
-            "drag ClipData built items=${clip.itemCount} target=$targetPkg mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities leases=${tokens.size}"
+            "drag ClipData built items=${clip.itemCount} target=$targetPkg grants=${grantPkgs.joinToString(",")} mimes=${mimeTypes.joinToString(",")} uriAuthorities=$authorities leases=${tokens.size}"
         )
         return clip
     }
@@ -4112,6 +4136,60 @@ internal class TransferStationController(
     companion object {
         internal const val MAX_VISIBLE_STACK_CARDS = 3
         internal const val UNIFIED_THUMB_BUCKET_DP = 160
+        internal const val PKG_GEMINI_BARD = "com.google.android.apps.bard"
+        internal const val PKG_GEMINI_GSA = "com.google.android.googlequicksearchbox"
+        internal const val PKG_GEMINI_REAR = "com.dennis.geminirear"
+        private val GEMINI_FAMILY_PACKAGES = setOf(PKG_GEMINI_BARD, PKG_GEMINI_GSA, PKG_GEMINI_REAR)
+
+        internal data class DragClipEntry<T>(
+            val uri: T? = null,
+            val text: String? = null
+        )
+
+        internal fun buildDragMimeTypes(
+            hasText: Boolean,
+            imageMimes: List<String>
+        ): Array<String> {
+            val mimeTypes = mutableListOf<String>()
+            if (imageMimes.isNotEmpty()) {
+                mimeTypes += "image/*"
+                imageMimes.forEach { rawMime ->
+                    val mime = rawMime.trim().takeIf { it.startsWith("image/", ignoreCase = true) } ?: "image/jpeg"
+                    if (mime !in mimeTypes) mimeTypes += mime
+                }
+            }
+            if (hasText) {
+                mimeTypes += ClipDescription.MIMETYPE_TEXT_PLAIN
+            }
+            return mimeTypes.toTypedArray()
+        }
+
+        internal fun <T> buildDragClipEntries(
+            uris: List<T>,
+            mergedText: String
+        ): List<DragClipEntry<T>> {
+            val entries = ArrayList<DragClipEntry<T>>(uris.size + if (mergedText.isNotBlank()) 1 else 0)
+            for (uri in uris) {
+                entries += DragClipEntry(uri = uri)
+            }
+            if (mergedText.isNotBlank()) {
+                entries += DragClipEntry(text = mergedText)
+            }
+            return entries
+        }
+
+        internal fun resolveDragGrantPackages(targetPkg: String): List<String> {
+            val trimmed = targetPkg.trim()
+            val pkgs = LinkedHashSet<String>()
+            if (trimmed.isNotBlank()) {
+                pkgs += trimmed
+            }
+            if (trimmed in GEMINI_FAMILY_PACKAGES) {
+                pkgs += PKG_GEMINI_GSA
+                pkgs += PKG_GEMINI_BARD
+            }
+            return pkgs.toList()
+        }
 
         internal fun resolveThumbBucketPx(requestedPx: Int, density: Float): Int {
             val safeDensity = density.takeIf { it > 0f } ?: 1f

@@ -3037,7 +3037,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     if (upgradedType == PayloadType.LIVE_PHOTO) {
                         attachLivePhotoBadgeIfNeeded(card)
                     } else if (upgradedType == PayloadType.GIF) {
-                        attachMediaBadgeIfNeeded(card, label = "GIF", badgeTag = "gif_badge")
+                        attachGifBadgeIfNeeded(card)
                     }
                 }
                 val imgView = activeDragImageView
@@ -6423,6 +6423,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private fun attachMediaBadgeIfNeeded(cardView: View, label: String, badgeTag: String) {
         val host = cardView as? ViewGroup ?: return
+        val conflictingTag = when (badgeTag) {
+            BADGE_TAG_LIVE_PHOTO -> BADGE_TAG_GIF
+            BADGE_TAG_GIF -> BADGE_TAG_LIVE_PHOTO
+            else -> null
+        }
+        if (conflictingTag != null) {
+            host.findViewWithTag<View>(conflictingTag)?.let { host.removeView(it) }
+        }
         if (host.findViewWithTag<View>(badgeTag) != null) return
         val badge = TextView(appContext).apply {
             tag = badgeTag
@@ -6450,7 +6458,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     private fun attachLivePhotoBadgeIfNeeded(cardView: View) {
-        attachMediaBadgeIfNeeded(cardView, label = "实况", badgeTag = "live_photo_badge")
+        attachMediaBadgeIfNeeded(cardView, label = "实况", badgeTag = BADGE_TAG_LIVE_PHOTO)
+    }
+
+    private fun attachGifBadgeIfNeeded(cardView: View) {
+        attachMediaBadgeIfNeeded(cardView, label = "GIF", badgeTag = BADGE_TAG_GIF)
     }
 
     private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
@@ -6474,8 +6486,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 img.setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#14000000"))
             }
             val fileName = imagePath.substringAfterLast('/').substringAfterLast('\\')
-            if (payload.type == PayloadType.LIVE_PHOTO || fileName.startsWith("MVIMG_", ignoreCase = true)) {
-                attachLivePhotoBadgeIfNeeded(views.cardView)
+            when (resolveMediaBadgeTag(payload.type, fileName)) {
+                BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView)
+                BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView)
             }
 
             val sessionTok = overlaySessionToken
@@ -6515,6 +6528,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     animDrawable.start()
                     imgView.background = null
                     imgView.setImageDrawable(animDrawable)
+                    attachGifBadgeIfNeeded(views.cardView)
                     decodedW = rawW
                     decodedH = rawH
                 } else if (thumbBitmap != null && !thumbBitmap.isRecycled) {
@@ -6522,8 +6536,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     imgView.setImageBitmap(thumbBitmap)
                     decodedW = thumbBitmap.width
                     decodedH = thumbBitmap.height
-                    if (payload.type == PayloadType.LIVE_PHOTO || fmt.isLivePhoto) {
-                        attachLivePhotoBadgeIfNeeded(views.cardView)
+                    when (
+                        resolveMediaBadgeTag(
+                            payloadType = payload.type,
+                            fileName = fileName,
+                            isLivePhotoFormat = fmt.isLivePhoto,
+                            isAnimatedFormat = fmt.isAnimated
+                        )
+                    ) {
+                        BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView)
+                        BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView)
                     }
                 } else {
                     return@launch
@@ -7377,6 +7399,24 @@ class PortalOverlayController private constructor(private val appContext: Contex
         ).toInt()
 
     companion object {
+        internal const val BADGE_TAG_LIVE_PHOTO = "live_photo_badge"
+        internal const val BADGE_TAG_GIF = "gif_badge"
+
+        internal fun resolveMediaBadgeTag(
+            payloadType: PayloadType,
+            fileName: String,
+            isLivePhotoFormat: Boolean = false,
+            isAnimatedFormat: Boolean = false
+        ): String? = when {
+            payloadType == PayloadType.LIVE_PHOTO ||
+                isLivePhotoFormat ||
+                fileName.startsWith("MVIMG_", ignoreCase = true) -> BADGE_TAG_LIVE_PHOTO
+            payloadType == PayloadType.GIF ||
+                isAnimatedFormat ||
+                fileName.endsWith(".gif", ignoreCase = true) -> BADGE_TAG_GIF
+            else -> null
+        }
+
         @Volatile
         private var instance: PortalOverlayController? = null
 
