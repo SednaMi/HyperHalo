@@ -308,4 +308,115 @@ class PerformanceGuardTest {
         assertFalse(isImageAccessibilityDescription(null))
         assertFalse(isImageAccessibilityDescription(""))
     }
+
+    @Test
+    fun `isAllowedLongPressViewGroupClassName permits X Compose CoolApk XHS and WeChat hosts only`() {
+        assertTrue(isAllowedLongPressViewGroupClassName("androidx.compose.ui.platform.ComposeView", "com.twitter.android"))
+        assertTrue(isAllowedLongPressViewGroupClassName("androidx.compose.ui.platform.AndroidComposeView", "com.twitter.android"))
+        assertTrue(isAllowedLongPressViewGroupClassName("com.x.media.playback.videooutput.VideoOutputSurfaceHost", "com.twitter.android"))
+        assertTrue(isAllowedLongPressViewGroupClassName("androidx.media3.ui.PlayerView", "com.twitter.android"))
+        assertFalse(isAllowedLongPressViewGroupClassName("android.widget.LinearLayout", "com.twitter.android"))
+
+        assertTrue(isAllowedLongPressViewGroupClassName("androidx.compose.ui.platform.AndroidComposeView", "com.coolapk.market"))
+        assertTrue(isAllowedLongPressViewGroupClassName("com.xingin.xhs.player.RedPlayerView", "com.xingin.xhs"))
+        assertTrue(isAllowedLongPressViewGroupClassName("com.tencent.mm.plugin.sns.ui.FlexibleLivePhotoView", "com.tencent.mm"))
+        assertFalse(isAllowedLongPressViewGroupClassName("androidx.compose.ui.platform.AndroidComposeView", "com.ss.android.ugc.aweme"))
+        assertFalse(isAllowedLongPressViewGroupClassName("android.widget.FrameLayout", "com.xingin.xhs"))
+    }
+
+    @Test
+    fun `isDedicatedEmojiViewClassName matches dedicated WeChat emoji views`() {
+        assertTrue(isDedicatedEmojiViewClassName("com.tencent.mm.plugin.gif.MMAnimateView"))
+        assertTrue(isDedicatedEmojiViewClassName("com.tencent.mm.ui.chatting.viewitems.ChattingEmojiView"))
+        assertTrue(isDedicatedEmojiViewClassName("com.tencent.mm.emoji.view.EmojiStatusView"))
+        assertTrue(isDedicatedEmojiViewClassName("com.tencent.mm.emoji.view.BaseEmojiView"))
+        assertFalse(isDedicatedEmojiViewClassName("com.tencent.mm.ui.widget.QImageView"))
+        assertFalse(isDedicatedEmojiViewClassName("com.ss.android.ugc.aweme.feed.widget.FeedImageView"))
+    }
+
+    @Test
+    fun `mergeHitCandidates reserves slot 1 for liveHits when prioritizeLiveSlot is enabled`() {
+        val images = listOf("img0", "img1", "img2", "img3", "img4", "img5")
+        val lives = listOf("live0", "live1")
+        val smalls = listOf("small0")
+        val leaves = listOf("leaf0")
+
+        val prioritized = mergeHitCandidates(images, lives, smalls, leaves, prioritizeLiveSlot = true)
+        assertEquals(
+            listOf("img0", "live0", "img1", "img2", "img3", "img4", "img5", "live1", "small0", "leaf0"),
+            prioritized
+        )
+
+        val normal = mergeHitCandidates(images, lives, smalls, leaves, prioritizeLiveSlot = false)
+        assertEquals(
+            listOf("img0", "img1", "img2", "img3", "img4", "img5", "live0", "live1", "small0", "leaf0"),
+            normal
+        )
+    }
+
+    @Test
+    fun `PortalContentFilter view-aware isVideoEdgeSpeedZone unblocks Douyin comments and photo slides`() {
+        val douyin = "com.ss.android.ugc.aweme"
+        val bili = "tv.danmaku.bili"
+
+        // Douyin fullscreen video feed edge -> still blocked for 2x speed-up gesture
+        assertTrue(
+            com.hyperhalo.core.PortalContentFilter.isVideoEdgeSpeedZone(
+                sourcePkg = douyin,
+                touchX = 80f,
+                screenWidth = 1080,
+                viewWidth = 1080,
+                viewHeight = 2200,
+                screenHeight = 2400,
+                isVideoOrFeedSurface = true
+            )
+        )
+        // Douyin comment / multi-slide photo ImageView at screen edge -> allowed!
+        assertFalse(
+            com.hyperhalo.core.PortalContentFilter.isVideoEdgeSpeedZone(
+                sourcePkg = douyin,
+                touchX = 80f,
+                screenWidth = 1080,
+                viewWidth = 1080,
+                viewHeight = 1440,
+                screenHeight = 2400,
+                isVideoOrFeedSurface = false
+            )
+        )
+        // Douyin non-fullscreen video thumbnail at screen edge -> allowed!
+        assertFalse(
+            com.hyperhalo.core.PortalContentFilter.isVideoEdgeSpeedZone(
+                sourcePkg = douyin,
+                touchX = 80f,
+                screenWidth = 1080,
+                viewWidth = 520,
+                viewHeight = 700,
+                screenHeight = 2400,
+                isVideoOrFeedSurface = true
+            )
+        )
+        // Bilibili fullscreen video edge -> still blocked; small comment image -> allowed
+        assertTrue(
+            com.hyperhalo.core.PortalContentFilter.isVideoEdgeSpeedZone(
+                sourcePkg = bili,
+                touchX = 950f,
+                screenWidth = 1080,
+                viewWidth = 1080,
+                viewHeight = 2000,
+                screenHeight = 2400,
+                isVideoOrFeedSurface = true
+            )
+        )
+        assertFalse(
+            com.hyperhalo.core.PortalContentFilter.isVideoEdgeSpeedZone(
+                sourcePkg = bili,
+                touchX = 950f,
+                screenWidth = 1080,
+                viewWidth = 300,
+                viewHeight = 300,
+                screenHeight = 2400,
+                isVideoOrFeedSurface = false
+            )
+        )
+    }
 }

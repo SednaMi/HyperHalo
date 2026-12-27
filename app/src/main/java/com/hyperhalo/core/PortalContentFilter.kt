@@ -132,9 +132,47 @@ object PortalContentFilter {
         return false
     }
 
+    private val DOUYIN_PACKAGES: Set<String> = setOf(
+        "com.ss.android.ugc.aweme",
+        "com.ss.android.ugc.aweme.lite"
+    )
+
     fun isVideoEdgeSpeedZone(sourcePkg: String, touchX: Float, screenWidth: Int): Boolean {
         if (sourcePkg !in VIDEO_SPEED_APPS) return false
         if (screenWidth <= 0 || touchX < 0f) return false
         return touchX < screenWidth * 0.22f || touchX > screenWidth * 0.78f
+    }
+
+    /**
+     * View-aware edge speed-up zone filter: prevents Douyin's 2x video edge-speed guard from
+     * blocking long-press capture on comments, multi-slide 图文 photo carousels, grids, and
+     * non-fullscreen ImageViews.
+     */
+    fun isVideoEdgeSpeedZone(
+        sourcePkg: String,
+        touchX: Float,
+        screenWidth: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        screenHeight: Int,
+        isVideoOrFeedSurface: Boolean
+    ): Boolean {
+        if (!isVideoEdgeSpeedZone(sourcePkg, touchX, screenWidth)) return false
+        if (sourcePkg in DOUYIN_PACKAGES) {
+            // Only guard actual near-fullscreen video playback surfaces in Douyin.
+            if (!isVideoOrFeedSurface) return false
+            if (viewWidth > 0 && viewHeight > 0 && screenHeight > 0) {
+                val isNearFullscreen = viewWidth >= screenWidth * 0.85f && viewHeight >= screenHeight * 0.65f
+                if (!isNearFullscreen) return false
+            }
+            return true
+        }
+        // For other video apps, allow small/non-fullscreen image thumbnails & comment cards.
+        if (!isVideoOrFeedSurface && viewWidth > 0 && viewHeight > 0 && screenHeight > 0) {
+            if (viewWidth < screenWidth * 0.75f || viewHeight < screenHeight * 0.35f) {
+                return false
+            }
+        }
+        return true
     }
 }

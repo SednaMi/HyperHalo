@@ -303,4 +303,179 @@ class AnimatedMediaExtractorTest {
         assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.github.penfeizhou.animation.FrameAnimationDrawable"))
         assertTrue(AnimatedMediaExtractor.isLikelyAnimatedDrawableClassName("com.example.MovieDrawable"))
     }
+
+    @Test
+    fun `isAnimatedControllerValueClassName rejects static Heif classes and accepts animated HEIF and AVIF`() {
+        assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.bytedance.fresco.heif.HeifBitmap"))
+        assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.facebook.imagepipeline.image.CloseableStaticHeif"))
+        assertFalse(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.ss.android.ugc.aweme.HeifImage"))
+
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.bytedance.fresco.heif.AnimatedHeifImage"))
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.bytedance.fresco.heif.HeifSequenceDrawable"))
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.bytedance.fresco.heif.HeisImage"))
+        assertTrue(AnimatedMediaExtractor.isAnimatedControllerValueClassName("com.example.AnimatedAvifImage"))
+    }
+
+    @Test
+    fun `isUnsupportedVvcStillImage and detectStaticOriginalImageExt reject Douyin ftypvvic and animated ftypmsf1`() {
+        // Real Douyin VVC/H.266 still image header captured on device (ftypvvic)
+        val douyinVvc = hexToBytes(
+            "000000186674797076766963000000006d69663176766963000000206d657461"
+        )
+        assertTrue(AnimatedMediaExtractor.isUnsupportedVvcStillImage(douyinVvc))
+        assertNull(AnimatedMediaExtractor.detectStaticOriginalImageExt(douyinVvc))
+
+        // Compatible brand vvc1/vvi1 also rejected
+        val vvcCompat = hexToBytes(
+            "0000001c667479706d696631000000006d696631767669316865696300000010"
+        )
+        assertTrue(AnimatedMediaExtractor.isUnsupportedVvcStillImage(vvcCompat))
+        assertNull(AnimatedMediaExtractor.detectStaticOriginalImageExt(vvcCompat))
+
+        // Animated HEIF sequence (msf1) is not a static original image
+        val douyinMsf1 = hexToBytes(
+            "00000018667479706d736631000000006d73663168657663000003c96d6f6f76"
+        )
+        assertFalse(AnimatedMediaExtractor.isUnsupportedVvcStillImage(douyinMsf1))
+        assertNull(AnimatedMediaExtractor.detectStaticOriginalImageExt(douyinMsf1))
+
+        // Standard static HEIC, JPEG, PNG, static WebP remain accepted
+        val staticHeic = hexToBytes(
+            "0000001c6674797068656963000000006d69663168656963000000006d657461"
+        )
+        assertFalse(AnimatedMediaExtractor.isUnsupportedVvcStillImage(staticHeic))
+        assertEquals("heic", AnimatedMediaExtractor.detectStaticOriginalImageExt(staticHeic))
+
+        val jpg = ByteArray(20).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte()
+            this[3] = 0xE0.toByte()
+        }
+        assertEquals("jpg", AnimatedMediaExtractor.detectStaticOriginalImageExt(jpg))
+
+        val png = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
+        )
+        assertEquals("png", AnimatedMediaExtractor.detectStaticOriginalImageExt(png))
+
+        val staticWebp = "RIFF1234WEBPVP8 0000000000".toByteArray(Charsets.US_ASCII)
+        assertEquals("webp", AnimatedMediaExtractor.detectStaticOriginalImageExt(staticWebp))
+    }
+
+    @Test
+    fun `selectFadeDrawableLayerIndices strictly picks actual image index 2 for Fresco FadeDrawable`() {
+        // Standard 6-layer Fresco FadeDrawable: 0=bg, 1=placeholder, 2=actual, 3=progress, 4=retry, 5=failure
+        assertEquals(
+            listOf(2),
+            AnimatedMediaExtractor.selectFadeDrawableLayerIndices(
+                layerCount = 6,
+                isFrescoFade = true,
+                isLayerOn = booleanArrayOf(true, true, true, true, false, false),
+                alphas = intArrayOf(255, 255, 255, 255, 0, 0)
+            )
+        )
+        // When actual image layer 2 is off or alpha=0, do NOT fall back to placeholder/progress shield GIF layers!
+        assertEquals(
+            emptyList<Int>(),
+            AnimatedMediaExtractor.selectFadeDrawableLayerIndices(
+                layerCount = 6,
+                isFrescoFade = true,
+                isLayerOn = booleanArrayOf(false, true, false, true, false, false),
+                alphas = intArrayOf(0, 255, 0, 255, 0, 0)
+            )
+        )
+        assertEquals(
+            emptyList<Int>(),
+            AnimatedMediaExtractor.selectFadeDrawableLayerIndices(
+                layerCount = 6,
+                isFrescoFade = true,
+                isLayerOn = booleanArrayOf(false, true, true, true, false, false),
+                alphas = intArrayOf(0, 255, 0, 255, 0, 0)
+            )
+        )
+        // Non-Fresco LayerDrawable keeps visible layers with index 2 prioritized
+        assertEquals(
+            listOf(2, 0),
+            AnimatedMediaExtractor.selectFadeDrawableLayerIndices(
+                layerCount = 3,
+                isFrescoFade = false,
+                isLayerOn = booleanArrayOf(true, false, true),
+                alphas = intArrayOf(255, 0, 255)
+            )
+        )
+    }
+
+    @Test
+    fun `parseAnimatedDimensions and isTinyIconGifForLargeView block Douyin 156x156 shield GIF on large views`() {
+        // GIF89a with width=156 (0x009C LE) and height=156 (0x009C LE)
+        val douyinShieldGif = byteArrayOf(
+            'G'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(),
+            '8'.code.toByte(), '9'.code.toByte(), 'a'.code.toByte(),
+            0x9C.toByte(), 0x00, 0x9C.toByte(), 0x00,
+            0xF7.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00
+        )
+        assertEquals(156 to 156, AnimatedMediaExtractor.parseAnimatedDimensions(douyinShieldGif, "gif"))
+        assertTrue(AnimatedMediaExtractor.isTinyIconGifForLargeView(156, 156, 1080, 1440))
+        assertTrue(AnimatedMediaExtractor.isTinyIconGifForLargeView(156, 156, 300, 300))
+        // Small emoji/sticker view itself (< 300px) should still allow 156x156
+        assertFalse(AnimatedMediaExtractor.isTinyIconGifForLargeView(156, 156, 160, 160))
+        // Normal animated sticker >= 200px is allowed on large views
+        assertFalse(AnimatedMediaExtractor.isTinyIconGifForLargeView(240, 240, 1080, 1440))
+
+        // Animated WebP VP8X with canvas 320x240 (stored as w-1=319=0x013F, h-1=239=0x00EF)
+        val webpVp8x = ByteArray(32).apply {
+            "RIFF\u0000\u0000\u0000\u0000WEBPVP8X".toByteArray(Charsets.US_ASCII).copyInto(this)
+            this[20] = 0x02
+            this[24] = 0x3F; this[25] = 0x01; this[26] = 0x00
+            this[27] = 0xEF.toByte(); this[28] = 0x00; this[29] = 0x00
+        }
+        assertEquals(320 to 240, AnimatedMediaExtractor.parseAnimatedDimensions(webpVp8x, "webp"))
+
+        // APNG IHDR 480x360
+        val ihdrData = ByteArray(13).apply {
+            this[2] = 0x01; this[3] = 0xE0.toByte() // 480
+            this[6] = 0x01; this[7] = 0x68.toByte() // 360
+        }
+        val apng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) +
+            buildPngChunk("IHDR", ihdrData) + buildPngChunk("acTL", ByteArray(8))
+        assertEquals(480 to 360, AnimatedMediaExtractor.parseAnimatedDimensions(apng, "apng"))
+    }
+
+    @Test
+    fun `WeakIdentityByteCache enforces entry cap byte cap LRU eviction and removal`() {
+        val cache = AnimatedMediaExtractor.WeakIdentityByteCache<Any>(maxEntries = 3, maxTotalBytes = 10)
+        val k1 = Any()
+        val k2 = Any()
+        val k3 = Any()
+        val kHuge = Any()
+
+        cache[k1] = ByteArray(4) { 1 }
+        cache[k2] = ByteArray(4) { 2 }
+        assertEquals(2, cache.size())
+        assertEquals(8, cache.totalBytes)
+        assertTrue(k1 in cache)
+        assertTrue(k2 in cache)
+
+        // Touch k1 so k2 becomes eldest
+        assertNotNull(cache[k1])
+        cache[k3] = ByteArray(4) { 3 }
+        assertTrue(k1 in cache)
+        assertFalse(k2 in cache)
+        assertTrue(k3 in cache)
+        assertEquals(8, cache.totalBytes)
+
+        // Oversized entry ignored without evicting valid items
+        cache[kHuge] = ByteArray(11)
+        assertFalse(kHuge in cache)
+        assertEquals(2, cache.size())
+        assertEquals(8, cache.totalBytes)
+
+        // Explicit removal updates totalBytes
+        assertNotNull(cache.remove(k1))
+        assertFalse(k1 in cache)
+        assertEquals(1, cache.size())
+        assertEquals(4, cache.totalBytes)
+    }
 }
