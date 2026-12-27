@@ -90,6 +90,19 @@ internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
  * Uses per-View TouchState with configurable hold threshold, scroll cancellation guard,
  * per-view coordinates, Glide GIF preservation, and PortalBridgeProvider IPC.
  */
+internal const val X_STATIONARY_HOLD_MAX_MS = 350L
+
+internal fun resolveXHoldTimeoutMs(holdThresholdMs: Long): Long =
+    minOf(holdThresholdMs.coerceAtLeast(150L), X_STATIONARY_HOLD_MAX_MS)
+
+internal fun resolveInflightPreExtractWaitMs(isLivePkg: Boolean, isXPkg: Boolean): Long =
+    if (isLivePkg || isXPkg) 1400L else 320L
+
+internal fun shouldPrioritizeAnimatedBeforeLive(
+    isDedicatedEmoji: Boolean,
+    isConfirmedAnimatedDrawable: Boolean
+): Boolean = isDedicatedEmoji || isConfirmedAnimatedDrawable
+
 internal fun resolveLongPressDockSide(dockSidePref: String?, dx: Float): PortalSide =
     when (dockSidePref) {
         "LEFT" -> PortalSide.LEFT
@@ -235,6 +248,7 @@ object ContentCaptureHook {
     private const val PKG_CONTENT_EXTENSION = "com.miui.contentextension"
     private const val TOUCH_STATE_STALE_TTL_MS = 15_000L
     private const val DEFAULT_HOLD_THRESHOLD_MS = 680
+    private const val HOST_MESSENGER_RETRY_COOLDOWN_MS = 15_000L
     internal const val PRE_EXTRACT_DELAY_MS = 110L
     private const val PREFS_REFRESH_TTL_MS = 5000L
     private const val MOVE_SLOP_DP = 16f
@@ -299,7 +313,29 @@ object ContentCaptureHook {
     @Volatile
     private var hostMessengerRegisteredPkg: String = ""
     @Volatile
+    private var hostMessengerRegistered: Boolean = false
+    @Volatile
     private var lastHostMessengerPingMs: Long = 0L
+    @Volatile
+    private var lastHostMessengerAttemptMs: Long = 0L
+    private data class XDecorTouchState(
+        val decorRef: WeakReference<View>,
+        val downX: Float,
+        val downY: Float,
+        val downTime: Long,
+        val eventDownTime: Long,
+        val eventSource: Int,
+        val holdThresholdMs: Long,
+        val moveSlopSqPx: Float,
+        val dragThresholdPx: Float,
+        var lastX: Float,
+        var lastY: Float,
+        var lastRawX: Float,
+        var lastRawY: Float,
+        var triggered: Boolean = false,
+        var holdRunnable: Runnable? = null
+    )
+    private var xDecorTouchState: XDecorTouchState? = null
     private var minimalLifecycleRegistered = AtomicBoolean(false)
     private var qqBootstrapDone = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -655,7 +691,7 @@ object ContentCaptureHook {
             if (LivePhotoExtractor.isSupportedPackage(pkgName)) {
                 hookApplicationCreateForLazyLivePhotoHooks(xposed, pkgName)
             }
-            hookWindowTouchPreExtract(xposed, pkgName)
+            hookWindowTouchPreExtract(xposed, pkgName, prefs, enableLongPressDrag)
             hookActivityResumeForTapCapture(xposed, pkgName)
             if (enableLongPressDrag) {
                 hookLongPressDrag(xposed, pkgName, prefs)
@@ -726,7 +762,138 @@ object ContentCaptureHook {
         }
     }
 
-    private fun hookWindowTouchPreExtract(xposed: XposedInterface, pkgName: String) {
+    private fun cancelXDecorTouchState() {
+        val state = xDecorTouchState ?: return
+        xDecorTouchState = null
+        state.holdRunnable?.let { mainHandler.removeCallbacks(it) }
+        state.holdRunnable = null
+    }
+
+    private fun resolveXMediaTrigger(
+        xposed: XposedInterface,
+        pkgName: String,
+        decor: View,
+        downX: Float,
+        downY: Float,
+        eventDownTime: Long
+    ): View? {
+        val appCtx = decor.context?.applicationContext ?: decor.context ?: return null
+        val hostPkg = appCtx.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        val candidates = findHitImageCandidates(decor, downX, downY, hostPkg)
+        val cachedMedia = lastPreExtractedMedia
+        val preHit = eventDownTime > 0L && (
+            lastPreExtractHitDownTimeMs == eventDownTime ||
+                (cachedMedia != null &&
+                    cachedMedia.hostPkg == hostPkg &&
+                    cachedMedia.eventDownTime == eventDownTime)
+            )
+        val preMiss = eventDownTime > 0L && lastPreExtractMissDownTimeMs == eventDownTime
+
+        var target: View? = null
+        var hitSource = "none"
+        var probeSummary = "skipped"
+
+        // 1. Pre-extract already succeeded for this touch
+        if (preHit) {
+            target = candidates.firstOrNull { XMediaExtractor.isXCaptureTargetView(it) }
+                ?: candidates.firstOrNull()
+                ?: decor
+            hitSource = "pre-hit"
+        }
+
+        // 2. X GIF player surface (AsyncSurfaceTextureView / VideoOutputSurfaceView / VideoOutputSurfaceHost / PlayerView)
+        if (target == null) {
+            val videoCandidates = candidates.filter { XMediaExtractor.isXVideoOutputView(it) }
+            if (videoCandidates.isNotEmpty()) {
+                val gifView = videoCandidates.firstOrNull { XMediaExtractor.hasTweetVideoGifAtView(it) }
+                if (gifView != null) {
+                    target = gifView
+                    hitSource = "gif-surface"
+                } else {
+                    probeSummary = "videoCands=${videoCandidates.size},gifUrl=false"
+                }
+            }
+        }
+
+        // 3. Fast zero-disk-I/O Compose media probe (Semantics/LayoutNode + in-memory hints)
+        if (target == null) {
+            val composeHost = candidates.firstOrNull { XMediaExtractor.isXComposeHostView(it) }
+                ?: findXComposeHostInDecor(decor)
+            if (composeHost != null) {
+                val probe = XMediaExtractor.probeComposeMediaAtPoint(composeHost, downX, downY)
+                probeSummary = probe.summary
+                if (probe.hit) {
+                    target = composeHost
+                    hitSource = "compose-${probe.strategy}"
+                }
+            } else {
+                probeSummary = "composeHost=null"
+            }
+        }
+
+        XposedReflect.logInfo(
+            xposed,
+            TAG,
+            "x-hold pkg=$hostPkg hit=${target != null} src=$hitSource cands=${candidates.size} " +
+                "preHit=$preHit preMiss=$preMiss down=(${downX.toInt()},${downY.toInt()}) $probeSummary"
+        )
+        return target
+    }
+
+    private fun findXComposeHostInDecor(root: View): View? {
+        if (XMediaExtractor.isXComposeHostView(root)) return root
+        if (root !is ViewGroup) return null
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 120) {
+            val v = queue.removeFirst()
+            visited++
+            if (v.visibility != View.VISIBLE) continue
+            if (XMediaExtractor.isXComposeHostView(v)) return v
+            if (v is ViewGroup) {
+                for (i in v.childCount - 1 downTo 0) {
+                    v.getChildAt(i)?.let { queue.addLast(it) }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun cancelHostGestureAt(
+        decor: View,
+        downTime: Long,
+        x: Float,
+        y: Float,
+        source: Int
+    ) {
+        var cancelEvent: MotionEvent? = null
+        injectingCancel = true
+        try {
+            cancelEvent = MotionEvent.obtain(
+                downTime,
+                SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_CANCEL,
+                x,
+                y,
+                0
+            ).apply {
+                this.source = source
+            }
+            decor.dispatchTouchEvent(cancelEvent)
+        } catch (_: Throwable) {
+        } finally {
+            cancelEvent?.recycle()
+            injectingCancel = false
+        }
+    }
+
+    private fun hookWindowTouchPreExtract(
+        xposed: XposedInterface,
+        pkgName: String,
+        prefs: SharedPreferences? = null,
+        enableLongPressDrag: Boolean = true
+    ) {
         val decorHooked = runCatching {
             val decorClass = XposedReflect.findClass(
                 "com.android.internal.policy.DecorView",
@@ -740,9 +907,12 @@ object ContentCaptureHook {
             ) { chain ->
                 val event = chain.getArg(0) as? MotionEvent
                 val decor = chain.thisObject as? View
-                if (event != null && decor != null) {
-                    onWindowTouchEvent(xposed, pkgName, decor, event)
+                val consumed = if (event != null && decor != null) {
+                    onWindowTouchEvent(xposed, pkgName, decor, event, prefs, enableLongPressDrag)
+                } else {
+                    false
                 }
+                if (consumed) return@hookMethod true
                 chain.proceed()
             }
             true
@@ -757,13 +927,15 @@ object ContentCaptureHook {
             MotionEvent::class.java
         ) { chain ->
             val event = chain.getArg(0) as? MotionEvent
+            var consumed = false
             if (event != null) {
                 val activity = chain.thisObject as? Activity
                 val decor = activity?.window?.decorView
                 if (decor != null) {
-                    onWindowTouchEvent(xposed, pkgName, decor, event)
+                    consumed = onWindowTouchEvent(xposed, pkgName, decor, event, prefs, enableLongPressDrag)
                 }
             }
+            if (consumed) return@hookMethod true
             chain.proceed()
         }
     }
@@ -772,25 +944,32 @@ object ContentCaptureHook {
         xposed: XposedInterface,
         pkgName: String,
         decor: View,
-        event: MotionEvent
-    ) {
-        if (injectingCancel || injectingForwardTouch) return
+        event: MotionEvent,
+        prefs: SharedPreferences? = null,
+        enableLongPressDrag: Boolean = true
+    ): Boolean {
+        if (injectingCancel || injectingForwardTouch) return false
+        val isXPkg = XMediaExtractor.isSupportedPackage(pkgName)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 trackDecorView(decor, pkgName)
+                decor.context?.let { maybeRetryHostMessenger(it, pkgName) }
                 // Capture window baseline lazily on hold/pre-extract trigger instead of every ACTION_DOWN
                 // to avoid WindowManagerGlobal lock contention on normal taps and scrolls.
                 baselineCapturedAtMs = 0L
                 cancelPendingPreExtract()
-                if (event.pointerCount > 1) return
+                cancelXDecorTouchState()
+                if (event.pointerCount > 1) return false
                 val downX = event.rawX
                 val downY = event.rawY
                 val downTime = event.downTime
-                val slopPx = MOVE_SLOP_DP * decor.resources.displayMetrics.density
+                val density = decor.resources.displayMetrics.density
+                val slopPx = MOVE_SLOP_DP * density
+                val slopSqPx = slopPx * slopPx
                 pendingDownX = downX
                 pendingDownY = downY
                 pendingDownTimeMs = downTime
-                pendingMoveSlopSqPx = slopPx * slopPx
+                pendingMoveSlopSqPx = slopSqPx
 
                 val decorRef = WeakReference(decor)
                 var selfRunnable: Runnable? = null
@@ -807,27 +986,179 @@ object ContentCaptureHook {
                 selfRunnable = runnable
                 pendingPreExtractRunnable = runnable
                 mainHandler.postDelayed(runnable, PRE_EXTRACT_DELAY_MS)
+
+                if (isXPkg && enableLongPressDrag) {
+                    refreshPrefsIfStale(prefs)
+                    val xHoldMs = resolveXHoldTimeoutMs(cachedHoldThresholdMs)
+                    val dragPx = DRAG_THRESHOLD_DP * density
+                    val state = XDecorTouchState(
+                        decorRef = decorRef,
+                        downX = downX,
+                        downY = downY,
+                        downTime = SystemClock.uptimeMillis(),
+                        eventDownTime = downTime,
+                        eventSource = event.source,
+                        holdThresholdMs = xHoldMs,
+                        moveSlopSqPx = slopSqPx,
+                        dragThresholdPx = dragPx,
+                        lastX = event.x,
+                        lastY = event.y,
+                        lastRawX = downX,
+                        lastRawY = downY
+                    )
+                    val holdRunnable = Runnable {
+                        if (xDecorTouchState !== state || state.triggered) return@Runnable
+                        state.holdRunnable = null
+                        val d = state.decorRef.get() ?: run {
+                            cancelXDecorTouchState()
+                            return@Runnable
+                        }
+                        if (!d.isAttachedToWindow) {
+                            cancelXDecorTouchState()
+                            return@Runnable
+                        }
+                        val targetView = resolveXMediaTrigger(
+                            xposed = xposed,
+                            pkgName = pkgName,
+                            decor = d,
+                            downX = state.downX,
+                            downY = state.downY,
+                            eventDownTime = state.eventDownTime
+                        )
+                        if (targetView == null) {
+                            cancelXDecorTouchState()
+                            return@Runnable
+                        }
+                        val appCtx = d.context?.applicationContext ?: d.context
+                        val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+                        captureBaselineWindowsIfNeeded()
+                        val side = resolveLongPressDockSide(cachedDockSide, state.lastRawX - state.downX)
+                        val dispatched = dispatchCapturedView(
+                            view = targetView,
+                            pkgName = hostPkg,
+                            side = side,
+                            touchX = state.lastRawX,
+                            touchY = state.lastRawY,
+                            eventDownTime = state.eventDownTime,
+                            hitX = state.downX,
+                            hitY = state.downY,
+                            preVerifiedXMedia = true
+                        )
+                        if (dispatched) {
+                            state.triggered = true
+                            cancelHostGestureAt(
+                                decor = d,
+                                downTime = state.eventDownTime,
+                                x = state.lastX,
+                                y = state.lastY,
+                                source = state.eventSource
+                            )
+                        } else {
+                            cancelXDecorTouchState()
+                        }
+                    }
+                    state.holdRunnable = holdRunnable
+                    xDecorTouchState = state
+                    mainHandler.postDelayed(holdRunnable, xHoldMs)
+                }
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (pendingPreExtractRunnable == null) return
-                if (event.pointerCount > 1) {
-                    cancelPendingPreExtract()
-                    return
+                if (pendingPreExtractRunnable != null) {
+                    if (event.pointerCount > 1) {
+                        cancelPendingPreExtract()
+                    } else {
+                        val dx = event.rawX - pendingDownX
+                        val dy = event.rawY - pendingDownY
+                        if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
+                            cancelPendingPreExtract()
+                        }
+                    }
                 }
-                val dx = event.rawX - pendingDownX
-                val dy = event.rawY - pendingDownY
-                if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
-                    cancelPendingPreExtract()
+                if (isXPkg) {
+                    val state = xDecorTouchState
+                    if (state != null && state.eventDownTime == event.downTime) {
+                        if (state.triggered) return true
+                        if (event.pointerCount > 1) {
+                            cancelXDecorTouchState()
+                            return false
+                        }
+                        state.lastX = event.x
+                        state.lastY = event.y
+                        state.lastRawX = event.rawX
+                        state.lastRawY = event.rawY
+                        val dx = event.rawX - state.downX
+                        val dy = event.rawY - state.downY
+                        val heldMs = SystemClock.uptimeMillis() - state.downTime
+                        if (heldMs < state.holdThresholdMs) {
+                            if (dx * dx + dy * dy > state.moveSlopSqPx) {
+                                cancelXDecorTouchState()
+                            }
+                        } else if (abs(dx) > state.dragThresholdPx && abs(dx) > abs(dy) * 1.3f) {
+                            state.holdRunnable?.let { mainHandler.removeCallbacks(it) }
+                            state.holdRunnable = null
+                            val targetView = resolveXMediaTrigger(
+                                xposed = xposed,
+                                pkgName = pkgName,
+                                decor = decor,
+                                downX = state.downX,
+                                downY = state.downY,
+                                eventDownTime = state.eventDownTime
+                            )
+                            if (targetView != null) {
+                                val appCtx = decor.context?.applicationContext ?: decor.context
+                                val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+                                captureBaselineWindowsIfNeeded()
+                                val side = resolveLongPressDockSide(cachedDockSide, dx)
+                                val dispatched = dispatchCapturedView(
+                                    view = targetView,
+                                    pkgName = hostPkg,
+                                    side = side,
+                                    touchX = event.rawX,
+                                    touchY = event.rawY,
+                                    eventDownTime = state.eventDownTime,
+                                    hitX = state.downX,
+                                    hitY = state.downY,
+                                    preVerifiedXMedia = true
+                                )
+                                if (dispatched) {
+                                    state.triggered = true
+                                    cancelHostGesture(decor, event)
+                                    return true
+                                }
+                            }
+                            cancelXDecorTouchState()
+                        }
+                    }
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_UP -> {
                 if (pendingPreExtractRunnable != null) {
                     cancelPendingPreExtract()
                 }
+                if (isXPkg) {
+                    val state = xDecorTouchState
+                    if (state != null && state.eventDownTime == event.downTime) {
+                        val wasTriggered = state.triggered
+                        cancelXDecorTouchState()
+                        if (wasTriggered) return true
+                    } else {
+                        cancelXDecorTouchState()
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (pendingPreExtractRunnable != null) {
+                    cancelPendingPreExtract()
+                }
+                if (isXPkg) {
+                    cancelXDecorTouchState()
+                }
             }
         }
+        return false
     }
 
     private fun scheduleDelayedSingleViewPreExtract(
@@ -1218,8 +1549,10 @@ object ContentCaptureHook {
                         isCustomContentImageView(view) ||
                         AnimatedMediaExtractor.isLikelyAnimatedView(view)
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
+                    val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
+                        runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
 
-                    if (isLivePkg && !isDedicatedEmoji) {
+                    if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
                         // Priority 1 for live-photo apps: try LivePhoto BEFORE AnimatedMediaExtractor
                         val shouldTryLive = !isCancelled() && (
                             livePhotoAttempts == 0 ||
@@ -1729,7 +2062,8 @@ object ContentCaptureHook {
         touchY: Float,
         eventDownTime: Long = -1L,
         hitX: Float = touchX,
-        hitY: Float = touchY
+        hitY: Float = touchY,
+        preVerifiedXMedia: Boolean = false
     ): Boolean {
         val ctx = view.context ?: return false
         val appCtx = ctx.applicationContext ?: ctx
@@ -1816,10 +2150,7 @@ object ContentCaptureHook {
                 val isXComposeOnlyHost = isXPkg &&
                     XMediaExtractor.isXComposeHostView(view) &&
                     !XMediaExtractor.isXVideoOutputView(view)
-                if (isXComposeOnlyHost) {
-                    if (eventDownTime > 0L && lastPreExtractMissDownTimeMs == eventDownTime) {
-                        return false
-                    }
+                if (isXComposeOnlyHost && !preVerifiedXMedia) {
                     val confirmedPreHit = eventDownTime > 0L && lastPreExtractHitDownTimeMs == eventDownTime
                     if (!confirmedPreHit && inflightLatch == null &&
                         !XMediaExtractor.hasComposeMediaAtPoint(view, hitX, hitY)
@@ -1834,7 +2165,12 @@ object ContentCaptureHook {
                         // If a pre-extract for this exact touch is already running, wait briefly to reuse it
                         // rather than cancelling and duplicating the entire extraction work.
                         if (inflightLatch != null) {
-                            runCatching { inflightLatch.await(320L, TimeUnit.MILLISECONDS) }
+                            runCatching {
+                                inflightLatch.await(
+                                    resolveInflightPreExtractWaitMs(isLivePkg, isXPkg),
+                                    TimeUnit.MILLISECONDS
+                                )
+                            }
                             val vCheck = viewRef.get()
                             if (vCheck != null) {
                                 findReusablePreExtractedMedia(pkgName, vCheck, eventDownTime, hitX, hitY, density)?.let { reused ->
@@ -1877,8 +2213,14 @@ object ContentCaptureHook {
                                         }
                                     }
                                 }
-                            } else if (isLivePkg && !isDedicatedEmojiViewClassName(v.javaClass.name)) {
-                                // LivePhoto BEFORE AnimatedMedia for live-photo apps
+                            } else if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(
+                                    isDedicatedEmoji = isDedicatedEmojiViewClassName(v.javaClass.name),
+                                    isConfirmedAnimatedDrawable = runCatching {
+                                        AnimatedMediaExtractor.isConfirmedAnimatedDrawable(v)
+                                    }.getOrDefault(false)
+                                )
+                            ) {
+                                // LivePhoto BEFORE AnimatedMedia for live-photo apps (unless confirmed GIF/emoji)
                                 val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
                                 if (livePath != null) {
                                     sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY)
@@ -2598,6 +2940,18 @@ object ContentCaptureHook {
         }
     }
 
+    private fun maybeRetryHostMessenger(context: Context, pkgName: String) {
+        val hostPkg = context.applicationContext?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+        if (hostPkg == PKG_CONTENT_EXTENSION || pkgName == PKG_CONTENT_EXTENSION) return
+        if (hostMessengerRegistered && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null) {
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastHostMessengerAttemptMs < HOST_MESSENGER_RETRY_COOLDOWN_MS) return
+        val appCtx = context.applicationContext ?: context
+        registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = true, allowRetry = false)
+    }
+
     private fun registerHostCommandMessenger(
         appCtx: Context,
         pkgName: String,
@@ -2611,11 +2965,18 @@ object ContentCaptureHook {
         }
         val now = SystemClock.uptimeMillis()
         val cooldownMs = if (isResumed) 15_000L else 60_000L
-        if (!force && hostMessengerRegisteredPkg == hostPkg && hostCommandMessenger != null && now - lastHostMessengerPingMs < cooldownMs) {
+        val registeredFresh = hostMessengerRegistered &&
+            hostMessengerRegisteredPkg == hostPkg &&
+            hostCommandMessenger != null &&
+            now - lastHostMessengerPingMs < cooldownMs
+        val retryCoolingDown = !hostMessengerRegistered &&
+            now - lastHostMessengerAttemptMs < HOST_MESSENGER_RETRY_COOLDOWN_MS
+        if (!force && (registeredFresh || retryCoolingDown)) {
             return
         }
         hostMessengerAppCtx = appCtx
         hostMessengerRegisteredPkg = hostPkg
+        lastHostMessengerAttemptMs = now
         lastHostMessengerPingMs = now
         val messenger = hostCommandMessenger ?: Messenger(
             Handler(Looper.getMainLooper()) { msg ->
@@ -2675,11 +3036,15 @@ object ContentCaptureHook {
                     awaitReply = true
                 )
                 ok = res?.getBoolean("ok", false) == true
-                if (!ok) {
+                if (ok) {
+                    hostMessengerRegistered = true
+                } else {
+                    hostMessengerRegistered = false
                     lastHostMessengerPingMs = 0L
                     XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger returned ok=false in $hostPkg")
                 }
             }.onFailure { err ->
+                hostMessengerRegistered = false
                 lastHostMessengerPingMs = 0L
                 XposedReflect.logWarn(xposedRef, TAG, "registerHostCommandMessenger failed in $hostPkg: ${err.message}")
             }
@@ -3142,8 +3507,10 @@ object ContentCaptureHook {
                         isCustomContentImageView(view) ||
                         AnimatedMediaExtractor.isLikelyAnimatedView(view)
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
+                    val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
+                        runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
 
-                    if (isLivePkg && !isDedicatedEmoji) {
+                    if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
                         val shouldTryLive = !isCancelled() && (
                             livePhotoAttempts == 0 ||
                                 (livePhotoAttempts == 1 && (LivePhotoExtractor.isLikelyLivePhotoView(view, hostPkg) || firstLiveElapsedMs < 80L))
@@ -3569,7 +3936,13 @@ object ContentCaptureHook {
                                 }
                             }
                         }
-                    } else if (isLivePkg && !isDedicatedEmojiViewClassName(v.javaClass.name)) {
+                    } else if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(
+                            isDedicatedEmoji = isDedicatedEmojiViewClassName(v.javaClass.name),
+                            isConfirmedAnimatedDrawable = runCatching {
+                                AnimatedMediaExtractor.isConfirmedAnimatedDrawable(v)
+                            }.getOrDefault(false)
+                        )
+                    ) {
                         val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled) }.getOrNull()
                         if (livePath != null) {
                             sendCollectedItemToBridge(appCtx, PayloadType.LIVE_PHOTO, "", livePath, hostPkg, tapX, tapY, capturedRect)

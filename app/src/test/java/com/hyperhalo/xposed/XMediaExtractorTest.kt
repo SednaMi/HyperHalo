@@ -324,4 +324,35 @@ class XMediaExtractorTest {
         )
         assertEquals(listOf("n1", "n2"), XMediaExtractor.extractListFromComposeCollection(vec))
     }
+
+    @Test
+    fun `scanObjectForXMedia with checkDiskFiles false performs zero File stat calls`() {
+        class NoStatFile(path: String) : File(path) {
+            override fun isFile(): Boolean {
+                throw AssertionError("File.isFile() must not be called when checkDiskFiles=false")
+            }
+            override fun length(): Long {
+                throw AssertionError("File.length() must not be called when checkDiskFiles=false")
+            }
+            override fun exists(): Boolean {
+                throw AssertionError("File.exists() must not be called when checkDiskFiles=false")
+            }
+        }
+        class Holder(
+            val cacheFile: File,
+            val cachePath: String,
+            val pbsUrl: String
+        )
+
+        val holder = Holder(
+            cacheFile = NoStatFile("/data/data/com.twitter.android/cache/image_cache/deadbeef.1"),
+            cachePath = "/data/data/com.twitter.android/cache/image_cache/cafebabe.1",
+            pbsUrl = "https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"
+        )
+
+        val hints = XMediaExtractor.scanObjectForXMedia(holder, maxDepth = 3, checkDiskFiles = false)
+        assertTrue(hints.hasAny)
+        assertEquals(listOf("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"), hints.imageUrls)
+        assertEquals(2, hints.files.size)
+    }
 }

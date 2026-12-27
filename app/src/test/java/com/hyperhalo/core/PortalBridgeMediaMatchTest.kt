@@ -325,4 +325,25 @@ class PortalBridgeMediaMatchTest {
         assertTrue(files[3].exists())
         assertTrue(files[4].exists())
     }
+
+    @Test
+    fun onDemandAnimatedPackages_includesTwitterAndExtendedTimeouts() {
+        assertTrue(PortalBridgeProvider.isOnDemandAnimatedPackage("com.twitter.android"))
+        assertTrue("com.twitter.android" in PortalBridgeProvider.ON_DEMAND_ANIMATED_PKGS)
+        assertTrue(PortalBridgeProvider.isOnDemandAnimatedPackage("com.xingin.xhs"))
+        assertTrue(PortalBridgeProvider.PENDING_WAIT_TIMEOUT_MS >= 1800L)
+        assertTrue(PortalBridgeProvider.ON_DEMAND_WAIT_TIMEOUT_MS >= 1800L)
+    }
+
+    @Test
+    fun shouldAcceptCacheRecentMedia_allowsWhenPendingClearedAndRejectsDifferentActiveToken() {
+        // Previous waiter timed out and cleared pendingMediaEntry -> still accept!
+        assertTrue(PortalBridgeProvider.shouldAcceptCacheRecentMedia(pendingToken = null, incomingToken = "xhs:42"))
+        // Matching active pending token -> accept!
+        assertTrue(PortalBridgeProvider.shouldAcceptCacheRecentMedia(pendingToken = "xhs:42", incomingToken = "xhs:42"))
+        // Blank incoming token -> accept (ownership checked separately)!
+        assertTrue(PortalBridgeProvider.shouldAcceptCacheRecentMedia(pendingToken = "xhs:99", incomingToken = ""))
+        // Different active pending gesture -> reject stale token!
+        assertFalse(PortalBridgeProvider.shouldAcceptCacheRecentMedia(pendingToken = "xhs:99", incomingToken = "xhs:42"))
+    }
 }
