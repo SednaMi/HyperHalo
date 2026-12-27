@@ -96,7 +96,22 @@ internal fun resolveXHoldTimeoutMs(holdThresholdMs: Long): Long =
     minOf(holdThresholdMs.coerceAtLeast(150L), X_STATIONARY_HOLD_MAX_MS)
 
 internal fun resolveInflightPreExtractWaitMs(isLivePkg: Boolean, isXPkg: Boolean): Long =
-    if (isLivePkg || isXPkg) 1400L else 320L
+    if (isLivePkg || isXPkg) 180L else 180L
+
+internal fun shouldBreakAfterIdx0StaticMiss(
+    isLivePkg: Boolean,
+    idx: Int,
+    isLoadedStatic: Boolean,
+    hasNextLiveCandidate: Boolean
+): Boolean {
+    if (idx != 0 || !isLoadedStatic) return false
+    return !(isLivePkg && hasNextLiveCandidate)
+}
+
+internal fun shouldSkipAnimatedOnFallbackView(
+    blockAnimatedAfterIdx0Static: Boolean,
+    idx: Int
+): Boolean = blockAnimatedAfterIdx0Static && idx >= 1
 
 internal fun shouldPrioritizeAnimatedBeforeLive(
     isDedicatedEmoji: Boolean,
@@ -801,9 +816,13 @@ object ContentCaptureHook {
             hitSource = "pre-hit"
         }
 
-        // 2. X GIF player surface (AsyncSurfaceTextureView / VideoOutputSurfaceView / VideoOutputSurfaceHost / PlayerView)
+        // 2. X GIF player surface (AsyncSurfaceTextureView / TextureView / SurfaceView / VideoOutputSurfaceHost / PlayerView)
+        // Search ALL visible hit video output views across `decor`, even when `composeHost == null`.
         if (target == null) {
-            val videoCandidates = candidates.filter { XMediaExtractor.isXVideoOutputView(it) }
+            val videoCandidates = ArrayList<View>(candidates.filter { XMediaExtractor.isXVideoOutputView(it) })
+            if (videoCandidates.isEmpty()) {
+                videoCandidates.addAll(XMediaExtractor.findVideoOutputViewsAtPoint(decor, downX, downY))
+            }
             if (videoCandidates.isNotEmpty()) {
                 val gifView = videoCandidates.firstOrNull { XMediaExtractor.hasTweetVideoGifAtView(it) }
                 if (gifView != null) {
@@ -1482,6 +1501,7 @@ object ContentCaptureHook {
             var deferredStaticView: View? = null
             var livePhotoAttempts = 0
             var firstLiveElapsedMs = 0L
+            var blockAnimatedAfterIdx0Static = false
             val isCancelled: () -> Boolean = { mediaTokenSeq.get() != seq }
             try {
                 for ((idx, ref) in candidateRefs.withIndex()) {
@@ -1591,17 +1611,27 @@ object ContentCaptureHook {
                             deferredStaticView = view
                         }
 
-                        // If idx == 0 is a loaded static photo and LivePhoto missed, do NOT run
-                        // AnimatedMediaExtractor on underlying idx = 1..2 views (prevents Douyin shield GIF leaks).
+                        // If idx == 0 is a loaded static photo and LivePhoto missed:
+                        // - If idx == 1 is a live-photo candidate (e.g. Douyin TTVideoEngine / LivePhoto player view),
+                        //   keep going so LivePhotoExtractor runs on idx == 1, while strictly blocking
+                        //   AnimatedMediaExtractor on idx >= 1 (prevents Douyin 156x156 shield GIF leaks).
+                        // - Otherwise break immediately.
                         val isLoadedStatic = canExtractImage && runCatching {
                             AnimatedMediaExtractor.isLoadedStaticImageView(view)
                         }.getOrDefault(false)
                         if (idx == 0 && isLoadedStatic) {
-                            break
+                            val nextView = candidateRefs.getOrNull(idx + 1)?.get()
+                            val hasNextLiveCandidate = isLivePkg && nextView != null &&
+                                runCatching { LivePhotoExtractor.isLikelyLivePhotoView(nextView, hostPkg) }.getOrDefault(false)
+                            if (shouldBreakAfterIdx0StaticMiss(isLivePkg, idx, isLoadedStatic, hasNextLiveCandidate)) {
+                                break
+                            }
+                            blockAnimatedAfterIdx0Static = true
+                            continue
                         }
 
                         // Priority 2: AnimatedMedia (passive pre-extract skips UI-thread 28-frame sampling!)
-                        if (canExtractImage && !isCancelled()) {
+                        if (canExtractImage && !isCancelled() && !shouldSkipAnimatedOnFallbackView(blockAnimatedAfterIdx0Static, idx)) {
                             val res = runCatching {
                                 AnimatedMediaExtractor.extractFromViewWithDiagnostics(
                                     view = view,
@@ -1634,7 +1664,7 @@ object ContentCaptureHook {
                                 }
                             }
                         }
-                        if (idx >= 2) break
+                        if (blockAnimatedAfterIdx0Static || idx >= 2) break
                     } else {
                         // Dedicated emoji views or non-live-photo apps: AnimatedMedia -> StaticOriginal
                         if (canExtractImage && !isCancelled()) {
@@ -2162,20 +2192,65 @@ object ContentCaptureHook {
                 captureExecutor.execute {
                     var deferredSnapshot: Pair<Bitmap, Boolean>? = null
                     try {
-                        // If a pre-extract for this exact touch is already running, wait briefly to reuse it
-                        // rather than cancelling and duplicating the entire extraction work.
+                        // If a pre-extract for this exact touch is already running, cap wait at 180ms so the
+                        // lifted card pops immediately. If still in flight after 180ms, show an instant static
+                        // snapshot and seamlessly upgrade in place when Live Photo / GIF completes.
                         if (inflightLatch != null) {
-                            runCatching {
+                            val completed = runCatching {
                                 inflightLatch.await(
                                     resolveInflightPreExtractWaitMs(isLivePkg, isXPkg),
                                     TimeUnit.MILLISECONDS
                                 )
-                            }
+                            }.getOrDefault(false)
                             val vCheck = viewRef.get()
                             if (vCheck != null) {
                                 findReusablePreExtractedMedia(pkgName, vCheck, eventDownTime, hitX, hitY, density)?.let { reused ->
                                     sendToPortal(appCtx, reused.payloadType, "", reused.imagePath, pkgName, side, touchX, touchY)
                                     return@execute
+                                }
+                                if (!completed && (isLivePkg || isXPkg)) {
+                                    val instantSnap = if (isVideoSurface) {
+                                        captureTextureViewBitmapSync(vCheck)
+                                    } else if (vCheck !is ViewGroup) {
+                                        captureStaticBitmapSync(vCheck)
+                                    } else {
+                                        null
+                                    }
+                                    val instantPath = if (instantSnap != null && !instantSnap.first.isRecycled) {
+                                        try {
+                                            writeRawBitmapViaBridge(appCtx, instantSnap.first)
+                                        } finally {
+                                            if (instantSnap.second && !instantSnap.first.isRecycled) {
+                                                instantSnap.first.recycle()
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    if (instantPath != null) {
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", instantPath, pkgName, side, touchX, touchY)
+                                        // Keep waiting on pre-extract without cancelling it; upgrade in place on hit.
+                                        runCatching { inflightLatch.await(2000L, TimeUnit.MILLISECONDS) }
+                                        val vAfter = viewRef.get()
+                                        if (vAfter != null) {
+                                            findReusablePreExtractedMedia(pkgName, vAfter, eventDownTime, hitX, hitY, density)?.let { upgraded ->
+                                                if (upgraded.payloadType == PayloadType.LIVE_PHOTO || upgraded.payloadType == PayloadType.GIF) {
+                                                    sendToPortal(
+                                                        context = appCtx,
+                                                        type = upgraded.payloadType,
+                                                        text = "",
+                                                        imagePath = upgraded.imagePath,
+                                                        sourcePkg = pkgName,
+                                                        side = side,
+                                                        touchX = touchX,
+                                                        touchY = touchY,
+                                                        anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        return@execute
+                                    }
                                 }
                             }
                         }

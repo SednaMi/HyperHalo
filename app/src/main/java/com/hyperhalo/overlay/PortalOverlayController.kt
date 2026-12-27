@@ -367,7 +367,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private var chargingView: GlowHaloView? = null
     private var chargingAnimator: ValueAnimator? = null
+    private var activeChargingPayload: PortalPayload? = null
     private var isCharging = false
+    private var activePortalUpgradeHandler: ((PayloadType, String) -> Unit)? = null
+    private var activePortalSourcePkg: String = ""
+    private var activePortalTouchX: Float = -1f
+    private var activePortalTouchY: Float = -1f
+    private var activeDragImageView: ImageView? = null
 
     private var cachedInstalledPkgs: Set<String> = emptySet()
     private var lastPkgScanMs: Long = 0L
@@ -2162,6 +2168,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
             SystemToastHelper.show(appContext, "请先在 HyperHalo 中授予悬浮窗权限", Toast.LENGTH_SHORT)
             return
         }
+        if (payload.anchorCharOffset == PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY &&
+            (payload.type == PayloadType.LIVE_PHOTO || payload.type == PayloadType.GIF)
+        ) {
+            val path = payload.imagePath
+            if (!path.isNullOrBlank()) {
+                upgradeActivePayload(
+                    sourcePkg = payload.sourcePackage,
+                    touchX = payload.touchX,
+                    touchY = payload.touchY,
+                    payloadType = payload.type,
+                    imagePath = path
+                )
+            }
+            return
+        }
         if (!openBigBangDirectly && payload.requireCharge && overrideSide == null && !forceSmartHold) {
             startChargingSequence(payload)
             return
@@ -2241,11 +2262,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         runCatching { windowManager?.addView(glowView, lp) }
             .onFailure {
-                showPortalNow(payload.copy(requireCharge = false), overrideSide = null, fromLiveCharge = true)
+                val finalPayload = (activeChargingPayload ?: payload).copy(requireCharge = false)
+                activeChargingPayload = null
+                showPortalNow(finalPayload, overrideSide = null, fromLiveCharge = true)
                 return
             }
 
         chargingView = glowView
+        activeChargingPayload = payload
         isCharging = true
         installOverlaySystemGuards(payload.sourcePackage)
 
@@ -2319,13 +2343,76 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             }
                             burstAnim.start()
                         }
-                        showPortalNow(payload.copy(requireCharge = false), overrideSide = null, fromLiveCharge = true)
+                        val finalPayload = (activeChargingPayload ?: payload).copy(requireCharge = false)
+                        activeChargingPayload = null
+                        showPortalNow(finalPayload, overrideSide = null, fromLiveCharge = true)
                     }
                 }
             })
         }
         chargingAnimator = animator
         animator.start()
+    }
+
+    /**
+     * Seamlessly upgrades an active charging halo or already-lifted card in place to a resolved
+     * `LIVE_PHOTO` or `GIF` without restarting the halo or flickering the UI.
+     */
+    fun upgradeActivePayload(
+        sourcePkg: String,
+        touchX: Float,
+        touchY: Float,
+        payloadType: PayloadType,
+        imagePath: String
+    ): Boolean {
+        if (payloadType != PayloadType.LIVE_PHOTO && payloadType != PayloadType.GIF) return false
+        if (imagePath.isBlank()) return false
+        val file = File(imagePath)
+        if (!file.isFile || file.length() <= 0L) return false
+
+        val maxDistPx = dp(72).toFloat()
+
+        // 1. Charging halo active -> swap pending payload directly so showPortalNow launches upgraded.
+        val charging = activeChargingPayload
+        if (isCharging && charging != null) {
+            if (!shouldUpgradeSessionMatch(
+                    activeSourcePkg = charging.sourcePackage,
+                    activeTouchX = charging.touchX,
+                    activeTouchY = charging.touchY,
+                    upgradeSourcePkg = sourcePkg,
+                    upgradeTouchX = touchX,
+                    upgradeTouchY = touchY,
+                    maxDistancePx = maxDistPx
+                )
+            ) {
+                return false
+            }
+            activeChargingPayload = charging.copy(type = payloadType, imagePath = imagePath)
+            DiagnosticLogger.i("PortalOverlay", "upgradeActivePayload(charging) pkg=$sourcePkg -> $payloadType")
+            return true
+        }
+
+        // 2. Lifted card already visible -> swap payload, badge, and preview smoothly in place.
+        val upgradeHandler = activePortalUpgradeHandler
+        if (!dismissing && activeDragCard != null && bigBangController == null && upgradeHandler != null) {
+            if (!shouldUpgradeSessionMatch(
+                    activeSourcePkg = activePortalSourcePkg,
+                    activeTouchX = activePortalTouchX,
+                    activeTouchY = activePortalTouchY,
+                    upgradeSourcePkg = sourcePkg,
+                    upgradeTouchX = touchX,
+                    upgradeTouchY = touchY,
+                    maxDistancePx = maxDistPx
+                )
+            ) {
+                return false
+            }
+            upgradeHandler.invoke(payloadType, imagePath)
+            DiagnosticLogger.i("PortalOverlay", "upgradeActivePayload(card) pkg=$sourcePkg -> $payloadType")
+            return true
+        }
+
+        return false
     }
 
     private fun evaluateSyncTopHint(text: String): CardTopHint? {
@@ -2728,6 +2815,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     private fun cancelChargingSequence(fadeOut: Boolean) {
+        activeChargingPayload = null
         if (!isCharging && chargingView == null && chargingAnimator == null) return
         isCharging = false
         activePointerCallback = null
@@ -2927,6 +3015,70 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     sourcePackage = payload.sourcePackage,
                     createdAtMs = System.currentTimeMillis()
                 )
+            }
+        }
+        activePortalSourcePkg = payload.sourcePackage
+        activePortalTouchX = payload.touchX
+        activePortalTouchY = payload.touchY
+        activePortalUpgradeHandler = { upgradedType, upgradedPath ->
+            if (!dismissing && activeDragCard != null && bigBangController == null && dragDialog === pDialog) {
+                val prevPath = activePayload.imagePath
+                activePayload = activePayload.copy(type = upgradedType, imagePath = upgradedPath)
+                if (collectedItems.size == 1 && collectedItems[0].kind == StashItemKind.IMAGE &&
+                    collectedItems[0].imagePath == prevPath
+                ) {
+                    collectedItems[0] = collectedItems[0].copy(
+                        imagePath = upgradedPath,
+                        mimeType = inferMimeTypeWithoutIo(upgradedType, upgradedPath),
+                        payloadType = upgradedType
+                    )
+                }
+                activeDragCard?.let { card ->
+                    if (upgradedType == PayloadType.LIVE_PHOTO) {
+                        attachLivePhotoBadgeIfNeeded(card)
+                    } else if (upgradedType == PayloadType.GIF) {
+                        attachMediaBadgeIfNeeded(card, label = "GIF", badgeTag = "gif_badge")
+                    }
+                }
+                val imgView = activeDragImageView
+                val sessionTok = overlaySessionToken
+                val cardRef = activeDragCard
+                if (imgView != null && cardRef != null) {
+                    val reqDimPx = dp(140)
+                    controllerScope.launch {
+                        val decoded = withContext(Dispatchers.IO) {
+                            val file = File(upgradedPath)
+                            if (!file.isFile || file.length() <= 0L) return@withContext null
+                            val isAnim = upgradedType == PayloadType.GIF ||
+                                GallerySaver.detectFileFormat(file).isAnimated
+                            val anim = if (isAnim) decodeAnimatedPreview(upgradedPath, reqDimPx) else null
+                            val bmp = if (anim == null) decodeThumbnail(upgradedPath, reqDimPx) else null
+                            anim to bmp
+                        } ?: return@launch
+                        val isStale = dismissing ||
+                            overlaySessionToken != sessionTok ||
+                            activeDragCard !== cardRef ||
+                            bigBangController != null ||
+                            activeDragImageView !== imgView
+                        if (isStale) {
+                            decoded.first?.first?.stop()
+                            decoded.second?.let { if (!it.isRecycled) it.recycle() }
+                            return@launch
+                        }
+                        val (animPreview, thumbBitmap) = decoded
+                        if (animPreview != null) {
+                            val (animDrawable, _, _) = animPreview
+                            activeAnimatedDrawable?.stop()
+                            activeAnimatedDrawable = animDrawable
+                            animDrawable.start()
+                            imgView.background = null
+                            imgView.setImageDrawable(animDrawable)
+                        } else if (thumbBitmap != null && !thumbBitmap.isRecycled) {
+                            imgView.background = null
+                            imgView.setImageBitmap(thumbBitmap)
+                        }
+                    }
+                }
             }
         }
         var collectBadgeView: TextView? = null
@@ -6269,12 +6421,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         return targetW to targetH
     }
 
-    private fun attachLivePhotoBadgeIfNeeded(cardView: View) {
+    private fun attachMediaBadgeIfNeeded(cardView: View, label: String, badgeTag: String) {
         val host = cardView as? ViewGroup ?: return
-        if (host.findViewWithTag<View>("live_photo_badge") != null) return
+        if (host.findViewWithTag<View>(badgeTag) != null) return
         val badge = TextView(appContext).apply {
-            tag = "live_photo_badge"
-            text = "实况"
+            tag = badgeTag
+            text = label
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.DEFAULT_BOLD
@@ -6297,6 +6449,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         host.addView(badge)
     }
 
+    private fun attachLivePhotoBadgeIfNeeded(cardView: View) {
+        attachMediaBadgeIfNeeded(cardView, label = "实况", badgeTag = "live_photo_badge")
+    }
+
     private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
         val imagePath = payload.imagePath?.takeIf { it.isNotBlank() }
         if (imagePath != null) {
@@ -6314,6 +6470,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             var imgViewRef: ImageView? = null
             val views = buildImageFramePayloadView(isDark, initW, initH) { img ->
                 imgViewRef = img
+                activeDragImageView = img
                 img.setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#14000000"))
             }
             val fileName = imagePath.substringAfterLast('/').substringAfterLast('\\')
@@ -7015,7 +7172,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         flyingCollectDialogs.clear()
         transferStationController.dismissMultiCollectBackStack()
         activeDragTextView = null
+        activeDragImageView = null
         activeCollectBadgeView = null
+        activePortalUpgradeHandler = null
+        activePortalSourcePkg = ""
+        activePortalTouchX = -1f
+        activePortalTouchY = -1f
         activeTextUseLight = null
         liveCardLumaReceived = false
         lastAdaptiveColorCheckMs = 0L
@@ -7312,6 +7474,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private const val THUMB_MAX_TEXTURE_DIM_PX = 4096
         private const val THUMB_MAX_SAFE_HEIGHT_PX = 3584
         private const val THUMB_MAX_PIXELS = 2_000_000L
+
+        internal fun shouldUpgradeSessionMatch(
+            activeSourcePkg: String,
+            activeTouchX: Float,
+            activeTouchY: Float,
+            upgradeSourcePkg: String,
+            upgradeTouchX: Float,
+            upgradeTouchY: Float,
+            maxDistancePx: Float
+        ): Boolean {
+            if (activeSourcePkg.isBlank() || activeSourcePkg != upgradeSourcePkg) return false
+            if (upgradeTouchX < 0f || upgradeTouchY < 0f) return true
+            if (activeTouchX < 0f || activeTouchY < 0f) return true
+            return hypot(upgradeTouchX - activeTouchX, upgradeTouchY - activeTouchY) <= maxDistancePx
+        }
 
         internal fun isOversizedContainerRect(
             rawW: Int,

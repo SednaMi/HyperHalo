@@ -160,10 +160,41 @@ object XMediaExtractor {
      * Fast non-I/O check whether an X video/GIF output view hierarchy exposes a `tweet_video` GIF URL.
      */
     fun hasTweetVideoGifAtView(view: View): Boolean {
-        if (!isXVideoOutputView(view)) return false
+        if (!isXVideoOutputView(view) && view !is ViewGroup) return false
         return runCatching {
             extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = false) != null
         }.getOrDefault(false)
+    }
+
+    /**
+     * Recursively finds visible X video/GIF output views (`AsyncSurfaceTextureView`, `TextureView`,
+     * `SurfaceView`, `PlayerView`, `VideoOutputSurfaceHost`) whose screen bounds contain `(touchX, touchY)`.
+     */
+    internal fun findVideoOutputViewsAtPoint(root: View, touchX: Float, touchY: Float): List<View> {
+        val out = ArrayList<View>(4)
+        val loc = IntArray(2)
+        var visited = 0
+        fun visit(v: View) {
+            if (visited >= 300 || out.size >= 6) return
+            visited++
+            if (v.visibility != View.VISIBLE || v.alpha <= 0.01f) return
+            v.getLocationOnScreen(loc)
+            val l = loc[0].toFloat()
+            val t = loc[1].toFloat()
+            val r = l + v.width
+            val b = t + v.height
+            if (touchX < l || touchX > r || touchY < t || touchY > b) return
+            if (v is ViewGroup) {
+                for (i in v.childCount - 1 downTo 0) {
+                    v.getChildAt(i)?.let { visit(it) }
+                }
+            }
+            if (isXVideoOutputView(v) && v.width >= MIN_COMPOSE_NODE_PX && v.height >= MIN_COMPOSE_NODE_PX) {
+                out += v
+            }
+        }
+        visit(root)
+        return out
     }
 
     /**
@@ -802,22 +833,32 @@ object XMediaExtractor {
         }.getOrNull()
     }
 
-    // ---- R8-Proof PlayerView / ExoPlayer Inspection ----
+    // ---- R8-Proof PlayerView / AsyncSurfaceTextureView / ExoPlayer Inspection ----
 
     private fun extractTweetVideoUrlFromPlayerHierarchy(
         view: View,
         checkDiskFiles: Boolean = true
     ): String? {
-        // Walk up to find PlayerView or VideoOutputSurfaceHost, scanning self & ancestors
-        val inspectedRoots = ArrayList<Any>(6)
+        // Walk up to find AsyncSurfaceTextureView, PlayerView, or VideoOutputSurfaceHost
+        val inspectedRoots = ArrayList<Any>(8)
         var cur: View? = view
         var up = 0
         while (cur != null && up <= 6) {
             val clsName = cur.javaClass.name
-            if (clsName == "androidx.media3.ui.PlayerView") {
+            if (clsName == "com.x.media.playback.videooutput.AsyncSurfaceTextureView" ||
+                isAsyncSurfaceTextureViewLike(cur)
+            ) {
+                extractExoPlayerFromAsyncSurfaceView(cur)?.let { player ->
+                    extractTweetVideoUrlFromExoPlayer(player)?.let { return it }
+                    scanObjectForXMedia(player, maxDepth = 4, checkDiskFiles = checkDiskFiles)
+                        .tweetVideoUrls.firstOrNull()?.let { return it }
+                }
+                inspectedRoots += cur
+            }
+            if (clsName == "androidx.media3.ui.PlayerView" || isPlayerViewLike(cur)) {
                 findExoPlayerFieldValue(cur)?.let { player ->
-                    // Prioritize PlayerView's bound ExoPlayer instance first
-                    scanObjectForXMedia(player, maxDepth = 5, checkDiskFiles = checkDiskFiles)
+                    extractTweetVideoUrlFromExoPlayer(player)?.let { return it }
+                    scanObjectForXMedia(player, maxDepth = 4, checkDiskFiles = checkDiskFiles)
                         .tweetVideoUrls.firstOrNull()?.let { return it }
                 }
                 inspectedRoots += cur
@@ -829,14 +870,37 @@ object XMediaExtractor {
             cur = cur.parent as? View
             up++
         }
-        // Also check child PlayerViews if touched on VideoOutputSurfaceHost
+        // Also check descendant PlayerViews / AsyncSurfaceTextureViews if touched on a container/host
         if (view is ViewGroup) {
-            for (i in 0 until min(view.childCount, 8)) {
-                val child = view.getChildAt(i) ?: continue
-                if (child.javaClass.name == "androidx.media3.ui.PlayerView") {
-                    findExoPlayerFieldValue(child)?.let { player ->
-                        scanObjectForXMedia(player, maxDepth = 5, checkDiskFiles = checkDiskFiles)
-                            .tweetVideoUrls.firstOrNull()?.let { return it }
+            val queue = ArrayDeque<View>()
+            queue.add(view)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 40) {
+                val child = queue.removeFirst()
+                visited++
+                if (child !== view) {
+                    val cName = child.javaClass.name
+                    if (cName == "com.x.media.playback.videooutput.AsyncSurfaceTextureView" ||
+                        isAsyncSurfaceTextureViewLike(child)
+                    ) {
+                        extractExoPlayerFromAsyncSurfaceView(child)?.let { player ->
+                            extractTweetVideoUrlFromExoPlayer(player)?.let { return it }
+                            scanObjectForXMedia(player, maxDepth = 4, checkDiskFiles = checkDiskFiles)
+                                .tweetVideoUrls.firstOrNull()?.let { return it }
+                        }
+                        inspectedRoots += child
+                    } else if (cName == "androidx.media3.ui.PlayerView" || isPlayerViewLike(child)) {
+                        findExoPlayerFieldValue(child)?.let { player ->
+                            extractTweetVideoUrlFromExoPlayer(player)?.let { return it }
+                            scanObjectForXMedia(player, maxDepth = 4, checkDiskFiles = checkDiskFiles)
+                                .tweetVideoUrls.firstOrNull()?.let { return it }
+                        }
+                        inspectedRoots += child
+                    }
+                }
+                if (child is ViewGroup) {
+                    for (i in 0 until min(child.childCount, 8)) {
+                        child.getChildAt(i)?.let { queue.addLast(it) }
                     }
                 }
             }
@@ -849,15 +913,111 @@ object XMediaExtractor {
         return null
     }
 
-    private fun findExoPlayerFieldValue(playerView: View): Any? {
+    private fun isAsyncSurfaceTextureViewLike(obj: Any): Boolean {
+        val name = obj.javaClass.name
+        if (name.endsWith(".AsyncSurfaceTextureView")) return true
+        return obj is TextureView && name.startsWith("com.x.media.")
+    }
+
+    private fun isPlayerViewLike(obj: Any): Boolean {
+        val name = obj.javaClass.name
+        if (name == "androidx.media3.ui.PlayerView") return true
+        var c: Class<*>? = obj.javaClass
+        var steps = 0
+        while (c != null && c != Any::class.java && steps < 4) {
+            if (c.name == "androidx.media3.ui.PlayerView") return true
+            c = c.superclass
+            steps++
+        }
+        return false
+    }
+
+    private fun isExoPlayerLike(value: Any?): Boolean {
+        if (value == null) return false
+        val name = value.javaClass.name
+        if (name.startsWith("androidx.media3.exoplayer.") && !name.contains("View")) return true
+        // Check kept interface androidx.media3.exoplayer.ExoPlayer or androidx.media3.common.Player / R8 m1
+        var cls: Class<*>? = value.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && steps < 5) {
+            for (iface in cls.interfaces) {
+                val iName = iface.name
+                if (iName == "androidx.media3.exoplayer.ExoPlayer" ||
+                    iName == "androidx.media3.common.Player" ||
+                    iName == "androidx.media3.common.m1"
+                ) {
+                    return true
+                }
+            }
+            cls = cls.superclass
+            steps++
+        }
+        // Structural fallback: exposes getCurrentMediaItem() or X 12.53 i1() returning a MediaItem-like object
+        for (mName in listOf("getCurrentMediaItem", "i1")) {
+            val m = runCatching { value.javaClass.getMethod(mName) }.getOrNull() ?: continue
+            if (m.parameterTypes.isEmpty()) {
+                val rt = m.returnType
+                if (rt.name.startsWith("androidx.media3.common.")) return true
+                if (!rt.isPrimitive && rt != Void.TYPE && rt != String::class.java &&
+                    !rt.name.startsWith("java.") && !rt.name.startsWith("android.")
+                ) {
+                    val hasLocalConfigShape = rt.declaredFields.any { f ->
+                        !Modifier.isStatic(f.modifiers) && !f.isSynthetic && !f.type.isPrimitive &&
+                            (f.name == "b" || f.name == "localConfiguration") &&
+                            f.type != String::class.java
+                    }
+                    if (hasLocalConfigShape) return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * X 12.53 `AsyncSurfaceTextureView` (`com.x.media.playback.videooutput.AsyncSurfaceTextureView`):
+     * `getVideoSurface()` or field `a` -> `videooutput/c` whose field `b` is `ExoPlayer`
+     * (and `c.c` is `videooutput/b` whose field `c` is `ExoPlayer`).
+     */
+    internal fun extractExoPlayerFromAsyncSurfaceView(surfaceView: Any): Any? {
+        val videoSurface = runCatching {
+            val m = surfaceView.javaClass.getMethod("getVideoSurface")
+            m.isAccessible = true
+            m.invoke(surfaceView)
+        }.getOrNull() ?: readDeclaredFieldValue(surfaceView, "a")
+            ?: return null
+
+        if (isExoPlayerLike(videoSurface)) return videoSurface
+
+        // Exact X 12.53 videooutput/c.b -> ExoPlayer
+        readDeclaredFieldValue(videoSurface, "b")?.let { bVal ->
+            if (isExoPlayerLike(bVal)) return bVal
+        }
+        // Exact X 12.53 videooutput/c.c (videooutput/b) -> field c -> ExoPlayer
+        readDeclaredFieldValue(videoSurface, "c")?.let { cVal ->
+            if (isExoPlayerLike(cVal)) return cVal
+            readDeclaredFieldValue(cVal, "c")?.let { innerC ->
+                if (isExoPlayerLike(innerC)) return innerC
+            }
+            findFirstExoPlayerField(cVal, maxSuperSteps = 2)?.let { return it }
+        }
+        // Structural fallback across fields of videoSurface
+        return findFirstExoPlayerField(videoSurface, maxSuperSteps = 3)
+    }
+
+    internal fun findExoPlayerFieldValue(playerView: Any): Any? {
         // 1. Try unobfuscated getPlayer() first if present
         runCatching {
             val m = playerView.javaClass.getMethod("getPlayer")
+            m.isAccessible = true
             m.invoke(playerView)
         }.getOrNull()?.let { return it }
 
-        // 2. R8-proof: scan declared fields of PlayerView for any runtime instance of
-        //    androidx.media3.exoplayer.ExoPlayer (class name is kept in X 12.53.0!)
+        // 2. X 12.53 kept PlayerView field `s: m1`
+        readDeclaredFieldValue(playerView, "s")?.let { sVal ->
+            if (isExoPlayerLike(sVal)) return sVal
+        }
+
+        // 3. R8-proof: scan declared fields of PlayerView for ExoPlayer / Player / m1
         val exoIface = runCatching {
             XposedReflect.findClass("androidx.media3.exoplayer.ExoPlayer", playerView.javaClass.classLoader)
         }.getOrNull()
@@ -873,10 +1033,169 @@ object XMediaExtractor {
                 if (exoIface != null && exoIface.isInstance(value)) {
                     return value
                 }
-                val vName = value.javaClass.name
-                if (vName.startsWith("androidx.media3.exoplayer.") && !vName.contains("View")) {
+                if (isExoPlayerLike(value)) {
                     return value
                 }
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun findFirstExoPlayerField(target: Any, maxSuperSteps: Int): Any? {
+        var cls: Class<*>? = target.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < maxSuperSteps) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(target)
+                }.getOrNull() ?: continue
+                if (isExoPlayerLike(value)) return value
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    /**
+     * Direct R8-proof Media3 `ExoPlayer` -> `MediaItem` (`x0`) -> `LocalConfiguration` (`s0`) -> `Uri`
+     * extraction. Strictly accepts only `/tweet_video/` GIF URLs.
+     */
+    internal fun extractTweetVideoUrlFromExoPlayer(player: Any): String? {
+        val mediaItem = findCurrentMediaItem(player) ?: return null
+        return extractTweetVideoUrlFromMediaItem(mediaItem)
+    }
+
+    private fun findCurrentMediaItem(player: Any): Any? {
+        for (mName in listOf("getCurrentMediaItem", "i1")) {
+            val res = runCatching {
+                val m = player.javaClass.getMethod(mName)
+                m.isAccessible = true
+                m.invoke(player)
+            }.getOrNull()
+            if (res != null && isMediaItemLike(res)) return res
+        }
+        // Structural fallback: any 0-arg method returning a MediaItem-like object
+        for (method in player.javaClass.methods) {
+            if (method.parameterTypes.isNotEmpty() || method.returnType.isPrimitive || method.returnType == Void.TYPE) continue
+            val rtName = method.returnType.name
+            if (!rtName.startsWith("androidx.media3.common.") && !rtName.contains("MediaItem")) continue
+            val res = runCatching {
+                method.isAccessible = true
+                method.invoke(player)
+            }.getOrNull() ?: continue
+            if (isMediaItemLike(res)) return res
+        }
+        return null
+    }
+
+    private fun isMediaItemLike(obj: Any): Boolean {
+        val name = obj.javaClass.name
+        if (name.contains("MediaItem") || name == "androidx.media3.common.x0") return true
+        // Structural check: has a field holding a LocalConfiguration-like object with a Uri/URL field
+        return findLocalConfigurationFromMediaItem(obj) != null
+    }
+
+    private fun findLocalConfigurationFromMediaItem(mediaItem: Any): Any? {
+        readDeclaredFieldValue(mediaItem, "localConfiguration")?.let { return it }
+        readDeclaredFieldValue(mediaItem, "b")?.let { bVal ->
+            if (hasUriLikeField(bVal)) return bVal
+        }
+        for (field in mediaItem.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(mediaItem)
+            }.getOrNull() ?: continue
+            if (v is String) continue
+            if (hasUriLikeField(v)) return v
+        }
+        return null
+    }
+
+    private fun hasUriLikeField(obj: Any): Boolean {
+        for (field in obj.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            if (field.type.name == "android.net.Uri" || field.name == "uri") return true
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(obj)
+            }.getOrNull() ?: continue
+            if (v is Uri) return true
+            if (v is String && isTweetVideoGifUrl(v)) return true
+        }
+        return false
+    }
+
+    private fun extractTweetVideoUrlFromMediaItem(mediaItem: Any): String? {
+        val localConfig = findLocalConfigurationFromMediaItem(mediaItem)
+        if (localConfig != null) {
+            readUriStringFromObject(localConfig)?.let { url ->
+                if (isTweetVideoGifUrl(url)) return url
+            }
+        }
+        readUriStringFromObject(mediaItem)?.let { url ->
+            if (isTweetVideoGifUrl(url)) return url
+        }
+        return null
+    }
+
+    private fun readUriStringFromObject(obj: Any): String? {
+        // Check named "uri" or X 12.53 "a" field first
+        for (fName in listOf("uri", "a")) {
+            val v = readDeclaredFieldValue(obj, fName) ?: continue
+            val url = valueToUrlString(v)
+            if (url != null && isTweetVideoGifUrl(url)) return url
+        }
+        for (field in obj.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(obj)
+            }.getOrNull() ?: continue
+            val url = valueToUrlString(v)
+            if (url != null && isTweetVideoGifUrl(url)) return url
+        }
+        return null
+    }
+
+    private fun valueToUrlString(v: Any): String? = when (v) {
+        is String -> v
+        is Uri -> runCatching { v.toString() }.getOrNull()
+        else -> if (v.javaClass.name == "android.net.Uri") runCatching { v.toString() }.getOrNull() else null
+    }
+
+    private fun readDeclaredFieldValue(target: Any, fieldName: String): Any? {
+        var cls: Class<*>? = target.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
+            val field = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            if (field != null && !Modifier.isStatic(field.modifiers)) {
+                return runCatching {
+                    field.isAccessible = true
+                    field.get(target)
+                }.getOrNull()
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun readDeclaredBooleanField(target: Any, fieldName: String): Boolean? {
+        var cls: Class<*>? = target.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
+            val field = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            if (field != null && !Modifier.isStatic(field.modifiers) && field.type == java.lang.Boolean.TYPE) {
+                return runCatching {
+                    field.isAccessible = true
+                    field.getBoolean(target)
+                }.getOrNull()
             }
             cls = cls.superclass
             steps++
@@ -941,6 +1260,17 @@ object XMediaExtractor {
         return null
     }
 
+    internal data class BoundsRect(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    ) {
+        fun width(): Float = right - left
+        fun height(): Float = bottom - top
+        fun contains(x: Float, y: Float): Boolean = x in left..right && y in top..bottom
+    }
+
     private fun hitTestComposeMedia(
         composeHost: View,
         touchX: Float,
@@ -990,8 +1320,7 @@ object XMediaExtractor {
             val nodeY = bounds?.top ?: parentOffsetY
 
             // Prune only when bounds are definitely known and completely outside the touch point
-            val containsTouch = bounds == null ||
-                (localX >= bounds.left && localX <= bounds.right && localY >= bounds.top && localY <= bounds.bottom)
+            val containsTouch = bounds == null || bounds.contains(localX, localY)
 
             val children = readLayoutNodeChildren(node)
             for (child in children) {
@@ -1019,6 +1348,31 @@ object XMediaExtractor {
         return hits.minByOrNull { it.area }?.hints
     }
 
+    internal fun hitTestComposeSemanticsForTest(
+        composeHostOrOwner: Any,
+        touchX: Float,
+        touchY: Float,
+        hostScreenX: Float = 0f,
+        hostScreenY: Float = 0f,
+        checkDiskFiles: Boolean = false
+    ): ExtractedXMediaHints? {
+        val owner = if (composeHostOrOwner is View) {
+            findComposeSemanticsOwner(composeHostOrOwner) ?: return null
+        } else {
+            composeHostOrOwner
+        }
+        return hitTestComposeSemanticsOwner(
+            owner = owner,
+            touchX = touchX,
+            touchY = touchY,
+            hostScreenX = hostScreenX,
+            hostScreenY = hostScreenY,
+            checkDiskFiles = checkDiskFiles,
+            probeStats = null,
+            isCancelled = { false }
+        )
+    }
+
     private fun hitTestComposeSemantics(
         composeHost: View,
         touchX: Float,
@@ -1030,8 +1384,31 @@ object XMediaExtractor {
         isCancelled: () -> Boolean
     ): ExtractedXMediaHints? {
         val owner = findComposeSemanticsOwner(composeHost) ?: return null
+        return hitTestComposeSemanticsOwner(
+            owner = owner,
+            touchX = touchX,
+            touchY = touchY,
+            hostScreenX = hostScreenX,
+            hostScreenY = hostScreenY,
+            checkDiskFiles = checkDiskFiles,
+            probeStats = probeStats,
+            isCancelled = isCancelled
+        )
+    }
+
+    private fun hitTestComposeSemanticsOwner(
+        owner: Any,
+        touchX: Float,
+        touchY: Float,
+        hostScreenX: Float,
+        hostScreenY: Float,
+        checkDiskFiles: Boolean,
+        probeStats: ComposeProbeStats?,
+        isCancelled: () -> Boolean
+    ): ExtractedXMediaHints? {
         probeStats?.semOwnerFound = true
-        val rootNode = findRootSemanticsNode(owner) ?: return null
+        val rootLayoutNodeClass = extractRootLayoutNodeClassFromSemanticsOwner(owner)
+        val rootNode = findRootSemanticsNode(owner, rootLayoutNodeClass) ?: return null
         probeStats?.semRootFound = true
         val hits = ArrayList<ComposeMediaHit>(6)
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
@@ -1040,14 +1417,18 @@ object XMediaExtractor {
             if (depth > 40 || visited.size >= COMPOSE_VISIT_LIMIT || isCancelled()) return
             if (!visited.add(semNode)) return
 
-            val bounds = readSemanticsBoundsInWindow(semNode, hostScreenX, hostScreenY)
+            val layoutNode = findLayoutNodeFromSemanticsNode(semNode, rootLayoutNodeClass)
+            val bounds = readSemanticsBoundsInWindow(
+                semNode = semNode,
+                layoutNode = layoutNode,
+                hostScreenX = hostScreenX,
+                hostScreenY = hostScreenY
+            )
             if (bounds != null &&
                 bounds.width() >= MIN_COMPOSE_NODE_PX &&
                 bounds.height() >= MIN_COMPOSE_NODE_PX &&
-                touchX >= bounds.left && touchX <= bounds.right &&
-                touchY >= bounds.top && touchY <= bounds.bottom
+                bounds.contains(touchX, touchY)
             ) {
-                val layoutNode = findLayoutNodeFromSemanticsNode(semNode)
                 if (layoutNode != null && isLayoutNodePlaced(layoutNode)) {
                     val hints = extractXMediaFromLayoutNode(layoutNode, checkDiskFiles = checkDiskFiles)
                     if (hints.hasAny) {
@@ -1068,6 +1449,63 @@ object XMediaExtractor {
         return hits.minByOrNull { it.area }?.hints
     }
 
+    private fun extractRootLayoutNodeClassFromSemanticsOwner(owner: Any): Class<*>? {
+        // X 12.53 SemanticsOwner (androidx.compose.ui.semantics.w): field `a: androidx.compose.ui.node.i0` (LayoutNode)
+        readDeclaredFieldValue(owner, "a")?.let { aVal ->
+            if (isLayoutNodeLike(aVal)) return aVal.javaClass
+        }
+        for (field in owner.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(owner)
+            }.getOrNull() ?: continue
+            if (v.javaClass.name.contains("LayoutNode") || isLayoutNodeLike(v)) {
+                return v.javaClass
+            }
+        }
+        return null
+    }
+
+    private fun isSemanticsNodeLike(obj: Any?, layoutNodeClass: Class<*>?): Boolean {
+        if (obj == null) return false
+        val name = obj.javaClass.name
+        if (name.contains("SemanticsNode") || name == "androidx.compose.ui.semantics.v") return true
+        val hasChildrenMethod = obj.javaClass.declaredMethods.any { m ->
+            !Modifier.isStatic(m.modifiers) &&
+                m.parameterTypes.size == 2 &&
+                m.parameterTypes[0] == java.lang.Boolean.TYPE &&
+                m.parameterTypes[1] == java.lang.Boolean.TYPE &&
+                List::class.java.isAssignableFrom(m.returnType)
+        }
+        if (!hasChildrenMethod) return false
+        if (layoutNodeClass != null) {
+            val hasLayoutNodeField = obj.javaClass.declaredFields.any { f ->
+                if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) return@any false
+                val v = runCatching {
+                    f.isAccessible = true
+                    f.get(obj)
+                }.getOrNull()
+                v != null && layoutNodeClass.isInstance(v)
+            }
+            if (hasLayoutNodeField) return true
+        }
+        return name.startsWith("androidx.compose.ui.semantics.")
+    }
+
+    private fun isSemanticsOwnerLike(obj: Any?): Boolean {
+        if (obj == null) return false
+        val name = obj.javaClass.name
+        if (name.contains("SemanticsOwner") || name == "androidx.compose.ui.semantics.w") return true
+        if (!name.startsWith("androidx.compose.ui.semantics.")) return false
+        return obj.javaClass.declaredMethods.any { m ->
+            !Modifier.isStatic(m.modifiers) &&
+                m.parameterTypes.isEmpty() &&
+                !m.returnType.isPrimitive &&
+                m.returnType.name.startsWith("androidx.compose.ui.semantics.")
+        }
+    }
+
     private fun findComposeSemanticsOwner(composeHost: View): Any? {
         runCatching {
             composeHost.javaClass.getMethod("getSemanticsOwner").invoke(composeHost)
@@ -1082,7 +1520,7 @@ object XMediaExtractor {
                     field.isAccessible = true
                     field.get(composeHost)
                 }.getOrNull() ?: continue
-                if (v.javaClass.name.contains("SemanticsOwner")) return v
+                if (isSemanticsOwnerLike(v)) return v
             }
             cls = cls.superclass
             steps++
@@ -1090,45 +1528,150 @@ object XMediaExtractor {
         return null
     }
 
-    private fun findRootSemanticsNode(owner: Any): Any? {
+    private fun findRootSemanticsNode(owner: Any, layoutNodeClass: Class<*>? = null): Any? {
+        // 1. Standard unobfuscated getters
         for (mName in listOf("getUnmergedRootSemanticsNode", "getRootSemanticsNode")) {
             runCatching { owner.javaClass.getMethod(mName).invoke(owner) }.getOrNull()?.let { return it }
         }
+        // 2. X 12.53 exact: SemanticsOwner (`w`).a() -> SemanticsNode (`v`)
+        runCatching {
+            val m = owner.javaClass.getMethod("a")
+            m.isAccessible = true
+            if (m.parameterTypes.isEmpty()) m.invoke(owner) else null
+        }.getOrNull()?.let { res ->
+            if (isSemanticsNodeLike(res, layoutNodeClass)) return res
+        }
+        // 3. Structural fallback: any 0-arg method returning a SemanticsNode-like object
+        for (method in owner.javaClass.declaredMethods) {
+            if (Modifier.isStatic(method.modifiers) || method.parameterTypes.isNotEmpty()) continue
+            val rt = method.returnType
+            if (rt.isPrimitive || rt == Void.TYPE || rt == String::class.java) continue
+            if (!rt.name.startsWith("androidx.compose.ui.semantics.") && !rt.name.contains("SemanticsNode")) continue
+            val res = runCatching {
+                method.isAccessible = true
+                method.invoke(owner)
+            }.getOrNull() ?: continue
+            if (isSemanticsNodeLike(res, layoutNodeClass)) return res
+        }
+        // 4. Field fallback
         for (field in owner.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
             val v = runCatching {
                 field.isAccessible = true
                 field.get(owner)
             }.getOrNull() ?: continue
-            if (v.javaClass.name.contains("SemanticsNode")) return v
+            if (isSemanticsNodeLike(v, layoutNodeClass)) return v
         }
         return null
     }
 
-    private fun readSemanticsBoundsInWindow(semNode: Any, hostScreenX: Float, hostScreenY: Float): RectF? {
+    private fun isComposeRectClass(cls: Class<*>): Boolean {
+        if (cls.isPrimitive || cls == Any::class.java) return false
+        if (cls.name == "androidx.compose.ui.geometry.b" || cls.name.endsWith(".Rect")) return true
+        var floatCount = 0
+        for (f in cls.declaredFields) {
+            if (Modifier.isStatic(f.modifiers) || f.isSynthetic) continue
+            if (f.type == java.lang.Float.TYPE) floatCount++
+            else return false
+        }
+        return floatCount == 4
+    }
+
+    private fun readSemanticsBoundsInWindow(
+        semNode: Any,
+        layoutNode: Any?,
+        hostScreenX: Float,
+        hostScreenY: Float
+    ): BoundsRect? {
         runCatching { semNode.javaClass.getMethod("getBoundsInWindow").invoke(semNode) }.getOrNull()?.let { rectObj ->
-            extractComposeRect(rectObj)?.let { return it }
+            extractComposeBoundsRect(rectObj)?.let { return it }
         }
         runCatching { semNode.javaClass.getMethod("getBoundsInRoot").invoke(semNode) }.getOrNull()?.let { rectObj ->
-            extractComposeRect(rectObj)?.let { r ->
-                return RectF(r.left + hostScreenX, r.top + hostScreenY, r.right + hostScreenX, r.bottom + hostScreenY)
+            extractComposeBoundsRect(rectObj)?.let { r ->
+                return BoundsRect(
+                    r.left + hostScreenX,
+                    r.top + hostScreenY,
+                    r.right + hostScreenX,
+                    r.bottom + hostScreenY
+                )
             }
+        }
+
+        // X 12.53 R8-proof: SemanticsNode (`v`) has 0-arg methods `g()`, `h()`, `m()` returning
+        // `androidx.compose.ui.geometry.b` (4-float Rect: a, b, c, d = left, top, right, bottom).
+        val candidateMethods = ArrayList<java.lang.reflect.Method>(6)
+        val seenNames = HashSet<String>(6)
+        for (name in listOf("g", "h", "m")) {
+            val m = runCatching { semNode.javaClass.getMethod(name) }.getOrNull() ?: continue
+            if (m.parameterTypes.isEmpty() && isComposeRectClass(m.returnType)) {
+                m.isAccessible = true
+                candidateMethods += m
+                seenNames += m.name
+            }
+        }
+        for (m in semNode.javaClass.declaredMethods) {
+            if (Modifier.isStatic(m.modifiers) || m.parameterTypes.isNotEmpty() || m.name in seenNames) continue
+            if (isComposeRectClass(m.returnType)) {
+                m.isAccessible = true
+                candidateMethods += m
+            }
+        }
+
+        val rects = ArrayList<BoundsRect>(4)
+        for (m in candidateMethods) {
+            val obj = runCatching { m.invoke(semNode) }.getOrNull() ?: continue
+            val r = extractComposeBoundsRect(obj) ?: continue
+            if (r.width() > 4f && r.height() > 4f &&
+                r.left in -16384f..32768f && r.top in -16384f..32768f &&
+                r.right in -16384f..32768f && r.bottom in -16384f..32768f
+            ) {
+                rects += r
+            }
+        }
+        if (rects.isNotEmpty()) {
+            // If host is offset from window origin (e.g. status bar), detect exact (window, root) pair
+            if (hostScreenX != 0f || hostScreenY != 0f) {
+                for (win in rects) {
+                    val hasMatchingRoot = rects.any { root ->
+                        root !== win &&
+                            kotlin.math.abs((root.left + hostScreenX) - win.left) <= 2f &&
+                            kotlin.math.abs((root.top + hostScreenY) - win.top) <= 2f &&
+                            kotlin.math.abs(root.width() - win.width()) <= 2f &&
+                            kotlin.math.abs(root.height() - win.height()) <= 2f
+                    }
+                    if (hasMatchingRoot) return win
+                }
+            }
+            // Prefer rect matching the attached LayoutNode coordinator's measured size (excludes boundsInParent/touchBounds)
+            val coordSize = layoutNode?.let { findNodeCoordinator(it) }?.let { readCoordinatorSize(it) }
+            if (coordSize != null) {
+                val (cw, ch) = coordSize
+                val sizeMatched = rects.filter {
+                    kotlin.math.abs(it.width() - cw) <= 2f && kotlin.math.abs(it.height() - ch) <= 2f
+                }
+                if (sizeMatched.isNotEmpty()) {
+                    // Among size-matched rects, window-space rect has the largest top/left (if host offset >= 0)
+                    return sizeMatched.maxByOrNull { it.top + it.left }
+                }
+            }
+            // Fallback: pick largest-offset valid rect (avoids parent-local (0,0) rect)
+            return rects.maxByOrNull { if (it.left != 0f || it.top != 0f) it.top * 10000f + it.left else -1f }
         }
         return null
     }
 
-    internal fun extractComposeRect(rectObj: Any?): RectF? {
+    internal fun extractComposeBoundsRect(rectObj: Any?): BoundsRect? {
         if (rectObj == null) return null
-        if (rectObj is RectF) return rectObj
+        if (rectObj is BoundsRect) return rectObj
         // Try standard Compose Rect getters first
         val l = runCatching { (rectObj.javaClass.getMethod("getLeft").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
         val t = runCatching { (rectObj.javaClass.getMethod("getTop").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
         val r = runCatching { (rectObj.javaClass.getMethod("getRight").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
         val b = runCatching { (rectObj.javaClass.getMethod("getBottom").invoke(rectObj) as? Number)?.toFloat() }.getOrNull()
         if (l != null && t != null && r != null && b != null && r > l && b > t) {
-            return RectF(l, t, r, b)
+            return BoundsRect(l, t, r, b)
         }
-        // R8-proof: androidx.compose.ui.geometry.Rect has exactly 4 float fields (left, top, right, bottom)
+        // R8-proof: androidx.compose.ui.geometry.b (Rect) has exactly 4 float fields (a, b, c, d = left, top, right, bottom)
         val floats = ArrayList<Float>(4)
         for (field in rectObj.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || field.type != java.lang.Float.TYPE) continue
@@ -1140,41 +1683,110 @@ object XMediaExtractor {
             floats += f
         }
         if (floats.size == 4 && floats[2] > floats[0] && floats[3] > floats[1]) {
-            return RectF(floats[0], floats[1], floats[2], floats[3])
+            return BoundsRect(floats[0], floats[1], floats[2], floats[3])
         }
         return null
     }
 
+    internal fun extractComposeRect(rectObj: Any?): RectF? {
+        if (rectObj is RectF) return rectObj
+        val b = extractComposeBoundsRect(rectObj) ?: return null
+        return RectF(b.left, b.top, b.right, b.bottom)
+    }
+
     private fun readSemanticsChildren(semNode: Any): List<Any> {
+        // 1. Standard unobfuscated getters
         for (mName in listOf("getChildren", "getReplacedChildren\$ui_release")) {
             val res = runCatching { semNode.javaClass.getMethod(mName).invoke(semNode) }.getOrNull() ?: continue
             if (res is List<*>) return res.filterNotNull()
         }
+        // 2. X 12.53 exact: SemanticsNode (`v`).i(false, false) -> List
+        runCatching {
+            val m = semNode.javaClass.getMethod("i", java.lang.Boolean.TYPE, java.lang.Boolean.TYPE)
+            m.isAccessible = true
+            if (List::class.java.isAssignableFrom(m.returnType)) m.invoke(semNode, false, false) else null
+        }.getOrNull()?.let { res ->
+            if (res is List<*>) return res.filterNotNull()
+        }
+        // 3. Structural fallback: any declared (Boolean, Boolean) -> List method
+        for (method in semNode.javaClass.declaredMethods) {
+            if (Modifier.isStatic(method.modifiers)) continue
+            val params = method.parameterTypes
+            if (params.size == 2 &&
+                params[0] == java.lang.Boolean.TYPE &&
+                params[1] == java.lang.Boolean.TYPE &&
+                List::class.java.isAssignableFrom(method.returnType)
+            ) {
+                val res = runCatching {
+                    method.isAccessible = true
+                    method.invoke(semNode, false, false)
+                }.getOrNull()
+                if (res is List<*>) return res.filterNotNull()
+            }
+        }
         return emptyList()
     }
 
-    private fun findLayoutNodeFromSemanticsNode(semNode: Any): Any? {
+    private fun findLayoutNodeFromSemanticsNode(semNode: Any, expectedLayoutNodeClass: Class<*>? = null): Any? {
         runCatching { semNode.javaClass.getMethod("getLayoutNode\$ui_release").invoke(semNode) }.getOrNull()?.let { return it }
+        // X 12.53 exact: field `c: androidx.compose.ui.node.i0` (LayoutNode)
+        readDeclaredFieldValue(semNode, "c")?.let { cVal ->
+            if (expectedLayoutNodeClass != null && expectedLayoutNodeClass.isInstance(cVal)) return cVal
+            if (cVal.javaClass.name.contains("LayoutNode") || isLayoutNodeLike(cVal)) return cVal
+        }
         for (field in semNode.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
             val v = runCatching {
                 field.isAccessible = true
                 field.get(semNode)
             }.getOrNull() ?: continue
-            if (v.javaClass.name.contains("LayoutNode")) return v
+            if (expectedLayoutNodeClass != null && expectedLayoutNodeClass.isInstance(v)) return v
+            if (v.javaClass.name.contains("LayoutNode") || isLayoutNodeLike(v)) return v
         }
         return null
     }
 
+    private fun isLayoutNodeLike(obj: Any?): Boolean {
+        if (obj == null) return false
+        val name = obj.javaClass.name
+        if (name.contains("LayoutNode") || name == "androidx.compose.ui.node.i0") return true
+        // X 12.53 structural: LayoutNode holds NodeChain (`H`) with Modifier.Node head (`f`) and outerCoordinator (`d`)
+        val hVal = readDeclaredFieldValue(obj, "H")
+        if (hVal != null && isNodeChainLike(hVal)) return true
+        return false
+    }
+
+    private fun isNodeChainLike(obj: Any?): Boolean {
+        if (obj == null) return false
+        val name = obj.javaClass.name
+        if (name.contains("NodeChain") || name == "androidx.compose.ui.node.j1") return true
+        if (name.startsWith("android.") || name.startsWith("java.")) return false
+        val hasOuter = readDeclaredFieldValue(obj, "d")?.let { isCoordinatorLike(it) } == true
+        val hasHead = readDeclaredFieldValue(obj, "f") != null
+        return hasOuter && hasHead
+    }
+
+    private fun isCoordinatorLike(obj: Any?): Boolean {
+        if (obj == null) return false
+        val name = obj.javaClass.name
+        if (name.contains("Coordinator") || name == "androidx.compose.ui.node.n1") return true
+        if (name.startsWith("android.") || name.startsWith("java.")) return false
+        return readCoordinatorSize(obj) != null
+    }
+
     internal fun isLayoutNodePlaced(node: Any): Boolean {
         runCatching {
-            val res = node.javaClass.getMethod("isPlaced").invoke(node)
+            val m = node.javaClass.getMethod("isPlaced")
+            m.isAccessible = true
+            val res = m.invoke(node)
             if (res is Boolean) return res
         }
         val coordinator = findNodeCoordinator(node)
         if (coordinator != null) {
             runCatching {
-                val res = coordinator.javaClass.getMethod("isAttached").invoke(coordinator)
+                val m = coordinator.javaClass.getMethod("isAttached")
+                m.isAccessible = true
+                val res = m.invoke(coordinator)
                 if (res is Boolean && !res) return false
             }
         }
@@ -1186,6 +1798,13 @@ object XMediaExtractor {
             composeHost.javaClass.getMethod("getRoot").invoke(composeHost)
         }.getOrNull()?.let { return it }
 
+        // In Compose, SemanticsOwner.rootLayoutNode (field `a`) IS AndroidComposeView.root
+        findComposeSemanticsOwner(composeHost)?.let { owner ->
+            readDeclaredFieldValue(owner, "a")?.let { aVal ->
+                if (isLayoutNodeLike(aVal)) return aVal
+            }
+        }
+
         var cls: Class<*>? = composeHost.javaClass
         var steps = 0
         while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
@@ -1195,7 +1814,7 @@ object XMediaExtractor {
                     field.isAccessible = true
                     field.get(composeHost)
                 }.getOrNull() ?: continue
-                if (value.javaClass.name.contains("LayoutNode")) {
+                if (value.javaClass.name.contains("LayoutNode") || isLayoutNodeLike(value)) {
                     return value
                 }
             }
@@ -1288,7 +1907,7 @@ object XMediaExtractor {
         parentY: Float,
         hostScreenX: Float,
         hostScreenY: Float
-    ): RectF? {
+    ): BoundsRect? {
         // Look for outerCoordinator / NodeCoordinator holding LayoutCoordinates / Placeable geometry
         val coordinator = findNodeCoordinator(node) ?: return null
         val (w, h) = readCoordinatorSize(coordinator) ?: return null
@@ -1296,13 +1915,13 @@ object XMediaExtractor {
 
         // Prefer exact LayoutCoordinates.localToRoot / localToWindow when unobfuscated
         readCoordinatorLocalPositionInRoot(coordinator, hostScreenX, hostScreenY)?.let { (absX, absY) ->
-            return RectF(absX, absY, absX + w, absY + h)
+            return BoundsRect(absX, absY, absX + w, absY + h)
         }
 
         val (relX, relY) = readCoordinatorPosition(coordinator, (w.toLong() shl 32) or (h.toLong() and 0xFFFFFFFFL))
         val left = parentX + relX
         val top = parentY + relY
-        return RectF(left, top, left + w, top + h)
+        return BoundsRect(left, top, left + w, top + h)
     }
 
     private fun readCoordinatorLocalPositionInRoot(
@@ -1333,10 +1952,41 @@ object XMediaExtractor {
         return null
     }
 
+    private fun findNodeChain(node: Any): Any? {
+        // X 12.53 exact: LayoutNode (`i0`).H -> NodeChain (`j1`)
+        readDeclaredFieldValue(node, "H")?.let { hVal ->
+            if (isNodeChainLike(hVal)) return hVal
+        }
+        for (field in node.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(node)
+            }.getOrNull() ?: continue
+            if (isNodeChainLike(v)) return v
+        }
+        return null
+    }
+
     private fun findNodeCoordinator(node: Any): Any? {
         runCatching {
             node.javaClass.getMethod("getOuterCoordinator\$ui_release").invoke(node)
         }.getOrNull()?.let { return it }
+
+        // X 12.53 exact: LayoutNode (`i0`).H (`j1` NodeChain).d (`n1` outerCoordinator)
+        findNodeChain(node)?.let { chain ->
+            readDeclaredFieldValue(chain, "d")?.let { dVal ->
+                if (isCoordinatorLike(dVal)) return dVal
+            }
+            for (nf in chain.javaClass.declaredFields) {
+                if (Modifier.isStatic(nf.modifiers) || nf.type.isPrimitive) continue
+                val nv = runCatching {
+                    nf.isAccessible = true
+                    nf.get(chain)
+                }.getOrNull() ?: continue
+                if (isCoordinatorLike(nv)) return nv
+            }
+        }
 
         for (field in node.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
@@ -1345,17 +1995,7 @@ object XMediaExtractor {
                 field.get(node)
             }.getOrNull() ?: continue
             val name = v.javaClass.name
-            if (name.contains("NodeChain")) {
-                // NodeChain holds outerCoordinator (a NodeCoordinator subclass)
-                for (nf in v.javaClass.declaredFields) {
-                    if (Modifier.isStatic(nf.modifiers) || nf.type.isPrimitive) continue
-                    val nv = runCatching {
-                        nf.isAccessible = true
-                        nf.get(v)
-                    }.getOrNull() ?: continue
-                    if (nv.javaClass.name.contains("Coordinator")) return nv
-                }
-            } else if (name.contains("Coordinator")) {
+            if (name.contains("Coordinator") || name == "androidx.compose.ui.node.n1") {
                 return v
             }
         }
@@ -1470,8 +2110,45 @@ object XMediaExtractor {
 
     private fun extractXMediaFromLayoutNode(node: Any, checkDiskFiles: Boolean = true): ExtractedXMediaHints {
         val hints = ExtractedXMediaHints()
+        val chain = findNodeChain(node)
+        if (chain != null) {
+            // Walk Modifier.Node linked list: NodeChain (`j1`).f (head) -> follow `f` (child), checking `n: Boolean` (attached)
+            val head = readDeclaredFieldValue(chain, "f") ?: run {
+                chain.javaClass.declaredFields.firstNotNullOfOrNull { f ->
+                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) return@firstNotNullOfOrNull null
+                    val v = runCatching {
+                        f.isAccessible = true
+                        f.get(chain)
+                    }.getOrNull() ?: return@firstNotNullOfOrNull null
+                    val vName = v.javaClass.name
+                    if (vName == "androidx.compose.ui.s" || vName.contains("Modifier")) v else null
+                }
+            }
+            if (head != null) {
+                val visitedChain = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                var modNode: Any? = head
+                var hops = 0
+                while (modNode != null && hops < 40 && visitedChain.add(modNode)) {
+                    val isAttached = readDeclaredBooleanField(modNode, "n") ?: true
+                    if (isAttached) {
+                        val nodeVisited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                        // Scan this Modifier.Node's own fields without wandering into parent/child/coordinator boilerplate
+                        scanModifierNodeFields(
+                            modNode = modNode,
+                            visited = nodeVisited,
+                            hints = hints,
+                            checkDiskFiles = checkDiskFiles
+                        )
+                    }
+                    modNode = readDeclaredFieldValue(modNode, "f")
+                    hops++
+                }
+                if (hints.hasAny) return hints
+            }
+        }
+
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        // Inspect the node's Modifier / NodeChain head (do not walk into child LayoutNodes)
+        // Fallback: inspect named Modifier / NodeChain / Painter fields (do not walk into child LayoutNodes)
         for (field in node.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
             val value = runCatching {
@@ -1480,11 +2157,49 @@ object XMediaExtractor {
             }.getOrNull() ?: continue
             val clsName = value.javaClass.name
             if (clsName.contains("LayoutNode") || clsName.contains("MutableVector")) continue
-            if (clsName.contains("Modifier") || clsName.contains("NodeChain") || clsName.contains("Painter")) {
+            if (clsName.contains("Modifier") || clsName.contains("NodeChain") || clsName.contains("Painter") ||
+                clsName == "androidx.compose.ui.node.j1" || clsName == "androidx.compose.ui.s"
+            ) {
                 scanObjectIntoHints(value, depth = 0, maxDepth = 5, visited = visited, hints = hints, checkDiskFiles = checkDiskFiles)
             }
         }
         return hints
+    }
+
+    private fun scanModifierNodeFields(
+        modNode: Any,
+        visited: MutableSet<Any>,
+        hints: ExtractedXMediaHints,
+        checkDiskFiles: Boolean
+    ) {
+        visited.add(modNode)
+        var cur: Class<*>? = modNode.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 5) {
+            val isBaseModifierNode = cur.name == "androidx.compose.ui.s" || cur.name.endsWith(".Modifier\$Node")
+            if (isBaseModifierNode) break
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.isSynthetic || field.type.isPrimitive) continue
+                // Skip Modifier.Node tree/coordinator links (parent `e`, child `f`, coordinator `h`)
+                // so the outer chain loop controls attachment filtering and avoids wasting scan budget.
+                val fName = field.name
+                if ((fName == "e" || fName == "f" || fName == "h") &&
+                    field.type != String::class.java &&
+                    field.type != Uri::class.java &&
+                    field.type != File::class.java &&
+                    field.type != Bitmap::class.java
+                ) {
+                    continue
+                }
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(modNode)
+                }.getOrNull() ?: continue
+                scanObjectIntoHints(v, depth = 1, maxDepth = 6, visited = visited, hints = hints, checkDiskFiles = checkDiskFiles)
+            }
+            cur = cur.superclass
+            steps++
+        }
     }
 
     internal fun scanObjectForXMedia(
@@ -1546,12 +2261,19 @@ object XMediaExtractor {
         }
 
         val clsName = obj.javaClass.name
+        val shortName = clsName.substringAfterLast('$').substringAfterLast('.')
         if (depth > 0 && (
                 obj is Context ||
                     obj is View ||
                     obj is ClassLoader ||
                     obj is Thread ||
-                    clsName.contains("LayoutNode") ||
+                    shortName.contains("LayoutNode") ||
+                    clsName == "androidx.compose.ui.node.i0" ||
+                    clsName == "androidx.compose.ui.node.j1" ||
+                    clsName == "androidx.compose.ui.node.n1" ||
+                    shortName.contains("Coordinator") ||
+                    shortName.contains("SemanticsOwner") ||
+                    clsName == "androidx.compose.ui.semantics.w" ||
                     clsName.startsWith("android.os.") ||
                     clsName.startsWith("java.lang.reflect.")
                 )
@@ -1586,7 +2308,7 @@ object XMediaExtractor {
             hops < 6
         ) {
             for (field in cur.declaredFields) {
-                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                if (Modifier.isStatic(field.modifiers) || field.isSynthetic || field.type.isPrimitive) continue
                 val v = runCatching {
                     field.isAccessible = true
                     field.get(obj)

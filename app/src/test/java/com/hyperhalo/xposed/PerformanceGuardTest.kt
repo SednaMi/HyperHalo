@@ -430,10 +430,58 @@ class PerformanceGuardTest {
     }
 
     @Test
-    fun `resolveInflightPreExtractWaitMs gives live photo and X captures 1400ms budget`() {
-        assertEquals(1400L, resolveInflightPreExtractWaitMs(isLivePkg = true, isXPkg = false))
-        assertEquals(1400L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = true))
-        assertEquals(320L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = false))
+    fun `resolveInflightPreExtractWaitMs caps drag wait at 180ms for instant lifted card`() {
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = true, isXPkg = false))
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = true))
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = false))
+    }
+
+    @Test
+    fun `Douyin idx 0 loaded static miss does not skip liveHits slot 1 while still blocking animated leaks`() {
+        // When idx=0 is static image and idx=1 is a live-photo player view in Douyin,
+        // do NOT break at idx=0 so LivePhotoExtractor runs on idx=1.
+        assertFalse(
+            shouldBreakAfterIdx0StaticMiss(
+                isLivePkg = true,
+                idx = 0,
+                isLoadedStatic = true,
+                hasNextLiveCandidate = true
+            )
+        )
+        // But block AnimatedMediaExtractor on idx >= 1 so Douyin's 156x156 shield GIF can never leak.
+        assertTrue(shouldSkipAnimatedOnFallbackView(blockAnimatedAfterIdx0Static = true, idx = 1))
+        assertTrue(shouldSkipAnimatedOnFallbackView(blockAnimatedAfterIdx0Static = true, idx = 2))
+        assertFalse(shouldSkipAnimatedOnFallbackView(blockAnimatedAfterIdx0Static = true, idx = 0))
+        assertFalse(shouldSkipAnimatedOnFallbackView(blockAnimatedAfterIdx0Static = false, idx = 1))
+
+        // If there is no live candidate at idx=1 (or not a live pkg), break immediately at idx=0.
+        assertTrue(
+            shouldBreakAfterIdx0StaticMiss(
+                isLivePkg = true,
+                idx = 0,
+                isLoadedStatic = true,
+                hasNextLiveCandidate = false
+            )
+        )
+        assertTrue(
+            shouldBreakAfterIdx0StaticMiss(
+                isLivePkg = false,
+                idx = 0,
+                isLoadedStatic = true,
+                hasNextLiveCandidate = true
+            )
+        )
+    }
+
+    @Test
+    fun `PortalOverlayController shouldUpgradeSessionMatch enforces sourcePkg and touch proximity`() {
+        val fn = com.hyperhalo.overlay.PortalOverlayController.Companion::shouldUpgradeSessionMatch
+        assertTrue(fn("com.xingin.xhs", 500f, 800f, "com.xingin.xhs", 520f, 815f, 200f))
+        assertTrue(fn("com.xingin.xhs", 500f, 800f, "com.xingin.xhs", -1f, -1f, 200f))
+        assertTrue(fn("com.xingin.xhs", -1f, -1f, "com.xingin.xhs", 520f, 815f, 200f))
+        assertFalse(fn("com.xingin.xhs", 500f, 800f, "com.xingin.xhs", 900f, 1200f, 200f))
+        assertFalse(fn("com.xingin.xhs", 500f, 800f, "com.ss.android.ugc.aweme", 500f, 800f, 200f))
+        assertFalse(fn("", 500f, 800f, "", 500f, 800f, 200f))
     }
 
     @Test
