@@ -138,23 +138,117 @@ object AnimatedMediaExtractor {
         }
     }
 
+    internal class WeakIdentityByteCache<K : Any>(
+        private val maxEntries: Int,
+        private val maxTotalBytes: Int
+    ) {
+        private class KeyRef<K : Any>(referent: K) : java.lang.ref.WeakReference<K>(referent) {
+            val identityHash: Int = System.identityHashCode(referent)
+
+            override fun hashCode(): Int = identityHash
+
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is KeyRef<*>) return false
+                val a = get() ?: return false
+                val b = other.get() ?: return false
+                return a === b
+            }
+        }
+
+        private val map = LinkedHashMap<KeyRef<K>, ByteArray>(maxEntries + 4, 0.75f, true)
+        var totalBytes: Int = 0
+            private set
+
+        @Synchronized
+        fun size(): Int {
+            pruneCollected()
+            return map.size
+        }
+
+        @Synchronized
+        operator fun get(key: K): ByteArray? {
+            pruneCollected()
+            return map[KeyRef(key)]
+        }
+
+        @Synchronized
+        operator fun contains(key: K): Boolean {
+            pruneCollected()
+            return map.containsKey(KeyRef(key))
+        }
+
+        @Synchronized
+        operator fun set(key: K, value: ByteArray) {
+            if (value.size > maxTotalBytes) return
+            pruneCollected()
+            val ref = KeyRef(key)
+            val prev = map.put(ref, value)
+            if (prev != null) {
+                totalBytes -= prev.size
+            }
+            totalBytes += value.size
+            evictIfNeeded()
+        }
+
+        @Synchronized
+        fun remove(key: K): ByteArray? {
+            pruneCollected()
+            val removed = map.remove(KeyRef(key))
+            if (removed != null) {
+                totalBytes -= removed.size
+            }
+            return removed
+        }
+
+        private fun pruneCollected() {
+            val iter = map.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.key.get() == null) {
+                    totalBytes -= entry.value.size
+                    iter.remove()
+                }
+            }
+        }
+
+        private fun evictIfNeeded() {
+            val iter = map.entries.iterator()
+            while (iter.hasNext() && (map.size > maxEntries || totalBytes > maxTotalBytes)) {
+                val eldest = iter.next()
+                totalBytes -= eldest.value.size
+                iter.remove()
+            }
+        }
+    }
+
+    private data class ImageDecoderSourceFields(
+        val fileFields: List<java.lang.reflect.Field>,
+        val bufferFields: List<java.lang.reflect.Field>
+    )
+
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
     private const val MAX_STATIC_ORIGINAL_BYTES = 20L * 1024L * 1024L
     private const val MIN_STATIC_ORIGINAL_BYTES = 1024L
     private const val MIN_STATIC_LONG_SIDE = 240
     private const val MIN_STATIC_SHORT_SIDE = 80
     private const val MAX_CACHED_BYTES = 2 * 1024 * 1024
+    private const val DRAWABLE_BYTE_CACHE_MAX_ENTRIES = 10
+    private const val DRAWABLE_BYTE_CACHE_TOTAL_BYTES = 6 * 1024 * 1024
     private const val WECHAT_SINGLE_CACHE_TOTAL_BYTES = 4 * 1024 * 1024
-    private const val CACHE_ROOT_TTL_MS = 120_000L
+    private const val CACHE_ROOT_EMPTY_RETRY_MS = 30_000L
     private const val CLASS_CACHE_MAX = 512
     private const val SCAN_VISITED_LIMIT = 450
-    private const val MAX_ENCODE_FRAMES = 28
+    private const val MAX_ENCODE_FRAMES = 24
     private const val MAX_ENCODE_SIDE = 300
     private const val MAX_DECODE_SIDE = 512
     private const val DEFAULT_FRAME_DELAY_MS = 80
     private const val WECHAT_CACHE_MAX = 12
+    private const val TINY_ICON_MAX_SIDE_PX = 200
+    private const val LARGE_VIEW_MIN_SIDE_PX = 300
 
     private val frescoRootsCache = ConcurrentHashMap<String, CachedRoots>()
+    private val imageDecoderSourceFieldCache = ConcurrentHashMap<Class<*>, ImageDecoderSourceFields>()
     private val warmRootsStarted = AtomicBoolean(false)
     private val runtimeHooksInstalled = AtomicBoolean(false)
     private val imageDecoderHookInstalled = AtomicBoolean(false)
@@ -164,16 +258,24 @@ object AnimatedMediaExtractor {
     private val loadingOrPlaceholderClassCache = WeakHashMap<Class<*>, Boolean>()
     private val drawableSourceFiles: MutableMap<Any, File> =
         Collections.synchronizedMap(WeakHashMap<Any, File>())
-    private val drawableSourceBytes: MutableMap<Any, ByteArray> =
-        Collections.synchronizedMap(WeakHashMap<Any, ByteArray>())
-    private val encodedDrawableGifCache: MutableMap<Drawable, ByteArray> =
-        Collections.synchronizedMap(WeakHashMap<Drawable, ByteArray>())
-    private val wechatDrawableBytes: MutableMap<Any, ByteArray> =
-        Collections.synchronizedMap(WeakHashMap<Any, ByteArray>())
+    private val drawableSourceBytes = WeakIdentityByteCache<Any>(
+        maxEntries = DRAWABLE_BYTE_CACHE_MAX_ENTRIES,
+        maxTotalBytes = DRAWABLE_BYTE_CACHE_TOTAL_BYTES
+    )
+    private val encodedDrawableGifCache = WeakIdentityByteCache<Drawable>(
+        maxEntries = DRAWABLE_BYTE_CACHE_MAX_ENTRIES,
+        maxTotalBytes = DRAWABLE_BYTE_CACHE_TOTAL_BYTES
+    )
+    private val wechatDrawableBytes = WeakIdentityByteCache<Any>(
+        maxEntries = WECHAT_CACHE_MAX,
+        maxTotalBytes = WECHAT_SINGLE_CACHE_TOTAL_BYTES
+    )
     private val wechatDrawablePaths: MutableMap<Any, String> =
         Collections.synchronizedMap(WeakHashMap<Any, String>())
-    private val wechatViewBytes: MutableMap<View, ByteArray> =
-        Collections.synchronizedMap(WeakHashMap<View, ByteArray>())
+    private val wechatViewBytes = WeakIdentityByteCache<View>(
+        maxEntries = WECHAT_CACHE_MAX,
+        maxTotalBytes = WECHAT_SINGLE_CACHE_TOTAL_BYTES
+    )
     private val wechatViewFiles: MutableMap<View, File> =
         Collections.synchronizedMap(WeakHashMap<View, File>())
     private val wechatCacheKeyLock = Any()
@@ -298,67 +400,94 @@ object AnimatedMediaExtractor {
         return hookedAny
     }
 
-    private fun recordAnimatedImageDecoderSource(drawable: AnimatedImageDrawable, source: Any) {
-        var cur: Class<*>? = source.javaClass
+    private fun getImageDecoderSourceFields(sourceClass: Class<*>): ImageDecoderSourceFields {
+        imageDecoderSourceFieldCache[sourceClass]?.let { return it }
+        val fileFields = ArrayList<java.lang.reflect.Field>(2)
+        val bufferFields = ArrayList<java.lang.reflect.Field>(2)
+        var cur: Class<*>? = sourceClass
         var steps = 0
-        var fallbackBuffer: ByteBuffer? = null
         while (cur != null && cur != Any::class.java && steps < 4) {
-            val fields = cur.declaredFields
-            // Prefer well-known field names first.
-            val ordered = fields.sortedBy { f ->
-                when (f.name) {
-                    "mFile" -> 0
-                    "mBuffer" -> 1
-                    else -> 2
-                }
-            }
-            for (field in ordered) {
+            for (field in cur.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                val value = runCatching {
-                    field.isAccessible = true
-                    field.get(source)
-                }.getOrNull() ?: continue
-                if (value is File && value.isFile && value.length() in 16L..MAX_MEDIA_BYTES) {
-                    drawableSourceFiles[drawable] = value
-                    return
-                }
-                if (value is ByteBuffer && fallbackBuffer == null) {
-                    fallbackBuffer = value
+                val fType = field.type
+                when {
+                    File::class.java.isAssignableFrom(fType) -> {
+                        runCatching { field.isAccessible = true }
+                        if (field.name == "mFile") fileFields.add(0, field) else fileFields.add(field)
+                    }
+                    ByteBuffer::class.java.isAssignableFrom(fType) -> {
+                        runCatching { field.isAccessible = true }
+                        if (field.name == "mBuffer") bufferFields.add(0, field) else bufferFields.add(field)
+                    }
                 }
             }
             cur = cur.superclass
             steps++
         }
-        val buf = fallbackBuffer ?: return
-        val dup = buf.asReadOnlyBuffer()
-        dup.rewind()
-        val remaining = dup.remaining()
-        if (remaining in 16..MAX_CACHED_BYTES) {
-            val bytes = ByteArray(remaining)
-            dup.get(bytes)
-            drawableSourceBytes[drawable] = bytes
+        val cached = ImageDecoderSourceFields(fileFields, bufferFields)
+        if (imageDecoderSourceFieldCache.size < 64) {
+            imageDecoderSourceFieldCache[sourceClass] = cached
+        }
+        return cached
+    }
+
+    private fun recordAnimatedImageDecoderSource(drawable: AnimatedImageDrawable, source: Any) {
+        val cachedFields = getImageDecoderSourceFields(source.javaClass)
+        for (field in cachedFields.fileFields) {
+            val value = runCatching { field.get(source) as? File }.getOrNull() ?: continue
+            drawableSourceFiles[drawable] = value
+            return
+        }
+        for (field in cachedFields.bufferFields) {
+            val buf = runCatching { field.get(source) as? ByteBuffer }.getOrNull() ?: continue
+            val dup = buf.asReadOnlyBuffer()
+            dup.rewind()
+            val remaining = dup.remaining()
+            if (remaining in 16..MAX_CACHED_BYTES) {
+                val bytes = ByteArray(remaining)
+                dup.get(bytes)
+                drawableSourceBytes[drawable] = bytes
+                return
+            }
         }
     }
 
     private fun recordStaticImageDecoderFile(drawable: Drawable, source: Any) {
-        var cur: Class<*>? = source.javaClass
-        var steps = 0
-        while (cur != null && cur != Any::class.java && steps < 4) {
-            val ordered = cur.declaredFields.sortedBy { f -> if (f.name == "mFile") 0 else 1 }
-            for (field in ordered) {
-                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                val value = runCatching {
-                    field.isAccessible = true
-                    field.get(source)
-                }.getOrNull() ?: continue
-                if (value is File && value.isFile && value.length() in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) {
-                    drawableSourceFiles[drawable] = value
-                    return
-                }
-            }
-            cur = cur.superclass
-            steps++
+        val cachedFields = getImageDecoderSourceFields(source.javaClass)
+        for (field in cachedFields.fileFields) {
+            val value = runCatching { field.get(source) as? File }.getOrNull() ?: continue
+            // Defer File.isFile()/length() stat() checks until capture time to keep decode hot-path zero-I/O.
+            drawableSourceFiles[drawable] = value
+            return
         }
+    }
+
+    /**
+     * Detects VVC/H.266 still images (`ftypvvic` / `vvi1` / `vvc1` / `vvs1`) served by Douyin's
+     * Fresco CDN. Android's `BitmapFactory` / `ImageDecoder` cannot decode `ftypvvic` from raw
+     * disk bytes, so callers must reject the raw cache file and fall back to the decoded `Bitmap`.
+     */
+    internal fun isUnsupportedVvcStillImage(bytes: ByteArray): Boolean {
+        if (bytes.size < 16 || !matchesAscii4(bytes, 4, 'f', 't', 'y', 'p')) return false
+        val boxSize = ((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF)
+        val ftypEnd = if (boxSize in 16..128) min(boxSize, bytes.size) else min(bytes.size, 64)
+        fun isVvcBrand(offset: Int): Boolean {
+            if (offset + 4 > ftypEnd) return false
+            return matchesAscii4(bytes, offset, 'v', 'v', 'i', 'c') ||
+                matchesAscii4(bytes, offset, 'v', 'v', 'i', '1') ||
+                matchesAscii4(bytes, offset, 'v', 'v', 'c', '1') ||
+                matchesAscii4(bytes, offset, 'v', 'v', 's', '1')
+        }
+        if (isVvcBrand(8)) return true
+        var off = 16
+        while (off + 4 <= ftypEnd) {
+            if (isVvcBrand(off)) return true
+            off += 4
+        }
+        return false
     }
 
     internal fun detectStaticOriginalImageExt(bytes: ByteArray): String? {
@@ -370,6 +499,8 @@ object AnimatedMediaExtractor {
         ) {
             return null
         }
+        // Reject VVC/H.266 still images (ftypvvic) which Android cannot natively decode from disk.
+        if (isUnsupportedVvcStillImage(bytes)) return null
         // JPEG
         if (bytes[0] == 0xFF.toByte() &&
             bytes[1] == 0xD8.toByte() &&
@@ -396,17 +527,17 @@ object AnimatedMediaExtractor {
             if (containsAscii(bytes, min(bytes.size, 512), "ANMF")) return null
             return "webp"
         }
-        // HEIF / HEIC
+        // Static HEIF / HEIC (reject animated msf1/avis sequences & VVC still images)
         if (bytes.size >= 16 &&
             bytes[4] == 'f'.code.toByte() &&
             bytes[5] == 't'.code.toByte() &&
             bytes[6] == 'y'.code.toByte() &&
             bytes[7] == 'p'.code.toByte()
         ) {
+            if (detectContainerFormat(bytes) == "heif-seq") return null
             if (matchesAscii4(bytes, 8, 'h', 'e', 'i', 'c') ||
                 matchesAscii4(bytes, 8, 'h', 'e', 'i', 'x') ||
-                matchesAscii4(bytes, 8, 'm', 'i', 'f', '1') ||
-                matchesAscii4(bytes, 8, 'm', 's', 'f', '1')
+                matchesAscii4(bytes, 8, 'm', 'i', 'f', '1')
             ) {
                 return "heic"
             }
@@ -454,31 +585,34 @@ object AnimatedMediaExtractor {
             scanObjectForStaticFile(view, depth = 0, visited = visited)?.let { return it }
         }
 
-        // 4. High-res in-memory Bitmap fallback (only when no disk file was found)
+        // 4. High-res in-memory Bitmap fallback (also covers Douyin ftypvvic slides whose disk bytes are un-decodable)
         if (!isCancelled()) {
-            for (d in drawables) {
-                val bmp = (d as? BitmapDrawable)?.bitmap ?: continue
-                if (bmp.isRecycled) continue
-                val w = bmp.width
-                val h = bmp.height
-                if (max(w, h) >= 900 && w.toLong() * h.toLong() >= 480_000L) {
+            val bestBmp = drawables
+                .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (bestBmp != null) {
+                val w = bestBmp.width
+                val h = bestBmp.height
+                val minLong = if (isFresco) 320 else 900
+                val minPixels = if (isFresco) 100_000L else 480_000L
+                if (max(w, h) >= minLong && w.toLong() * h.toLong() >= minPixels) {
                     val (outW, outH) = computeCaptureTargetSize(w, h)
                     val safeBmp = runCatching {
-                        val sw = if (bmp.config == Bitmap.Config.HARDWARE) {
-                            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
+                        val sw = if (bestBmp.config == Bitmap.Config.HARDWARE) {
+                            bestBmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
                         } else {
-                            bmp
+                            bestBmp
                         }
                         val scaled = if (outW != sw.width || outH != sw.height) {
                             Bitmap.createScaledBitmap(sw, outW, outH, true).also {
-                                if (sw !== bmp && it !== sw && !sw.isRecycled) sw.recycle()
+                                if (sw !== bestBmp && it !== sw && !sw.isRecycled) sw.recycle()
                             }
                         } else {
                             sw
                         }
                         val baos = ByteArrayOutputStream()
                         val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 96, baos)
-                        if (scaled !== bmp && !scaled.isRecycled) scaled.recycle()
+                        if (scaled !== bestBmp && !scaled.isRecycled) scaled.recycle()
                         if (ok) baos.toByteArray() else null
                     }.getOrNull()
                     if (safeBmp != null && safeBmp.size >= MIN_STATIC_ORIGINAL_BYTES) {
@@ -501,6 +635,7 @@ object AnimatedMediaExtractor {
                 val n = input.read(buf)
                 if (n <= 0) ByteArray(0) else buf.copyOf(n)
             }
+            if (isUnsupportedVvcStillImage(header)) return@runCatching null
             val ext = detectStaticOriginalImageExt(header) ?: return@runCatching null
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, opts)
@@ -684,14 +819,27 @@ object AnimatedMediaExtractor {
                     pTypes[0] == String::class.java &&
                     pTypes[1] == java.lang.Boolean.TYPE &&
                     pTypes[2] == String::class.java)
-            if (!isBytesSetter && !isFileSetter) continue
+            val isBitmapOrResReset = (method.name == "setImageBitmap" && pTypes.size == 1) ||
+                (method.name == "setImageResource" && pTypes.size == 1 && pTypes[0] == java.lang.Integer.TYPE)
+            val isDrawableReset = method.name == "setImageDrawable" && pTypes.size == 1 &&
+                Drawable::class.java.isAssignableFrom(pTypes[0])
+            if (!isBytesSetter && !isFileSetter && !isBitmapOrResReset && !isDrawableReset) continue
 
             runCatching {
                 xposed.hook(method).intercept { chain ->
                     val res = chain.proceed()
                     runCatching {
                         val view = chain.thisObject as? View ?: return@runCatching
-                        if (isBytesSetter) {
+                        if (isBitmapOrResReset) {
+                            wechatViewBytes.remove(view)
+                            wechatViewFiles.remove(view)
+                        } else if (isDrawableReset) {
+                            val d = chain.getArg(0) as? Drawable
+                            if (d == null || !isLikelyAnimatedDrawable(d, 0)) {
+                                wechatViewBytes.remove(view)
+                                wechatViewFiles.remove(view)
+                            }
+                        } else if (isBytesSetter) {
                             val bytes = chain.getArg(0) as? ByteArray ?: return@runCatching
                             if (bytes.size in 16..MAX_MEDIA_BYTES.toInt()) {
                                 wechatViewFiles.remove(view)
@@ -1261,13 +1409,36 @@ object AnimatedMediaExtractor {
         return false
     }
 
-    fun extractFromView(view: View): ExtractedMedia? =
-        extractFromViewWithDiagnostics(view).media
+    fun extractFromView(
+        view: View,
+        allowUiFrameSampling: Boolean = true,
+        isCancelled: () -> Boolean = { false }
+    ): ExtractedMedia? =
+        extractFromViewWithDiagnostics(
+            view = view,
+            allowUiFrameSampling = allowUiFrameSampling,
+            isCancelled = isCancelled
+        ).media
 
     fun extractFromViewWithDiagnostics(
         view: View,
         isCancelled: () -> Boolean = { false }
+    ): ExtractionResult = extractFromViewWithDiagnostics(
+        view = view,
+        allowUiFrameSampling = true,
+        isCancelled = isCancelled
+    )
+
+    fun extractFromViewWithDiagnostics(
+        view: View,
+        allowUiFrameSampling: Boolean,
+        isCancelled: () -> Boolean = { false }
     ): ExtractionResult {
+        val viewW = view.width
+        val viewH = view.height
+        val hostPkg = runCatching {
+            view.context?.applicationContext?.packageName ?: view.context?.packageName
+        }.getOrNull().orEmpty()
         val ownKeyedTags = collectKeyedTags(view)
         val controllerPair = findControllerInfo(view, ownKeyedTags)
         val controllers = controllerPair.controllers
@@ -1293,10 +1464,18 @@ object AnimatedMediaExtractor {
             if (hit.format == "gif") {
                 val raw = hit.bytes ?: hit.file?.let { runCatching { it.readBytes() }.getOrNull() }
                 if (raw != null && raw.size >= 16) {
+                    val dims = parseAnimatedDimensions(raw, "gif")
+                    if (dims != null && isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
+                        return null
+                    }
                     return ExtractionResult(ExtractedMedia("gif", raw), hit.source)
                 }
             } else if (fallbackContainer == null) {
-                fallbackContainer = hit
+                val headerBytes = hit.bytes ?: hit.file?.let { readHeaderPrefix(it, 64) }
+                val dims = headerBytes?.let { parseAnimatedDimensions(it, hit.format) }
+                if (dims == null || !isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
+                    fallbackContainer = hit
+                }
             }
             return null
         }
@@ -1393,7 +1572,7 @@ object AnimatedMediaExtractor {
         // already-matched real Fresco sticker (e.g. webp/heif-seq) cannot be overwritten by a stray GIF.
         val frescoRoots = findFrescoCacheRoots(view.context)
         if (ownUrls.isNotEmpty() || ownResourceIds.isNotEmpty()) {
-            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
+            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
         }
@@ -1431,18 +1610,29 @@ object AnimatedMediaExtractor {
             if (isCancelled()) return ExtractionResult(null, "cancelled")
 
             // Phase 4: match any newly discovered view-owned URLs & resourceIds
-            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots)?.let { hit ->
+            lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
         }
 
         if (isCancelled()) return ExtractionResult(null, "cancelled")
 
-        // Phase 5: only if own scan missed, inspect parent/grandparent tags with separate URL bucket
-        val parentView = view.parent as? View
-        val grandParentView = parentView?.parent as? View
-        val parentKeyedTags = collectKeyedTags(parentView) + collectKeyedTags(grandParentView)
-        if (fallbackContainer == null && (parentView?.tag != null || parentKeyedTags.isNotEmpty())) {
+        val drawableList = if (isFrescoHierarchy && controllerDrawables.isNotEmpty()) {
+            controllerDrawables
+        } else {
+            drawables.toList()
+        }
+        val hasAnimatedDrawable = drawableList.any { isAnimatedMultiFrameCandidate(it) }
+
+        // Phase 5: only if own scan missed, inspect parent/grandparent tags with separate URL bucket.
+        // Skip Phase 5 on Douyin/XHS static photo views so feed/Aweme ViewHolder metadata
+        // (e.g. shield/badge/watermark icons) cannot leak onto static photo slides.
+        val skipParentScan = (hostPkg == PKG_DOUYIN || hostPkg == PKG_DOUYIN_LITE || hostPkg == PKG_XIAOHONGSHU) &&
+            !hasAnimatedDrawable
+        val parentView = if (skipParentScan) null else view.parent as? View
+        val grandParentView = if (skipParentScan) null else parentView?.parent as? View
+        val parentKeyedTags = if (skipParentScan) emptyList() else collectKeyedTags(parentView) + collectKeyedTags(grandParentView)
+        if (!skipParentScan && fallbackContainer == null && (parentView?.tag != null || parentKeyedTags.isNotEmpty())) {
             val visitedParent = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
             val parentRoots = ArrayList<Any>(parentKeyedTags.size + 1).apply {
                 parentView?.tag?.let { add(it) }
@@ -1460,7 +1650,7 @@ object AnimatedMediaExtractor {
                     handleHit(hit)?.let { return it }
                 }
             }
-            lookupFrescoCandidates(parentUrls, parentResourceIds, frescoRoots)?.let { hit ->
+            lookupFrescoCandidates(parentUrls, parentResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
         }
@@ -1468,18 +1658,19 @@ object AnimatedMediaExtractor {
         // Tier 2: Real GIF89a Frame Encoding whenever:
         // (a) matched disk container is heif-seq or webp, OR
         // (b) drawables contains a live multi-frame animated drawable (AnimatedDrawable2, GifDrawable, etc.)
-        val drawableList = if (isFrescoHierarchy && controllerDrawables.isNotEmpty()) {
-            controllerDrawables
-        } else {
-            drawables.toList()
-        }
-        val hasAnimatedDrawable = drawableList.any { isAnimatedMultiFrameCandidate(it) }
         val diskHit = fallbackContainer
 
         if (diskHit != null || hasAnimatedDrawable) {
             if (isCancelled()) return ExtractionResult(null, "cancelled")
             // Tier 2a: Render live frames directly from animated drawable backend -> GIF89a
-            extractGifFromLiveAnimatedDrawables(drawableList, isCancelled)?.let { (gifBytes, source) ->
+            // (skipped during passive 110ms pre-extract to avoid UI-thread frame drops)
+            extractGifFromLiveAnimatedDrawables(
+                drawables = drawableList,
+                allowUiFrameSampling = allowUiFrameSampling,
+                viewW = viewW,
+                viewH = viewH,
+                isCancelled = isCancelled
+            )?.let { (gifBytes, source) ->
                 return ExtractionResult(ExtractedMedia("gif", gifBytes), source)
             }
 
@@ -1578,8 +1769,8 @@ object AnimatedMediaExtractor {
         }
 
         val directDrawable = (view as? ImageView)?.drawable
-        val isStaticRecycledBitmap = directDrawable is BitmapDrawable && directDrawable !is Animatable
-        if (isStaticRecycledBitmap) {
+        val isStaleRecycledWeChatView = directDrawable == null || !isLikelyAnimatedDrawable(directDrawable, 0)
+        if (isStaleRecycledWeChatView) {
             wechatViewBytes.remove(view)
             wechatViewFiles.remove(view)
         } else {
@@ -1598,7 +1789,7 @@ object AnimatedMediaExtractor {
             }
         }
 
-        if (!isStaticRecycledBitmap) {
+        if (!isStaleRecycledWeChatView) {
             wechatViewFiles[view]?.let { file ->
                 tryResolveWeChatPath(file.path, cl, "wc-viewfile", drawables.firstOrNull(), diagOut = diagOut, isCancelled = isCancelled)?.let { return it }
             }
@@ -2044,15 +2235,15 @@ object AnimatedMediaExtractor {
     }
 
     /**
-     * Populates [frescoRootsCache] off the main thread before the user's first long-press
-     * so Douyin/Xiaohongshu cold-start GIF extraction does not pay directory scan latency.
+     * Populates [frescoRootsCache] off the main thread once per process lifetime so
+     * Douyin/Xiaohongshu cold-start GIF extraction does not pay repeated directory scans on resume.
      */
     fun warmCacheRootsAsync(context: Context) {
         val appCtx = context.applicationContext ?: context
         val pkg = appCtx.packageName.orEmpty()
         val now = System.currentTimeMillis()
         frescoRootsCache[pkg]?.let { cached ->
-            if (now - cached.timestampMs < CACHE_ROOT_TTL_MS) return
+            if (cached.roots.isNotEmpty() || now - cached.timestampMs < CACHE_ROOT_EMPTY_RETRY_MS) return
         }
         if (!warmRootsStarted.compareAndSet(false, true)) return
         Thread({
@@ -2073,26 +2264,56 @@ object AnimatedMediaExtractor {
         val pkg = context.packageName.orEmpty()
         val now = System.currentTimeMillis()
         frescoRootsCache[pkg]?.let { cached ->
-            if (now - cached.timestampMs < CACHE_ROOT_TTL_MS) {
+            if (cached.roots.isNotEmpty() || now - cached.timestampMs < CACHE_ROOT_EMPTY_RETRY_MS) {
                 return cached.roots
             }
         }
 
         val roots = LinkedHashSet<File>()
         val baseDirs = listOfNotNull(
-            runCatching { context.cacheDir }.getOrNull(),
             runCatching { context.externalCacheDir }.getOrNull(),
-            runCatching { context.filesDir }.getOrNull(),
-            runCatching { context.getExternalFilesDir(null) }.getOrNull()
+            runCatching { context.cacheDir }.getOrNull(),
+            runCatching { context.getExternalFilesDir(null) }.getOrNull(),
+            runCatching { context.filesDir }.getOrNull()
         )
 
+        // Probe known active Fresco disk cache roots first so unsorted dir budgets never drop them.
+        val knownSubpaths = listOf(
+            "picture/fresco_cache",
+            "picture/im_fresco_cache",
+            "picture/fresco_small_cache",
+            "image_manager_disk_cache",
+            "image_manager_disk_cache_small",
+            "image_manager_disk_cache_static",
+            "fresco_cache",
+            "fresco",
+            "image_cache"
+        )
+        for (base in baseDirs) {
+            if (!base.isDirectory) continue
+            for (sub in knownSubpaths) {
+                val candidate = File(base, sub)
+                if (File(candidate, "v2.ols100.1").isDirectory) {
+                    roots += candidate
+                }
+            }
+        }
+
         var scannedDirs = 0
+        fun dirPriority(name: String): Int {
+            val lower = name.lowercase()
+            return when {
+                "fresco" in lower -> 0
+                "image" in lower || "picture" in lower || "pic" in lower || "img" in lower -> 1
+                else -> 2
+            }
+        }
         fun scanDir(dir: File?, depth: Int) {
             if (dir == null || !dir.isDirectory || depth > 4 || scannedDirs >= 384) return
             scannedDirs++
-            val children = dir.listFiles() ?: return
-            for (child in children) {
-                if (!child.isDirectory) continue
+            val children = dir.listFiles()?.filter { it.isDirectory } ?: return
+            val ordered = children.sortedBy { dirPriority(it.name) }
+            for (child in ordered) {
                 if (child.name == "v2.ols100.1") {
                     roots += dir
                 } else if (depth < 4 && scannedDirs < 384) {
@@ -2112,7 +2333,9 @@ object AnimatedMediaExtractor {
     private fun lookupFrescoCandidates(
         urls: Set<String>,
         resourceIds: Set<String>,
-        roots: List<File>
+        roots: List<File>,
+        viewW: Int = 0,
+        viewH: Int = 0
     ): DiskContainerHit? {
         var fallback: DiskContainerHit? = null
         fun consider(hit: DiskContainerHit?): DiskContainerHit? {
@@ -2134,7 +2357,7 @@ object AnimatedMediaExtractor {
                 val relPath = "v2.ols100.1/$subdir/$resId.cnt"
                 for (root in roots) {
                     val candidate = File(root, relPath)
-                    consider(inspectContainerFile(candidate, "fresco-url:${url.take(40)}"))?.let { return it }
+                    consider(inspectContainerFile(candidate, "fresco-url:${url.take(40)}", viewW, viewH))?.let { return it }
                 }
             }
         }
@@ -2145,7 +2368,7 @@ object AnimatedMediaExtractor {
             val relPath = "v2.ols100.1/$subdir/$resId.cnt"
             for (root in roots) {
                 val candidate = File(root, relPath)
-                consider(inspectContainerFile(candidate, "fresco-resid:${resId.take(12)}"))?.let { return it }
+                consider(inspectContainerFile(candidate, "fresco-resid:${resId.take(12)}", viewW, viewH))?.let { return it }
             }
         }
 
@@ -2271,11 +2494,18 @@ object AnimatedMediaExtractor {
             }
         }
         if (foundStaticBitmapField) return true
-        if (controllerDrawables.isEmpty()) return false
-        val hasStaticBitmap = controllerDrawables.any { d ->
+        val hasStaticControllerBitmap = controllerDrawables.any { d ->
             d is BitmapDrawable && d !is Animatable && d.bitmap != null && !d.bitmap.isRecycled
         }
-        return hasStaticBitmap
+        if (hasStaticControllerBitmap) return true
+        if (controllers.isNotEmpty()) {
+            val hasStaticViewBitmap = viewDrawables.any { d ->
+                d is BitmapDrawable && d !is Animatable && d.bitmap != null && !d.bitmap.isRecycled &&
+                    d.alpha > 0 && d.isVisible
+            }
+            if (hasStaticViewBitmap) return true
+        }
+        return false
     }
 
     internal fun isAnimatedControllerValueClassName(clsName: String): Boolean {
@@ -2284,7 +2514,36 @@ object AnimatedMediaExtractor {
             clsName.contains("AnimatedDrawable", ignoreCase = true) ||
             clsName.contains("GifDrawable", ignoreCase = true) ||
             clsName.contains("WebPImage", ignoreCase = true) ||
-            clsName.contains("Heif", ignoreCase = true)
+            clsName.contains("AnimatedHeif", ignoreCase = true) ||
+            clsName.contains("HeifSequence", ignoreCase = true) ||
+            clsName.contains("HeisImage", ignoreCase = true) ||
+            clsName.contains("AnimatedAvif", ignoreCase = true)
+    }
+
+    internal fun selectFadeDrawableLayerIndices(
+        layerCount: Int,
+        isFrescoFade: Boolean,
+        isLayerOn: BooleanArray?,
+        alphas: IntArray?
+    ): List<Int> {
+        if (layerCount <= 0) return emptyList()
+        val capped = min(layerCount, 8)
+        if (isFrescoFade && layerCount >= 4) {
+            val actualIdx = 2
+            val on = isLayerOn == null || (actualIdx < isLayerOn.size && isLayerOn[actualIdx])
+            val alphaOk = alphas == null || (actualIdx < alphas.size && alphas[actualIdx] > 0)
+            return if (on && alphaOk) listOf(actualIdx) else emptyList()
+        }
+        val order = ArrayList<Int>(capped)
+        if (capped > 2) order += 2
+        for (i in 0 until capped) {
+            if (i != 2) order += i
+        }
+        return order.filter { idx ->
+            val on = isLayerOn == null || idx >= isLayerOn.size || isLayerOn[idx]
+            val alphaOk = alphas == null || idx >= alphas.size || alphas[idx] > 0
+            on && alphaOk
+        }
     }
 
     private fun collectUnwrappedDrawables(
@@ -2325,38 +2584,15 @@ object AnimatedMediaExtractor {
             var handledMultiLayer = false
             if (layerCount > 0) {
                 handledMultiLayer = true
-                val capped = min(layerCount, 8)
                 val (isLayerOn, alphas) = extractFadeLayerVisibility(d, layerCount)
-                if (isFrescoMultiLayerFade) {
-                    // Strictly visit ONLY Fresco ACTUAL_IMAGE_INDEX (2); never touch placeholder/progress layers.
-                    val actualIdx = 2
-                    val layerOn = isLayerOn == null || isLayerOn[actualIdx]
-                    val layerAlpha = alphas == null || alphas[actualIdx] > 0
-                    if (layerOn && layerAlpha) {
-                        runCatching { XposedReflect.callMethod(d, "getDrawable", actualIdx) as? Drawable }
-                            .getOrNull()?.let { child ->
-                                if (child.alpha > 0 && child.isVisible) {
-                                    visit(child, depth + 1)
-                                }
+                val selected = selectFadeDrawableLayerIndices(layerCount, isFrescoFade, isLayerOn, alphas)
+                for (i in selected) {
+                    runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
+                        .getOrNull()?.let { child ->
+                            if (child.alpha > 0 && (!isFrescoMultiLayerFade || child.isVisible)) {
+                                visit(child, depth + 1)
                             }
-                    }
-                } else {
-                    // Visit index 2 first when present so actual images beat lower layers.
-                    val order = ArrayList<Int>(capped)
-                    if (capped > 2) order += 2
-                    for (i in 0 until capped) {
-                        if (i != 2) order += i
-                    }
-                    for (i in order) {
-                        if (isLayerOn != null && !isLayerOn[i]) continue
-                        if (alphas != null && alphas[i] <= 0) continue
-                        runCatching { XposedReflect.callMethod(d, "getDrawable", i) as? Drawable }
-                            .getOrNull()?.let { child ->
-                                if (child.alpha > 0) {
-                                    visit(child, depth + 1)
-                                }
-                            }
-                    }
+                        }
                 }
             }
 
@@ -2379,8 +2615,27 @@ object AnimatedMediaExtractor {
                         if (value is Drawable) {
                             visit(value, depth + 1)
                         } else if (value is Array<*>) {
-                            for (item in value.take(8)) {
-                                if (item is Drawable) visit(item, depth + 1)
+                            // Obfuscated FadeDrawable.mLayers: respect Fresco actual-image index 2 & mIsLayerOn/mAlphas
+                            val isDrawableArray = value.any { it is Drawable }
+                            if (!isDrawableArray) continue
+                            if (value.size >= 4) {
+                                val (isLayerOn, alphas) = extractFadeLayerVisibility(d, value.size)
+                                val selected = selectFadeDrawableLayerIndices(
+                                    layerCount = value.size,
+                                    isFrescoFade = isFrescoFade,
+                                    isLayerOn = isLayerOn,
+                                    alphas = alphas
+                                )
+                                for (idx in selected) {
+                                    val child = value.getOrNull(idx) as? Drawable ?: continue
+                                    if (child.alpha > 0 && (!isFrescoFade || child.isVisible)) {
+                                        visit(child, depth + 1)
+                                    }
+                                }
+                            } else {
+                                for (item in value.take(8)) {
+                                    if (item is Drawable && item.alpha > 0) visit(item, depth + 1)
+                                }
                             }
                         }
                     }
@@ -2750,6 +3005,9 @@ object AnimatedMediaExtractor {
 
     private fun extractGifFromLiveAnimatedDrawables(
         drawables: List<Drawable>,
+        allowUiFrameSampling: Boolean = true,
+        viewW: Int = 0,
+        viewH: Int = 0,
         isCancelled: () -> Boolean = { false }
     ): Pair<ByteArray, String>? {
         // Prefer AnimatedDrawable2 / Fresco AnimationBackend first (completely non-intrusive)
@@ -2766,7 +3024,8 @@ object AnimatedMediaExtractor {
                     return cached to "live-cache:${d.javaClass.simpleName}"
                 }
             }
-            extractGifFromFrescoBackend(d, backend, isCancelled)?.let { gifBytes ->
+            if (!allowUiFrameSampling) continue
+            extractGifFromFrescoBackend(d, backend, viewW, viewH, isCancelled)?.let { gifBytes ->
                 encodedDrawableGifCache[d] = gifBytes
                 return gifBytes to "live-backend:${d.javaClass.simpleName}"
             }
@@ -2785,7 +3044,8 @@ object AnimatedMediaExtractor {
                         return cached to "live-cache:${d.javaClass.simpleName}"
                     }
                 }
-                extractGifFromSeekableGifDrawable(d, isCancelled)?.let { gifBytes ->
+                if (!allowUiFrameSampling) continue
+                extractGifFromSeekableGifDrawable(d, viewW, viewH, isCancelled)?.let { gifBytes ->
                     encodedDrawableGifCache[d] = gifBytes
                     return gifBytes to "live-gifdrawable:${d.javaClass.simpleName}"
                 }
@@ -2797,6 +3057,8 @@ object AnimatedMediaExtractor {
     private fun extractGifFromFrescoBackend(
         drawable: Drawable,
         backend: Any,
+        viewW: Int = 0,
+        viewH: Int = 0,
         isCancelled: () -> Boolean = { false }
     ): ByteArray? {
         if (isLikelyLoadingOrPlaceholderClass(backend.javaClass)) return null
@@ -2816,7 +3078,7 @@ object AnimatedMediaExtractor {
                     ?: drawable.intrinsicHeight.takeIf { it > 0 }
                     ?: bounds.height().takeIf { it > 0 }
                     ?: 0
-                if (intrinsicW > 0 && intrinsicH > 0) {
+                if (intrinsicW > 0 && intrinsicH > 0 && !isTinyIconGifForLargeView(intrinsicW, intrinsicH, viewW, viewH)) {
                     val hasBounds = bounds.width() > 0 && bounds.height() > 0
                     val srcW = if (hasBounds) bounds.width() else intrinsicW
                     val srcH = if (hasBounds) bounds.height() else intrinsicH
@@ -2844,9 +3106,10 @@ object AnimatedMediaExtractor {
                             java.lang.Integer.TYPE
                         )
                     }.getOrNull()
+                    val frameDeadlineMs = android.os.SystemClock.uptimeMillis() + 220L
 
                     for ((frameIdx, delayMs) in sampledFrames) {
-                        if (isCancelled()) break
+                        if (isCancelled() || android.os.SystemClock.uptimeMillis() > frameDeadlineMs) break
                         val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(Color.TRANSPARENT)
                         val canvas = Canvas(bmp)
@@ -2893,7 +3156,7 @@ object AnimatedMediaExtractor {
                         latch.countDown()
                     }
                 }
-                val finished = runCatching { latch.await(600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                val finished = runCatching { latch.await(350L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
                 finished && okFlag.get()
             }
             if (!captured || isCancelled()) return null
@@ -2908,6 +3171,8 @@ object AnimatedMediaExtractor {
 
     private fun extractGifFromSeekableGifDrawable(
         drawable: Drawable,
+        viewW: Int = 0,
+        viewH: Int = 0,
         isCancelled: () -> Boolean = { false }
     ): ByteArray? {
         if (isOpaqueWeChatWxgfClassName(drawable.javaClass.name)) return null
@@ -2923,20 +3188,23 @@ object AnimatedMediaExtractor {
                 val durationMs = callIntMethod(drawable, "getDuration")?.takeIf { it > 0 }
                     ?: (frameCount * DEFAULT_FRAME_DELAY_MS)
                 val bounds = Rect(drawable.bounds)
-                val srcW = bounds.width().takeIf { it > 0 } ?: drawable.intrinsicWidth.takeIf { it > 0 } ?: 0
-                val srcH = bounds.height().takeIf { it > 0 } ?: drawable.intrinsicHeight.takeIf { it > 0 } ?: 0
-                if (srcW <= 0 || srcH <= 0) {
+                val intrinsicW = drawable.intrinsicWidth.takeIf { it > 0 } ?: bounds.width().takeIf { it > 0 } ?: 0
+                val intrinsicH = drawable.intrinsicHeight.takeIf { it > 0 } ?: bounds.height().takeIf { it > 0 } ?: 0
+                val srcW = bounds.width().takeIf { it > 0 } ?: intrinsicW
+                val srcH = bounds.height().takeIf { it > 0 } ?: intrinsicH
+                if (srcW <= 0 || srcH <= 0 || isTinyIconGifForLargeView(intrinsicW, intrinsicH, viewW, viewH)) {
                     false
                 } else {
                     val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_ENCODE_SIDE)
                     val sampleCount = min(frameCount, MAX_ENCODE_FRAMES)
                     val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(20f)
                     val origPos = callIntMethod(drawable, "getCurrentPosition") ?: 0
+                    val frameDeadlineMs = android.os.SystemClock.uptimeMillis() + 220L
                     try {
                         val scaleX = outW.toFloat() / srcW.toFloat()
                         val scaleY = outH.toFloat() / srcH.toFloat()
                         for (i in 0 until sampleCount) {
-                            if (isCancelled()) break
+                            if (isCancelled() || android.os.SystemClock.uptimeMillis() > frameDeadlineMs) break
                             val posMs = (i * stepMs).roundToInt().coerceIn(0, max(0, durationMs - 1))
                             runCatching { seekMethod.invoke(drawable, posMs) }
                             val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -2981,7 +3249,7 @@ object AnimatedMediaExtractor {
                         latch.countDown()
                     }
                 }
-                val finished = runCatching { latch.await(600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                val finished = runCatching { latch.await(350L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
                 finished && okFlag.get()
             }
             if (!captured || isCancelled()) return null
@@ -3250,7 +3518,7 @@ object AnimatedMediaExtractor {
         if (obj is Uri) {
             val u = obj.toString()
             if (u.startsWith("http://") || u.startsWith("https://")) {
-                candidateUrls += u
+                recordUrlOrResourceId(u, candidateUrls, candidateResourceIds)
             } else if (obj.scheme == "file") {
                 inspectContainerPath(obj.path, srcTag)?.let { return it }
             }
@@ -3348,7 +3616,7 @@ object AnimatedMediaExtractor {
                     is Uri -> {
                         val u = valObj.toString()
                         if (u.startsWith("http://") || u.startsWith("https://")) {
-                            candidateUrls += u
+                            recordUrlOrResourceId(u, candidateUrls, candidateResourceIds)
                         } else if (valObj.scheme == "file") {
                             consider(inspectContainerPath(valObj.path, srcTag))?.let { return it }
                         }
@@ -3379,6 +3647,63 @@ object AnimatedMediaExtractor {
 
     // ---- Low-level Container Inspection Helpers ----
 
+    internal fun parseAnimatedDimensions(bytes: ByteArray, format: String): Pair<Int, Int>? {
+        return when (format) {
+            "gif" -> {
+                if (bytes.size < 10) return null
+                val w = (bytes[6].toInt() and 0xFF) or ((bytes[7].toInt() and 0xFF) shl 8)
+                val h = (bytes[8].toInt() and 0xFF) or ((bytes[9].toInt() and 0xFF) shl 8)
+                if (w > 0 && h > 0) w to h else null
+            }
+            "webp" -> {
+                if (bytes.size >= 30 && matchesAscii4(bytes, 12, 'V', 'P', '8', 'X')) {
+                    val w = 1 + ((bytes[24].toInt() and 0xFF) or
+                        ((bytes[25].toInt() and 0xFF) shl 8) or
+                        ((bytes[26].toInt() and 0xFF) shl 16))
+                    val h = 1 + ((bytes[27].toInt() and 0xFF) or
+                        ((bytes[28].toInt() and 0xFF) shl 8) or
+                        ((bytes[29].toInt() and 0xFF) shl 16))
+                    if (w > 0 && h > 0) w to h else null
+                } else {
+                    null
+                }
+            }
+            "apng" -> {
+                if (bytes.size >= 24 && isPngSignature(bytes) && matchesAscii4(bytes, 12, 'I', 'H', 'D', 'R')) {
+                    val w = ((bytes[16].toInt() and 0xFF) shl 24) or
+                        ((bytes[17].toInt() and 0xFF) shl 16) or
+                        ((bytes[18].toInt() and 0xFF) shl 8) or
+                        (bytes[19].toInt() and 0xFF)
+                    val h = ((bytes[20].toInt() and 0xFF) shl 24) or
+                        ((bytes[21].toInt() and 0xFF) shl 16) or
+                        ((bytes[22].toInt() and 0xFF) shl 8) or
+                        (bytes[23].toInt() and 0xFF)
+                    if (w > 0 && h > 0) w to h else null
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Rejects tiny UI/badge/shield icon animations (e.g. Douyin's 156x156 shield GIF)
+     * when the user actually touched a large content view (>= 300px).
+     */
+    internal fun isTinyIconGifForLargeView(mediaW: Int, mediaH: Int, viewW: Int, viewH: Int): Boolean {
+        if (mediaW <= 0 || mediaH <= 0 || viewW <= 0 || viewH <= 0) return false
+        return max(viewW, viewH) >= LARGE_VIEW_MIN_SIDE_PX && max(mediaW, mediaH) < TINY_ICON_MAX_SIDE_PX
+    }
+
+    private fun readHeaderPrefix(file: File, maxBytes: Int): ByteArray? = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(maxBytes)
+            val n = input.read(buf)
+            if (n <= 0) null else buf.copyOf(n)
+        }
+    }.getOrNull()
+
     private fun inspectContainerPath(path: String?, source: String): DiskContainerHit? {
         if (path.isNullOrBlank() || !path.startsWith("/")) return null
         if (isLikelyLoadingOrPlaceholderSource(path)) return null
@@ -3391,7 +3716,12 @@ object AnimatedMediaExtractor {
         return DiskContainerHit(format = format, file = null, bytes = bytes, source = source)
     }
 
-    private fun inspectContainerFile(file: File?, source: String): DiskContainerHit? {
+    private fun inspectContainerFile(
+        file: File?,
+        source: String,
+        viewW: Int = 0,
+        viewH: Int = 0
+    ): DiskContainerHit? {
         if (file == null || !file.exists() || !file.isFile) return null
         if (isLikelyLoadingOrPlaceholderSource(file.path)) return null
         val len = file.length()
@@ -3403,6 +3733,10 @@ object AnimatedMediaExtractor {
                 if (n <= 0) ByteArray(0) else buf.copyOf(n)
             }
             val format = detectContainerFormat(header) ?: return@runCatching null
+            val dims = parseAnimatedDimensions(header, format)
+            if (dims != null && isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
+                return@runCatching null
+            }
             val bytes = if (format == "gif") file.readBytes() else null
             DiskContainerHit(format = format, file = file, bytes = bytes, source = source)
         }.getOrNull()

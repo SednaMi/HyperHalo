@@ -1,0 +1,1276 @@
+package com.hyperhalo.xposed
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
+import android.graphics.RectF
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.SystemClock
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import com.hyperhalo.core.MotionPhotoMuxer
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.lang.ref.Reference
+import java.lang.reflect.Modifier
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Extracts original-quality Images (`pbs.twimg.com/media/<id>`) and GIFs
+ * (`video.twimg.com/tweet_video/<token>.mp4` -> real `GIF89a`) from X (`com.twitter.android` v12.x+).
+ *
+ * Verified against X 12.53.0-prod.01 architecture:
+ * - Single-Activity 100% Jetpack Compose UI (`com.x.android.main.MainActivity`, `ComposeView`).
+ * - Coil 3 disk cache at `cache/image_cache/<sha256(url)>.1` (JPEG/PNG/GIF).
+ * - AndroidX Media3 `SimpleCache` at `cache/<userId>/video-cache/{0..9}/<id>.0.<ts>.v3.exo`,
+ *   indexed by `databases/exoplayer_internal.db` (`ExoPlayerCacheIndex<uid>`).
+ * - Unobfuscated player/output views: `androidx.media3.ui.PlayerView`,
+ *   `androidx.media3.exoplayer.ExoPlayer`, `com.x.media.playback.videooutput.VideoOutputSurfaceHost`,
+ *   `AsyncSurfaceTextureView`, `VideoOutputSurfaceView`.
+ * - R8-proof: avoids relying on minified Coil 3 / Media3 method or field names.
+ */
+object XMediaExtractor {
+
+    const val PKG_X = "com.twitter.android"
+
+    sealed class XMediaResult {
+        data class Gif(val bytes: ByteArray, val source: String) : XMediaResult()
+        data class Image(val ext: String, val bytes: ByteArray, val source: String) : XMediaResult()
+    }
+
+    private const val MIN_IMAGE_BYTES = 512L
+    private const val MAX_IMAGE_BYTES = 20L * 1024L * 1024L
+    private const val MIN_GIF_MP4_BYTES = 4L * 1024L
+    private const val MAX_GIF_MP4_BYTES = 8L * 1024L * 1024L
+    private const val MAX_GIF_DURATION_MS = 30_000L
+    private const val MAX_GIF_FRAMES = 32
+    private const val MAX_GIF_SIDE = 360
+    private const val DEFAULT_GIF_DELAY_MS = 80
+    private const val MIN_COMPOSE_NODE_PX = 48f
+    private const val COMPOSE_VISIT_LIMIT = 600
+    private const val OBJECT_SCAN_LIMIT = 140
+    private const val IMAGE_CONNECT_TIMEOUT_MS = 1000
+    private const val IMAGE_READ_TIMEOUT_MS = 1500
+    private const val GIF_CONNECT_TIMEOUT_MS = 1200
+    private const val GIF_READ_TIMEOUT_MS = 2200
+
+    private val PBS_MEDIA_REGEX = Regex(
+        """https?://pbs\.twimg\.com/media/([A-Za-z0-9_-]+)(?:\.([a-zA-Z0-9]+))?(?::([a-zA-Z0-9]+))?(?:\?[^\s"'<>\\)\]]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TWEET_VIDEO_URL_REGEX = Regex(
+        """https?://video\.twimg\.com/tweet_video/([A-Za-z0-9_-]+)\.mp4(?:\?[^\s"'<>\\)\]]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TWEET_VIDEO_THUMB_REGEX = Regex(
+        """https?://pbs\.twimg\.com/tweet_video_thumb/([A-Za-z0-9_-]+)(?:\.(?:jpg|jpeg|png|webp))?(?:\?[^\s"'<>\\)\]]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val UID_HEX_REGEX = Regex("""^[0-9a-fA-F]{8,32}$""")
+    private val EXO_LEN_MARKER = "exo_len".toByteArray(Charsets.US_ASCII)
+
+    private val gifCacheLock = Any()
+    private val encodedGifCache = AnimatedMediaExtractor.ByteBoundedLruCache<String>(
+        maxEntries = 6,
+        maxTotalBytes = 6 * 1024 * 1024
+    )
+
+    fun isSupportedPackage(pkgName: String): Boolean = pkgName == PKG_X
+
+    internal fun isXVideoOutputClassName(clsName: String): Boolean {
+        return clsName == "com.x.media.playback.videooutput.AsyncSurfaceTextureView" ||
+            clsName == "com.x.media.playback.videooutput.VideoOutputSurfaceView" ||
+            clsName == "com.x.media.playback.videooutput.VideoOutputSurfaceHost" ||
+            clsName == "androidx.media3.ui.PlayerView" ||
+            clsName.startsWith("com.x.media.playback.videooutput.")
+    }
+
+    internal fun isComposeHostClassName(clsName: String): Boolean {
+        return clsName == "androidx.compose.ui.platform.ComposeView" ||
+            clsName.contains("AndroidComposeView")
+    }
+
+    fun isXVideoOutputView(view: View): Boolean {
+        if (view is TextureView || view is SurfaceView) return true
+        return isXVideoOutputClassName(view.javaClass.name)
+    }
+
+    fun isXComposeHostView(view: View): Boolean {
+        val name = view.javaClass.name
+        if (isComposeHostClassName(name)) return true
+        val parentName = (view.parent as? View)?.javaClass?.name.orEmpty()
+        return parentName == "androidx.compose.ui.platform.ComposeView"
+    }
+
+    fun isXCaptureTargetView(view: View): Boolean =
+        isXVideoOutputView(view) || isXComposeHostView(view)
+
+    /**
+     * Main entry point for X (`com.twitter.android`) extraction at screen coordinates `(touchX, touchY)`.
+     * Never throws; returns `null` when the touched area is not an X image or X GIF (`tweet_video`).
+     */
+    fun extractAtPoint(
+        view: View,
+        appCtx: Context,
+        touchX: Float,
+        touchY: Float,
+        allowNetworkUpgrade: Boolean = true,
+        isCancelled: () -> Boolean = { false }
+    ): XMediaResult? {
+        if (isCancelled()) return null
+        val ctx = appCtx.applicationContext ?: appCtx
+
+        // 1. Video/GIF player view path (AsyncSurfaceTextureView / VideoOutputSurfaceView / PlayerView)
+        if (isXVideoOutputView(view)) {
+            val tweetVideoUrl = extractTweetVideoUrlFromPlayerHierarchy(view)
+            if (tweetVideoUrl != null) {
+                return extractGifFromTweetVideoUrl(
+                    appCtx = ctx,
+                    tweetVideoUrl = tweetVideoUrl,
+                    allowNetwork = allowNetworkUpgrade,
+                    isCancelled = isCancelled
+                )
+            }
+            // Do not misclassify regular X videos (amplify_video / ext_tw_video) as GIFs.
+            return null
+        }
+
+        // 2. Jetpack Compose host view hit-test path (timeline + fullscreen gallery + paused GIF thumb)
+        val composeHost = findComposeHostForView(view)
+        if (composeHost != null) {
+            val hit = hitTestComposeMedia(composeHost, touchX, touchY, isCancelled)
+            if (hit != null && !isCancelled()) {
+                // 2a. Direct tweet_video URL or paused tweet_video_thumb -> X GIF pipeline
+                val gifUrl = hit.tweetVideoUrls.firstOrNull()
+                    ?: hit.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }
+                if (gifUrl != null) {
+                    extractGifFromTweetVideoUrl(
+                        appCtx = ctx,
+                        tweetVideoUrl = gifUrl,
+                        allowNetwork = allowNetworkUpgrade,
+                        isCancelled = isCancelled
+                    )?.let { return it }
+                }
+
+                // 2b. Subsampling / direct cached image file
+                for (file in hit.files) {
+                    if (isCancelled()) return null
+                    readCachedImageFile(file, "x-file")?.let { return it }
+                }
+
+                // 2c. Coil 3 image_cache lookup + optional name=orig upgrade
+                if (hit.imageUrls.isNotEmpty()) {
+                    extractImageFromPbsUrls(
+                        appCtx = ctx,
+                        urls = hit.imageUrls,
+                        fallbackBitmap = hit.bitmap,
+                        allowNetworkUpgrade = allowNetworkUpgrade,
+                        isCancelled = isCancelled
+                    )?.let { return it }
+                }
+
+                // 2d. In-memory Compose ImageBitmap fallback
+                hit.bitmap?.let { bmp ->
+                    encodeBitmapToImageResult(bmp, "x-compose-bitmap")?.let { return it }
+                }
+            }
+        }
+
+        // 3. Fallback: scan view's own object graph (e.g. if an ImageView/interop view holds a pbs URL)
+        val fallbackMedia = scanObjectForXMedia(view, maxDepth = 4)
+        val fallbackGif = fallbackMedia.tweetVideoUrls.firstOrNull()
+            ?: fallbackMedia.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }
+        if (fallbackGif != null && !isCancelled()) {
+            extractGifFromTweetVideoUrl(
+                appCtx = ctx,
+                tweetVideoUrl = fallbackGif,
+                allowNetwork = allowNetworkUpgrade,
+                isCancelled = isCancelled
+            )?.let { return it }
+        }
+        if (fallbackMedia.imageUrls.isNotEmpty() && !isCancelled()) {
+            extractImageFromPbsUrls(
+                appCtx = ctx,
+                urls = fallbackMedia.imageUrls,
+                fallbackBitmap = fallbackMedia.bitmap,
+                allowNetworkUpgrade = allowNetworkUpgrade,
+                isCancelled = isCancelled
+            )?.let { return it }
+        }
+        return null
+    }
+
+    // ---- Pure URL, Hash, and Cache Key Utilities (JVM-testable) ----
+
+    internal fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val chars = CharArray(digest.size * 2)
+        val hex = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = hex[v ushr 4]
+            chars[i * 2 + 1] = hex[v and 0x0F]
+        }
+        return String(chars)
+    }
+
+    internal fun isTweetVideoGifUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val lower = url.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if ("amplify_video" in lower || "ext_tw_video" in lower) return false
+        if (".m3u8" in lower || ".m4s" in lower) return false
+        return TWEET_VIDEO_URL_REGEX.matches(url.trim())
+    }
+
+    internal fun deriveTweetVideoUrlFromThumb(thumbUrl: String): String? {
+        if (thumbUrl.isBlank()) return null
+        val match = TWEET_VIDEO_THUMB_REGEX.matchEntire(thumbUrl.trim()) ?: return null
+        val token = match.groupValues[1]
+        if (token.isBlank()) return null
+        return "https://video.twimg.com/tweet_video/$token.mp4"
+    }
+
+    internal fun isPbsImageUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val lower = url.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if ("pbs.twimg.com/tweet_video_thumb/" in lower) return false
+        if ("pbs.twimg.com/profile_images/" in lower) return false
+        if ("pbs.twimg.com/emoji/" in lower) return false
+        return PBS_MEDIA_REGEX.matches(url.trim())
+    }
+
+    internal fun isLowResPbsVariant(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return "name=small" in lower ||
+            "name=360x360" in lower ||
+            "name=240x240" in lower ||
+            "name=thumb" in lower ||
+            "name=120x120" in lower ||
+            lower.endsWith(":small") ||
+            lower.endsWith(":thumb")
+    }
+
+    internal fun buildPbsOriginalUpgradeUrls(url: String): List<String> {
+        val trimmed = url.trim()
+        val match = PBS_MEDIA_REGEX.matchEntire(trimmed) ?: return listOf(trimmed)
+        val mediaId = match.groupValues[1]
+        val pathExt = match.groupValues[2].lowercase(Locale.US)
+        val query = trimmed.substringAfter('?', "")
+        val queryFormat = Regex("""(?:^|&)format=([a-zA-Z0-9]+)""")
+            .find(query)?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+        val fmt = when {
+            queryFormat in setOf("jpg", "jpeg", "png", "webp") -> if (queryFormat == "jpeg") "jpg" else queryFormat
+            pathExt in setOf("jpg", "jpeg", "png", "webp") -> if (pathExt == "jpeg") "jpg" else pathExt
+            else -> "jpg"
+        }
+        val out = LinkedHashSet<String>(8)
+        out += "https://pbs.twimg.com/media/$mediaId?format=$fmt&name=orig"
+        out += "https://pbs.twimg.com/media/$mediaId?format=$fmt&name=4096x4096"
+        out += "https://pbs.twimg.com/media/$mediaId?format=$fmt&name=large"
+        out += "https://pbs.twimg.com/media/$mediaId?format=$fmt&name=900x900"
+        out += "https://pbs.twimg.com/media/$mediaId?format=$fmt&name=medium"
+        out += trimmed
+        out += "https://pbs.twimg.com/media/$mediaId.$fmt"
+        return out.toList()
+    }
+
+    internal fun resolveCoil3DiskCacheFile(cacheDir: File, url: String): File? {
+        val imageCacheDir = File(cacheDir, "image_cache")
+        if (!imageCacheDir.isDirectory) return null
+        val file = File(imageCacheDir, "${sha256Hex(url)}.1")
+        return if (file.isFile && file.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES) file else null
+    }
+
+    /**
+     * Parses Media3 `DefaultContentMetadata` BLOB from `ExoPlayerCacheIndex<uid>.metadata`
+     * to extract the 64-bit `exo_len` content length (big-endian int64 after `"exo_len"` + 4B len 8).
+     */
+    internal fun parseExoMetadataContentLength(metadataBlob: ByteArray?): Long {
+        if (metadataBlob == null || metadataBlob.size < EXO_LEN_MARKER.size + 12) return -1L
+        val limit = metadataBlob.size - (EXO_LEN_MARKER.size + 12)
+        for (i in 0..limit) {
+            var matched = true
+            for (j in EXO_LEN_MARKER.indices) {
+                if (metadataBlob[i + j] != EXO_LEN_MARKER[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (!matched) continue
+            val lenOff = i + EXO_LEN_MARKER.size
+            val valLen = ((metadataBlob[lenOff].toInt() and 0xFF) shl 24) or
+                ((metadataBlob[lenOff + 1].toInt() and 0xFF) shl 16) or
+                ((metadataBlob[lenOff + 2].toInt() and 0xFF) shl 8) or
+                (metadataBlob[lenOff + 3].toInt() and 0xFF)
+            if (valLen != 8) continue
+            val vOff = lenOff + 4
+            var value = 0L
+            for (b in 0 until 8) {
+                value = (value shl 8) or (metadataBlob[vOff + b].toLong() and 0xFFL)
+            }
+            if (value > 0L) return value
+        }
+        return -1L
+    }
+
+    /**
+     * Discovers all `<cacheDir>/<userId>/video-cache` directories and their Media3 cache `<uid>`
+     * from `<uid>.uid` files, ordered by most recently modified first.
+     */
+    internal fun discoverVideoCacheDirsWithUid(cacheDir: File): List<Pair<File, String>> {
+        if (!cacheDir.isDirectory) return emptyList()
+        val found = ArrayList<Pair<File, String>>(4)
+        val topChildren = cacheDir.listFiles() ?: return emptyList()
+        for (child in topChildren) {
+            if (!child.isDirectory) continue
+            val videoCacheDir = if (child.name == "video-cache") {
+                child
+            } else {
+                File(child, "video-cache").takeIf { it.isDirectory }
+            } ?: continue
+            val uidFile = videoCacheDir.listFiles { f ->
+                f.isFile && f.name.endsWith(".uid")
+            }?.firstOrNull() ?: continue
+            val uid = uidFile.name.removeSuffix(".uid")
+            if (UID_HEX_REGEX.matches(uid)) {
+                found += videoCacheDir to uid
+            }
+        }
+        return found.sortedByDescending { (dir, _) -> dir.lastModified() }
+    }
+
+    /**
+     * Locates a complete single-file progressive `.v3.exo` MP4 for Media3 [contentId] starting at offset 0.
+     */
+    internal fun findExoCacheFileForId(
+        videoCacheDir: File,
+        contentId: Long,
+        expectedLen: Long = -1L
+    ): File? {
+        if (!videoCacheDir.isDirectory || contentId < 0L) return null
+        val prefix = "$contentId.0."
+        val candidates = ArrayList<File>(4)
+        fun scanDir(dir: File) {
+            dir.listFiles { f ->
+                f.isFile && f.name.startsWith(prefix) && f.name.endsWith(".v3.exo")
+            }?.forEach { candidates += it }
+        }
+        // Media3 SimpleCache shards into 0..9 subdirectories
+        for (bucket in 0..9) {
+            val sub = File(videoCacheDir, bucket.toString())
+            if (sub.isDirectory) scanDir(sub)
+        }
+        scanDir(videoCacheDir)
+        if (candidates.isEmpty()) return null
+
+        val ordered = candidates.sortedByDescending { it.lastModified() }
+        for (file in ordered) {
+            val len = file.length()
+            if (len !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) continue
+            if (expectedLen > 0L && len < expectedLen) continue
+            val inspection = MotionPhotoMuxer.inspectMp4File(file)
+            if (inspection.isPlayableMotionPhotoMp4) {
+                return file
+            }
+        }
+        return null
+    }
+
+    // ---- Image Extraction (Coil 3 Disk Cache + Optional orig Upgrade) ----
+
+    private fun extractImageFromPbsUrls(
+        appCtx: Context,
+        urls: List<String>,
+        fallbackBitmap: Bitmap?,
+        allowNetworkUpgrade: Boolean,
+        isCancelled: () -> Boolean
+    ): XMediaResult? {
+        val cacheDir = runCatching { appCtx.cacheDir }.getOrNull()
+        var bestCachedFile: File? = null
+        var bestCachedUrl = ""
+        var bestCachedIsLowRes = true
+
+        // Tier 1: 0ms local Coil 3 disk cache check across orig/large/900x900/medium/exact variants
+        if (cacheDir != null) {
+            for (rawUrl in urls) {
+                if (isCancelled()) return null
+                val variants = buildPbsOriginalUpgradeUrls(rawUrl)
+                for (variant in variants) {
+                    val cached = resolveCoil3DiskCacheFile(cacheDir, variant) ?: continue
+                    val lowRes = isLowResPbsVariant(variant)
+                    if (!lowRes) {
+                        readCachedImageFile(cached, "x-coil-cache:${variant.substringAfter("name=", "orig")}")
+                            ?.let { return it }
+                    } else if (bestCachedFile == null || cached.length() > bestCachedFile.length()) {
+                        bestCachedFile = cached
+                        bestCachedUrl = variant
+                        bestCachedIsLowRes = true
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Optional bounded HTTPS upgrade to name=orig when disk only has a small/360x360 variant
+        if (allowNetworkUpgrade && !isCancelled() && (bestCachedFile == null || bestCachedIsLowRes)) {
+            val origUrl = buildPbsOriginalUpgradeUrls(urls.first()).firstOrNull()
+            if (origUrl != null) {
+                val downloaded = downloadBoundedBytes(
+                    url = origUrl,
+                    maxBytes = MAX_IMAGE_BYTES,
+                    connectTimeoutMs = IMAGE_CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = IMAGE_READ_TIMEOUT_MS,
+                    isCancelled = isCancelled
+                )
+                if (downloaded != null && downloaded.size >= MIN_IMAGE_BYTES) {
+                    parseImageOrGifBytes(downloaded, "x-pbs-orig")?.let { result ->
+                        val cachedLen = bestCachedFile?.length() ?: 0L
+                        val downloadedLen = when (result) {
+                            is XMediaResult.Gif -> result.bytes.size.toLong()
+                            is XMediaResult.Image -> result.bytes.size.toLong()
+                        }
+                        if (downloadedLen >= cachedLen) {
+                            return result
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fall back cleanly to local cached file (works offline / without proxy)
+        if (bestCachedFile != null && !isCancelled()) {
+            readCachedImageFile(bestCachedFile, "x-coil-cache:${bestCachedUrl.substringAfter("name=", "cached")}")
+                ?.let { return it }
+        }
+
+        // Final fallback: in-memory Compose Bitmap
+        if (fallbackBitmap != null && !isCancelled()) {
+            return encodeBitmapToImageResult(fallbackBitmap, "x-compose-bitmap")
+        }
+        return null
+    }
+
+    private fun readCachedImageFile(file: File, source: String): XMediaResult? {
+        if (!file.isFile || file.length() !in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES) return null
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        return parseImageOrGifBytes(bytes, source)
+    }
+
+    internal fun parseImageOrGifBytes(bytes: ByteArray, source: String): XMediaResult? {
+        if (bytes.size < 16) return null
+        val animFmt = AnimatedMediaExtractor.detectContainerFormat(bytes)
+        if (animFmt == "gif") {
+            return XMediaResult.Gif(bytes, "$source:gif")
+        }
+        val staticExt = AnimatedMediaExtractor.detectStaticOriginalImageExt(bytes) ?: return null
+        return XMediaResult.Image(staticExt, bytes, source)
+    }
+
+    private fun encodeBitmapToImageResult(bitmap: Bitmap, source: String): XMediaResult? {
+        if (bitmap.isRecycled || bitmap.width <= 1 || bitmap.height <= 1) return null
+        return runCatching {
+            val (outW, outH) = computeCaptureTargetSize(bitmap.width, bitmap.height)
+            var swCopy: Bitmap? = null
+            var scaled: Bitmap? = null
+            try {
+                val readable = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                    bitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { swCopy = it } ?: return@runCatching null
+                } else {
+                    bitmap
+                }
+                val sized = if (readable.width != outW || readable.height != outH) {
+                    Bitmap.createScaledBitmap(readable, outW, outH, true).also {
+                        if (it !== readable) scaled = it
+                    }
+                } else {
+                    readable
+                }
+                val baos = ByteArrayOutputStream()
+                val ok = sized.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                if (!ok) return@runCatching null
+                val bytes = baos.toByteArray()
+                if (bytes.size < MIN_IMAGE_BYTES) return@runCatching null
+                XMediaResult.Image("jpg", bytes, source)
+            } finally {
+                scaled?.let { if (!it.isRecycled) it.recycle() }
+                swCopy?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }.getOrNull()
+    }
+
+    // ---- GIF Extraction (Media3 exoplayer_internal.db + .v3.exo -> GIF89a) ----
+
+    private fun extractGifFromTweetVideoUrl(
+        appCtx: Context,
+        tweetVideoUrl: String,
+        allowNetwork: Boolean,
+        isCancelled: () -> Boolean
+    ): XMediaResult.Gif? {
+        if (!isTweetVideoGifUrl(tweetVideoUrl) || isCancelled()) return null
+
+        // O(1) RAM cache hit when dragging right after pre-extract
+        synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] }?.let { cached ->
+            if (cached.size >= 32) {
+                return XMediaResult.Gif(cached, "x-gif-ram")
+            }
+        }
+
+        // Tier 1: Zero-copy Media3 SimpleCache disk lookup via exoplayer_internal.db
+        val exoFile = lookupTweetVideoInExoDb(appCtx, tweetVideoUrl)
+        if (exoFile != null && !isCancelled()) {
+            val gifBytes = encodeTweetVideoMp4ToGif(exoFile, isCancelled)
+            if (gifBytes != null) {
+                synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
+                return XMediaResult.Gif(gifBytes, "x-gif-exo:${exoFile.name}")
+            }
+        }
+
+        // Tier 2: Bounded HTTPS fallback to public video.twimg.com/tweet_video/<token>.mp4
+        if (allowNetwork && !isCancelled()) {
+            val mp4Bytes = downloadBoundedBytes(
+                url = tweetVideoUrl,
+                maxBytes = MAX_GIF_MP4_BYTES,
+                connectTimeoutMs = GIF_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = GIF_READ_TIMEOUT_MS,
+                isCancelled = isCancelled
+            )
+            if (mp4Bytes != null && mp4Bytes.size >= MIN_GIF_MP4_BYTES && !isCancelled()) {
+                val tmp = runCatching { File.createTempFile("hh_x_gif_", ".mp4", appCtx.cacheDir) }.getOrNull()
+                if (tmp != null) {
+                    try {
+                        tmp.writeBytes(mp4Bytes)
+                        val inspection = MotionPhotoMuxer.inspectMp4File(tmp)
+                        if (inspection.isPlayableMotionPhotoMp4 && !isCancelled()) {
+                            val gifBytes = encodeTweetVideoMp4ToGif(tmp, isCancelled)
+                            if (gifBytes != null) {
+                                synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
+                                return XMediaResult.Gif(gifBytes, "x-gif-dl")
+                            }
+                        }
+                    } finally {
+                        runCatching { tmp.delete() }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun lookupTweetVideoInExoDb(appCtx: Context, tweetVideoUrl: String): File? {
+        val cacheDir = runCatching { appCtx.cacheDir }.getOrNull() ?: return null
+        val dbFile = runCatching { appCtx.getDatabasePath("exoplayer_internal.db") }.getOrNull()
+        if (dbFile == null || !dbFile.isFile) return null
+        val videoCaches = discoverVideoCacheDirsWithUid(cacheDir)
+        if (videoCaches.isEmpty()) return null
+
+        var db: SQLiteDatabase? = null
+        return try {
+            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+            val urlVariants = if ('?' in tweetVideoUrl) {
+                listOf(tweetVideoUrl, tweetVideoUrl.substringBefore('?'))
+            } else {
+                listOf(tweetVideoUrl)
+            }
+            for ((videoCacheDir, uid) in videoCaches) {
+                val tableName = "ExoPlayerCacheIndex$uid"
+                for (key in urlVariants) {
+                    val row = runCatching {
+                        db.rawQuery(
+                            "SELECT id, metadata FROM $tableName WHERE key = ? LIMIT 1",
+                            arrayOf(key)
+                        ).use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val id = cursor.getLong(0)
+                                val meta = if (!cursor.isNull(1)) cursor.getBlob(1) else null
+                                id to parseExoMetadataContentLength(meta)
+                            } else {
+                                null
+                            }
+                        }
+                    }.getOrNull()
+                    if (row != null) {
+                        val (id, expectedLen) = row
+                        findExoCacheFileForId(videoCacheDir, id, expectedLen)?.let { return it }
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { db?.close() }
+        }
+    }
+
+    /**
+     * Decodes frames directly from a progressive MP4 file (e.g. `.v3.exo` starting at byte 0 with
+     * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] and encodes them to looping
+     * `GIF89a` bytes using [Gif89Encoder.encodeBitmaps].
+     */
+    private fun encodeTweetVideoMp4ToGif(
+        mp4File: File,
+        isCancelled: () -> Boolean
+    ): ByteArray? {
+        if (!mp4File.isFile || mp4File.length() !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) return null
+        if (isCancelled()) return null
+        val retriever = MediaMetadataRetriever()
+        val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_GIF_FRAMES)
+        try {
+            retriever.setDataSource(mp4File.absolutePath)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L } ?: 0L
+            if (durationMs > MAX_GIF_DURATION_MS) return null
+            val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                ?.toIntOrNull()
+                ?.takeIf { it > 0 } ?: 0
+
+            val deadlineMs = SystemClock.uptimeMillis() + 3500L
+            if (frameCount in 2..900 && !isCancelled()) {
+                val perFrameMs = if (durationMs > 0L) {
+                    (durationMs / frameCount).toInt().coerceIn(20, 1000)
+                } else {
+                    DEFAULT_GIF_DELAY_MS
+                }
+                val schedule = buildUniformFrameSchedule(frameCount, MAX_GIF_FRAMES, perFrameMs)
+                for ((idx, delayMs) in schedule) {
+                    if (isCancelled() || SystemClock.uptimeMillis() > deadlineMs) break
+                    val raw = runCatching { retriever.getFrameAtIndex(idx) }.getOrNull() ?: continue
+                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
+                    bitmaps += scaled to delayMs
+                }
+            }
+
+            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+                for ((bmp, _) in bitmaps) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                bitmaps.clear()
+
+                val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 100L).toInt()))
+                val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(40f)
+                for (i in 0 until sampleCount) {
+                    if (isCancelled() || SystemClock.uptimeMillis() > deadlineMs) break
+                    val timeUs = (i * stepMs * 1000f).toLong()
+                    val raw = runCatching {
+                        retriever.getScaledFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST,
+                            MAX_GIF_SIDE,
+                            MAX_GIF_SIDE
+                        )
+                    }.getOrNull() ?: continue
+                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
+                    bitmaps += scaled to stepMs.roundToInt().coerceIn(20, 2000)
+                }
+            }
+
+            if (bitmaps.size < 2 || isCancelled()) return null
+            val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_GIF_SIDE)
+            return gifBytes.takeIf { it.size >= 32 && AnimatedMediaExtractor.detectContainerFormat(it) == "gif" }
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            for ((bmp, _) in bitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            runCatching { retriever.release() }
+        }
+    }
+
+    internal fun buildUniformFrameSchedule(
+        totalFrames: Int,
+        maxFrames: Int,
+        perFrameMs: Int
+    ): List<Pair<Int, Int>> {
+        if (totalFrames <= 0 || maxFrames <= 0) return emptyList()
+        val safePerFrame = perFrameMs.coerceIn(20, 1000)
+        if (totalFrames <= maxFrames) {
+            return (0 until totalFrames).map { it to safePerFrame }
+        }
+        val selected = IntArray(maxFrames) { slot ->
+            ((slot.toLong() * totalFrames.toLong()) / maxFrames.toLong()).toInt()
+                .coerceIn(0, totalFrames - 1)
+        }
+        val out = ArrayList<Pair<Int, Int>>(maxFrames)
+        for (slot in 0 until maxFrames) {
+            val start = selected[slot]
+            val end = if (slot + 1 < maxFrames) selected[slot + 1] else totalFrames
+            val span = max(1, end - start)
+            out += start to (span * safePerFrame).coerceIn(20, 2000)
+        }
+        return out
+    }
+
+    private fun scaleAndRecycle(src: Bitmap, maxSide: Int): Bitmap? {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+        val longest = max(src.width, src.height)
+        val swSrc = if (src.config == Bitmap.Config.HARDWARE) {
+            val copy = runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            if (!src.isRecycled) src.recycle()
+            copy ?: return null
+        } else {
+            src
+        }
+        if (longest <= maxSide) return swSrc
+        val scale = maxSide.toFloat() / longest.toFloat()
+        val w = (swSrc.width * scale).roundToInt().coerceAtLeast(1)
+        val h = (swSrc.height * scale).roundToInt().coerceAtLeast(1)
+        return runCatching {
+            val scaled = Bitmap.createScaledBitmap(swSrc, w, h, true)
+            if (scaled !== swSrc && !swSrc.isRecycled) swSrc.recycle()
+            scaled
+        }.getOrNull()
+    }
+
+    // ---- R8-Proof PlayerView / ExoPlayer Inspection ----
+
+    private fun extractTweetVideoUrlFromPlayerHierarchy(view: View): String? {
+        // Walk up to find PlayerView or VideoOutputSurfaceHost, scanning self & ancestors
+        val inspectedRoots = ArrayList<Any>(6)
+        var cur: View? = view
+        var up = 0
+        while (cur != null && up <= 6) {
+            val clsName = cur.javaClass.name
+            if (clsName == "androidx.media3.ui.PlayerView") {
+                findExoPlayerFieldValue(cur)?.let { player ->
+                    // Prioritize PlayerView's bound ExoPlayer instance first
+                    scanObjectForXMedia(player, maxDepth = 5).tweetVideoUrls.firstOrNull()?.let { return it }
+                }
+                inspectedRoots += cur
+                break
+            }
+            if (isXVideoOutputClassName(clsName)) {
+                inspectedRoots += cur
+            }
+            cur = cur.parent as? View
+            up++
+        }
+        // Also check child PlayerViews if touched on VideoOutputSurfaceHost
+        if (view is ViewGroup) {
+            for (i in 0 until min(view.childCount, 8)) {
+                val child = view.getChildAt(i) ?: continue
+                if (child.javaClass.name == "androidx.media3.ui.PlayerView") {
+                    findExoPlayerFieldValue(child)?.let { player ->
+                        scanObjectForXMedia(player, maxDepth = 5).tweetVideoUrls.firstOrNull()?.let { return it }
+                    }
+                }
+            }
+        }
+        for (root in inspectedRoots) {
+            val res = scanObjectForXMedia(root, maxDepth = 4)
+            res.tweetVideoUrls.firstOrNull()?.let { return it }
+            res.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }?.let { return it }
+        }
+        return null
+    }
+
+    private fun findExoPlayerFieldValue(playerView: View): Any? {
+        // 1. Try unobfuscated getPlayer() first if present
+        runCatching {
+            val m = playerView.javaClass.getMethod("getPlayer")
+            m.invoke(playerView)
+        }.getOrNull()?.let { return it }
+
+        // 2. R8-proof: scan declared fields of PlayerView for any runtime instance of
+        //    androidx.media3.exoplayer.ExoPlayer (class name is kept in X 12.53.0!)
+        val exoIface = runCatching {
+            XposedReflect.findClass("androidx.media3.exoplayer.ExoPlayer", playerView.javaClass.classLoader)
+        }.getOrNull()
+        var cls: Class<*>? = playerView.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(playerView)
+                }.getOrNull() ?: continue
+                if (exoIface != null && exoIface.isInstance(value)) {
+                    return value
+                }
+                val vName = value.javaClass.name
+                if (vName.startsWith("androidx.media3.exoplayer.") && !vName.contains("View")) {
+                    return value
+                }
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    // ---- R8-Proof Jetpack Compose LayoutNode Hit-Testing ----
+
+    internal data class ExtractedXMediaHints(
+        val tweetVideoUrls: MutableList<String> = ArrayList(2),
+        val thumbUrls: MutableList<String> = ArrayList(2),
+        val imageUrls: MutableList<String> = ArrayList(4),
+        val files: MutableList<File> = ArrayList(2),
+        var bitmap: Bitmap? = null
+    ) {
+        val hasAny: Boolean
+            get() = tweetVideoUrls.isNotEmpty() ||
+                thumbUrls.isNotEmpty() ||
+                imageUrls.isNotEmpty() ||
+                files.isNotEmpty() ||
+                bitmap != null
+    }
+
+    private data class ComposeMediaHit(
+        val area: Float,
+        val hints: ExtractedXMediaHints
+    )
+
+    private fun findComposeHostForView(view: View): View? {
+        if (view.javaClass.name.contains("AndroidComposeView")) return view
+        if (view.javaClass.name == "androidx.compose.ui.platform.ComposeView" && view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (child is ViewGroup) return child
+            }
+        }
+        val parent = view.parent as? View
+        if (parent != null && parent.javaClass.name == "androidx.compose.ui.platform.ComposeView") {
+            return view
+        }
+        return null
+    }
+
+    private fun hitTestComposeMedia(
+        composeHost: View,
+        touchX: Float,
+        touchY: Float,
+        isCancelled: () -> Boolean
+    ): ExtractedXMediaHints? {
+        if (isCancelled()) return null
+        val loc = IntArray(2)
+        composeHost.getLocationOnScreen(loc)
+        val localX = touchX - loc[0]
+        val localY = touchY - loc[1]
+        if (localX < 0f || localY < 0f || localX > composeHost.width || localY > composeHost.height) {
+            return null
+        }
+
+        val rootLayoutNode = findComposeRootLayoutNode(composeHost) ?: return null
+        val hits = ArrayList<ComposeMediaHit>(6)
+        val visitedNodes = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+
+        fun walkLayoutNode(node: Any, parentOffsetX: Float, parentOffsetY: Float, depth: Int) {
+            if (depth > 40 || visitedNodes.size >= COMPOSE_VISIT_LIMIT || isCancelled()) return
+            if (!visitedNodes.add(node)) return
+
+            val bounds = readLayoutNodeBounds(node, parentOffsetX, parentOffsetY)
+            val nodeX = bounds?.left ?: parentOffsetX
+            val nodeY = bounds?.top ?: parentOffsetY
+
+            // Prune only when bounds are definitely known and completely outside the touch point
+            val containsTouch = bounds == null ||
+                (localX >= bounds.left && localX <= bounds.right && localY >= bounds.top && localY <= bounds.bottom)
+
+            val children = readLayoutNodeChildren(node)
+            for (child in children) {
+                walkLayoutNode(child, nodeX, nodeY, depth + 1)
+            }
+
+            if (containsTouch && bounds != null) {
+                val w = bounds.width()
+                val h = bounds.height()
+                if (w >= MIN_COMPOSE_NODE_PX && h >= MIN_COMPOSE_NODE_PX) {
+                    val hints = extractXMediaFromLayoutNode(node)
+                    if (hints.hasAny) {
+                        hits += ComposeMediaHit(area = w * h, hints = hints)
+                    }
+                }
+            }
+        }
+
+        walkLayoutNode(rootLayoutNode, 0f, 0f, 0)
+        if (hits.isEmpty()) return null
+        // Smallest bounding media node containing (touchX, touchY) wins (exact in multi-photo grids)
+        return hits.minByOrNull { it.area }?.hints
+    }
+
+    private fun findComposeRootLayoutNode(composeHost: View): Any? {
+        runCatching {
+            composeHost.javaClass.getMethod("getRoot").invoke(composeHost)
+        }.getOrNull()?.let { return it }
+
+        var cls: Class<*>? = composeHost.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 4) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(composeHost)
+                }.getOrNull() ?: continue
+                if (value.javaClass.name.contains("LayoutNode")) {
+                    return value
+                }
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun readLayoutNodeChildren(node: Any): List<Any> {
+        // Try standard Compose methods first
+        for (methodName in listOf("getZSortedChildren", "get_children\$ui_release", "getChildren\$ui_release")) {
+            val res = runCatching { node.javaClass.getMethod(methodName).invoke(node) }.getOrNull() ?: continue
+            extractListFromComposeCollection(res)?.let { if (it.isNotEmpty()) return it }
+        }
+        // R8-proof: scan fields for MutableVector / List containing LayoutNode instances
+        val nodeClass = node.javaClass
+        for (field in nodeClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(node)
+            }.getOrNull() ?: continue
+            val list = extractListFromComposeCollection(v)
+            if (list != null && list.isNotEmpty() && list.first().javaClass == nodeClass) {
+                return list
+            }
+        }
+        return emptyList()
+    }
+
+    private fun extractListFromComposeCollection(obj: Any): List<Any>? {
+        if (obj is List<*>) return obj.filterNotNull()
+        if (obj is Array<*>) return obj.filterNotNull()
+        // Compose MutableVector / MutableVectorWithMutationTracking wraps an Object[] + int size
+        var cls: Class<*>? = obj.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && steps < 3) {
+            var arr: Array<*>? = null
+            var size = -1
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                when {
+                    v is Array<*> && arr == null -> arr = v
+                    v is Int && size < 0 -> size = v
+                    v is List<*> -> return v.filterNotNull()
+                    v.javaClass.name.contains("MutableVector") -> {
+                        extractListFromComposeCollection(v)?.let { return it }
+                    }
+                }
+            }
+            if (arr != null) {
+                val limit = if (size in 0..arr.size) size else arr.size
+                val out = ArrayList<Any>(limit)
+                for (i in 0 until limit) {
+                    arr[i]?.let { out += it }
+                }
+                return out
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun readLayoutNodeBounds(node: Any, parentX: Float, parentY: Float): RectF? {
+        // Look for outerCoordinator / NodeCoordinator holding packed IntOffset position & IntSize measuredSize
+        val coordinator = findNodeCoordinator(node) ?: return null
+        val (w, h) = readCoordinatorSize(coordinator) ?: return null
+        if (w <= 0 || h <= 0) return null
+        val (relX, relY) = readCoordinatorPosition(coordinator)
+        val left = parentX + relX
+        val top = parentY + relY
+        return RectF(left, top, left + w, top + h)
+    }
+
+    private fun findNodeCoordinator(node: Any): Any? {
+        runCatching {
+            node.javaClass.getMethod("getOuterCoordinator\$ui_release").invoke(node)
+        }.getOrNull()?.let { return it }
+
+        for (field in node.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val v = runCatching {
+                field.isAccessible = true
+                field.get(node)
+            }.getOrNull() ?: continue
+            val name = v.javaClass.name
+            if (name.contains("NodeChain")) {
+                // NodeChain holds outerCoordinator (a NodeCoordinator subclass)
+                for (nf in v.javaClass.declaredFields) {
+                    if (Modifier.isStatic(nf.modifiers) || nf.type.isPrimitive) continue
+                    val nv = runCatching {
+                        nf.isAccessible = true
+                        nf.get(v)
+                    }.getOrNull() ?: continue
+                    if (nv.javaClass.name.contains("Coordinator")) return nv
+                }
+            } else if (name.contains("Coordinator")) {
+                return v
+            }
+        }
+        return null
+    }
+
+    private fun readCoordinatorSize(coordinator: Any): Pair<Int, Int>? {
+        // Placeable stores width & height as Int fields OR packed Long measuredSize (w << 32 | h)
+        var cls: Class<*>? = coordinator.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && steps < 6) {
+            var widthFieldVal = -1
+            var heightFieldVal = -1
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val fname = field.name.lowercase(Locale.US)
+                if (field.type == java.lang.Integer.TYPE) {
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.getInt(coordinator)
+                    }.getOrDefault(-1)
+                    if (fname == "width" || fname == "measuredwidth") widthFieldVal = v
+                    else if (fname == "height" || fname == "measuredheight") heightFieldVal = v
+                } else if (field.type == java.lang.Long.TYPE &&
+                    (fname.contains("size") || fname.contains("measured"))
+                ) {
+                    val packed = runCatching {
+                        field.isAccessible = true
+                        field.getLong(coordinator)
+                    }.getOrDefault(0L)
+                    val w = (packed shr 32).toInt()
+                    val h = (packed and 0xFFFFFFFFL).toInt()
+                    if (w in 1..16384 && h in 1..16384) return w to h
+                }
+            }
+            if (widthFieldVal in 1..16384 && heightFieldVal in 1..16384) {
+                return widthFieldVal to heightFieldVal
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return null
+    }
+
+    private fun readCoordinatorPosition(coordinator: Any): Pair<Float, Float> {
+        var cls: Class<*>? = coordinator.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && steps < 5) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type != java.lang.Long.TYPE) continue
+                val fname = field.name.lowercase(Locale.US)
+                if (fname.contains("position") || fname.contains("offset")) {
+                    val packed = runCatching {
+                        field.isAccessible = true
+                        field.getLong(coordinator)
+                    }.getOrDefault(0L)
+                    val x = (packed shr 32).toInt()
+                    val y = (packed and 0xFFFFFFFFL).toInt()
+                    if (x in -16384..16384 && y in -16384..16384) {
+                        return x.toFloat() to y.toFloat()
+                    }
+                }
+            }
+            cls = cls.superclass
+            steps++
+        }
+        return 0f to 0f
+    }
+
+    private fun extractXMediaFromLayoutNode(node: Any): ExtractedXMediaHints {
+        val hints = ExtractedXMediaHints()
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        // Inspect the node's Modifier / NodeChain head (do not walk into child LayoutNodes)
+        for (field in node.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            val value = runCatching {
+                field.isAccessible = true
+                field.get(node)
+            }.getOrNull() ?: continue
+            val clsName = value.javaClass.name
+            if (clsName.contains("LayoutNode") || clsName.contains("MutableVector")) continue
+            if (clsName.contains("Modifier") || clsName.contains("NodeChain") || clsName.contains("Painter")) {
+                scanObjectIntoHints(value, depth = 0, maxDepth = 5, visited = visited, hints = hints)
+            }
+        }
+        return hints
+    }
+
+    internal fun scanObjectForXMedia(root: Any?, maxDepth: Int = 4): ExtractedXMediaHints {
+        val hints = ExtractedXMediaHints()
+        if (root == null) return hints
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        scanObjectIntoHints(root, depth = 0, maxDepth = maxDepth, visited = visited, hints = hints)
+        return hints
+    }
+
+    private fun scanObjectIntoHints(
+        rawObj: Any?,
+        depth: Int,
+        maxDepth: Int,
+        visited: MutableSet<Any>,
+        hints: ExtractedXMediaHints
+    ) {
+        if (rawObj == null || depth > maxDepth || visited.size >= OBJECT_SCAN_LIMIT) return
+        val obj = when (rawObj) {
+            is Reference<*> -> rawObj.get() ?: return
+            is AtomicReference<*> -> rawObj.get() ?: return
+            is Lazy<*> -> if (rawObj.isInitialized()) runCatching { rawObj.value }.getOrNull() ?: return else return
+            else -> rawObj
+        }
+        if (!visited.add(obj)) return
+
+        when (obj) {
+            is String -> {
+                recordStringHint(obj, hints)
+                return
+            }
+            is Uri -> {
+                recordStringHint(obj.toString(), hints)
+                return
+            }
+            is File -> {
+                if (obj.isFile && obj.path.contains("/image_cache/") && obj.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES) {
+                    if (obj !in hints.files) hints.files += obj
+                }
+                return
+            }
+            is Bitmap -> {
+                if (!obj.isRecycled && obj.width >= 64 && obj.height >= 64) {
+                    val prev = hints.bitmap
+                    if (prev == null || obj.width.toLong() * obj.height.toLong() > prev.width.toLong() * prev.height.toLong()) {
+                        hints.bitmap = obj
+                    }
+                }
+                return
+            }
+        }
+
+        val clsName = obj.javaClass.name
+        if (depth > 0 && (
+                obj is Context ||
+                    obj is View ||
+                    obj is ClassLoader ||
+                    obj is Thread ||
+                    clsName.contains("LayoutNode") ||
+                    clsName.startsWith("android.os.") ||
+                    clsName.startsWith("java.lang.reflect.")
+                )
+        ) {
+            return
+        }
+
+        if (obj is Iterable<*>) {
+            for (item in obj.take(10)) {
+                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints)
+            }
+            return
+        }
+        if (obj is Array<*>) {
+            for (item in obj.take(10)) {
+                scanObjectIntoHints(item, depth + 1, maxDepth, visited, hints)
+            }
+            return
+        }
+        if (obj is Map<*, *>) {
+            for (v in obj.values.take(10)) {
+                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints)
+            }
+            return
+        }
+
+        var cur: Class<*>? = obj.javaClass
+        var hops = 0
+        while (cur != null &&
+            cur != Any::class.java &&
+            !(obj is View && cur.name.startsWith("android.")) &&
+            hops < 6
+        ) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                scanObjectIntoHints(v, depth + 1, maxDepth, visited, hints)
+            }
+            cur = cur.superclass
+            hops++
+        }
+    }
+
+    private fun recordStringHint(raw: String, hints: ExtractedXMediaHints) {
+        if (raw.length < 18 || raw.length > 2048) return
+        if ("twimg.com" !in raw && !raw.startsWith("/")) return
+        if (raw.startsWith("/")) {
+            if ("/image_cache/" in raw && raw.endsWith(".1")) {
+                val f = File(raw)
+                if (f.isFile && f.length() in MIN_IMAGE_BYTES..MAX_IMAGE_BYTES && f !in hints.files) {
+                    hints.files += f
+                }
+            }
+            return
+        }
+        val trimmed = raw.trim()
+        when {
+            isTweetVideoGifUrl(trimmed) -> if (trimmed !in hints.tweetVideoUrls) hints.tweetVideoUrls += trimmed
+            TWEET_VIDEO_THUMB_REGEX.matches(trimmed) -> if (trimmed !in hints.thumbUrls) hints.thumbUrls += trimmed
+            isPbsImageUrl(trimmed) -> if (trimmed !in hints.imageUrls) hints.imageUrls += trimmed
+        }
+    }
+
+    // ---- Bounded HTTPS Helper ----
+
+    private fun downloadBoundedBytes(
+        url: String,
+        maxBytes: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        isCancelled: () -> Boolean
+    ): ByteArray? {
+        if (isCancelled()) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as? HttpURLConnection) ?: return null
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+            if (conn.responseCode !in 200..299) return null
+            val contentLen = conn.contentLengthLong
+            if (contentLen > maxBytes) return null
+            val out = ByteArrayOutputStream(contentLen.takeIf { it in 1024..maxBytes }?.toInt() ?: 65536)
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    if (isCancelled()) return null
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+            }
+            out.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+}

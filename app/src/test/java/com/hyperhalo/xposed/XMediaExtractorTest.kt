@@ -1,0 +1,265 @@
+package com.hyperhalo.xposed
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+
+class XMediaExtractorTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.replace(" ", "")
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private fun buildBox(type: String, payload: ByteArray): ByteArray {
+        val size = 8 + payload.size
+        val out = ByteArray(size)
+        out[0] = ((size ushr 24) and 0xFF).toByte()
+        out[1] = ((size ushr 16) and 0xFF).toByte()
+        out[2] = ((size ushr 8) and 0xFF).toByte()
+        out[3] = (size and 0xFF).toByte()
+        type.toByteArray(Charsets.US_ASCII).copyInto(out, destinationOffset = 4)
+        payload.copyInto(out, destinationOffset = 8)
+        return out
+    }
+
+    private fun buildPlayableTweetVideoMp4(minSizeBytes: Int = 5 * 1024): ByteArray {
+        val ftyp = buildBox("ftyp", "iso5\u0000\u0000\u0000\u0001iso5avc1mp41".toByteArray(Charsets.US_ASCII))
+        // hdlr FullBox: version(1)+flags(3)+pre_defined(4)+"vide"(4)+reserved(12)
+        val hdlrPayload = ByteArray(24).apply {
+            "vide".toByteArray(Charsets.US_ASCII).copyInto(this, destinationOffset = 8)
+        }
+        val hdlr = buildBox("hdlr", hdlrPayload)
+        val avc1 = buildBox("avc1", ByteArray(24))
+        // stsd FullBox: version(1)+flags(3)+entry_count(4=1) + SampleEntry
+        val stsdHeader = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1)
+        val stsd = buildBox("stsd", stsdHeader + avc1)
+        // stsz FullBox: version(1)+flags(3)+sample_size(4=0)+sample_count(4=12)
+        val stsz = buildBox("stsz", byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12))
+        val stbl = buildBox("stbl", stsd + stsz)
+        val minf = buildBox("minf", stbl)
+        val mdia = buildBox("mdia", hdlr + minf)
+        val trak = buildBox("trak", mdia)
+        val moov = buildBox("moov", trak)
+        val mdatPayloadSize = maxOf(2560, minSizeBytes - ftyp.size - moov.size - 8)
+        val mdat = buildBox("mdat", ByteArray(mdatPayloadSize) { 0x5A })
+        return ftyp + moov + mdat
+    }
+
+    @Test
+    fun `package and view class classifiers match X 12_53 architecture`() {
+        assertTrue(XMediaExtractor.isSupportedPackage("com.twitter.android"))
+        assertFalse(XMediaExtractor.isSupportedPackage("com.ss.android.ugc.aweme"))
+
+        assertTrue(XMediaExtractor.isXVideoOutputClassName("com.x.media.playback.videooutput.AsyncSurfaceTextureView"))
+        assertTrue(XMediaExtractor.isXVideoOutputClassName("com.x.media.playback.videooutput.VideoOutputSurfaceView"))
+        assertTrue(XMediaExtractor.isXVideoOutputClassName("com.x.media.playback.videooutput.VideoOutputSurfaceHost"))
+        assertTrue(XMediaExtractor.isXVideoOutputClassName("androidx.media3.ui.PlayerView"))
+        assertFalse(XMediaExtractor.isXVideoOutputClassName("android.widget.FrameLayout"))
+
+        assertTrue(XMediaExtractor.isComposeHostClassName("androidx.compose.ui.platform.ComposeView"))
+        assertTrue(XMediaExtractor.isComposeHostClassName("androidx.compose.ui.platform.AndroidComposeView"))
+        assertFalse(XMediaExtractor.isComposeHostClassName("android.widget.ImageView"))
+    }
+
+    @Test
+    fun `sha256Hex and resolveCoil3DiskCacheFile match real-device X Coil 3 cache layout`() {
+        val realUrl = "https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"
+        val expectedHash = "11b211d1151e70c6bd6aede8adbe3a196c1e2d4d782f0b77e28595912b6373f9"
+        assertEquals(expectedHash, XMediaExtractor.sha256Hex(realUrl))
+
+        val cacheDir = tempFolder.newFolder("x_cache")
+        val imageCache = File(cacheDir, "image_cache").apply { mkdirs() }
+        val entry = File(imageCache, "$expectedHash.1")
+        entry.writeBytes(ByteArray(2048) { 0x11 })
+
+        val resolved = XMediaExtractor.resolveCoil3DiskCacheFile(cacheDir, realUrl)
+        assertNotNull(resolved)
+        assertEquals(entry.absolutePath, resolved?.absolutePath)
+
+        // Too-small (<512B) or missing file returns null
+        val tinyUrl = "https://pbs.twimg.com/media/TinyId?format=jpg&name=small"
+        File(imageCache, "${XMediaExtractor.sha256Hex(tinyUrl)}.1").writeBytes(ByteArray(128))
+        assertNull(XMediaExtractor.resolveCoil3DiskCacheFile(cacheDir, tinyUrl))
+        assertNull(XMediaExtractor.resolveCoil3DiskCacheFile(cacheDir, "https://pbs.twimg.com/media/Missing?format=jpg&name=orig"))
+    }
+
+    @Test
+    fun `isTweetVideoGifUrl strictly accepts tweet_video mp4 and rejects normal X videos`() {
+        assertTrue(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.mp4"))
+        assertTrue(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/tweet_video/HacXHzbbMAASp97.mp4?tag=1"))
+
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/amplify_video/123456/vid/avc1/720x720/abc.mp4"))
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/ext_tw_video/987654/pu/vid/720x1280/xyz.mp4"))
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.m3u8"))
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl("https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.m4s"))
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=orig"))
+        assertFalse(XMediaExtractor.isTweetVideoGifUrl(""))
+    }
+
+    @Test
+    fun `deriveTweetVideoUrlFromThumb maps paused GIF thumbnails to tweet_video mp4`() {
+        assertEquals(
+            "https://video.twimg.com/tweet_video/HYfzSNSaoAAFuCq.mp4",
+            XMediaExtractor.deriveTweetVideoUrlFromThumb("https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq.jpg")
+        )
+        assertEquals(
+            "https://video.twimg.com/tweet_video/HYfzSNSaoAAFuCq.mp4",
+            XMediaExtractor.deriveTweetVideoUrlFromThumb("https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq?format=jpg&name=small")
+        )
+        assertNull(XMediaExtractor.deriveTweetVideoUrlFromThumb("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"))
+        assertNull(XMediaExtractor.deriveTweetVideoUrlFromThumb(""))
+    }
+
+    @Test
+    fun `isPbsImageUrl isLowResPbsVariant and buildPbsOriginalUpgradeUrls prioritize name=orig`() {
+        val url900 = "https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"
+        val urlSmall = "https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=png&name=small"
+        val urlLegacy = "https://pbs.twimg.com/media/HadWe_cbUAARDHe.jpg:small"
+
+        assertTrue(XMediaExtractor.isPbsImageUrl(url900))
+        assertTrue(XMediaExtractor.isPbsImageUrl(urlSmall))
+        assertTrue(XMediaExtractor.isPbsImageUrl(urlLegacy))
+        assertFalse(XMediaExtractor.isPbsImageUrl("https://pbs.twimg.com/profile_images/12345/avatar.jpg"))
+        assertFalse(XMediaExtractor.isPbsImageUrl("https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq.jpg"))
+        assertFalse(XMediaExtractor.isPbsImageUrl("https://pbs.twimg.com/emoji/v2/72x72/1f602.png"))
+
+        assertFalse(XMediaExtractor.isLowResPbsVariant(url900))
+        assertTrue(XMediaExtractor.isLowResPbsVariant(urlSmall))
+        assertTrue(XMediaExtractor.isLowResPbsVariant(urlLegacy))
+
+        val upgradesPng = XMediaExtractor.buildPbsOriginalUpgradeUrls(urlSmall)
+        assertEquals("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=png&name=orig", upgradesPng.first())
+        assertTrue(urlSmall in upgradesPng)
+
+        val upgradesLegacy = XMediaExtractor.buildPbsOriginalUpgradeUrls(urlLegacy)
+        assertEquals("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=orig", upgradesLegacy.first())
+        assertTrue("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=large" in upgradesLegacy)
+    }
+
+    @Test
+    fun `parseExoMetadataContentLength parses real-device Media3 exo_len BLOBs`() {
+        fun buildExoMeta(lenValue: Long): ByteArray {
+            val baos = ByteArrayOutputStream()
+            // 1 entry count + short prefix + "exo_len" + 4-byte length(8) + 8-byte BE int64
+            baos.write(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x00, 0x07))
+            baos.write("exo_len".toByteArray(Charsets.US_ASCII))
+            baos.write(byteArrayOf(0x00, 0x00, 0x00, 0x08))
+            baos.write(ByteBuffer.allocate(8).putLong(lenValue).array())
+            return baos.toByteArray()
+        }
+
+        // Exact sizes observed on device (0x0004642d = 287789, 0x0000868a = 34442)
+        assertEquals(287789L, XMediaExtractor.parseExoMetadataContentLength(buildExoMeta(287789L)))
+        assertEquals(34442L, XMediaExtractor.parseExoMetadataContentLength(buildExoMeta(34442L)))
+        assertEquals(-1L, XMediaExtractor.parseExoMetadataContentLength(null))
+        assertEquals(-1L, XMediaExtractor.parseExoMetadataContentLength(ByteArray(8)))
+        assertEquals(-1L, XMediaExtractor.parseExoMetadataContentLength("not_exo_metadata_blob".toByteArray(Charsets.US_ASCII)))
+    }
+
+    @Test
+    fun `discoverVideoCacheDirsWithUid and findExoCacheFileForId locate complete v3_exo MP4 and reject truncated files`() {
+        val cacheDir = tempFolder.newFolder("x_app_cache")
+        val userVideoCache = File(cacheDir, "1247488022746247169/video-cache").apply { mkdirs() }
+        val uid = "1f7c6d2a46e7b81d"
+        File(userVideoCache, "$uid.uid").writeBytes(ByteArray(0))
+
+        val discovered = XMediaExtractor.discoverVideoCacheDirsWithUid(cacheDir)
+        assertEquals(1, discovered.size)
+        assertEquals(uid, discovered[0].second)
+        assertEquals(userVideoCache.absolutePath, discovered[0].first.absolutePath)
+
+        val bucket5 = File(userVideoCache, "5").apply { mkdirs() }
+        val mp4Bytes = buildPlayableTweetVideoMp4(minSizeBytes = 6 * 1024)
+        val exoFile = File(bucket5, "13911.0.1798304143770.v3.exo")
+        exoFile.writeBytes(mp4Bytes)
+
+        // Exact expectedLen succeeds
+        val found = XMediaExtractor.findExoCacheFileForId(userVideoCache, 13911L, expectedLen = mp4Bytes.size.toLong())
+        assertNotNull(found)
+        assertEquals(exoFile.absolutePath, found?.absolutePath)
+
+        // Truncated (expectedLen larger than file) is rejected
+        val truncated = XMediaExtractor.findExoCacheFileForId(userVideoCache, 13911L, expectedLen = mp4Bytes.size.toLong() + 1024L)
+        assertNull(truncated)
+
+        // Non-MP4 garbage in another bucket is rejected
+        val bucket2 = File(userVideoCache, "2").apply { mkdirs() }
+        File(bucket2, "99999.0.1798304143771.v3.exo").writeBytes(ByteArray(8 * 1024) { 0x33 })
+        assertNull(XMediaExtractor.findExoCacheFileForId(userVideoCache, 99999L))
+    }
+
+    @Test
+    fun `parseImageOrGifBytes distinguishes GIF89a static JPEG and rejects unsupported ftypvvic`() {
+        val gifBytes = "GIF89a\u0020\u0000\u0020\u0000\u0000\u0000\u0000\u0000\u0000\u0000".toByteArray(Charsets.ISO_8859_1)
+        val gifRes = XMediaExtractor.parseImageOrGifBytes(gifBytes, "x-coil")
+        assertTrue(gifRes is XMediaExtractor.XMediaResult.Gif)
+
+        val jpgBytes = ByteArray(64).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte()
+            this[3] = 0xE0.toByte()
+        }
+        val imgRes = XMediaExtractor.parseImageOrGifBytes(jpgBytes, "x-coil")
+        assertTrue(imgRes is XMediaExtractor.XMediaResult.Image)
+        assertEquals("jpg", (imgRes as XMediaExtractor.XMediaResult.Image).ext)
+
+        val vvcBytes = hexToBytes("000000186674797076766963000000006d69663176766963000000206d657461")
+        assertNull(XMediaExtractor.parseImageOrGifBytes(vvcBytes, "x-coil"))
+    }
+
+    @Test
+    fun `buildUniformFrameSchedule preserves total timing when downsampling high-fps GIF MP4`() {
+        val exact = XMediaExtractor.buildUniformFrameSchedule(totalFrames = 10, maxFrames = 32, perFrameMs = 40)
+        assertEquals(10, exact.size)
+        assertEquals(400, exact.sumOf { it.second })
+
+        val sampled = XMediaExtractor.buildUniformFrameSchedule(totalFrames = 96, maxFrames = 32, perFrameMs = 33)
+        assertEquals(32, sampled.size)
+        assertEquals(0, sampled.first().first)
+        assertTrue(sampled.last().first < 96)
+        // Total duration preserved (~96 * 33 = 3168ms)
+        assertEquals(96 * 33, sampled.sumOf { it.second })
+
+        assertTrue(XMediaExtractor.buildUniformFrameSchedule(0, 32, 40).isEmpty())
+    }
+
+    @Test
+    fun `scanObjectForXMedia extracts obfuscated tweet_video thumb and pbs image URLs`() {
+        class ObfMediaItem(val a: String, val b: String)
+        class ObfHolder(val x: List<Any>, val y: String)
+
+        val graph = ObfHolder(
+            x = listOf(
+                ObfMediaItem(
+                    a = "https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.mp4",
+                    b = "https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq.jpg"
+                ),
+                ObfMediaItem(
+                    a = "https://video.twimg.com/amplify_video/111/vid/720x720/nope.mp4",
+                    b = "https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"
+                )
+            ),
+            y = "https://pbs.twimg.com/profile_images/999/avatar.jpg"
+        )
+
+        val hints = XMediaExtractor.scanObjectForXMedia(graph, maxDepth = 5)
+        assertEquals(listOf("https://video.twimg.com/tweet_video/HacthP1aAAA7TKy.mp4"), hints.tweetVideoUrls)
+        assertEquals(listOf("https://pbs.twimg.com/tweet_video_thumb/HYfzSNSaoAAFuCq.jpg"), hints.thumbUrls)
+        assertEquals(listOf("https://pbs.twimg.com/media/HadWe_cbUAARDHe?format=jpg&name=900x900"), hints.imageUrls)
+    }
+}
