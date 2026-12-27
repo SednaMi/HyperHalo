@@ -676,4 +676,126 @@ class LivePhotoExtractorTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `CoolApk distinct non-live image guard allows static cover drawable while rejecting non-live URLs and GIFs`() {
+        // Live Photo PhotoView (ImageView with static cover drawable, no non-live URL tag) -> MUST NOT reject
+        assertFalse(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = emptyList()
+            )
+        )
+        // Explicit CoolApk livepic static URL -> MUST NOT reject
+        assertFalse(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("http://image.coolapk.com/feed/2026/1225/20/26386257_a407a7a0-livepic@1120x2436.jpg")
+            )
+        )
+        // Livepic HEIC variant with -livepic -> MUST NOT reject
+        assertFalse(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("https://cdn.example.com/photo/abc-livepic@1080x1920.heic")
+            )
+        )
+        // Non-live explicit image URLs without -livepic -> MUST reject
+        assertTrue(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("https://image.coolapk.com/comment/static_photo.jpg")
+            )
+        )
+        assertTrue(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("https://image.coolapk.com/comment/anim.gif?t=1")
+            )
+        )
+        assertTrue(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("https://image.coolapk.com/comment/static.webp")
+            )
+        )
+        assertTrue(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = false,
+                tagStrings = listOf("https://image.coolapk.com/comment/static.heic")
+            )
+        )
+        // Confirmed animated GIF drawable -> MUST reject even if tag has livepic
+        assertTrue(
+            LivePhotoExtractor.hasCoolapkDistinctNonLiveImageMeta(
+                isConfirmedAnimatedGif = true,
+                tagStrings = listOf("http://image.coolapk.com/feed/2026/abc-livepic@1120x2436.jpg")
+            )
+        )
+        // Verify Douyin Fresco drawable class names never false-positive as animated GIF
+        assertFalse(LivePhotoExtractor.isAnimatedGifDrawableClassName("com.facebook.drawee.drawable.FadeDrawable"))
+        assertFalse(LivePhotoExtractor.isAnimatedGifDrawableClassName("com.facebook.drawee.drawable.ScaleTypeDrawable"))
+        assertFalse(LivePhotoExtractor.isAnimatedGifDrawableClassName("androidx.core.graphics.drawable.RoundedBitmapDrawable"))
+        assertFalse(LivePhotoExtractor.isAnimatedGifDrawableClassName("com.facebook.drawee.view.SimpleDraweeView"))
+    }
+
+    @Test
+    fun `Douyin surface binding fallback runs without prior evidence and skips when already exact-bound`() {
+        val engine = Any()
+        val surface = Any()
+        val surfaceTexture = Any()
+        val unboundView = Any()
+        val vid = "v0d00fg10000noevidencesurf00001"
+        val url = "https://v3-dy-o.zjcdn.com/douyinvod/${vid}_h264_720p.mp4"
+
+        LivePhotoExtractor.recordSurfaceToTexture(surface, surfaceTexture)
+        LivePhotoExtractor.bindDouyinEngineSurface(engine, surface)
+        LivePhotoExtractor.recordDouyinEngineMedia(
+            engine,
+            setOf(vid),
+            listOf(url to LivePhotoExtractor.CodecHint.PLAYABLE_H264)
+        )
+
+        // Even with no prior `evidence` flag, Fallback 1b resolves the bound surface
+        val hit = LivePhotoExtractor.resolveDouyinSurfaceBinding(
+            douyinExactBound = false,
+            surfaceCandidates = listOf(unboundView, surfaceTexture)
+        )
+        assertNotNull(hit)
+        assertEquals(setOf(vid), hit!!.vids)
+        assertEquals(listOf(url), hit.playableUrls.map { it.first })
+
+        // Already exact-bound skips Fallback 1b
+        val skipped = LivePhotoExtractor.resolveDouyinSurfaceBinding(
+            douyinExactBound = true,
+            surfaceCandidates = listOf(surfaceTexture)
+        )
+        assertNull(skipped)
+    }
+
+    @Test
+    fun `XHS cold-start shallow player scan finds stream URLs within depth 2 and ignores images or deeper fields`() {
+        class Level3(@Suppress("unused") val deepUrl: String)
+        class Level2(
+            @Suppress("unused") val streamJson: String,
+            @Suppress("unused") val coverUrl: String,
+            @Suppress("unused") val unplayableUrl: String,
+            @Suppress("unused") val deeper: Level3
+        )
+        class FakeRedPlayerCore(@Suppress("unused") val data: Level2)
+
+        val goodUrl = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_coldstart_16.mp4?sign=ok"
+        val deepUrl = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_toodeep_16.mp4"
+        val core = FakeRedPlayerCore(
+            data = Level2(
+                streamJson = """{"master_url":"${goodUrl.replace("/", "\\/")}"}""",
+                coverUrl = "https://sns-webpic-qc.xhscdn.com/20261226/cover!nd_dft_webp_3",
+                unplayableUrl = "https://sns-video-bd.xhscdn.com/stream/1/12/16/bad_bytevc2.mp4",
+                deeper = Level3(deepUrl)
+            )
+        )
+
+        val found = LivePhotoExtractor.scanXhsPlayerStreamUrlsShallow(core, maxDepth = 2)
+        assertEquals(setOf(goodUrl), found)
+    }
 }
