@@ -466,4 +466,214 @@ class LivePhotoExtractorTest {
         // FPS too high (>125)
         assertNull(LivePhotoExtractor.validateInspectionMetadataInMemory(valid.copy(videoFps = 240f), 0, 0))
     }
+
+    // --- Douyin fixes tests ---
+
+    private class FakeVideoUrlModel(
+        @Suppress("unused") @JvmField var uri: String? = null,
+        @Suppress("unused") @JvmField var urlList: List<String>? = null,
+        @Suppress("unused") @JvmField var bitRate: List<Any>? = null
+    )
+
+    private class FakeDouyinVideo(
+        @Suppress("unused") @JvmField var playAddr: FakeVideoUrlModel? = null
+    )
+
+    private class FakeImageUrlStruct {
+        @JvmField var uri: String? = null
+        @JvmField var urlList: List<String>? = null
+        @JvmField var compressedUrlList: List<String>? = null
+        @JvmField var video: FakeDouyinVideo? = null
+    }
+
+    @Test
+    fun `Douyin ImageUrlStruct slide scan binds matching live slide and ignores static slide`() {
+        val vidLive = "v0d00fg10000slidescanlive000001"
+        val urlLive = "https://v3-dy-o.zjcdn.com/douyinvod/${vidLive}_h264_720p.mp4"
+        val liveStruct = FakeImageUrlStruct().apply {
+            uri = "tos-cn-i-0813/oLiveSlideToken123456"
+            compressedUrlList = listOf("https://p3-sign.douyinpic.com/tos-cn-i-0813/oLiveSlideCompressed99~tplv-dy-resize-w:1080.image?x=1")
+            video = FakeDouyinVideo(
+                playAddr = FakeVideoUrlModel(uri = vidLive, urlList = listOf(urlLive))
+            )
+        }
+        val staticStruct = FakeImageUrlStruct().apply {
+            uri = "tos-cn-i-0813/oStaticSlideToken999999"
+            urlList = listOf("https://p3-sign.douyinpic.com/tos-cn-i-0813/oStaticSlideToken999999~tplv-dy-resize-w:1080.image?x=1")
+            video = null
+        }
+
+        val slides = listOf(staticStruct, liveStruct)
+
+        // Exact token match on live slide (via compressedUrlList token)
+        val matched = LivePhotoExtractor.findDouyinImageUrlStructInObject(
+            roots = listOf(slides),
+            ownCoverTokens = setOf("oLiveSlideCompressed99")
+        )
+        assertNotNull(matched)
+        assertTrue(matched!!.exactTokenMatch)
+        assertTrue(matched.vids.contains(vidLive))
+        assertTrue(matched.playableUrls.any { it.first == urlLive })
+        assertTrue(LivePhotoExtractor.lookupDouyinPlayableUrls(vidLive).contains(urlLive))
+
+        // Static slide token MUST NOT hijack the live slide's video
+        val staticRes = LivePhotoExtractor.findDouyinImageUrlStructInObject(
+            roots = listOf(slides),
+            ownCoverTokens = setOf("oStaticSlideToken999999")
+        )
+        assertNull(staticRes)
+    }
+
+    @Test
+    fun `Douyin TTVideoEngine surface binding bridges SurfaceTexture and replaces on recycle`() {
+        val engine = Any()
+        val surface = Any()
+        val surfaceTexture = Any()
+        val vid1 = "v0d00fg10000surfacetest0000001"
+        val url1 = "https://v3-dy-o.zjcdn.com/douyinvod/${vid1}_h264_720p.mp4"
+        val vid2 = "v0d00fg10000surfacetest0000002"
+        val url2 = "https://v3-dy-o.zjcdn.com/douyinvod/${vid2}_h264_720p.mp4"
+
+        // Order A: Surface(SurfaceTexture) -> setSurface -> setDirectURL
+        LivePhotoExtractor.recordSurfaceToTexture(surface, surfaceTexture)
+        LivePhotoExtractor.bindDouyinEngineSurface(engine, surface)
+        assertNull(LivePhotoExtractor.lookupDouyinPlayerBySurface(surfaceTexture))
+
+        LivePhotoExtractor.recordDouyinEngineMedia(
+            engine,
+            setOf(vid1),
+            listOf(url1 to LivePhotoExtractor.CodecHint.PLAYABLE_H264)
+        )
+        val hit1 = LivePhotoExtractor.lookupDouyinPlayerBySurface(surfaceTexture)
+        assertNotNull(hit1)
+        assertEquals(setOf(vid1), hit1!!.vids)
+        assertEquals(listOf(url1), hit1.playableUrls.map { it.first })
+
+        // Recycling the same engine to slide 2 replaces slide 1 URLs cleanly
+        LivePhotoExtractor.recordDouyinEngineMedia(
+            engine,
+            setOf(vid2),
+            listOf(url2 to LivePhotoExtractor.CodecHint.PLAYABLE_H264)
+        )
+        val hit2 = LivePhotoExtractor.lookupDouyinPlayerBySurface(surfaceTexture)
+        assertNotNull(hit2)
+        assertEquals(setOf(vid2), hit2!!.vids)
+        assertEquals(listOf(url2), hit2.playableUrls.map { it.first })
+    }
+
+    @Test
+    fun `Douyin type-based Fresco URI extraction ignores obfuscated field names`() {
+        class ObfuscatedReq(
+            @Suppress("unused") val z9: List<String>
+        )
+        class ObfuscatedHolder(
+            @Suppress("unused") val q1: ObfuscatedReq
+        )
+        val coverUrl = "https://p3-sign.douyinpic.com/tos-cn-i-0813/oTypedFallbackToken8888~tplv-dy-resize-w:1080.image?x-expires=9"
+        assertTrue(LivePhotoExtractor.isDouyinCoverUriCandidate(coverUrl))
+        assertFalse(LivePhotoExtractor.isDouyinCoverUriCandidate("https://v3-dy-o.zjcdn.com/douyinvod/v0300fg10000.mp4"))
+
+        val extracted = LivePhotoExtractor.extractDouyinImageUrisFromObject(
+            ObfuscatedHolder(ObfuscatedReq(listOf(coverUrl)))
+        )
+        assertEquals(listOf(coverUrl), extracted)
+        assertEquals(setOf("oTypedFallbackToken8888"), LivePhotoExtractor.extractDouyinCoverTokens(extracted.first()))
+    }
+
+    // --- XHS fixes tests ---
+
+    @Test
+    fun `XHS token extraction and cache snapshot prefer complete stream file over newer partial file`() {
+        val hexId = "01eb2c79c46e74df01006003a2a5bbd312"
+        val url = "https://sns-video-bd.xhscdn.com/stream/1/12/16/${hexId}_16.mp4?sign=abc"
+        val tokens = LivePhotoExtractor.extractVideoTokensFromUrl(url)
+        assertTrue(tokens.contains("${hexId}_16"))
+        assertTrue(tokens.contains(hexId))
+
+        val dir = java.nio.file.Files.createTempDirectory("hh_xhs_snap_").toFile()
+        try {
+            val mp4Bytes = ByteArray(32 * 1024).apply {
+                this[0] = 0; this[1] = 0; this[2] = 0; this[3] = 24
+                "ftypisom".toByteArray(Charsets.US_ASCII).copyInto(this, 4)
+            }
+            val now = System.currentTimeMillis()
+
+            // Older COMPLETE stream file (different profile suffix but same hex ID)
+            val completeFile = File(dir, "stream_79_10_281_${hexId}_281")
+            completeFile.writeBytes(mp4Bytes)
+            completeFile.setLastModified(now - 5_000L)
+            File("${completeFile.absolutePath}-map").writeText(
+                "total_file_size:${mp4Bytes.size}\ncache_file_size:${mp4Bytes.size}\n"
+            )
+
+            // Newer INCOMPLETE stream file (exact profile suffix)
+            val partialFile = File(dir, "stream_1_12_16_${hexId}_16")
+            partialFile.writeBytes(mp4Bytes)
+            partialFile.setLastModified(now)
+            File("${partialFile.absolutePath}-map").writeText(
+                "total_file_size:722785\ncache_file_size:114688\n"
+            )
+
+            val snap = LivePhotoExtractor.snapshotVideoCacheFiles(listOf(dir))
+            assertEquals(partialFile.name, snap.first().name)
+
+            val resolved = LivePhotoExtractor.resolveUrlInCacheSnapshot(
+                url = url,
+                cacheDirs = listOf(dir),
+                snapshot = snap,
+                requireCompleteXhs = true
+            )
+            assertNotNull(resolved)
+            assertEquals(completeFile.name, resolved!!.name)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // --- CoolApk fixes tests ---
+
+    @Test
+    fun `CoolApk GIF guard and stale exo chunk timestamp rejection work accurately`() {
+        assertTrue(LivePhotoExtractor.isAnimatedGifDrawableClassName("com.bumptech.glide.load.resource.gif.GifDrawable"))
+        assertTrue(LivePhotoExtractor.isAnimatedGifDrawableClassName("android.graphics.drawable.AnimatedImageDrawable"))
+        assertTrue(LivePhotoExtractor.isAnimatedGifDrawableClassName("com.example.MovieDrawable"))
+        assertFalse(LivePhotoExtractor.isAnimatedGifDrawableClassName("android.graphics.drawable.BitmapDrawable"))
+
+        assertTrue(LivePhotoExtractor.isGifUrlOrPath("https://image.coolapk.com/comment/abc.gif?t=1"))
+        assertTrue(LivePhotoExtractor.isGifUrlOrPath("https://image.coolapk.com/comment/abc.GIF"))
+        assertFalse(LivePhotoExtractor.isGifUrlOrPath("https://image.coolapk.com/feed/abc-livepic@1080x1920.jpg"))
+        assertFalse(LivePhotoExtractor.isGifUrlOrPath("https://image.coolapk.com/feed/abc.jpg.mp4"))
+
+        val dir = java.nio.file.Files.createTempDirectory("hh_exo_fresh_").toFile()
+        try {
+            val now = System.currentTimeMillis()
+            val payload = ByteArray(25 * 1024)
+
+            // 26-hour-old embedded chunk timestamp, even with freshly touched mtime -> MUST REJECT!
+            val oldTsFile = File(dir, "38.0.${now - 26L * 3600L * 1000L}.v3.exo").apply {
+                writeBytes(payload)
+                setLastModified(now - 1_000L)
+            }
+            val oldTsGroups = LivePhotoExtractor.groupContiguousExoChunks(listOf(oldTsFile))
+            assertFalse(LivePhotoExtractor.isExoChunkGroupFresh(oldTsGroups["38"]!!, now))
+
+            // Fresh embedded timestamp, stale file mtime (60s old) -> MUST REJECT!
+            val oldMtimeFile = File(dir, "39.0.${now - 2_000L}.v3.exo").apply {
+                writeBytes(payload)
+                setLastModified(now - 60_000L)
+            }
+            val oldMtimeGroups = LivePhotoExtractor.groupContiguousExoChunks(listOf(oldMtimeFile))
+            assertFalse(LivePhotoExtractor.isExoChunkGroupFresh(oldMtimeGroups["39"]!!, now))
+
+            // Both embedded timestamp AND mtime genuinely fresh (5s old) -> ACCEPT!
+            val freshFile = File(dir, "40.0.${now - 5_000L}.v3.exo").apply {
+                writeBytes(payload)
+                setLastModified(now - 4_000L)
+            }
+            val freshGroups = LivePhotoExtractor.groupContiguousExoChunks(listOf(freshFile))
+            assertTrue(LivePhotoExtractor.isExoChunkGroupFresh(freshGroups["40"]!!, now))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
