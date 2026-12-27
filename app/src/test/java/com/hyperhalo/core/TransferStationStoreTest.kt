@@ -1,13 +1,21 @@
 package com.hyperhalo.core
 
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class TransferStationStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @After
     fun tearDown() {
@@ -134,5 +142,100 @@ class TransferStationStoreTest {
             )
         )
         assertEquals("开场白\n图片附带配文", TransferStationStore.mergeTexts(items))
+    }
+
+    @Test
+    fun buildStashImageFileName_preservesMvimgPrefixForLivePhotos() {
+        val liveName = TransferStationStore.buildStashImageFileName(
+            id = 12L,
+            nowMs = 1_700_000_123L,
+            ext = "jpg",
+            isLivePhoto = true
+        )
+        assertTrue(liveName.startsWith("MVIMG_stash_"))
+        assertTrue(liveName.endsWith(".jpg"))
+
+        val staticName = TransferStationStore.buildStashImageFileName(
+            id = 12L,
+            nowMs = 1_700_000_123L,
+            ext = "PNG",
+            isLivePhoto = false
+        )
+        assertEquals("stash_12_1700000123.png", staticName)
+
+        val stagedLive = HyperFreeformLauncher.buildStagedPortalFileName(
+            nowMs = 1_700_000_456L,
+            seq = 3L,
+            ext = "jpg",
+            isLivePhoto = true
+        )
+        assertEquals("MVIMG_1700000456_3.jpg", stagedLive)
+        val stagedGif = HyperFreeformLauncher.buildStagedPortalFileName(
+            nowMs = 1_700_000_456L,
+            seq = 4L,
+            ext = "GIF",
+            isLivePhoto = false
+        )
+        assertEquals("share_1700000456_4.gif", stagedGif)
+    }
+
+    @Test
+    fun inferInitialImageFormat_infersWithoutDiskIo() {
+        val liveByType = TransferStationStore.inferInitialImageFormat(
+            PayloadType.LIVE_PHOTO,
+            "cap_1.jpg",
+            "jpg"
+        )
+        assertTrue(liveByType.isLivePhoto)
+        assertEquals("image/jpeg", liveByType.mimeType)
+
+        val liveByName = TransferStationStore.inferInitialImageFormat(
+            PayloadType.IMAGE,
+            "MVIMG_123_1.jpg",
+            "jpg"
+        )
+        assertTrue(liveByName.isLivePhoto)
+
+        val gifFmt = TransferStationStore.inferInitialImageFormat(
+            PayloadType.GIF,
+            "cap_2.webp",
+            "webp"
+        )
+        assertTrue(gifFmt.isAnimated)
+        assertEquals("image/gif", gifFmt.mimeType)
+
+        val pngFmt = TransferStationStore.inferInitialImageFormat(
+            PayloadType.IMAGE,
+            "cap_3.png",
+            "png"
+        )
+        assertFalse(pngFmt.isLivePhoto)
+        assertFalse(pngFmt.isAnimated)
+        assertEquals("image/png", pngFmt.mimeType)
+    }
+
+    @Test
+    fun linkOrCopyFile_hardlinkSurvivesSourceDeletionAndCopyFallbackWorks() {
+        val dir = tempFolder.newFolder("stash_link_test")
+        val payload = ByteArray(4096) { (it % 251).toByte() }
+
+        val src1 = File(dir, "MVIMG_src.jpg").apply { writeBytes(payload) }
+        val dst1 = File(dir, "MVIMG_stash_1.jpg")
+        assertTrue(TransferStationStore.linkOrCopyFile(src1, dst1, preferHardLink = true))
+        assertTrue(dst1.isFile)
+        assertArrayEquals(payload, dst1.readBytes())
+        // Deleting the original portal_images file must NOT break the hardlinked stash file.
+        assertTrue(src1.delete())
+        assertTrue(dst1.isFile)
+        assertArrayEquals(payload, dst1.readBytes())
+
+        // Stream-copy fallback path also preserves identical bytes.
+        val src2 = File(dir, "static_src.png").apply { writeBytes(payload) }
+        val dst2 = File(dir, "stash_2.png")
+        assertTrue(TransferStationStore.linkOrCopyFile(src2, dst2, preferHardLink = false))
+        assertArrayEquals(payload, dst2.readBytes())
+
+        // Missing source fails cleanly.
+        assertFalse(TransferStationStore.linkOrCopyFile(File(dir, "missing.jpg"), File(dir, "out.jpg")))
     }
 }

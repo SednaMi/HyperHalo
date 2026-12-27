@@ -19,7 +19,10 @@ import com.hyperhalo.xposed.ContentCaptureHook
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -336,6 +339,7 @@ class PortalBridgeProvider : ContentProvider() {
                 val reqPkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val reqX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
                 val reqY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
+                val callerOnMainThread = extras?.getBoolean(KEY_CALLER_MAIN_THREAD, false) ?: false
                 val maxDistPx = 64f * ctx.resources.displayMetrics.density
                 val waitStartMs = SystemClock.uptimeMillis()
 
@@ -420,7 +424,10 @@ class PortalBridgeProvider : ContentProvider() {
                         }
                     }
                 }
-                val waitTimeoutMs = if (triggeredOnDemand) ON_DEMAND_WAIT_TIMEOUT_MS else PENDING_WAIT_TIMEOUT_MS
+                val waitTimeoutMs = resolveConsumeWaitTimeoutMs(
+                    triggeredOnDemand = triggeredOnDemand,
+                    callerOnMainThread = callerOnMainThread
+                )
 
                 mediaLock.withLock {
                     while (true) {
@@ -720,15 +727,19 @@ class PortalBridgeProvider : ContentProvider() {
         const val KEY_HOST_MESSENGER = "host_messenger"
         const val KEY_RESUMED = "resumed"
         const val KEY_REJECTED_BY_POLICY = "rejected_by_policy"
+        const val KEY_CALLER_MAIN_THREAD = "caller_main_thread"
 
         internal const val OWNER_BY_PACKAGE = -1
         private const val MAX_CAPTURE_OWNERS = 128
         private const val CAPTURE_OWNER_TTL_MS = 120_000L
-        private const val RECENT_MEDIA_TTL_MS = 3500L
-        private const val PENDING_MEDIA_MAX_AGE_MS = 3500L
-        private const val PENDING_WAIT_TIMEOUT_MS = 1050L
-        private const val ON_DEMAND_WAIT_TIMEOUT_MS = 500L
+        internal const val RECENT_MEDIA_TTL_MS = 5500L
+        internal const val PENDING_MEDIA_MAX_AGE_MS = 5500L
+        internal const val PENDING_WAIT_TIMEOUT_MS = 1100L
+        internal const val ON_DEMAND_WAIT_TIMEOUT_MS = 1400L
+        internal const val MAIN_THREAD_MAX_WAIT_TIMEOUT_MS = 350L
         private const val MISSING_COORD_MAX_AGE_MS = 1200L
+        internal const val PRUNE_MIN_INTERVAL_MS = 30_000L
+        internal const val PRUNE_CALL_STRIDE = 8
         private data class ResumedHost(val pkg: String, val uptimeMs: Long)
         private data class CaptureOwner(val uid: Int, val allocatedAtMs: Long)
 
@@ -751,6 +762,16 @@ class PortalBridgeProvider : ContentProvider() {
         )
         private val captureSeq = AtomicLong(0L)
         private val pruneLock = Any()
+        private val pruneInFlight = AtomicBoolean(false)
+        private val pruneCallsSinceLast = AtomicInteger(0)
+        @Volatile
+        private var lastPruneUptimeMs: Long = 0L
+        private val pruneExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "HyperHalo-PruneCaptures").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
+        }
         private val captureOwners = ConcurrentHashMap<String, CaptureOwner>()
 
         private val hostMessengers = ConcurrentHashMap<String, Messenger>()
@@ -982,10 +1003,60 @@ class PortalBridgeProvider : ContentProvider() {
             return ageMs <= MISSING_COORD_MAX_AGE_MS && reqPkg.isNotBlank() && reqPkg == entryPkg
         }
 
+        internal fun resolveConsumeWaitTimeoutMs(
+            triggeredOnDemand: Boolean,
+            callerOnMainThread: Boolean
+        ): Long {
+            val base = if (triggeredOnDemand) ON_DEMAND_WAIT_TIMEOUT_MS else PENDING_WAIT_TIMEOUT_MS
+            return if (callerOnMainThread) minOf(base, MAIN_THREAD_MAX_WAIT_TIMEOUT_MS) else base
+        }
+
+        internal fun shouldTriggerPrune(
+            nowMs: Long,
+            lastPruneMs: Long,
+            callsSinceLastPrune: Int,
+            minIntervalMs: Long = PRUNE_MIN_INTERVAL_MS,
+            callStride: Int = PRUNE_CALL_STRIDE
+        ): Boolean {
+            if (lastPruneMs <= 0L) return true
+            if (nowMs - lastPruneMs >= minIntervalMs) return true
+            return callsSinceLastPrune >= callStride
+        }
+
+        internal fun resetPruneThrottleForTest() {
+            lastPruneUptimeMs = 0L
+            pruneCallsSinceLast.set(0)
+            pruneInFlight.set(false)
+        }
+
         fun captureDir(context: android.content.Context): File =
             File(context.cacheDir, "portal_images").apply { mkdirs() }
 
         fun pruneOldCaptures(dir: File, maxFiles: Int = 28) {
+            pruneOldCapturesAsync(dir, maxFiles)
+        }
+
+        fun pruneOldCapturesAsync(dir: File, maxFiles: Int = 28) {
+            val now = runCatching { SystemClock.uptimeMillis() }.getOrElse { System.currentTimeMillis() }
+            val calls = pruneCallsSinceLast.incrementAndGet()
+            if (!shouldTriggerPrune(now, lastPruneUptimeMs, calls)) return
+            if (!pruneInFlight.compareAndSet(false, true)) return
+            lastPruneUptimeMs = now
+            pruneCallsSinceLast.set(0)
+            runCatching {
+                pruneExecutor.execute {
+                    try {
+                        pruneOldCapturesSync(dir, maxFiles)
+                    } finally {
+                        pruneInFlight.set(false)
+                    }
+                }
+            }.onFailure {
+                pruneInFlight.set(false)
+            }
+        }
+
+        internal fun pruneOldCapturesSync(dir: File, maxFiles: Int = 28) {
             synchronized(pruneLock) {
                 val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
                 if (files.size > maxFiles) {
