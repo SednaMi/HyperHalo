@@ -127,6 +127,7 @@ internal class ScreenRegionCaptureController(
         private const val FLOATING_CARD_CORNER_DP = 28f
         private const val BACKDROP_BLUR_RADIUS_DP = 28f
         private const val BACKDROP_DIM_MAX_ALPHA = 142
+        internal const val SELECTION_SCRIM_MAX_ALPHA = 0x52
         private const val HOLD_VISUAL_DELAY_MS = 85L
         private const val LONG_PRESS_LIFT_MS = 320L
 
@@ -1497,11 +1498,14 @@ internal class ScreenRegionCaptureController(
                 val corner = dpF(SELECTION_CORNER_DP)
                 val r = min(corner, min(activeSelRect.width(), activeSelRect.height()) * 0.5f)
 
-                // Dimmed cool scrim strictly outside the clear selection cutout
-                scrimPaint.alpha = (0x78 * selectionAlpha).roundToInt().coerceIn(0, 255)
+                // Dimmed cool scrim strictly outside the clear selection cutout.
+                // Re-apply EVEN_ODD after rewind() (SkPath::rewind resets fillType to WINDING)
+                // and use CCW for the inner hole so both fill rules leave the interior 100% unobstructed.
+                scrimPaint.alpha = (SELECTION_SCRIM_MAX_ALPHA * selectionAlpha).roundToInt().coerceIn(0, 255)
                 scrimPath.rewind()
+                scrimPath.fillType = Path.FillType.EVEN_ODD
                 scrimPath.addRect(effectiveCardRect, Path.Direction.CW)
-                scrimPath.addRoundRect(activeSelRect, r, r, Path.Direction.CW)
+                scrimPath.addRoundRect(activeSelRect, r, r, Path.Direction.CCW)
                 canvas.drawPath(scrimPath, scrimPaint)
 
                 // Outward-only iridescent aura

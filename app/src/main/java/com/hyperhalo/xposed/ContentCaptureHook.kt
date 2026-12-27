@@ -110,7 +110,56 @@ internal fun isAuthorityBlockedError(err: Throwable): Boolean {
     return false
 }
 
-internal fun isDecorativeImageResourceName(entryName: String?): Boolean {
+private val CUSTOM_CONTENT_IMAGE_EXACT_CLASSES = setOf(
+    "com.tencent.mm.ui.widget.QImageView",
+    "com.tencent.mm.memory.ui.QPictureView",
+    "com.tencent.mm.ui.widget.QFadeImageView",
+    "com.tencent.mm.plugin.sns.ui.TagImageView",
+    "com.tencent.mm.plugin.sns.ui.MaskImageView",
+    "com.tencent.mm.plugin.sns.ui.CornerMaskImageView"
+)
+
+private val CUSTOM_CONTENT_IMAGE_SUFFIXES = arrayOf(
+    ".QImageView",
+    ".QPictureView",
+    ".QFadeImageView",
+    ".TagImageView",
+    ".MaskImageView",
+    ".CornerMaskImageView",
+    ".SnsImageView",
+    ".MMImageView"
+)
+
+private val IMAGE_ACCESSIBILITY_DESC_REGEX = Regex(
+    """^(?:图片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|第\s*\d+\s*张[，,\s]*共\s*\d+\s*张|照片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|image(?:\s+\d+\s+of\s+\d+)?|photo(?:\s+\d+\s+of\s+\d+)?)$""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun isCustomContentImageViewClassName(className: String): Boolean {
+    if (className in CUSTOM_CONTENT_IMAGE_EXACT_CLASSES) return true
+    return className.startsWith("com.tencent.mm.") &&
+        CUSTOM_CONTENT_IMAGE_SUFFIXES.any { className.endsWith(it) }
+}
+
+internal fun isDecorativeImageClassName(className: String): Boolean {
+    if (isCustomContentImageViewClassName(className) ||
+        (className.startsWith("com.tencent.mm.") && className.endsWith("MaskImageView"))
+    ) {
+        return false
+    }
+    return className.contains("Mask", ignoreCase = true) ||
+        className.contains("Scrim", ignoreCase = true) ||
+        className.contains("Shadow", ignoreCase = true) ||
+        className.contains("Background", ignoreCase = true)
+}
+
+internal fun isImageAccessibilityDescription(desc: String?): Boolean {
+    val clean = desc?.trim().orEmpty()
+    if (clean.isEmpty()) return false
+    return IMAGE_ACCESSIBILITY_DESC_REGEX.matches(clean)
+}
+
+internal fun isDecorativeImageResourceName(entryName: String?, allowMaskToken: Boolean = false): Boolean {
     val lower = entryName?.trim()?.lowercase().orEmpty()
     if (lower.isEmpty()) return false
     if (lower == "bg") return true
@@ -119,7 +168,7 @@ internal fun isDecorativeImageResourceName(entryName: String?): Boolean {
         lower.contains("background") ||
         lower.contains("_bg") ||
         lower.contains("bg_") ||
-        lower.contains("mask") ||
+        (!allowMaskToken && lower.contains("mask")) ||
         lower.contains("scrim") ||
         lower.contains("shadow") ||
         lower.contains("divider") ||
@@ -735,6 +784,97 @@ object ContentCaptureHook {
         mainHandler.postDelayed(runnable, PRE_EXTRACT_DELAY_MS)
     }
 
+    private val customImageViewClassCacheLock = Any()
+    private val customImageViewClassCache = WeakHashMap<Class<*>, Boolean>()
+
+    private sealed class DrawableProbe {
+        data class Found(val drawable: Drawable) : DrawableProbe()
+        data object NullReturned : DrawableProbe()
+        data object NoMethod : DrawableProbe()
+    }
+
+    private fun isCustomContentImageView(view: View): Boolean {
+        if (view is ViewGroup) return false
+        val cls = view.javaClass
+        synchronized(customImageViewClassCacheLock) {
+            customImageViewClassCache[cls]?.let { return it }
+        }
+        var matched = false
+        var cur: Class<*>? = cls
+        var hops = 0
+        while (cur != null && hops < 8) {
+            val name = cur.name
+            if (name == "android.view.View" || name == "android.widget.ImageView" || name == "java.lang.Object") {
+                break
+            }
+            if (isCustomContentImageViewClassName(name)) {
+                matched = true
+                break
+            }
+            cur = cur.superclass
+            hops++
+        }
+        synchronized(customImageViewClassCacheLock) {
+            if (customImageViewClassCache.size >= 512) customImageViewClassCache.clear()
+            customImageViewClassCache[cls] = matched
+        }
+        return matched
+    }
+
+    private fun isWeChatMaskImageWidget(view: View): Boolean =
+        isCustomContentImageView(view) ||
+            (view.javaClass.name.startsWith("com.tencent.mm.") && view.javaClass.name.endsWith("MaskImageView"))
+
+    private fun probeViewDrawable(view: View): DrawableProbe {
+        if (view is ImageView) {
+            return view.drawable?.let { DrawableProbe.Found(it) } ?: DrawableProbe.NullReturned
+        }
+        val method = try {
+            view.javaClass.getMethod("getDrawable")
+        } catch (_: NoSuchMethodException) {
+            return DrawableProbe.NoMethod
+        } catch (_: Throwable) {
+            return DrawableProbe.NoMethod
+        }
+        val res = runCatching { method.invoke(view) as? Drawable }.getOrNull()
+        return if (res != null) DrawableProbe.Found(res) else DrawableProbe.NullReturned
+    }
+
+    private fun hasNonEmptyDrawableOrBitmapField(view: View): Boolean {
+        var cur: Class<*>? = view.javaClass
+        var hops = 0
+        while (cur != null && hops < 5) {
+            val name = cur.name
+            if (name == "android.view.View" || name == "java.lang.Object") break
+            for (field in cur.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                val fieldName = field.name
+                if (fieldName == "mBackground" || fieldName == "mForeground") continue
+                val type = field.type
+                if (Bitmap::class.java.isAssignableFrom(type)) {
+                    val bmp = runCatching {
+                        field.isAccessible = true
+                        field.get(view) as? Bitmap
+                    }.getOrNull()
+                    if (bmp != null && !bmp.isRecycled && bmp.width > 1 && bmp.height > 1) {
+                        return true
+                    }
+                } else if (Drawable::class.java.isAssignableFrom(type)) {
+                    val d = runCatching {
+                        field.isAccessible = true
+                        field.get(view) as? Drawable
+                    }.getOrNull()
+                    if (d != null && d !is ColorDrawable) {
+                        return true
+                    }
+                }
+            }
+            cur = cur.superclass
+            hops++
+        }
+        return false
+    }
+
     private fun runDelayedDecorPreExtract(
         xposed: XposedInterface,
         pkgName: String,
@@ -749,6 +889,7 @@ object ContentCaptureHook {
         val hasImageCandidate = candidates.isNotEmpty() &&
             candidates.any {
                 it is ImageView ||
+                    isCustomContentImageView(it) ||
                     AnimatedMediaExtractor.isLikelyAnimatedView(it) ||
                     (isLivePkg && LivePhotoExtractor.isLikelyLivePhotoView(it, hostPkg))
             }
@@ -972,20 +1113,15 @@ object ContentCaptureHook {
         val minLeafPx = (48f * root.resources.displayMetrics.density).roundToInt()
         val isLivePkg = LivePhotoExtractor.isSupportedPackage(hostPkg)
 
-        fun isDecorativeImageOverlay(iv: ImageView): Boolean {
-            val d = iv.drawable
+        fun isDecorativeImageOverlay(view: View): Boolean {
+            val d = (probeViewDrawable(view) as? DrawableProbe.Found)?.drawable
             if (d is ColorDrawable) return true
-            val cls = iv.javaClass.name
-            if (cls.contains("Mask", ignoreCase = true) ||
-                cls.contains("Scrim", ignoreCase = true) ||
-                cls.contains("Shadow", ignoreCase = true) ||
-                cls.contains("Background", ignoreCase = true)
-            ) {
-                return true
-            }
-            if (iv.id != View.NO_ID) {
-                val entryName = runCatching { iv.resources.getResourceEntryName(iv.id) }.getOrNull()
-                if (isDecorativeImageResourceName(entryName)) return true
+            if (isDecorativeImageClassName(view.javaClass.name)) return true
+            if (view.id != View.NO_ID) {
+                val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+                if (isDecorativeImageResourceName(entryName, allowMaskToken = isWeChatMaskImageWidget(view))) {
+                    return true
+                }
             }
             return false
         }
@@ -1008,7 +1144,7 @@ object ContentCaptureHook {
             }
             if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) {
                 imageHits += view
-            } else if (view is ImageView) {
+            } else if (view is ImageView || isCustomContentImageView(view)) {
                 if (isDecorativeImageOverlay(view)) {
                     return
                 }
@@ -1114,7 +1250,7 @@ object ContentCaptureHook {
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
                     if (view is ViewGroup) return@hookMethod chain.proceed()
                     val isText = view is TextView
-                    val isImage = !isText && view is ImageView
+                    val isImage = !isText && (view is ImageView || isCustomContentImageView(view))
                     val isAnimatedCustom = !isText && !isImage &&
                         AnimatedMediaExtractor.isLikelyAnimatedViewClass(view.javaClass)
                     val isLiveCustom = !isText && !isImage && !isAnimatedCustom &&
@@ -1263,7 +1399,7 @@ object ContentCaptureHook {
                 }
             }
 
-            view is ImageView || AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
+            view is ImageView || isCustomContentImageView(view) || AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
                 (LivePhotoExtractor.isSupportedPackage(pkgName) && LivePhotoExtractor.isLikelyLivePhotoView(view, pkgName)) -> {
                 val isVideoSurface = view is android.view.TextureView || view is android.view.SurfaceView
                 val snapshot = if (isVideoSurface) null else captureStaticBitmapOnUiThread(view)
@@ -1538,6 +1674,28 @@ object ContentCaptureHook {
         if (drawable is DrawableContainer) {
             return unwrapBitmapDrawable(drawable.current, depth + 1)
         }
+        if (!drawable.javaClass.name.startsWith("android.graphics.drawable.")) {
+            val reflected = runCatching {
+                drawable.javaClass.getMethod("getBitmap").invoke(drawable) as? Bitmap
+            }.getOrNull() ?: runCatching {
+                var c: Class<*>? = drawable.javaClass
+                var found: Bitmap? = null
+                while (c != null && c != Any::class.java) {
+                    try {
+                        val f = c.getDeclaredField("mBitmap")
+                        f.isAccessible = true
+                        found = f.get(drawable) as? Bitmap
+                        break
+                    } catch (_: NoSuchFieldException) {
+                        c = c.superclass
+                    }
+                }
+                found
+            }.getOrNull()
+            if (reflected != null && !reflected.isRecycled && reflected.width > 1 && reflected.height > 1) {
+                return reflected
+            }
+        }
         return null
     }
 
@@ -1547,8 +1705,9 @@ object ContentCaptureHook {
      */
     private fun captureStaticBitmapOnUiThread(view: View): Pair<Bitmap, Boolean>? {
         return runCatching {
-            if (view is ImageView) {
-                unwrapBitmapDrawable(view.drawable)?.let { raw ->
+            val drawable = (probeViewDrawable(view) as? DrawableProbe.Found)?.drawable
+            if (drawable != null) {
+                unwrapBitmapDrawable(drawable)?.let { raw ->
                     if (raw.isRecycled) return@let
                     val (outW, outH) = computeCaptureTargetSize(raw.width, raw.height)
                     val safeCopy = if (raw.config == Bitmap.Config.HARDWARE) {
@@ -2313,6 +2472,7 @@ object ContentCaptureHook {
         val hasImageCandidate = candidates.isNotEmpty() &&
             candidates.any {
                 it is ImageView ||
+                    isCustomContentImageView(it) ||
                     AnimatedMediaExtractor.isLikelyAnimatedView(it) ||
                     (isLivePkg && LivePhotoExtractor.isLikelyLivePhotoView(it, hostPkg))
             }
@@ -2440,23 +2600,36 @@ object ContentCaptureHook {
             return Color.red(color) < 45 && Color.green(color) < 45 && Color.blue(color) < 45
         }
 
-        fun isRenderableContentImageView(view: ImageView): Boolean {
-            if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) return true
-            val d = view.drawable ?: return false
-            if (d is ColorDrawable) return false
-            if (view.id != View.NO_ID) {
-                val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
-                if (isDecorativeImageResourceName(entryName)) return false
+        fun isRenderableContentImageView(view: View): Boolean {
+            if (view is ImageView) {
+                if (AnimatedMediaExtractor.isLikelyAnimatedView(view)) return true
+                val d = view.drawable ?: return false
+                if (d is ColorDrawable) return false
+                if (view.id != View.NO_ID) {
+                    val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+                    if (isDecorativeImageResourceName(entryName, allowMaskToken = isWeChatMaskImageWidget(view))) {
+                        return false
+                    }
+                }
+                if (isDecorativeImageClassName(view.javaClass.name)) {
+                    return false
+                }
+                return true
             }
-            val cls = view.javaClass.name
-            if (cls.contains("Mask", ignoreCase = true) ||
-                cls.contains("Scrim", ignoreCase = true) ||
-                cls.contains("Shadow", ignoreCase = true) ||
-                cls.contains("Background", ignoreCase = true)
-            ) {
-                return false
+            if (isCustomContentImageView(view)) {
+                if (view.id != View.NO_ID) {
+                    val entryName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+                    if (isDecorativeImageResourceName(entryName, allowMaskToken = true)) {
+                        return false
+                    }
+                }
+                return when (val probe = probeViewDrawable(view)) {
+                    is DrawableProbe.Found -> probe.drawable !is ColorDrawable
+                    DrawableProbe.NoMethod -> true
+                    DrawableProbe.NullReturned -> hasNonEmptyDrawableOrBitmapField(view)
+                }
             }
-            return true
+            return false
         }
 
         fun computeTightViewRect(view: View, l: Int, t: Int, r: Int, b: Int): Rect {
@@ -2497,6 +2670,7 @@ object ContentCaptureHook {
         }
 
         fun extractViewText(view: View): String? {
+            if (view is ImageView || isCustomContentImageView(view)) return null
             val raw: String? = when {
                 view is TextView -> view.text?.toString()
                 view !is ViewGroup || view.javaClass.simpleName.let {
@@ -2519,7 +2693,10 @@ object ContentCaptureHook {
                         }.getOrNull()
                         if (!wrappedText.isNullOrBlank()) {
                             wrappedText
-                        } else if (!view.contentDescription.isNullOrBlank() && view.height < screenH * 0.55f) {
+                        } else if (!view.contentDescription.isNullOrBlank() &&
+                            view.height < screenH * 0.55f &&
+                            !isImageAccessibilityDescription(view.contentDescription?.toString())
+                        ) {
                             view.contentDescription.toString()
                         } else if (view.height < screenH * 0.55f && view.width < screenW * 0.98f) {
                             runCatching {
@@ -2572,7 +2749,7 @@ object ContentCaptureHook {
                 }
             }
 
-            if (view is ImageView && view.width >= minImgPx && view.height >= minImgPx) {
+            if ((view is ImageView || isCustomContentImageView(view)) && view.width >= minImgPx && view.height >= minImgPx) {
                 val isChromeControl = view.width <= maxControlIconPx && view.height <= maxControlIconPx && (
                     view is android.widget.ImageButton ||
                         PortalContentFilter.isInTopOrBottomChromeBar(t, b, screenH, dm.density) ||

@@ -264,4 +264,48 @@ class PerformanceGuardTest {
             )
         )
     }
+
+    @Test
+    fun `isCustomContentImageViewClassName recognizes WeChat QImageView hierarchy only`() {
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.ui.widget.QImageView"))
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.memory.ui.QPictureView"))
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.ui.widget.QFadeImageView"))
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.plugin.sns.ui.TagImageView"))
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.plugin.sns.ui.MaskImageView"))
+        assertTrue(isCustomContentImageViewClassName("com.tencent.mm.plugin.sns.ui.CornerMaskImageView"))
+        assertFalse(isCustomContentImageViewClassName("android.widget.TextView"))
+        assertFalse(isCustomContentImageViewClassName("android.widget.FrameLayout"))
+        assertFalse(isCustomContentImageViewClassName("com.tencent.mm.plugin.sns.ui.MaskImageWithLivePhotoTagView"))
+    }
+
+    @Test
+    fun `isDecorativeImageClassName allows WeChat mask image widgets and skips generic overlays`() {
+        assertFalse(isDecorativeImageClassName("com.tencent.mm.plugin.sns.ui.MaskImageView"))
+        assertFalse(isDecorativeImageClassName("com.tencent.mm.plugin.sns.ui.CornerMaskImageView"))
+        assertFalse(isDecorativeImageClassName("com.tencent.mm.plugin.sns.ui.AsyncMaskImageView"))
+        assertTrue(isDecorativeImageClassName("com.example.GradientMaskView"))
+        assertTrue(isDecorativeImageClassName("com.example.ScrimOverlayView"))
+        assertTrue(isDecorativeImageClassName("com.example.ShadowImageView"))
+        assertTrue(isDecorativeImageClassName("com.example.BackgroundImageView"))
+    }
+
+    @Test
+    fun `isDecorativeImageResourceName respects allowMaskToken without weakening bg filter`() {
+        assertFalse(isDecorativeImageResourceName("mask_img", allowMaskToken = true))
+        assertTrue(isDecorativeImageResourceName("ic_mask"))
+        assertTrue(isDecorativeImageResourceName("chatting_bg_iv", allowMaskToken = true))
+        assertTrue(isDecorativeImageResourceName("chatting_bg_iv", allowMaskToken = false))
+    }
+
+    @Test
+    fun `isImageAccessibilityDescription matches image index labels only`() {
+        assertTrue(isImageAccessibilityDescription("图片第1张共9张"))
+        assertTrue(isImageAccessibilityDescription("图片第4张共9张"))
+        assertTrue(isImageAccessibilityDescription("图片，第2张，共9张"))
+        assertTrue(isImageAccessibilityDescription("图片"))
+        assertFalse(isImageAccessibilityDescription("图片第1张共9张很好看"))
+        assertFalse(isImageAccessibilityDescription("今天天气不错"))
+        assertFalse(isImageAccessibilityDescription(null))
+        assertFalse(isImageAccessibilityDescription(""))
+    }
 }

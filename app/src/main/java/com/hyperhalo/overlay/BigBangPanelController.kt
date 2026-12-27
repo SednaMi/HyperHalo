@@ -222,7 +222,7 @@ internal class BigBangPanelController(
         screenW = metrics.width
         screenH = metrics.height
 
-        dockRefH = if (dockCard.height > 0) dockCard.height else (screenH * 0.54f).toInt()
+        dockRefH = maxOf(dockCard.height, (screenH * 0.48f).toInt())
         val dockLoc = IntArray(2)
         dockCard.getLocationOnScreen(dockLoc)
         dockCenterY = if (dockCard.height > 0 && dockLoc[1] >= 0) {
@@ -568,6 +568,13 @@ internal class BigBangPanelController(
         }
     }
 
+    private fun relayoutTopCardIfNeeded() {
+        val next = measureTopCardSize()
+        if (shouldRelayoutTopCard(topCardW, topCardH, next.width, next.height)) {
+            relayoutTopCard(keepBottomVisible = selectedIndices.isNotEmpty())
+        }
+    }
+
     fun reTokenize(newText: String) {
         if (dismissed) return
         val nextTokens = BigBangTokenizer.tokenize(newText, PortalPrefs.getUrlCleanRules())
@@ -729,6 +736,9 @@ internal class BigBangPanelController(
         chipViews.clear()
 
         val sentenceMode = mode == BigBangMode.SENTENCE
+        val availW = (cardMaxW - container.paddingLeft - container.paddingRight).coerceAtLeast(1)
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.AT_MOST)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         for (token in tokens) {
             val chip = TextView(appContext).apply {
                 text = token.text
@@ -749,6 +759,12 @@ internal class BigBangPanelController(
                 }
                 isClickable = false
                 isFocusable = false
+            }
+            if (!sentenceMode) {
+                chip.typeface = resolveChipTypeface(token, selected = true)
+                chip.measure(widthSpec, heightSpec)
+                chip.minWidth = chip.measuredWidth
+                chip.minHeight = chip.measuredHeight
             }
             applyChipStyle(chip, token, selected = token.index in selectedIndices)
             container.addView(chip)
@@ -1014,6 +1030,7 @@ internal class BigBangPanelController(
             applyChipStyle(chip, token, selected)
             animateChipToggle(chip, selected)
         }
+        relayoutTopCardIfNeeded()
         val joined = currentSelectedText
         syncCardLayout(joined, animate = true)
         onSelectionChanged(joined, baseText)
@@ -1091,11 +1108,13 @@ internal class BigBangPanelController(
 
     private fun measureTopCardSize(): TopMetrics {
         val wrap = chipLayout ?: return TopMetrics(cardMaxW, dp(96))
+        var headerW = 0
         modeHeaderView?.let { header ->
             header.measure(
                 View.MeasureSpec.makeMeasureSpec(cardMaxW, View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             )
+            headerW = header.measuredWidth
             modeHeaderHeightPx = header.measuredHeight + 1
         }
         if (modeHeaderHeightPx <= 0) {
@@ -1105,11 +1124,18 @@ internal class BigBangPanelController(
             View.MeasureSpec.makeMeasureSpec(cardMaxW, View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        val maxTopH = (dockRefH * 0.65f).roundToInt().coerceAtLeast(dp(120))
+        val maxTopH = (dockRefH * 0.65f).roundToInt().coerceAtLeast(dp(160))
+        val minW = maxOf(dp(140), headerW).coerceAtMost(cardMaxW)
         val targetW = if (mode == BigBangMode.SENTENCE) {
             cardMaxW
         } else {
-            wrap.measuredWidth.coerceIn(dp(140).coerceAtMost(cardMaxW), cardMaxW)
+            (wrap.measuredWidth + dp(2)).coerceIn(minW, cardMaxW)
+        }
+        if (wrap.measuredWidth != targetW) {
+            wrap.measure(
+                View.MeasureSpec.makeMeasureSpec(targetW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
         }
         val targetH = (wrap.measuredHeight + modeHeaderHeightPx).coerceIn(dp(56) + modeHeaderHeightPx, maxTopH)
         return TopMetrics(targetW, targetH)
@@ -1157,8 +1183,9 @@ internal class BigBangPanelController(
             val w = initialLayout.getLineWidth(i)
             if (w > widestLine) widestLine = w
         }
+        var hintPaint: TextPaint? = null
         if (hint != null) {
-            val hintPaint = bottomHintView?.paint ?: TextPaint().apply {
+            val resolvedHintPaint = bottomHintView?.paint ?: TextPaint().apply {
                 isAntiAlias = true
                 textSize = TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_SP,
@@ -1167,7 +1194,8 @@ internal class BigBangPanelController(
                 )
                 typeface = Typeface.DEFAULT_BOLD
             }
-            val hintWidth = hintPaint.measureText(hint.displayLine).coerceAtMost(maxTextW.toFloat())
+            hintPaint = resolvedHintPaint
+            val hintWidth = resolvedHintPaint.measureText(hint.displayLine).coerceAtMost(maxTextW.toFloat())
             if (hintWidth > widestLine) widestLine = hintWidth
         }
         val targetW = (ceil(widestLine.toDouble()).toInt() + dp(4) + hPad).coerceIn(minW, maxW)
@@ -1184,7 +1212,13 @@ internal class BigBangPanelController(
             initialLayout
         }
         val textH = (finalLayout.height + vPad).coerceIn(dp(50), dp(112))
-        val hintExtraH = if (hint != null) dp(34) else 0
+        val hintExtraH = if (hint != null && hintPaint != null) {
+            val fm = hintPaint.fontMetricsInt
+            val hintLineH = (fm.descent - fm.ascent).coerceAtLeast(dp(16))
+            maxOf(dp(34), hintLineH + dp(17) + 1)
+        } else {
+            0
+        }
         val targetH = textH + hintExtraH
         return BottomMetrics(targetW, targetH, finalLayout.lineCount)
     }
@@ -1741,6 +1775,18 @@ internal class BigBangPanelController(
         }
     }
 
+    private fun resolveChipTypeface(token: BigBangToken, selected: Boolean): Typeface {
+        return if (selected) {
+            if (!isDark && token.kind != TokenKind.URL && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                Typeface.create(Typeface.SANS_SERIF, 600, false)
+            } else {
+                Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+        } else {
+            Typeface.DEFAULT
+        }
+    }
+
     private fun applyChipStyle(chip: TextView, token: BigBangToken, selected: Boolean) {
         val bgColor: Int
         val strokeColor: Int
@@ -1771,15 +1817,7 @@ internal class BigBangPanelController(
             textColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D9111827")
         }
 
-        chip.typeface = if (selected) {
-            if (!isDark && token.kind != TokenKind.URL && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                Typeface.create(Typeface.SANS_SERIF, 600, false)
-            } else {
-                Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            }
-        } else {
-            Typeface.DEFAULT
-        }
+        chip.typeface = resolveChipTypeface(token, selected)
         chip.elevation = if (selected) dp(2).toFloat() else 0f
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             val shadowColor = if (!isDark && selected) {
@@ -2271,6 +2309,7 @@ internal class BigBangPanelController(
             }
         }
 
+        relayoutTopCardIfNeeded()
         val joined = currentSelectedText
         syncCardLayout(joined, animate = true)
         onSelectionChanged(joined, baseText)
@@ -2726,6 +2765,13 @@ internal class BigBangPanelController(
     companion object {
         private const val MAX_BIGBANG_CHARS = 4000
 
+        internal fun shouldRelayoutTopCard(
+            currentW: Int,
+            currentH: Int,
+            nextW: Int,
+            nextH: Int
+        ): Boolean = nextW != currentW || nextH != currentH
+
         internal fun computeHorizontalBounds(
             activeSide: PortalSide,
             screenW: Int,
@@ -2740,7 +2786,7 @@ internal class BigBangPanelController(
             val effectiveDockW = if (dockWidth > 0) dockWidth else fallbackDockWidthPx
             return if (activeSide == PortalSide.RIGHT) {
                 val settledDockLeft = screenW - restingDockMarginPx - effectiveDockW
-                val safeDockLeft = if (dockWidth > 0 && dockLeftOnScreen > 0) {
+                val safeDockLeft = if (dockWidth > 0 && dockLeftOnScreen >= screenW / 2) {
                     minOf(dockLeftOnScreen, settledDockLeft)
                 } else {
                     settledDockLeft
@@ -2749,7 +2795,7 @@ internal class BigBangPanelController(
                 outerMarginPx to maxW
             } else {
                 val settledDockRight = restingDockMarginPx + effectiveDockW
-                val safeDockRight = if (dockWidth > 0) {
+                val safeDockRight = if (dockWidth > 0 && dockLeftOnScreen >= 0 && dockLeftOnScreen + effectiveDockW <= screenW / 2) {
                     maxOf(dockLeftOnScreen + effectiveDockW, settledDockRight)
                 } else {
                     settledDockRight

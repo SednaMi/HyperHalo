@@ -143,4 +143,50 @@ class BigBangLayoutGeometryTest {
         assertTrue(baseX >= settledDockRight + dockGapPx)
         assertTrue(baseX + cardMaxW <= screenW - outerMarginPx)
     }
+
+    @Test
+    fun rightDockIgnoresOppositeSideStaleDockLeft() {
+        val settledDockLeft = screenW - restingDockMarginPx - dockWidth
+        val (baseX, cardMaxW) = BigBangPanelController.computeHorizontalBounds(
+            activeSide = PortalSide.RIGHT,
+            screenW = screenW,
+            dockLeftOnScreen = restingDockMarginPx,
+            dockWidth = dockWidth,
+            restingDockMarginPx = restingDockMarginPx,
+            fallbackDockWidthPx = fallbackDockWidthPx,
+            dockGapPx = dockGapPx,
+            outerMarginPx = outerMarginPx,
+            minCardWidthPx = minCardWidthPx
+        )
+
+        assertEquals(outerMarginPx, baseX)
+        assertEquals(settledDockLeft - dockGapPx - outerMarginPx, cardMaxW)
+    }
+
+    @Test
+    fun leftDockIgnoresOppositeSideStaleDockLeft() {
+        val settledDockRight = restingDockMarginPx + dockWidth
+        val (baseX, cardMaxW) = BigBangPanelController.computeHorizontalBounds(
+            activeSide = PortalSide.LEFT,
+            screenW = screenW,
+            dockLeftOnScreen = screenW - restingDockMarginPx - dockWidth,
+            dockWidth = dockWidth,
+            restingDockMarginPx = restingDockMarginPx,
+            fallbackDockWidthPx = fallbackDockWidthPx,
+            dockGapPx = dockGapPx,
+            outerMarginPx = outerMarginPx,
+            minCardWidthPx = minCardWidthPx
+        )
+
+        assertEquals(settledDockRight + dockGapPx, baseX)
+        assertEquals(screenW - baseX - outerMarginPx, cardMaxW)
+    }
+
+    @Test
+    fun shouldRelayoutTopCardDetectsWidthOrHeightChange() {
+        assertTrue(BigBangPanelController.shouldRelayoutTopCard(600, 300, 620, 300))
+        assertTrue(BigBangPanelController.shouldRelayoutTopCard(600, 300, 600, 360))
+        assertTrue(BigBangPanelController.shouldRelayoutTopCard(600, 300, 620, 360))
+        org.junit.Assert.assertFalse(BigBangPanelController.shouldRelayoutTopCard(600, 300, 600, 300))
+    }
 }

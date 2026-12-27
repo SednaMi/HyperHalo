@@ -257,4 +257,12 @@ class ScreenRegionCropGeometryTest {
         assertEquals(300f, clampedBR.width, 0.01f)
         assertEquals(400f, clampedBR.height, 0.01f)
     }
+
+    @Test
+    fun `selection scrim alpha stays in airy translucent range`() {
+        org.junit.Assert.assertTrue(
+            "Expected SELECTION_SCRIM_MAX_ALPHA in 0x38..0x60, got ${ScreenRegionCaptureController.SELECTION_SCRIM_MAX_ALPHA}",
+            ScreenRegionCaptureController.SELECTION_SCRIM_MAX_ALPHA in 0x38..0x60
+        )
+    }
 }
