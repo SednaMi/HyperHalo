@@ -412,4 +412,35 @@ class MotionPhotoMuxerTest {
             tmpMp4.delete()
         }
     }
+
+    @Test
+    fun `describePlayabilityFailure reports exact failing reason tags for hvc1`() {
+        val fragHvc1 = buildMinimalMp4(codecFourcc = "hvc1", sampleCount = 30, includeMvex = true)
+        val fragInfo = MotionPhotoMuxer.inspectMp4(fragHvc1)
+        assertFalse(fragInfo.isPlayableMotionPhotoMp4)
+        assertEquals("hvc1:frag", MotionPhotoMuxer.describePlayabilityFailure(fragInfo))
+
+        val zeroSamplesHvc1 = buildMinimalMp4(codecFourcc = "hvc1", sampleCount = 0, includeMvex = true)
+        val zeroInfo = MotionPhotoMuxer.inspectMp4(zeroSamplesHvc1)
+        assertEquals("hvc1:frag:samples0", MotionPhotoMuxer.describePlayabilityFailure(zeroInfo))
+
+        val sparseHvc1 = buildMinimalMp4(codecFourcc = "hvc1", zeroFillMdat = true)
+        val sparseInfo = MotionPhotoMuxer.inspectMp4(sparseHvc1)
+        assertEquals("hvc1:trunc", MotionPhotoMuxer.describePlayabilityFailure(sparseInfo))
+
+        val noMdatInfo = MotionPhotoMuxer.Mp4Inspection(
+            hasFtyp = true,
+            hasMoov = true,
+            hasMdat = false,
+            hasVideoTrack = true,
+            videoCodecFourcc = "hvc1",
+            isGalleryPlayableCodec = true,
+            videoSampleCount = 10,
+            validByteLength = 100L
+        )
+        assertEquals("hvc1:noMdat", MotionPhotoMuxer.describePlayabilityFailure(noMdatInfo))
+
+        val noMoovInfo = noMdatInfo.copy(hasMoov = false, hasMdat = true)
+        assertEquals("hvc1:noMoov", MotionPhotoMuxer.describePlayabilityFailure(noMoovInfo))
+    }
 }

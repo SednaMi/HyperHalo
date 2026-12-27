@@ -66,6 +66,26 @@ object MotionPhotoMuxer {
     }
 
     /**
+     * Returns a compact diagnostic tag describing why [inspection] failed
+     * [Mp4Inspection.isPlayableMotionPhotoMp4] (e.g. `hvc1:frag`, `hvc1:samples0`, `hvc1:trunc`,
+     * `hvc1:noMdat`, `hvc1:noMoov`).
+     */
+    fun describePlayabilityFailure(inspection: Mp4Inspection): String {
+        val codec = inspection.videoCodecFourcc ?: "none"
+        val sb = StringBuilder(codec.length + 32)
+        sb.append(codec)
+        if (!inspection.hasFtyp) sb.append(":noFtyp")
+        if (!inspection.hasMoov) sb.append(":noMoov")
+        if (!inspection.hasMdat) sb.append(":noMdat")
+        if (!inspection.hasVideoTrack) sb.append(":noVid")
+        if (inspection.isFragmented) sb.append(":frag")
+        if (inspection.isTruncated) sb.append(":trunc")
+        if (inspection.videoSampleCount <= 0) sb.append(":samples0")
+        if (inspection.validByteLength < 16L) sb.append(":len")
+        return sb.toString()
+    }
+
+    /**
      * Checks whether [fourcc] is a standard gallery-playable MP4 video codec (H.264 / H.265 / MPEG-4).
      */
     fun isGalleryPlayableVideoCodec(fourcc: String?): Boolean {
