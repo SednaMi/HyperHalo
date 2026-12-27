@@ -339,25 +339,48 @@ class LivePhotoExtractorTest {
     }
 
     @Test
-    fun `XHS per-instance player WeakHashMap binds nested R8 child and clears on reuse`() {
+    fun `XHS per-instance player WeakHashMap binds nested R8 child preserves across local calls and clears on reset`() {
         class ObfuscatedCore
         class ObfuscatedPlayerView(@Suppress("unused") val a: ObfuscatedCore)
 
         val core = ObfuscatedCore()
         val view = ObfuscatedPlayerView(core)
         val urlSlide1 = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_slide1.mp4"
+        val localCache = "/sdcard/Android/data/com.xingin.xhs/files/rescache/live_photo_netcache/preload/stream_slide1"
         val urlSlide2 = "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2fbb_slide2.mp4"
 
         LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(urlSlide1))
         assertEquals(listOf(urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
 
-        // Overwrite when recycled to slide 2
+        // Empty shallow scan or non-HTTP proxy must NOT wipe bound slide-1 HTTPS URLs
+        LivePhotoExtractor.recordXhsPlayerUrls(core, emptyList())
+        assertEquals(listOf(urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Follow-up _setDataSource(localCache) prepends local file while retaining HTTPS fallback
+        LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(localCache))
+        assertEquals(listOf(localCache, urlSlide1), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
+
+        // Overwrite cleanly when recycled to slide 2's HTTPS URL
         LivePhotoExtractor.recordXhsPlayerUrls(core, listOf(urlSlide2))
         assertEquals(listOf(urlSlide2), LivePhotoExtractor.lookupXhsPlayerBoundUrls(view))
 
-        // Clear when recycled to non-live source
-        LivePhotoExtractor.recordXhsPlayerUrls(core, emptyList())
+        // Explicit reset (e.g. setRedPlayerDataSource(null)) clears bound URLs
+        LivePhotoExtractor.recordXhsPlayerUrls(core, emptyList(), clearIfEmpty = true)
         assertTrue(LivePhotoExtractor.lookupXhsPlayerBoundUrls(view).isEmpty())
+    }
+
+    private open class FakeBaseViewPager
+    private open class IntermediatePager : FakeBaseViewPager()
+    private class ObscuredX123 : IntermediatePager()
+    private open class FakeBaseRecyclerView
+    private class ObscuredFeedList : FakeBaseRecyclerView()
+    private class NormalSlideFrame
+
+    @Test
+    fun `isPagerOrListClass walks superclass hierarchy to detect R8-obfuscated ViewPager and RecyclerView`() {
+        assertTrue(LivePhotoExtractor.isPagerOrListClass(ObscuredX123::class.java))
+        assertTrue(LivePhotoExtractor.isPagerOrListClass(ObscuredFeedList::class.java))
+        assertFalse(LivePhotoExtractor.isPagerOrListClass(NormalSlideFrame::class.java))
     }
 
     @Test
