@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import com.hyperhalo.core.MotionPhotoMuxer
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.lang.ref.Reference
 import java.lang.reflect.Modifier
 import java.net.HttpURLConnection
@@ -91,6 +92,7 @@ object XMediaExtractor {
         RegexOption.IGNORE_CASE
     )
     private val UID_HEX_REGEX = Regex("""^[0-9a-fA-F]{8,32}$""")
+    private val EXO_TABLE_NAME_REGEX = Regex("""^ExoPlayerCacheIndex[A-Za-z0-9_]*$""")
     private val EXO_LEN_MARKER = "exo_len".toByteArray(Charsets.US_ASCII)
 
     private val gifCacheLock = Any()
@@ -104,6 +106,8 @@ object XMediaExtractor {
     private var lastUiTweetVideoUrl: Pair<String, Long>? = null
     @Volatile
     private var lastResolvedMediaUrlValue: String = ""
+    @Volatile
+    private var lastGifErrorValue: String = ""
 
     private fun safeUptimeMs(): Long =
         runCatching { SystemClock.uptimeMillis() }.getOrDefault(0L)
@@ -144,12 +148,19 @@ object XMediaExtractor {
 
     internal fun lastResolvedMediaUrl(): String = lastResolvedMediaUrlValue
 
+    internal fun lastGifError(): String = lastGifErrorValue
+
+    internal fun setGifErrorForTest(err: String) {
+        lastGifErrorValue = err
+    }
+
     internal fun clearTweetVideoUrlCacheForTest() {
         synchronized(tweetVideoCacheLock) {
             uiCachedTweetVideoUrls.clear()
             lastUiTweetVideoUrl = null
         }
         lastResolvedMediaUrlValue = ""
+        lastGifErrorValue = ""
     }
 
     internal fun resolveTweetVideoUrlForExtract(
@@ -537,14 +548,72 @@ object XMediaExtractor {
     }
 
     /**
+     * Discovers all `<cacheDir>/<userId>/video-cache` directories even if a `.uid` marker file is absent,
+     * ordered by most recently modified first.
+     */
+    internal fun discoverAllVideoCacheDirs(cacheDir: File): List<File> {
+        if (!cacheDir.isDirectory) return emptyList()
+        val found = ArrayList<File>(4)
+        val topChildren = cacheDir.listFiles() ?: return emptyList()
+        for (child in topChildren) {
+            if (!child.isDirectory) continue
+            val videoCacheDir = if (child.name == "video-cache") {
+                child
+            } else {
+                File(child, "video-cache").takeIf { it.isDirectory }
+            } ?: continue
+            found += videoCacheDir
+        }
+        return found.sortedByDescending { it.lastModified() }
+    }
+
+    internal fun matchExoCacheIndexTableName(name: String?): Boolean =
+        !name.isNullOrBlank() && EXO_TABLE_NAME_REGEX.matches(name)
+
+    internal fun buildExoLookupKeys(tweetVideoUrl: String): Pair<List<String>, String?> {
+        val trimmed = tweetVideoUrl.trim()
+        val exact = if ('?' in trimmed) {
+            listOf(trimmed, trimmed.substringBefore('?'))
+        } else {
+            listOf(trimmed)
+        }
+        val token = TWEET_VIDEO_URL_REGEX.matchEntire(trimmed)?.groupValues?.getOrNull(1)
+            ?.takeIf { it.isNotBlank() }
+        val likePattern = token?.let { "%/tweet_video/$it.mp4%" }
+        return exact to likePattern
+    }
+
+    internal fun isAcceptableGifMp4Inspection(inspection: MotionPhotoMuxer.Mp4Inspection): Boolean {
+        if (!inspection.isPlayableMotionPhotoMp4) return false
+        if (inspection.durationMs > MAX_GIF_DURATION_MS) return false
+        return true
+    }
+
+    internal fun isValidGif89aBytes(bytes: ByteArray?): Boolean {
+        if (bytes == null || bytes.size < 64) return false
+        return bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == '8'.code.toByte() &&
+            bytes[4] == '9'.code.toByte() &&
+            bytes[5] == 'a'.code.toByte()
+    }
+
+    /**
      * Locates a complete single-file progressive `.v3.exo` MP4 for Media3 [contentId] starting at offset 0.
      */
     internal fun findExoCacheFileForId(
         videoCacheDir: File,
         contentId: Long,
         expectedLen: Long = -1L
-    ): File? {
-        if (!videoCacheDir.isDirectory || contentId < 0L) return null
+    ): File? = findExoCacheFileForIdWithReason(videoCacheDir, contentId, expectedLen).first
+
+    internal fun findExoCacheFileForIdWithReason(
+        videoCacheDir: File,
+        contentId: Long,
+        expectedLen: Long = -1L
+    ): Pair<File?, String> {
+        if (!videoCacheDir.isDirectory || contentId < 0L) return null to "exoMiss:badDir"
         val prefix = "$contentId.0."
         val candidates = ArrayList<File>(4)
         fun scanDir(dir: File) {
@@ -558,19 +627,32 @@ object XMediaExtractor {
             if (sub.isDirectory) scanDir(sub)
         }
         scanDir(videoCacheDir)
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) return null to "exoMiss:$contentId"
 
         val ordered = candidates.sortedByDescending { it.lastModified() }
+        var lastFail = "exoMiss:$contentId"
         for (file in ordered) {
             val len = file.length()
-            if (len !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) continue
-            if (expectedLen > 0L && len < expectedLen) continue
-            val inspection = MotionPhotoMuxer.inspectMp4File(file)
-            if (inspection.isPlayableMotionPhotoMp4) {
-                return file
+            if (len !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) {
+                lastFail = "inspectFail:len=$len"
+                continue
             }
+            if (expectedLen > 0L && len < expectedLen) {
+                lastFail = "inspectFail:trunc=$len<$expectedLen"
+                continue
+            }
+            val inspection = MotionPhotoMuxer.inspectMp4File(file)
+            if (!inspection.isPlayableMotionPhotoMp4) {
+                lastFail = "inspectFail:${MotionPhotoMuxer.describePlayabilityFailure(inspection)}"
+                continue
+            }
+            if (inspection.durationMs > MAX_GIF_DURATION_MS) {
+                lastFail = "inspectFail:dur=${inspection.durationMs}"
+                continue
+            }
+            return file to ""
         }
-        return null
+        return null to lastFail
     }
 
     // ---- Image Extraction (Coil 3 Disk Cache + Optional orig Upgrade) ----
@@ -709,23 +791,41 @@ object XMediaExtractor {
         allowNetwork: Boolean,
         isCancelled: () -> Boolean
     ): XMediaResult.Gif? {
-        if (!isTweetVideoGifUrl(tweetVideoUrl) || isCancelled()) return null
+        lastGifErrorValue = ""
+        if (!isTweetVideoGifUrl(tweetVideoUrl)) {
+            lastGifErrorValue = "invalidUrl"
+            return null
+        }
+        if (isCancelled()) {
+            lastGifErrorValue = "cancelled"
+            return null
+        }
 
         // O(1) RAM cache hit when dragging right after pre-extract
         synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] }?.let { cached ->
-            if (cached.size >= 32) {
+            if (isValidGif89aBytes(cached)) {
+                lastGifErrorValue = ""
                 return XMediaResult.Gif(cached, "x-gif-ram")
             }
         }
 
+        val errors = ArrayList<String>(2)
+
         // Tier 1: Zero-copy Media3 SimpleCache disk lookup via exoplayer_internal.db
-        val exoFile = lookupTweetVideoInExoDb(appCtx, tweetVideoUrl)
+        val (exoFile, exoErr) = lookupTweetVideoInExoDbWithReason(appCtx, tweetVideoUrl)
         if (exoFile != null && !isCancelled()) {
-            val gifBytes = encodeTweetVideoMp4ToGif(exoFile, isCancelled)
+            val exoDurHint = MotionPhotoMuxer.inspectMp4File(exoFile).durationMs
+            val (gifBytes, encErr) = encodeTweetVideoMp4ToGifWithReason(exoFile, isCancelled, exoDurHint)
             if (gifBytes != null) {
                 synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
+                lastGifErrorValue = ""
                 return XMediaResult.Gif(gifBytes, "x-gif-exo:${exoFile.name}")
             }
+            errors += encErr.ifBlank { "gifEnc:null" }
+        } else if (exoFile != null && isCancelled()) {
+            errors += "cancelled"
+        } else if (exoErr.isNotBlank()) {
+            errors += exoErr
         }
 
         // Tier 2: Bounded HTTPS fallback to public video.twimg.com/tweet_video/<token>.mp4
@@ -743,96 +843,202 @@ object XMediaExtractor {
                     try {
                         tmp.writeBytes(mp4Bytes)
                         val inspection = MotionPhotoMuxer.inspectMp4File(tmp)
-                        if (inspection.isPlayableMotionPhotoMp4 && !isCancelled()) {
-                            val gifBytes = encodeTweetVideoMp4ToGif(tmp, isCancelled)
+                        if (isAcceptableGifMp4Inspection(inspection) && !isCancelled()) {
+                            val (gifBytes, encErr) = encodeTweetVideoMp4ToGifWithReason(
+                                tmp,
+                                isCancelled,
+                                inspection.durationMs
+                            )
                             if (gifBytes != null) {
                                 synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
+                                lastGifErrorValue = ""
                                 return XMediaResult.Gif(gifBytes, "x-gif-dl")
                             }
+                            errors += encErr.ifBlank { "gifEnc:dl" }
+                        } else if (isCancelled()) {
+                            errors += "cancelled"
+                        } else if (!inspection.isPlayableMotionPhotoMp4) {
+                            errors += "inspectFail:${MotionPhotoMuxer.describePlayabilityFailure(inspection)}"
+                        } else {
+                            errors += "inspectFail:dur=${inspection.durationMs}"
                         }
                     } finally {
                         runCatching { tmp.delete() }
                     }
+                } else {
+                    errors += "dlFail:tmp"
                 }
+            } else if (isCancelled()) {
+                errors += "cancelled"
+            } else {
+                errors += if (mp4Bytes == null) "dlFail:null" else "dlFail:len=${mp4Bytes.size}"
             }
+        } else if (isCancelled()) {
+            if ("cancelled" !in errors) errors += "cancelled"
+        } else if (!allowNetwork) {
+            errors += "dlFail:disabled"
         }
+
+        lastGifErrorValue = errors.joinToString("|").ifBlank { "unknown" }
         return null
     }
 
-    private fun lookupTweetVideoInExoDb(appCtx: Context, tweetVideoUrl: String): File? {
-        val cacheDir = runCatching { appCtx.cacheDir }.getOrNull() ?: return null
+    private fun lookupTweetVideoInExoDbWithReason(appCtx: Context, tweetVideoUrl: String): Pair<File?, String> {
+        val cacheDir = runCatching { appCtx.cacheDir }.getOrNull() ?: return null to "dbMiss:noCache"
         val dbFile = runCatching { appCtx.getDatabasePath("exoplayer_internal.db") }.getOrNull()
-        if (dbFile == null || !dbFile.isFile) return null
-        val videoCaches = discoverVideoCacheDirsWithUid(cacheDir)
-        if (videoCaches.isEmpty()) return null
+        if (dbFile == null || !dbFile.isFile) return null to "dbMiss:noFile"
+        val videoCacheDirs = discoverAllVideoCacheDirs(cacheDir)
+        if (videoCacheDirs.isEmpty()) return null to "dbMiss:noDir"
 
-        var db: SQLiteDatabase? = null
-        return try {
-            db = SQLiteDatabase.openDatabase(
-                dbFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-            )
-            val urlVariants = if ('?' in tweetVideoUrl) {
-                listOf(tweetVideoUrl, tweetVideoUrl.substringBefore('?'))
-            } else {
-                listOf(tweetVideoUrl)
-            }
-            for ((videoCacheDir, uid) in videoCaches) {
-                val tableName = "ExoPlayerCacheIndex$uid"
-                for (key in urlVariants) {
-                    val row = runCatching {
-                        db.rawQuery(
-                            "SELECT id, metadata FROM $tableName WHERE key = ? LIMIT 1",
-                            arrayOf(key)
-                        ).use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val id = cursor.getLong(0)
-                                val meta = if (!cursor.isNull(1)) cursor.getBlob(1) else null
-                                id to parseExoMetadataContentLength(meta)
-                            } else {
-                                null
-                            }
+        val (exactKeys, likePattern) = buildExoLookupKeys(tweetVideoUrl)
+
+        fun queryDatabaseFile(targetDb: File): Pair<File?, String> {
+            var db: SQLiteDatabase? = null
+            return try {
+                db = SQLiteDatabase.openDatabase(
+                    targetDb.absolutePath,
+                    null,
+                    SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                )
+                val tableNames = ArrayList<String>(4)
+                db.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'ExoPlayerCacheIndex%'",
+                    null
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(0)
+                        if (matchExoCacheIndexTableName(name)) {
+                            tableNames += name
                         }
-                    }.getOrNull()
-                    if (row != null) {
-                        val (id, expectedLen) = row
-                        findExoCacheFileForId(videoCacheDir, id, expectedLen)?.let { return it }
                     }
                 }
+                if (tableNames.isEmpty()) return null to "dbMiss:noTables"
+
+                val matchedRows = ArrayList<Pair<Long, Long>>(4)
+                for (tableName in tableNames) {
+                    for (key in exactKeys) {
+                        runCatching {
+                            db.rawQuery(
+                                "SELECT id, metadata FROM $tableName WHERE key = ? LIMIT 5",
+                                arrayOf(key)
+                            ).use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    val id = cursor.getLong(0)
+                                    val meta = if (!cursor.isNull(1)) cursor.getBlob(1) else null
+                                    matchedRows += id to parseExoMetadataContentLength(meta)
+                                }
+                            }
+                        }
+                    }
+                    if (likePattern != null) {
+                        runCatching {
+                            db.rawQuery(
+                                "SELECT id, metadata FROM $tableName WHERE key LIKE ? LIMIT 5",
+                                arrayOf(likePattern)
+                            ).use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    val id = cursor.getLong(0)
+                                    val meta = if (!cursor.isNull(1)) cursor.getBlob(1) else null
+                                    val pair = id to parseExoMetadataContentLength(meta)
+                                    if (matchedRows.none { it.first == pair.first }) {
+                                        matchedRows += pair
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (matchedRows.isEmpty()) return null to "dbMiss:noRow"
+
+                var lastExoFail = "exoMiss"
+                for ((id, expectedLen) in matchedRows) {
+                    for (videoCacheDir in videoCacheDirs) {
+                        val (file, reason) = findExoCacheFileForIdWithReason(videoCacheDir, id, expectedLen)
+                        if (file != null) return file to ""
+                        if (reason.isNotBlank() && lastExoFail == "exoMiss") {
+                            lastExoFail = reason
+                        } else if (reason.startsWith("inspectFail:")) {
+                            lastExoFail = reason
+                        }
+                    }
+                }
+                null to lastExoFail
+            } catch (t: Throwable) {
+                null to "dbMiss:open:${t.javaClass.simpleName}"
+            } finally {
+                runCatching { db?.close() }
             }
-            null
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { db?.close() }
         }
+
+        // First attempt direct read-only query against exoplayer_internal.db
+        val directRes = queryDatabaseFile(dbFile)
+        if (directRes.first != null) return directRes
+
+        // Fallback: copy rollback-journal DB to a temp file in cacheDir to sidestep lock/busy/RO contention with X
+        if (directRes.second.startsWith("dbMiss:open:") || directRes.second == "dbMiss:noTables") {
+            val tmpDb = runCatching { File.createTempFile("hh_x_exo_", ".db", cacheDir) }.getOrNull()
+            if (tmpDb != null) {
+                try {
+                    dbFile.inputStream().use { input ->
+                        tmpDb.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val copyRes = queryDatabaseFile(tmpDb)
+                    if (copyRes.first != null) return copyRes
+                    return null to copyRes.second
+                } catch (_: Throwable) {
+                    // Fall through to returning directRes
+                } finally {
+                    runCatching { tmpDb.delete() }
+                    runCatching { File(tmpDb.absolutePath + "-journal").delete() }
+                    runCatching { File(tmpDb.absolutePath + "-wal").delete() }
+                    runCatching { File(tmpDb.absolutePath + "-shm").delete() }
+                }
+            }
+        }
+
+        return directRes
     }
 
     /**
      * Decodes frames directly from a progressive MP4 file (e.g. `.v3.exo` starting at byte 0 with
-     * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] and encodes them to looping
-     * `GIF89a` bytes using [Gif89Encoder.encodeBitmaps].
+     * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] using a `FileDescriptor` and
+     * encodes them to looping `GIF89a` bytes using [Gif89Encoder.encodeBitmaps].
      */
-    private fun encodeTweetVideoMp4ToGif(
+    private fun encodeTweetVideoMp4ToGifWithReason(
         mp4File: File,
-        isCancelled: () -> Boolean
-    ): ByteArray? {
-        if (!mp4File.isFile || mp4File.length() !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) return null
-        if (isCancelled()) return null
+        isCancelled: () -> Boolean,
+        fallbackDurationMs: Long = 0L
+    ): Pair<ByteArray?, String> {
+        if (!mp4File.isFile || mp4File.length() !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) {
+            return null to "inspectFail:len=${mp4File.length()}"
+        }
+        if (isCancelled()) return null to "cancelled"
         val retriever = MediaMetadataRetriever()
         val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_GIF_FRAMES)
         try {
-            retriever.setDataSource(mp4File.absolutePath)
+            try {
+                FileInputStream(mp4File).use { fis ->
+                    retriever.setDataSource(fis.fd)
+                }
+            } catch (t: Throwable) {
+                return null to "mmrOpen:${t.javaClass.simpleName}"
+            }
+
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
-                ?.takeIf { it > 0L } ?: 0L
-            if (durationMs > MAX_GIF_DURATION_MS) return null
+                ?.takeIf { it > 0L } ?: fallbackDurationMs.coerceAtLeast(0L)
+            if (durationMs > MAX_GIF_DURATION_MS) return null to "mmrDur:$durationMs"
             val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
                 ?.toIntOrNull()
                 ?.takeIf { it > 0 } ?: 0
 
-            val deadlineMs = SystemClock.uptimeMillis() + 3500L
+            val totalDeadlineMs = SystemClock.uptimeMillis() + 4500L
+            val pass1DeadlineMs = SystemClock.uptimeMillis() + 2600L
+
+            // Pass 1: exact frame-index sampling when frame count is available
             if (frameCount in 2..900 && !isCancelled()) {
                 val perFrameMs = if (durationMs > 0L) {
                     (durationMs / frameCount).toInt().coerceIn(20, 1000)
@@ -841,23 +1047,27 @@ object XMediaExtractor {
                 }
                 val schedule = buildUniformFrameSchedule(frameCount, MAX_GIF_FRAMES, perFrameMs)
                 for ((idx, delayMs) in schedule) {
-                    if (isCancelled() || SystemClock.uptimeMillis() > deadlineMs) break
+                    if (isCancelled() || SystemClock.uptimeMillis() > pass1DeadlineMs) break
                     val raw = runCatching { retriever.getFrameAtIndex(idx) }.getOrNull() ?: continue
                     val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
                     bitmaps += scaled to delayMs
                 }
             }
 
-            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+            fun recycleAndClear() {
                 for ((bmp, _) in bitmaps) {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
                 bitmaps.clear()
+            }
 
+            // Pass 2: scaled timestamp sampling with OPTION_CLOSEST
+            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+                recycleAndClear()
                 val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 100L).toInt()))
                 val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(40f)
                 for (i in 0 until sampleCount) {
-                    if (isCancelled() || SystemClock.uptimeMillis() > deadlineMs) break
+                    if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
                     val timeUs = (i * stepMs * 1000f).toLong()
                     val raw = runCatching {
                         retriever.getScaledFrameAtTime(
@@ -872,11 +1082,38 @@ object XMediaExtractor {
                 }
             }
 
-            if (bitmaps.size < 2 || isCancelled()) return null
+            // Pass 3: keyframe fallback with OPTION_CLOSEST_SYNC (scaled -> full frame)
+            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+                recycleAndClear()
+                val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 150L).toInt()))
+                val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(50f)
+                for (i in 0 until sampleCount) {
+                    if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
+                    val timeUs = (i * stepMs * 1000f).toLong()
+                    val raw = runCatching {
+                        retriever.getScaledFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            MAX_GIF_SIDE,
+                            MAX_GIF_SIDE
+                        )
+                    }.getOrNull() ?: runCatching {
+                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }.getOrNull() ?: continue
+                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
+                    bitmaps += scaled to stepMs.roundToInt().coerceIn(20, 2000)
+                }
+            }
+
+            if (isCancelled()) return null to "cancelled"
+            if (bitmaps.size < 2) return null to "mmrFrames:${bitmaps.size}"
             val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_GIF_SIDE)
-            return gifBytes.takeIf { it.size >= 32 && AnimatedMediaExtractor.detectContainerFormat(it) == "gif" }
-        } catch (_: Throwable) {
-            return null
+            if (!isValidGif89aBytes(gifBytes)) {
+                return null to "gifEnc:len=${gifBytes.size}"
+            }
+            return gifBytes to ""
+        } catch (t: Throwable) {
+            return null to "gifEnc:${t.javaClass.simpleName}"
         } finally {
             for ((bmp, _) in bitmaps) {
                 if (!bmp.isRecycled) bmp.recycle()

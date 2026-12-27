@@ -121,6 +121,42 @@ internal fun shouldPrioritizeAnimatedBeforeLive(
     isConfirmedAnimatedDrawable: Boolean
 ): Boolean = isDedicatedEmoji || isConfirmedAnimatedDrawable
 
+internal const val DOUYIN_SMALL_COMMENT_MAX_DP = 260f
+
+internal fun isDouyinPackageName(pkgName: String): Boolean =
+    pkgName == "com.ss.android.ugc.aweme" || pkgName == "com.ss.android.ugc.aweme.lite"
+
+internal fun isDouyinCommentContainerClassOrResName(name: String?): Boolean {
+    if (name.isNullOrBlank()) return false
+    val lower = name.lowercase()
+    return lower.contains("comment") ||
+        lower.contains("reply") ||
+        lower.contains("emoji") ||
+        lower.contains("sticker") ||
+        lower.contains("emoticon") ||
+        lower.contains("bottom_sheet") ||
+        lower.contains("bottomsheet") ||
+        lower.contains("sheetdialog")
+}
+
+internal fun shouldBlockDouyinFallbackToIdx1(
+    hostPkg: String,
+    idx: Int,
+    viewWidth: Int,
+    viewHeight: Int,
+    density: Float,
+    inCommentContainer: Boolean
+): Boolean {
+    if (!isDouyinPackageName(hostPkg) || idx != 0) return false
+    if (inCommentContainer) return true
+    if (viewWidth > 0 && viewHeight > 0) {
+        val safeDensity = density.coerceAtLeast(1f)
+        val maxDimDp = max(viewWidth, viewHeight).toFloat() / safeDensity
+        if (maxDimDp < DOUYIN_SMALL_COMMENT_MAX_DP) return true
+    }
+    return false
+}
+
 internal fun resolveLongPressDockSide(dockSidePref: String?, dx: Float): PortalSide =
     when (dockSidePref) {
         "LEFT" -> PortalSide.LEFT
@@ -171,6 +207,7 @@ private val IMAGE_ACCESSIBILITY_DESC_REGEX = Regex(
 
 internal fun isCustomContentImageViewClassName(className: String): Boolean {
     if (className in CUSTOM_CONTENT_IMAGE_EXACT_CLASSES) return true
+    if (className.contains("AssembleScaleView")) return true
     return className.startsWith("com.tencent.mm.") &&
         CUSTOM_CONTENT_IMAGE_SUFFIXES.any { className.endsWith(it) }
 }
@@ -1238,6 +1275,22 @@ object ContentCaptureHook {
         data object NoMethod : DrawableProbe()
     }
 
+    private fun isInsideDouyinCommentContainer(view: View): Boolean {
+        var cur: View? = view
+        var up = 0
+        while (cur != null && up < 16) {
+            if (isDouyinCommentContainerClassOrResName(cur.javaClass.name)) return true
+            val id = cur.id
+            if (id != View.NO_ID) {
+                val entryName = runCatching { cur.resources.getResourceEntryName(id) }.getOrNull()
+                if (isDouyinCommentContainerClassOrResName(entryName)) return true
+            }
+            cur = cur.parent as? View
+            up++
+        }
+        return false
+    }
+
     private fun isCustomContentImageView(view: View): Boolean {
         if (view is ViewGroup) return false
         val cls = view.javaClass
@@ -1576,6 +1629,15 @@ object ContentCaptureHook {
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
                     val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
                         runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
+                    val blockDouyinIdx1 = isDouyinPackageName(hostPkg) && idx == 0 &&
+                        shouldBlockDouyinFallbackToIdx1(
+                            hostPkg = hostPkg,
+                            idx = idx,
+                            viewWidth = view.width,
+                            viewHeight = view.height,
+                            density = view.resources.displayMetrics.density,
+                            inCommentContainer = isInsideDouyinCommentContainer(view)
+                        )
 
                     if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
                         // Priority 1 for live-photo apps: try LivePhoto BEFORE AnimatedMediaExtractor
@@ -1626,7 +1688,7 @@ object ContentCaptureHook {
                         }.getOrDefault(false)
                         if (idx == 0 && isLoadedStatic) {
                             val nextView = candidateRefs.getOrNull(idx + 1)?.get()
-                            val hasNextLiveCandidate = isLivePkg && nextView != null &&
+                            val hasNextLiveCandidate = isLivePkg && !blockDouyinIdx1 && nextView != null &&
                                 runCatching { LivePhotoExtractor.isLikelyLivePhotoView(nextView, hostPkg) }.getOrDefault(false)
                             if (shouldBreakAfterIdx0StaticMiss(isLivePkg, idx, isLoadedStatic, hasNextLiveCandidate)) {
                                 break
@@ -1669,7 +1731,7 @@ object ContentCaptureHook {
                                 }
                             }
                         }
-                        if (blockAnimatedAfterIdx0Static || idx >= 2) break
+                        if (blockDouyinIdx1 || blockAnimatedAfterIdx0Static || idx >= 2) break
                     } else {
                         // Dedicated emoji views or non-live-photo apps: AnimatedMedia -> StaticOriginal
                         if (canExtractImage && !isCancelled()) {
@@ -1722,7 +1784,7 @@ object ContentCaptureHook {
                                 AnimatedMediaExtractor.isLoadedStaticImageView(view)
                             }.getOrDefault(false)
                             if (idx == 0 && isStatic) break
-                        } else if (isLivePkg && idx >= 2) {
+                        } else if (isLivePkg && (blockDouyinIdx1 || idx >= 2)) {
                             break
                         }
                     }
@@ -2385,6 +2447,7 @@ object ContentCaptureHook {
                         val v = viewRef.get()
                         if (v != null) {
                             if (isXPkg && XMediaExtractor.isXCaptureTargetView(v)) {
+                                var xFallbackErr = ""
                                 val xRes = runCatching {
                                     XMediaExtractor.extractAtPoint(
                                         view = v,
@@ -2394,6 +2457,8 @@ object ContentCaptureHook {
                                         allowNetworkUpgrade = true,
                                         isCancelled = isCancelled
                                     )
+                                }.onFailure { err ->
+                                    xFallbackErr = "ex:${err.javaClass.simpleName}"
                                 }.getOrNull()
                                 if (xRes != null) {
                                     when (xRes) {
@@ -2423,6 +2488,8 @@ object ContentCaptureHook {
                                                     }
                                                 )
                                                 return@execute
+                                            } else {
+                                                xFallbackErr = "bridgeNull"
                                             }
                                         }
                                         is XMediaExtractor.XMediaResult.Image -> {
@@ -2447,16 +2514,24 @@ object ContentCaptureHook {
                                                         requireCharge = requireCharge
                                                     )
                                                     return@execute
+                                                } else {
+                                                    xFallbackErr = "bridgeNull"
                                                 }
+                                            } else {
+                                                xFallbackErr = "imageOnly"
                                             }
                                         }
                                     }
                                 }
                                 if (sentInstantXPreview) {
+                                    val gifErr = xFallbackErr.ifBlank {
+                                        XMediaExtractor.lastGifError().ifBlank { "nullResult" }
+                                    }
                                     XposedReflect.logInfo(
                                         xposedRef,
                                         TAG,
-                                        "x-extract pkg=$pkgName type=IMAGE src=preview-fallback bytes=-1 url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                        "x-extract pkg=$pkgName type=IMAGE src=preview-fallback bytes=-1 " +
+                                            "gifErr=$gifErr url=${XMediaExtractor.lastResolvedMediaUrl()}"
                                     )
                                     return@execute
                                 }
@@ -3784,6 +3859,15 @@ object ContentCaptureHook {
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
                     val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
                         runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
+                    val blockDouyinIdx1 = isDouyinPackageName(hostPkg) && idx == 0 &&
+                        shouldBlockDouyinFallbackToIdx1(
+                            hostPkg = hostPkg,
+                            idx = idx,
+                            viewWidth = view.width,
+                            viewHeight = view.height,
+                            density = view.resources.displayMetrics.density,
+                            inCommentContainer = isInsideDouyinCommentContainer(view)
+                        )
 
                     if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
                         val shouldTryLive = !isCancelled() && (
@@ -3831,7 +3915,7 @@ object ContentCaptureHook {
                                 break
                             }
                         }
-                        if (idx >= 2) break
+                        if (blockDouyinIdx1 || idx >= 2) break
                     } else {
                         if (canExtractImage && !isCancelled()) {
                             val res = runCatching {
@@ -3857,7 +3941,7 @@ object ContentCaptureHook {
                         }.getOrDefault(false)
                         if (!isLivePkg && idx == 0 && isStatic) {
                             break
-                        } else if (isLivePkg && idx >= 2) {
+                        } else if (isLivePkg && (blockDouyinIdx1 || idx >= 2)) {
                             break
                         }
                     }

@@ -1390,42 +1390,124 @@ object AnimatedMediaExtractor {
         if (view is android.view.ViewGroup) return false
         val iv = view as? ImageView ?: return false
         val drawable = iv.drawable ?: return false
-        return isConfirmedAnimatedDrawableInternal(drawable, 0)
+        val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        return isConfirmedAnimatedDrawableInternal(drawable, 0, seen)
     }
 
-    private fun isConfirmedAnimatedDrawableInternal(drawable: Drawable, depth: Int): Boolean {
-        if (depth > 4) return false
-        val clsName = drawable.javaClass.name
+    internal fun isConfirmedAnimatedObjectForTest(obj: Any): Boolean {
+        val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        return isConfirmedAnimatedObjectInternal(obj, 0, seen)
+    }
+
+    private fun isConfirmedAnimatedDrawableInternal(
+        drawable: Drawable,
+        depth: Int,
+        seen: MutableSet<Any>
+    ): Boolean = isConfirmedAnimatedObjectInternal(drawable, depth, seen)
+
+    private fun isConfirmedAnimatedObjectInternal(
+        obj: Any,
+        depth: Int,
+        seen: MutableSet<Any>
+    ): Boolean {
+        if (depth > 8 || !seen.add(obj)) return false
+        val clsName = obj.javaClass.name
         if (isLikelyLoadingOrPlaceholderClassName(clsName)) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && drawable is AnimatedImageDrawable) {
-            return true
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && drawable is android.graphics.drawable.Animatable2) {
-            return true
+        if (obj is Drawable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && obj is AnimatedImageDrawable) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && obj is android.graphics.drawable.Animatable2) {
+                return true
+            }
         }
         if (isConfirmedAnimatedDrawableClassName(clsName)) {
             return true
         }
-        if (drawable in drawableSourceBytes) {
+        if (obj in drawableSourceBytes) {
             return true
         }
-        drawableSourceFiles[drawable]?.let { cachedFile ->
+        drawableSourceFiles[obj]?.let { cachedFile ->
             if (cachedFile.name.endsWith(".gif", ignoreCase = true)) {
                 return true
             }
         }
-        if (drawable is DrawableWrapper) {
-            drawable.drawable?.let { if (isConfirmedAnimatedDrawableInternal(it, depth + 1)) return true }
+        if (obj is DrawableWrapper) {
+            obj.drawable?.let { if (isConfirmedAnimatedObjectInternal(it, depth + 1, seen)) return true }
         }
-        if (drawable is DrawableContainer) {
-            val curr = drawable.current
-            if (curr !== drawable && isConfirmedAnimatedDrawableInternal(curr, depth + 1)) return true
+        if (obj is DrawableContainer) {
+            val curr = obj.current
+            if (curr !== obj && isConfirmedAnimatedObjectInternal(curr, depth + 1, seen)) return true
         }
-        if (drawable is LayerDrawable) {
-            for (i in 0 until drawable.numberOfLayers) {
-                val child = drawable.getDrawable(i)
-                if (child != null && isConfirmedAnimatedDrawableInternal(child, depth + 1)) return true
+        if (obj is LayerDrawable) {
+            for (i in 0 until obj.numberOfLayers) {
+                val child = obj.getDrawable(i)
+                if (child != null && isConfirmedAnimatedObjectInternal(child, depth + 1, seen)) return true
             }
+        }
+
+        // Unwrap Fresco ArrayDrawable / FadeDrawable / RootDrawable / ForwardingDrawable
+        // which extend raw Drawable rather than DrawableWrapper / LayerDrawable.
+        val isFrescoFade = clsName.contains("fresco", ignoreCase = true) ||
+            clsName.contains("drawee", ignoreCase = true) ||
+            clsName.contains("FadeDrawable", ignoreCase = true)
+        val layerCount = runCatching { XposedReflect.callMethodOrNull(obj, "getNumberOfLayers") as? Int }
+            .getOrNull() ?: 0
+        if (layerCount > 0) {
+            val (isLayerOn, alphas) = extractFadeLayerVisibility(obj, layerCount)
+            val selected = selectFadeDrawableLayerIndices(layerCount, isFrescoFade, isLayerOn, alphas)
+            for (i in selected) {
+                val child = runCatching { XposedReflect.callMethodOrNull(obj, "getDrawable", i) }.getOrNull()
+                if (child != null && child !== obj && isConfirmedAnimatedObjectInternal(child, depth + 1, seen)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        val current = runCatching { XposedReflect.callMethodOrNull(obj, "getCurrent") }.getOrNull()
+        if (current != null && current !== obj && isConfirmedAnimatedObjectInternal(current, depth + 1, seen)) {
+            return true
+        }
+        val wrapped = runCatching { XposedReflect.callMethodOrNull(obj, "getDrawable") }.getOrNull()
+        if (wrapped != null && wrapped !== obj && isConfirmedAnimatedObjectInternal(wrapped, depth + 1, seen)) {
+            return true
+        }
+        val currDrawable = runCatching { XposedReflect.callMethodOrNull(obj, "getCurrDrawable") }.getOrNull()
+        if (currDrawable != null && currDrawable !== obj && isConfirmedAnimatedObjectInternal(currDrawable, depth + 1, seen)) {
+            return true
+        }
+
+        // Fallback for obfuscated Fresco FadeDrawable.mLayers (e.g. index 2 = actual image layer)
+        var cls: Class<*>? = obj.javaClass
+        var steps = 0
+        while (cls != null && cls != Any::class.java && !cls.name.startsWith("android.") && steps < 3) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                if (value is Array<*> && value.any { it != null && (it is Drawable || isConfirmedAnimatedDrawableClassName(it.javaClass.name)) }) {
+                    val (isLayerOn, alphas) = extractFadeLayerVisibility(obj, value.size)
+                    val selected = selectFadeDrawableLayerIndices(
+                        layerCount = value.size,
+                        isFrescoFade = isFrescoFade,
+                        isLayerOn = isLayerOn,
+                        alphas = alphas
+                    )
+                    for (idx in selected) {
+                        val child = value.getOrNull(idx) ?: continue
+                        if (child !== obj && isConfirmedAnimatedObjectInternal(child, depth + 1, seen)) {
+                            return true
+                        }
+                    }
+                } else if (value is Drawable && value !== obj && field.name.contains("delegate", ignoreCase = true)) {
+                    if (isConfirmedAnimatedObjectInternal(value, depth + 1, seen)) return true
+                }
+            }
+            cls = cls.superclass
+            steps++
         }
         return false
     }
@@ -2438,7 +2520,7 @@ object AnimatedMediaExtractor {
     }
 
     private fun extractFadeLayerVisibility(
-        drawable: Drawable,
+        drawable: Any,
         layerCount: Int
     ): Pair<BooleanArray?, IntArray?> {
         if (layerCount <= 0) return null to null
