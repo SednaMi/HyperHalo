@@ -1,5 +1,6 @@
 package com.hyperhalo.core
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -229,5 +230,99 @@ class PortalBridgeMediaMatchTest {
                 false
             )
         )
+    }
+
+    @Test
+    fun resolveConsumeWaitTimeoutMs_capsMainThreadAndExtendsBackgroundOnDemand() {
+        assertTrue(PortalBridgeProvider.RECENT_MEDIA_TTL_MS >= 5000L)
+        assertTrue(PortalBridgeProvider.ON_DEMAND_WAIT_TIMEOUT_MS >= 1200L)
+
+        // Background callers get full responsive timeouts (1100ms pending, 1400ms on-demand).
+        assertEquals(
+            PortalBridgeProvider.PENDING_WAIT_TIMEOUT_MS,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(
+                triggeredOnDemand = false,
+                callerOnMainThread = false
+            )
+        )
+        assertEquals(
+            PortalBridgeProvider.ON_DEMAND_WAIT_TIMEOUT_MS,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(
+                triggeredOnDemand = true,
+                callerOnMainThread = false
+            )
+        )
+
+        // Main-thread callers are strictly capped to prevent 1s+ Binder stalls.
+        assertEquals(
+            PortalBridgeProvider.MAIN_THREAD_MAX_WAIT_TIMEOUT_MS,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(
+                triggeredOnDemand = false,
+                callerOnMainThread = true
+            )
+        )
+        assertEquals(
+            PortalBridgeProvider.MAIN_THREAD_MAX_WAIT_TIMEOUT_MS,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(
+                triggeredOnDemand = true,
+                callerOnMainThread = true
+            )
+        )
+        assertTrue(PortalBridgeProvider.MAIN_THREAD_MAX_WAIT_TIMEOUT_MS <= 400L)
+    }
+
+    @Test
+    fun shouldTriggerPrune_throttlesByIntervalAndCallStride() {
+        // First call always triggers.
+        assertTrue(
+            PortalBridgeProvider.shouldTriggerPrune(
+                nowMs = 1_000L,
+                lastPruneMs = 0L,
+                callsSinceLastPrune = 1
+            )
+        )
+        // Rapid calls under stride and within interval are throttled.
+        assertFalse(
+            PortalBridgeProvider.shouldTriggerPrune(
+                nowMs = 5_000L,
+                lastPruneMs = 1_000L,
+                callsSinceLastPrune = PortalBridgeProvider.PRUNE_CALL_STRIDE - 1
+            )
+        )
+        // Reaching call stride triggers prune even within interval.
+        assertTrue(
+            PortalBridgeProvider.shouldTriggerPrune(
+                nowMs = 5_000L,
+                lastPruneMs = 1_000L,
+                callsSinceLastPrune = PortalBridgeProvider.PRUNE_CALL_STRIDE
+            )
+        )
+        // Exceeding interval triggers prune even with 1 call.
+        assertTrue(
+            PortalBridgeProvider.shouldTriggerPrune(
+                nowMs = 1_000L + PortalBridgeProvider.PRUNE_MIN_INTERVAL_MS,
+                lastPruneMs = 1_000L,
+                callsSinceLastPrune = 1
+            )
+        )
+    }
+
+    @Test
+    fun pruneOldCapturesSync_deletesOnlyStaleFilesBeyondMaxCount() {
+        val dir = tempFolder.newFolder("prune_sync")
+        val now = System.currentTimeMillis()
+        // 3 old files + 2 fresh files; maxFiles = 2 -> only the 3 old overflow files should be removed.
+        val files = (1..5).map { idx ->
+            File(dir, "cap_$idx.jpg").apply {
+                writeBytes(byteArrayOf(idx.toByte()))
+                setLastModified(if (idx <= 3) now - 60_000L + idx * 100L else now - 1_000L + idx * 100L)
+            }
+        }
+        PortalBridgeProvider.pruneOldCapturesSync(dir, maxFiles = 2)
+        assertFalse(files[0].exists())
+        assertFalse(files[1].exists())
+        assertFalse(files[2].exists())
+        assertTrue(files[3].exists())
+        assertTrue(files[4].exists())
     }
 }

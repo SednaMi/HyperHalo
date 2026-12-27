@@ -1,10 +1,13 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import android.os.Looper
 import android.os.UserManager
 import android.provider.Settings
 import java.io.File
+import java.nio.file.Files
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,6 +55,100 @@ object TransferStationStore {
 
     private fun runIoAsync(block: () -> Unit) {
         runCatching { ioExecutor.execute { runCatching(block) } }
+    }
+
+    private fun isMainThread(): Boolean =
+        runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+
+    internal fun buildStashImageFileName(
+        id: Long,
+        nowMs: Long,
+        ext: String,
+        isLivePhoto: Boolean
+    ): String {
+        return if (isLivePhoto) {
+            "MVIMG_stash_${id}_${nowMs}.jpg"
+        } else {
+            val safeExt = ext.lowercase(Locale.ROOT).ifBlank { "jpg" }
+            "stash_${id}_${nowMs}.$safeExt"
+        }
+    }
+
+    internal fun inferInitialImageFormat(
+        payloadType: PayloadType,
+        fileName: String,
+        ext: String
+    ): GallerySaver.ImageFormat {
+        val lowerExt = ext.lowercase(Locale.ROOT)
+        val isMvimg = payloadType == PayloadType.LIVE_PHOTO ||
+            fileName.startsWith("MVIMG_", ignoreCase = true)
+        if (isMvimg) {
+            return GallerySaver.ImageFormat(
+                ext = "jpg",
+                mimeType = "image/jpeg",
+                isAnimated = false,
+                isLivePhoto = true
+            )
+        }
+        if (payloadType == PayloadType.GIF || lowerExt == "gif") {
+            return GallerySaver.ImageFormat(
+                ext = "gif",
+                mimeType = "image/gif",
+                isAnimated = true
+            )
+        }
+        return when (lowerExt) {
+            "png" -> GallerySaver.ImageFormat(ext = "png", mimeType = "image/png", isAnimated = false)
+            "webp" -> GallerySaver.ImageFormat(ext = "webp", mimeType = "image/webp", isAnimated = false)
+            else -> GallerySaver.ImageFormat(ext = "jpg", mimeType = "image/jpeg", isAnimated = false)
+        }
+    }
+
+    /**
+     * Links [src] to [dst] via a zero-copy filesystem hardlink when possible, falling back
+     * to buffered stream copy across filesystems or on restricted environments.
+     */
+    internal fun linkOrCopyFile(
+        src: File,
+        dst: File,
+        preferHardLink: Boolean = true
+    ): Boolean {
+        if (!src.isFile || src.length() <= 0L) return false
+        val sameFile = runCatching {
+            dst.exists() && src.canonicalPath == dst.canonicalPath
+        }.getOrDefault(false)
+        if (sameFile) {
+            runCatching { dst.setLastModified(System.currentTimeMillis()) }
+            return true
+        }
+        dst.parentFile?.mkdirs()
+        if (dst.exists()) {
+            runCatching { dst.delete() }
+        }
+        if (preferHardLink) {
+            val linkedAndFresh = runCatching {
+                Files.createLink(dst.toPath(), src.toPath())
+                if (!dst.exists() || dst.length() <= 0L) return@runCatching false
+                // Refresh mtime so downstream LRU/10s orphan pruners never delete a newly linked
+                // file that inherited an old source inode timestamp. Fall back to copy if denied.
+                val touched = dst.setLastModified(System.currentTimeMillis())
+                if (!touched) {
+                    runCatching { dst.delete() }
+                }
+                touched
+            }.getOrDefault(false)
+            if (linkedAndFresh) return true
+        }
+        return runCatching {
+            src.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            dst.exists() && dst.length() > 0L
+        }.onFailure {
+            runCatching { dst.delete() }
+        }.getOrDefault(false)
     }
 
     internal data class DecodedSession(
@@ -283,7 +380,12 @@ object TransferStationStore {
         if (isImage) {
             val src = File(payload.imagePath!!)
             if (!src.exists() || src.length() <= 0L) return null
-            val format = GallerySaver.detectFileFormat(src)
+            val onMainThread = isMainThread()
+            val format = if (onMainThread) {
+                inferInitialImageFormat(payload.type, src.name, src.extension)
+            } else {
+                GallerySaver.detectFileFormat(src)
+            }
             val id = seq.getAndIncrement()
             val nowMs = System.currentTimeMillis()
             val effectiveType = when {
@@ -315,13 +417,19 @@ object TransferStationStore {
             }
             if (!alreadyInStash) {
                 runIoAsync {
+                    val detectedFormat = if (onMainThread) GallerySaver.detectFileFormat(src) else format
+                    val refinedType = when {
+                        detectedFormat.isAnimated -> PayloadType.GIF
+                        detectedFormat.isLivePhoto -> PayloadType.LIVE_PHOTO
+                        else -> effectiveType
+                    }
+                    val isLive = refinedType == PayloadType.LIVE_PHOTO ||
+                        detectedFormat.isLivePhoto ||
+                        src.name.startsWith("MVIMG_", ignoreCase = true)
                     val dir = stashDir(appCtx)
-                    val dest = File(dir, "stash_${id}_${nowMs}.${format.ext}")
-                    val copied = runCatching {
-                        src.copyTo(dest, overwrite = true)
-                        dest.exists() && dest.length() > 0L
-                    }.getOrDefault(false)
-                    if (!copied) {
+                    val dest = File(dir, buildStashImageFileName(id, nowMs, detectedFormat.ext, isLive))
+                    val staged = linkOrCopyFile(src, dest)
+                    if (!staged) {
                         runCatching { dest.delete() }
                         return@runIoAsync
                     }
@@ -330,17 +438,48 @@ object TransferStationStore {
                     synchronized(lock) {
                         val idx = backing.indexOfFirst { it.id == id }
                         if (idx >= 0) {
-                            backing[idx] = backing[idx].copy(imagePath = dest.absolutePath)
-                            updatedSnapshot = backing.toList()
-                            enqueuePersistLocked(appCtx, updatedSnapshot!!)
+                            backing[idx] = backing[idx].copy(
+                                imagePath = dest.absolutePath,
+                                payloadType = refinedType,
+                                mimeType = detectedFormat.mimeType
+                            )
+                            val nextSnapshot = backing.toList()
+                            updatedSnapshot = nextSnapshot
+                            enqueuePersistLocked(appCtx, nextSnapshot)
                             keepDest = true
                         }
                     }
                     if (!keepDest) {
                         runCatching { dest.delete() }
-                    } else if (updatedSnapshot != null) {
-                        notifyListeners(updatedSnapshot!!)
+                    } else {
+                        updatedSnapshot?.let { notifyListeners(it) }
                     }
+                }
+            } else if (onMainThread && payload.type == PayloadType.IMAGE) {
+                runIoAsync {
+                    val detectedFormat = GallerySaver.detectFileFormat(src)
+                    val refinedType = when {
+                        detectedFormat.isAnimated -> PayloadType.GIF
+                        detectedFormat.isLivePhoto -> PayloadType.LIVE_PHOTO
+                        else -> effectiveType
+                    }
+                    if (refinedType == effectiveType && detectedFormat.mimeType == format.mimeType) {
+                        return@runIoAsync
+                    }
+                    var updatedSnapshot: List<StashItem>? = null
+                    synchronized(lock) {
+                        val idx = backing.indexOfFirst { it.id == id }
+                        if (idx >= 0) {
+                            backing[idx] = backing[idx].copy(
+                                payloadType = refinedType,
+                                mimeType = detectedFormat.mimeType
+                            )
+                            val nextSnapshot = backing.toList()
+                            updatedSnapshot = nextSnapshot
+                            enqueuePersistLocked(appCtx, nextSnapshot)
+                        }
+                    }
+                    updatedSnapshot?.let { notifyListeners(it) }
                 }
             }
             notifyListeners(snapshot)
@@ -449,8 +588,8 @@ object TransferStationStore {
                     val name = file.name
                     if (name in activeNames) return@forEach
                     if (keepIndex && name.startsWith(SESSION_INDEX_FILE)) return@forEach
-                    // Guard against racing with an in-progress addFromPayload file copy.
-                    if (name.startsWith("stash_") && now - file.lastModified() < 10_000L) return@forEach
+                    // Guard against racing with an in-progress addFromPayload file link/copy.
+                    if ((name.startsWith("stash_") || name.startsWith("MVIMG_stash_")) && now - file.lastModified() < 10_000L) return@forEach
                     runCatching { file.delete() }
                 }
             }

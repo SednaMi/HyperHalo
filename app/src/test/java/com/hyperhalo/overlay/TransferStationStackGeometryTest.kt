@@ -236,4 +236,79 @@ class TransferStationStackGeometryTest {
         assertEquals(0xFF000000.toInt(), untouched[0])
         assertEquals(0xFFFFFFFF.toInt(), untouched[1])
     }
+
+    @Test
+    fun unifiedThumbCacheKeyMatchesAcrossRowPrestageAndDragCard() {
+        val path = "/cache/transfer_stash/MVIMG_stash_1.jpg"
+        val rowKey = TransferStationController.buildThumbCacheKey(path, (48f * density).toInt(), density)
+        val shadowKey = TransferStationController.buildThumbCacheKey(path, (52f * density).toInt(), density)
+        val dragKey = TransferStationController.buildThumbCacheKey(path, (140f * density).toInt(), density)
+        val prestageKey = TransferStationController.buildThumbCacheKey(path, (160f * density).toInt(), density)
+
+        assertEquals(prestageKey, rowKey)
+        assertEquals(prestageKey, shadowKey)
+        assertEquals(prestageKey, dragKey)
+        assertEquals("$path@${(TransferStationController.UNIFIED_THUMB_BUCKET_DP * density).toInt()}", prestageKey)
+    }
+
+    @Test
+    fun inferFormatAndMimeWithoutDiskIoMatchesLivePhotoGifAndStatic() {
+        val liveItem = com.hyperhalo.core.StashItem(
+            id = 1L,
+            kind = com.hyperhalo.core.StashItemKind.IMAGE,
+            imagePath = "/cache/MVIMG_stash_1.jpg",
+            payloadType = com.hyperhalo.core.PayloadType.LIVE_PHOTO,
+            mimeType = "image/jpeg"
+        )
+        val liveFmt = TransferStationController.inferFormatWithoutDiskIo(liveItem, java.io.File(liveItem.imagePath!!))
+        assertTrue(liveFmt.isLivePhoto)
+        assertEquals("image/jpeg", liveFmt.mimeType)
+
+        val gifItem = com.hyperhalo.core.StashItem(
+            id = 2L,
+            kind = com.hyperhalo.core.StashItemKind.IMAGE,
+            imagePath = "/cache/stash_2.gif",
+            payloadType = com.hyperhalo.core.PayloadType.GIF,
+            mimeType = "image/gif"
+        )
+        val gifFmt = TransferStationController.inferFormatWithoutDiskIo(gifItem, java.io.File(gifItem.imagePath!!))
+        assertTrue(gifFmt.isAnimated)
+        assertEquals("image/gif", gifFmt.mimeType)
+
+        assertEquals(
+            "image/jpeg",
+            PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.LIVE_PHOTO, "/cache/cap_1.jpg")
+        )
+        assertEquals(
+            "image/gif",
+            PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.GIF, "/cache/cap_2.webp")
+        )
+        assertEquals(
+            "image/png",
+            PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.IMAGE, "/cache/cap_3.png")
+        )
+    }
+
+    @Test
+    fun buildRowContentSignatureChangesOnAsyncFormatRefinement() {
+        val initial = com.hyperhalo.core.StashItem(
+            id = 7L,
+            kind = com.hyperhalo.core.StashItemKind.IMAGE,
+            imagePath = "/cache/portal_images/cap_7.jpg",
+            payloadType = com.hyperhalo.core.PayloadType.IMAGE,
+            mimeType = "image/jpeg"
+        )
+        val refinedLive = initial.copy(
+            imagePath = "/cache/transfer_stash/MVIMG_stash_7.jpg",
+            payloadType = com.hyperhalo.core.PayloadType.LIVE_PHOTO
+        )
+        val refinedGif = initial.copy(
+            payloadType = com.hyperhalo.core.PayloadType.GIF,
+            mimeType = "image/gif"
+        )
+        val initialSig = TransferStationController.buildRowContentSignature(initial)
+        assertTrue(initialSig != TransferStationController.buildRowContentSignature(refinedLive))
+        assertTrue(initialSig != TransferStationController.buildRowContentSignature(refinedGif))
+        assertEquals(initialSig, TransferStationController.buildRowContentSignature(initial.copy()))
+    }
 }

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Movie
 import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
@@ -15,7 +16,10 @@ import com.hyperhalo.xposed.Gif89Encoder
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -33,6 +37,14 @@ object AnimatedMediaConverter {
     private val GIF_STRICT_PACKAGES = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
     private val fileSeq = AtomicLong(0L)
     private val transcodedGifCache = ConcurrentHashMap<String, File>()
+    private val preparedMotionPhotoCache = ConcurrentHashMap<String, File>()
+    private val preparedGifAliasCache = ConcurrentHashMap<String, File>()
+
+    internal fun clearCachesForTest() {
+        transcodedGifCache.clear()
+        preparedMotionPhotoCache.clear()
+        preparedGifAliasCache.clear()
+    }
 
     data class PreparedMedia(
         val file: File,
@@ -75,6 +87,50 @@ object AnimatedMediaConverter {
         )
     }
 
+    internal fun prepareMotionPhotoInDir(
+        sourceFile: File,
+        targetDir: File,
+        format: GallerySaver.ImageFormat,
+        payloadType: PayloadType,
+        allowBlockingTranscode: Boolean,
+        onMainThread: Boolean,
+        isMotionPhotoProbe: (File) -> Boolean = MotionPhotoMuxer::isMotionPhotoFile,
+        onPruneDir: (File) -> Unit = { PortalBridgeProvider.pruneOldCapturesAsync(it) }
+    ): PreparedMedia? {
+        val isKnownMotionPhoto = payloadType == PayloadType.LIVE_PHOTO ||
+            format.isLivePhoto ||
+            sourceFile.name.startsWith("MVIMG_", ignoreCase = true)
+        val isMotionPhoto = isKnownMotionPhoto || (
+            allowBlockingTranscode &&
+                !onMainThread &&
+                format.ext.equals("jpg", ignoreCase = true) &&
+                isMotionPhotoProbe(sourceFile)
+            )
+        if (!isMotionPhoto) return null
+
+        if (sourceFile.name.startsWith("MVIMG_", ignoreCase = true)) {
+            return PreparedMedia(file = sourceFile, mimeType = "image/jpeg")
+        }
+
+        val key = cacheKeyFor(sourceFile)
+        preparedMotionPhotoCache[key]?.takeIf { it.exists() && it.length() > 0L }?.let { cached ->
+            return PreparedMedia(file = cached, mimeType = "image/jpeg")
+        }
+
+        val targetFile = if (allowBlockingTranscode && !onMainThread) {
+            linkOrCopyAsMotionPhotoFile(sourceFile, targetDir, onPruneDir)?.also { created ->
+                if (preparedMotionPhotoCache.size >= 32) preparedMotionPhotoCache.clear()
+                // Re-read cacheKey after hardlink mtime refresh so the shared inode mtime matches subsequent lookups.
+                val postKey = cacheKeyFor(sourceFile)
+                preparedMotionPhotoCache[postKey] = created
+                if (postKey != key) preparedMotionPhotoCache[key] = created
+            } ?: sourceFile
+        } else {
+            sourceFile
+        }
+        return PreparedMedia(file = targetFile, mimeType = "image/jpeg")
+    }
+
     fun prepareForShare(
         context: Context,
         sourceFile: File,
@@ -83,26 +139,34 @@ object AnimatedMediaConverter {
         payloadType: PayloadType,
         allowBlockingTranscode: Boolean = true
     ): PreparedMedia {
-        if (payloadType == PayloadType.LIVE_PHOTO || format.isLivePhoto || MotionPhotoMuxer.isMotionPhotoFile(sourceFile)) {
-            val targetFile = if (
-                !sourceFile.name.startsWith("MVIMG_", ignoreCase = true) &&
-                allowBlockingTranscode &&
-                !isMainThread()
-            ) {
-                copyAsMotionPhotoFile(context, sourceFile) ?: sourceFile
-            } else {
-                sourceFile
-            }
-            return PreparedMedia(file = targetFile, mimeType = "image/jpeg")
+        val onMainThread = isMainThread()
+        val motionPrepared = prepareMotionPhotoInDir(
+            sourceFile = sourceFile,
+            targetDir = PortalBridgeProvider.captureDir(context),
+            format = format,
+            payloadType = payloadType,
+            allowBlockingTranscode = allowBlockingTranscode,
+            onMainThread = onMainThread
+        )
+        if (motionPrepared != null) {
+            return motionPrepared
         }
 
         if (format.ext == "gif") {
-            val targetFile = if (
-                !sourceFile.name.endsWith(".gif", ignoreCase = true) &&
-                allowBlockingTranscode &&
-                !isMainThread()
-            ) {
-                copyAsGifFile(context, sourceFile) ?: sourceFile
+            if (sourceFile.name.endsWith(".gif", ignoreCase = true)) {
+                return PreparedMedia(file = sourceFile, mimeType = "image/gif")
+            }
+            val key = cacheKeyFor(sourceFile)
+            preparedGifAliasCache[key]?.takeIf { it.exists() && it.length() > 0L }?.let { cached ->
+                return PreparedMedia(file = cached, mimeType = "image/gif")
+            }
+            val targetFile = if (allowBlockingTranscode && !onMainThread) {
+                copyAsGifFile(context, sourceFile)?.also { created ->
+                    if (preparedGifAliasCache.size >= 32) preparedGifAliasCache.clear()
+                    val postKey = cacheKeyFor(sourceFile)
+                    preparedGifAliasCache[postKey] = created
+                    if (postKey != key) preparedGifAliasCache[key] = created
+                } ?: sourceFile
             } else {
                 sourceFile
             }
@@ -118,7 +182,7 @@ object AnimatedMediaConverter {
             transcodedGifCache[key]?.takeIf { it.exists() && it.length() >= 32L }?.let { cached ->
                 return PreparedMedia(file = cached, mimeType = "image/gif")
             }
-            if (!allowBlockingTranscode || isMainThread()) {
+            if (!allowBlockingTranscode || onMainThread) {
                 return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
             }
             val transcoded = runCatching {
@@ -143,31 +207,33 @@ object AnimatedMediaConverter {
         return PreparedMedia(file = sourceFile, mimeType = format.mimeType)
     }
 
-    private fun copyAsMotionPhotoFile(context: Context, sourceFile: File): File? {
+    private fun linkOrCopyAsMotionPhotoFile(
+        sourceFile: File,
+        dir: File,
+        onPruneDir: (File) -> Unit
+    ): File? {
         return runCatching {
-            val dir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(dir)
+            dir.mkdirs()
+            onPruneDir(dir)
             val dst = File(dir, "MVIMG_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.jpg")
-            sourceFile.inputStream().use { input ->
-                dst.outputStream().use { output ->
-                    input.copyTo(output)
-                }
+            if (!TransferStationStore.linkOrCopyFile(sourceFile, dst)) {
+                runCatching { dst.delete() }
+                return@runCatching null
             }
             dst.takeIf { it.exists() && it.length() > 0L }
         }.onFailure { err ->
-            Log.w(TAG, "copyAsMotionPhotoFile failed: ${err.message}")
+            Log.w(TAG, "linkOrCopyAsMotionPhotoFile failed: ${err.message}")
         }.getOrNull()
     }
 
     private fun copyAsGifFile(context: Context, sourceFile: File): File? {
         return runCatching {
             val dir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(dir)
+            PortalBridgeProvider.pruneOldCapturesAsync(dir)
             val dst = File(dir, "cap_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.gif")
-            sourceFile.inputStream().use { input ->
-                dst.outputStream().use { output ->
-                    input.copyTo(output)
-                }
+            if (!TransferStationStore.linkOrCopyFile(sourceFile, dst)) {
+                runCatching { dst.delete() }
+                return@runCatching null
             }
             dst.takeIf { it.exists() && it.length() > 0L }
         }.onFailure { err ->
@@ -178,7 +244,7 @@ object AnimatedMediaConverter {
     private fun writeGifBytes(context: Context, gifBytes: ByteArray): File? {
         return runCatching {
             val dir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(dir)
+            PortalBridgeProvider.pruneOldCapturesAsync(dir)
             val dst = File(dir, "cap_${System.currentTimeMillis()}_${fileSeq.incrementAndGet()}.gif")
             dst.writeBytes(gifBytes)
             dst.takeIf { it.exists() && it.length() >= 32L }
@@ -287,7 +353,7 @@ object AnimatedMediaConverter {
         drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
 
         val maxSampleFrames = min(maxFrames, 20)
-        val stepDelayMs = 60L
+        val fallbackStepDelayMs = 45L
         val deadlineMs = SystemClock.uptimeMillis() + 1200L
         val frames = ArrayList<Gif89Encoder.Frame>(maxSampleFrames)
         val scratch = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -296,14 +362,67 @@ object AnimatedMediaConverter {
         var firstHash = 0
         var lastHash = 0
 
+        val waitLock = ReentrantLock()
+        val frameReadyCond = waitLock.newCondition()
+        var frameInvalidated = false
+        var scheduledUptimeMs = 0L
+        drawable.callback = object : Drawable.Callback {
+            override fun invalidateDrawable(who: Drawable) {
+                waitLock.withLock {
+                    frameInvalidated = true
+                    frameReadyCond.signalAll()
+                }
+            }
+
+            override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+                waitLock.withLock {
+                    scheduledUptimeMs = `when`
+                    frameReadyCond.signalAll()
+                }
+            }
+
+            override fun unscheduleDrawable(who: Drawable, what: Runnable) = Unit
+        }
+
+        fun waitUntilNextFrame(prevDrawUptimeMs: Long): Int {
+            waitLock.withLock {
+                val fallbackTarget = min(SystemClock.uptimeMillis() + fallbackStepDelayMs, deadlineMs)
+                while (!isCancelled() && !frameInvalidated) {
+                    val now = SystemClock.uptimeMillis()
+                    val sched = scheduledUptimeMs
+                    val targetUptime = if (sched > 0L) {
+                        min(min(sched, prevDrawUptimeMs + 120L), deadlineMs)
+                    } else {
+                        fallbackTarget
+                    }
+                    val rem = targetUptime - now
+                    if (rem <= 0L) break
+                    val slice = min(rem, 20L)
+                    runCatching { frameReadyCond.await(slice, TimeUnit.MILLISECONDS) }
+                }
+                frameInvalidated = false
+                scheduledUptimeMs = 0L
+            }
+            return (SystemClock.uptimeMillis() - prevDrawUptimeMs).toInt().coerceIn(20, 2000)
+        }
+
         try {
             drawable.start()
+            var lastDrawUptimeMs = SystemClock.uptimeMillis()
             for (i in 0 until maxSampleFrames) {
                 if (isCancelled()) return null
-                if (i > 0) {
+                val elapsedStepMs = if (i > 0) {
                     if (SystemClock.uptimeMillis() >= deadlineMs) break
-                    SystemClock.sleep(stepDelayMs)
+                    waitUntilNextFrame(lastDrawUptimeMs)
+                } else {
+                    fallbackStepDelayMs.toInt()
                 }
+                if (isCancelled()) return null
+                waitLock.withLock {
+                    frameInvalidated = false
+                    scheduledUptimeMs = 0L
+                }
+                lastDrawUptimeMs = SystemClock.uptimeMillis()
                 scratch.eraseColor(Color.TRANSPARENT)
                 drawable.draw(canvas)
 
@@ -313,11 +432,11 @@ object AnimatedMediaConverter {
                     lastHash = hash
                     val pixels = IntArray(pixelCount)
                     scratch.getPixels(pixels, 0, outW, 0, 0, outW, outH)
-                    frames += Gif89Encoder.Frame(pixels, outW, outH, stepDelayMs.toInt())
+                    frames += Gif89Encoder.Frame(pixels, outW, outH, elapsedStepMs)
                 } else if (hash == lastHash) {
                     val prev = frames.last()
                     frames[frames.lastIndex] = prev.copy(
-                        delayMs = (prev.delayMs + stepDelayMs.toInt()).coerceAtMost(2000)
+                        delayMs = (prev.delayMs + elapsedStepMs).coerceAtMost(2000)
                     )
                 } else if (frames.size >= 3 && hash == firstHash) {
                     break
@@ -325,13 +444,14 @@ object AnimatedMediaConverter {
                     lastHash = hash
                     val pixels = IntArray(pixelCount)
                     scratch.getPixels(pixels, 0, outW, 0, 0, outW, outH)
-                    frames += Gif89Encoder.Frame(pixels, outW, outH, stepDelayMs.toInt())
+                    frames += Gif89Encoder.Frame(pixels, outW, outH, elapsedStepMs)
                 }
             }
             if (frames.size < 2 || isCancelled()) return null
             val encoded = Gif89Encoder.encode(frames, loopCount = 0)
             return encoded.takeIf { it.size >= 32 }
         } finally {
+            runCatching { drawable.callback = null }
             runCatching { drawable.stop() }
             if (!scratch.isRecycled) scratch.recycle()
         }

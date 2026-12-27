@@ -659,10 +659,13 @@ object HyperFreeformLauncher {
             }
         }
         if (uri == null) {
+            val isLiveFile = payloadType == PayloadType.LIVE_PHOTO ||
+                format.isLivePhoto ||
+                effectiveFile.name.startsWith("MVIMG_", ignoreCase = true)
             // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
             // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
             if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
-                val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt)
+                val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt, isLivePhoto = isLiveFile)
                 if (staged != null) {
                     effectiveFile = staged
                 }
@@ -673,7 +676,7 @@ object HyperFreeformLauncher {
                 FileProvider.getUriForFile(context, authority, effectiveFile)
             }.getOrElse { err ->
                 runCatching {
-                    val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt)
+                    val staged = stageFileIntoPortalImages(context, effectiveFile, safeExt, isLivePhoto = isLiveFile)
                         ?: throw IllegalStateException("staging failed")
                     FileProvider.getUriForFile(context, authority, staged)
                 }.onFailure { fallbackErr ->
@@ -1103,22 +1106,53 @@ object HyperFreeformLauncher {
         }
     }
 
+    internal fun buildStagedPortalFileName(
+        nowMs: Long,
+        seq: Long,
+        ext: String,
+        isLivePhoto: Boolean
+    ): String {
+        return if (isLivePhoto) {
+            "MVIMG_${nowMs}_${seq}.jpg"
+        } else {
+            val safeExt = ext.lowercase().ifBlank { "jpg" }
+            "share_${nowMs}_${seq}.$safeExt"
+        }
+    }
+
     internal fun prestageStashFile(
         context: Context,
         src: File,
-        fallbackExt: String
-    ): File? = stageFileIntoPortalImages(context, src, fallbackExt)
+        fallbackExt: String,
+        isLivePhoto: Boolean = false
+    ): File? = stageFileIntoPortalImages(
+        context = context,
+        src = src,
+        fallbackExt = fallbackExt,
+        isLivePhoto = isLivePhoto || src.name.startsWith("MVIMG_", ignoreCase = true)
+    )
 
     private fun stageFileIntoPortalImages(
         context: Context,
         src: File,
-        fallbackExt: String
+        fallbackExt: String,
+        isLivePhoto: Boolean = false
     ): File? = runCatching {
         val dir = PortalBridgeProvider.captureDir(context)
-        PortalBridgeProvider.pruneOldCaptures(dir, 28)
+        PortalBridgeProvider.pruneOldCapturesAsync(dir, 28)
         val ext = src.extension.ifBlank { fallbackExt.ifBlank { "jpg" } }
-        val staged = File(dir, "share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$ext")
-        src.copyTo(staged, overwrite = true)
+        val effectiveLive = isLivePhoto || src.name.startsWith("MVIMG_", ignoreCase = true)
+        val filename = buildStagedPortalFileName(
+            nowMs = System.currentTimeMillis(),
+            seq = shareStageSeq.incrementAndGet(),
+            ext = ext,
+            isLivePhoto = effectiveLive
+        )
+        val staged = File(dir, filename)
+        if (!TransferStationStore.linkOrCopyFile(src, staged)) {
+            runCatching { staged.delete() }
+            return@runCatching null
+        }
         staged.takeIf { it.exists() && it.length() > 0L }
     }.onFailure { err ->
         Log.w(TAG, "stageFileIntoPortalImages failed for ${src.absolutePath}: ${err.message}")
@@ -1201,7 +1235,7 @@ object HyperFreeformLauncher {
         }
         try {
             val dir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(dir, 28)
+            PortalBridgeProvider.pruneOldCapturesAsync(dir, 28)
             val dst = File(dir, "share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.jpg")
             FileOutputStream(dst).use { fos ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
@@ -2316,10 +2350,12 @@ object HyperFreeformLauncher {
         }.getOrElse {
             runCatching {
                 val dir = PortalBridgeProvider.captureDir(context)
-                PortalBridgeProvider.pruneOldCaptures(dir, 28)
+                PortalBridgeProvider.pruneOldCapturesAsync(dir, 28)
                 val ext = srcFile.extension.ifBlank { "png" }
                 val staged = File(dir, "qr_scan_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$ext")
-                srcFile.copyTo(staged, overwrite = true)
+                if (!TransferStationStore.linkOrCopyFile(srcFile, staged)) {
+                    throw IllegalStateException("link/copy failed")
+                }
                 FileProvider.getUriForFile(context, authority, staged)
             }.getOrNull()
         } ?: return null

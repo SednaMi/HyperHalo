@@ -64,6 +64,7 @@ import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.LiveBackdropLumaClient
 import com.hyperhalo.core.NativeSidebarGeometry
+import com.hyperhalo.core.PayloadType
 import com.hyperhalo.core.PortalSide
 import com.hyperhalo.core.StashItem
 import com.hyperhalo.core.StashItemKind
@@ -197,6 +198,7 @@ internal class TransferStationController(
 
     private val selectedIds = linkedSetOf<Long>()
     private val itemRowViews = linkedMapOf<Long, View>()
+    private val itemRowSignatures = linkedMapOf<Long, String>()
     private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
@@ -207,6 +209,7 @@ internal class TransferStationController(
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
     private val stagedDragFiles = ConcurrentHashMap<String, File>()
+    private val cachedFileFormats = ConcurrentHashMap<String, GallerySaver.ImageFormat>()
     private val workerExecutor = ThreadPoolExecutor(
         2,
         2,
@@ -234,6 +237,7 @@ internal class TransferStationController(
             blurredBackThumbCache.evictAll()
             blurShadowCache.evictAll()
             stagedDragFiles.clear()
+            cachedFileFormats.clear()
             return
         }
         val activePaths = activeItems.mapNotNull { it.imagePath }.toSet()
@@ -244,6 +248,11 @@ internal class TransferStationController(
             if (key.substringBefore('@') !in activePaths) blurredBackThumbCache.remove(key)
         }
         stagedDragFiles.keys.retainAll(activePaths)
+        val validFormatKeys = HashSet<String>(activePaths.size * 2 + 4).apply {
+            addAll(activePaths)
+            stagedDragFiles.values.forEach { add(it.absolutePath) }
+        }
+        cachedFileFormats.keys.retainAll(validFormatKeys)
     }
 
     private fun realScreenBounds(): Rect {
@@ -1078,12 +1087,14 @@ internal class TransferStationController(
                     view.animate().cancel()
                     list.removeView(view)
                     iterator.remove()
+                    itemRowSignatures.remove(id)
                 }
             }
             items.forEachIndexed { idx, item ->
                 val desiredBottom = if (idx == items.lastIndex) 0 else dp(8)
+                val sig = buildRowContentSignature(item)
                 val existing = itemRowViews[item.id]
-                if (existing != null) {
+                if (existing != null && itemRowSignatures[item.id] == sig) {
                     val curIdx = list.indexOfChild(existing)
                     if (curIdx != idx) {
                         list.removeView(existing)
@@ -1102,6 +1113,10 @@ internal class TransferStationController(
                         }
                     }
                 } else {
+                    if (existing != null) {
+                        existing.animate().cancel()
+                        list.removeView(existing)
+                    }
                     val row = buildItemRow(item)
                     val lp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1111,6 +1126,7 @@ internal class TransferStationController(
                     }
                     list.addView(row, idx, lp)
                     itemRowViews[item.id] = row
+                    itemRowSignatures[item.id] = sig
                 }
             }
             refreshSelectionVisuals()
@@ -1227,12 +1243,14 @@ internal class TransferStationController(
         panelScrollView = null
         selectedIds.clear()
         itemRowViews.clear()
+        itemRowSignatures.clear()
     }
 
     private fun populateItems(items: List<StashItem>) {
         val list = panelListLayout ?: return
         list.removeAllViews()
         itemRowViews.clear()
+        itemRowSignatures.clear()
         items.forEachIndexed { idx, item ->
             val row = buildItemRow(item)
             val lp = LinearLayout.LayoutParams(
@@ -1243,6 +1261,7 @@ internal class TransferStationController(
             }
             list.addView(row, lp)
             itemRowViews[item.id] = row
+            itemRowSignatures[item.id] = buildRowContentSignature(item)
         }
         refreshSelectionVisuals()
     }
@@ -1269,7 +1288,7 @@ internal class TransferStationController(
                     marginEnd = dp(10)
                 }
             }
-            loadThumbnailAsync(item.imagePath, max(dp(48), dp(220)), thumbView)
+            loadThumbnailAsync(item.imagePath, unifiedThumbPx(), thumbView)
             row.addView(thumbView)
 
             val labelCol = LinearLayout(appContext).apply {
@@ -1558,7 +1577,7 @@ internal class TransferStationController(
             val previewThumb = itemsToDrag
                 .firstOrNull { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() }
                 ?.imagePath
-                ?.let { loadThumbnail(it, dp(52)) }
+                ?.let { lookupCachedThumbnail(it, unifiedThumbPx()) }
             val labelText = when {
                 itemsToDrag.size == 1 && itemsToDrag[0].kind == StashItemKind.TEXT -> itemsToDrag[0].text
                 itemsToDrag.any { it.kind == StashItemKind.TEXT } ->
@@ -1651,7 +1670,8 @@ internal class TransferStationController(
         if (leadIsImage) {
             isWindowGlass = false
             val firstPath = leadItem!!.imagePath!!
-            val thumb = loadThumbnail(firstPath, dp(140))
+            val targetBucketPx = unifiedThumbPx()
+            val thumb = lookupCachedThumbnail(firstPath, targetBucketPx)
             val pad = dp(18)
             val wrapper = FrameLayout(appContext).apply {
                 clipChildren = false
@@ -1684,7 +1704,12 @@ internal class TransferStationController(
                 // Real-glass back stack windows are created just before dlg.show() for Z-order parity.
             }
             val img = ImageView(appContext).apply {
-                if (thumb != null) setImageBitmap(thumb)
+                if (thumb != null) {
+                    setImageBitmap(thumb)
+                } else {
+                    setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#14000000"))
+                    loadThumbnailAsync(firstPath, targetBucketPx, this)
+                }
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
@@ -2684,6 +2709,46 @@ internal class TransferStationController(
         }
     }
 
+    private fun lookupBlurredBackCardBitmap(
+        path: String,
+        blurRadiusPx: Float
+    ): Bitmap? {
+        val density = appContext.resources.displayMetrics.density
+        val bucketKey = "$path@${(blurRadiusPx / density).roundToInt()}"
+        return blurredBackThumbCache.get(bucketKey)?.takeIf { !it.isRecycled }
+    }
+
+    private fun loadBlurredBackThumbAsync(
+        path: String,
+        blurRadiusPx: Float,
+        imageView: ImageView
+    ) {
+        val density = appContext.resources.displayMetrics.density
+        val blurDp = (blurRadiusPx / density).roundToInt()
+        val tagKey = "blur:$path@$blurDp"
+        imageView.tag = tagKey
+        val targetBucketPx = unifiedThumbPx()
+        runCatching {
+            workerExecutor.execute {
+                val src = lookupCachedThumbnail(path, targetBucketPx)
+                    ?: decodeThumbnailBitmap(path, targetBucketPx)?.also {
+                        putCachedThumbnail("$path@$targetBucketPx", it)
+                    }
+                    ?: return@execute
+                val outBmp = if (blurRadiusPx > 0f) {
+                    createBlurredBackCardBitmap(path, src, blurRadiusPx)
+                } else {
+                    src
+                }
+                mainHandler.post {
+                    if (imageView.tag == tagKey && !outBmp.isRecycled) {
+                        imageView.setImageBitmap(outBmp)
+                    }
+                }
+            }
+        }
+    }
+
     private fun createBlurredBackCardBitmap(
         path: String,
         src: Bitmap,
@@ -2748,15 +2813,23 @@ internal class TransferStationController(
         }
         val rimStrokePx = (1.25f * density).roundToInt().coerceAtLeast(1)
         if (item?.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank()) {
-            val backThumb = loadThumbnail(item.imagePath, dp(140))
+            val targetBucketPx = unifiedThumbPx()
+            val backThumb = lookupCachedThumbnail(item.imagePath, targetBucketPx)
+            val preBlurred = if (contentBlurPx > 0f) {
+                lookupBlurredBackCardBitmap(item.imagePath, contentBlurPx)
+            } else {
+                null
+            }
             val imgView = ImageView(appContext).apply {
-                if (backThumb != null && !backThumb.isRecycled) {
-                    val displayBmp = if (contentBlurPx > 0f) {
-                        createBlurredBackCardBitmap(item.imagePath, backThumb, contentBlurPx)
-                    } else {
-                        backThumb
+                when {
+                    preBlurred != null -> setImageBitmap(preBlurred)
+                    backThumb != null && !backThumb.isRecycled && contentBlurPx <= 0f -> setImageBitmap(backThumb)
+                    else -> {
+                        if (backThumb != null && !backThumb.isRecycled) {
+                            setImageBitmap(backThumb)
+                        }
+                        loadBlurredBackThumbAsync(item.imagePath, contentBlurPx, this)
                     }
-                    setImageBitmap(displayBmp)
                 }
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 layoutParams = FrameLayout.LayoutParams(cardW, cardH)
@@ -3591,7 +3664,9 @@ internal class TransferStationController(
             val staged = stagedDragFiles[originalPath]?.takeIf { it.exists() && it.length() > 0L }
             val file = staged ?: File(originalPath)
             if (!file.exists() || file.length() <= 0L) continue
-            val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+            val fmt = cachedFileFormats[file.absolutePath]
+                ?: cachedFileFormats[originalPath]
+                ?: inferFormatWithoutDiskIo(img, file)
             val triple = HyperFreeformLauncher.prepareShareableUriWithLease(
                 context = appContext,
                 file = file,
@@ -3864,42 +3939,82 @@ internal class TransferStationController(
         setOnClickListener(onClick)
     }
 
+    private fun unifiedThumbPx(): Int =
+        resolveThumbBucketPx(dp(UNIFIED_THUMB_BUCKET_DP), appContext.resources.displayMetrics.density)
+
     private fun prestageImagesAsync(items: List<StashItem>) {
+        val targetBucketPx = unifiedThumbPx()
         val toStage = items.mapNotNull { item ->
             if (item.kind != StashItemKind.IMAGE) return@mapNotNull null
             val path = item.imagePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val existing = stagedDragFiles[path]
-            if (existing != null && existing.exists() && existing.length() > 0L) return@mapNotNull null
+            val hasStaged = stagedDragFiles.containsKey(path)
+            val hasThumb = lookupCachedThumbnail(path, targetBucketPx) != null
+            val density = appContext.resources.displayMetrics.density
+            val hasBlurred = lookupBlurredBackCardBitmap(path, 2.0f * density) != null &&
+                lookupBlurredBackCardBitmap(path, 3.4f * density) != null
+            if (hasStaged && hasThumb && hasBlurred && cachedFileFormats.containsKey(path)) {
+                return@mapNotNull null
+            }
             path to item.payloadType
         }
         if (toStage.isEmpty()) return
         runCatching {
             workerExecutor.execute {
+                val density = appContext.resources.displayMetrics.density
                 for ((path, payloadType) in toStage) {
                     runCatching {
-                        val cur = stagedDragFiles[path]
-                        if (cur != null && cur.exists() && cur.length() > 0L) return@runCatching
                         val src = File(path)
                         if (!src.exists() || src.length() <= 0L) return@runCatching
                         val isManagedStash = src.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)
                         val isManagedPortal = src.absolutePath.contains("portal_images")
-                        if (!isManagedStash && !isManagedPortal) return@runCatching
-                        val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(src), src.extension)
-                        val staged = if (isManagedStash) {
-                            HyperFreeformLauncher.prestageStashFile(appContext, src, fmt.ext)
-                        } else {
-                            src
+                        if (isManagedStash || isManagedPortal) {
+                            val cur = stagedDragFiles[path]
+                            val detectedFmt = cachedFileFormats[path] ?: GallerySaver.detectFileFormat(src)
+                            val isLive = payloadType == PayloadType.LIVE_PHOTO ||
+                                detectedFmt.isLivePhoto ||
+                                src.name.startsWith("MVIMG_", ignoreCase = true)
+                            val effectiveFmt = if (isLive && !detectedFmt.isLivePhoto) {
+                                detectedFmt.copy(isLivePhoto = true)
+                            } else {
+                                detectedFmt
+                            }
+                            val effectiveFile = if (cur != null && cur.exists() && cur.length() > 0L) {
+                                cur
+                            } else {
+                                val staged = if (isManagedStash) {
+                                    HyperFreeformLauncher.prestageStashFile(
+                                        context = appContext,
+                                        src = src,
+                                        fallbackExt = effectiveFmt.ext,
+                                        isLivePhoto = isLive
+                                    )
+                                } else {
+                                    src
+                                }
+                                if (staged != null && staged.exists() && staged.length() > 0L) staged else src
+                            }
+                            val prepared = AnimatedMediaConverter.prewarmForShare(
+                                context = appContext,
+                                sourceFile = effectiveFile,
+                                format = effectiveFmt,
+                                payloadType = payloadType
+                            )
+                            val finalFile = prepared.file.takeIf { it.exists() && it.length() > 0L } ?: effectiveFile
+                            stagedDragFiles[path] = finalFile
+                            cachedFileFormats[path] = effectiveFmt
+                            cachedFileFormats[finalFile.absolutePath] = effectiveFmt
                         }
-                        val effectiveFile = if (staged != null && staged.exists() && staged.length() > 0L) {
-                            stagedDragFiles[path] = staged
-                            staged
-                        } else {
-                            src
-                        }
-                        AnimatedMediaConverter.prewarmForShare(appContext, effectiveFile, fmt, payloadType)
-                        if (lookupCachedThumbnail(path, dp(140)) == null) {
-                            loadThumbnail(path, dp(140))?.let { bmp ->
-                                putCachedThumbnail("$path@${dp(140)}", bmp)
+
+                        val thumbBmp = lookupCachedThumbnail(path, targetBucketPx)
+                            ?: decodeThumbnailBitmap(path, targetBucketPx)?.also { bmp ->
+                                putCachedThumbnail("$path@$targetBucketPx", bmp)
+                            }
+                        if (thumbBmp != null && !thumbBmp.isRecycled) {
+                            if (lookupBlurredBackCardBitmap(path, 2.0f * density) == null) {
+                                createBlurredBackCardBitmap(path, thumbBmp, 2.0f * density)
+                            }
+                            if (lookupBlurredBackCardBitmap(path, 3.4f * density) == null) {
+                                createBlurredBackCardBitmap(path, thumbBmp, 3.4f * density)
                             }
                         }
                     }
@@ -3926,8 +4041,9 @@ internal class TransferStationController(
     }
 
     private fun loadThumbnailAsync(path: String, targetPx: Int, imageView: ImageView) {
-        val key = "$path@$targetPx"
-        lookupCachedThumbnail(path, targetPx)?.let { cached ->
+        val bucketPx = resolveThumbBucketPx(targetPx, appContext.resources.displayMetrics.density)
+        val key = "$path@$bucketPx"
+        lookupCachedThumbnail(path, bucketPx)?.let { cached ->
             imageView.tag = key
             imageView.setImageBitmap(cached)
             return
@@ -3935,11 +4051,11 @@ internal class TransferStationController(
         imageView.tag = key
         runCatching {
             workerExecutor.execute {
-                val bmp = lookupCachedThumbnail(path, targetPx)
-                    ?: decodeThumbnailBitmap(path, targetPx)?.also { putCachedThumbnail(key, it) }
+                val bmp = lookupCachedThumbnail(path, bucketPx)
+                    ?: decodeThumbnailBitmap(path, bucketPx)?.also { putCachedThumbnail(key, it) }
                     ?: return@execute
                 mainHandler.post {
-                    if (imageView.tag == key) {
+                    if (imageView.tag == key && !bmp.isRecycled) {
                         imageView.setImageBitmap(bmp)
                         if (imageView.isAttachedToWindow) {
                             imageView.alpha = 0.2f
@@ -3952,7 +4068,7 @@ internal class TransferStationController(
     }
 
     private fun loadThumbnail(path: String, maxSidePx: Int): Bitmap? {
-        val bucketPx = max(maxSidePx, dp(320))
+        val bucketPx = resolveThumbBucketPx(maxSidePx, appContext.resources.displayMetrics.density)
         lookupCachedThumbnail(path, bucketPx)?.let { return it }
         val bmp = decodeThumbnailBitmap(path, bucketPx) ?: return null
         putCachedThumbnail("$path@$bucketPx", bmp)
@@ -3995,6 +4111,49 @@ internal class TransferStationController(
 
     companion object {
         internal const val MAX_VISIBLE_STACK_CARDS = 3
+        internal const val UNIFIED_THUMB_BUCKET_DP = 160
+
+        internal fun resolveThumbBucketPx(requestedPx: Int, density: Float): Int {
+            val safeDensity = density.takeIf { it > 0f } ?: 1f
+            val floorPx = (UNIFIED_THUMB_BUCKET_DP * safeDensity).roundToInt().coerceAtLeast(1)
+            return max(requestedPx, floorPx)
+        }
+
+        internal fun buildThumbCacheKey(path: String, requestedPx: Int, density: Float): String =
+            "$path@${resolveThumbBucketPx(requestedPx, density)}"
+
+        internal fun buildRowContentSignature(item: StashItem): String =
+            "${item.kind}:${item.payloadType}:${item.mimeType}:${item.imagePath.orEmpty()}:${item.text.hashCode()}"
+
+        internal fun inferFormatWithoutDiskIo(
+            item: StashItem,
+            file: File
+        ): GallerySaver.ImageFormat {
+            val ext = file.extension.lowercase()
+            val isLive = item.payloadType == PayloadType.LIVE_PHOTO ||
+                file.name.startsWith("MVIMG_", ignoreCase = true)
+            if (isLive) {
+                return GallerySaver.ImageFormat(
+                    ext = "jpg",
+                    mimeType = "image/jpeg",
+                    isAnimated = false,
+                    isLivePhoto = true
+                )
+            }
+            if (item.payloadType == PayloadType.GIF || ext == "gif" || item.mimeType == "image/gif") {
+                return GallerySaver.ImageFormat(
+                    ext = "gif",
+                    mimeType = "image/gif",
+                    isAnimated = true
+                )
+            }
+            val mime = item.mimeType.takeIf { it.startsWith("image/", ignoreCase = true) }
+            return when (ext) {
+                "png" -> GallerySaver.ImageFormat("png", mime ?: "image/png", false)
+                "webp" -> GallerySaver.ImageFormat("webp", mime ?: "image/webp", false)
+                else -> GallerySaver.ImageFormat("jpg", mime ?: "image/jpeg", false)
+            }
+        }
 
         internal fun boxBlurArgbPixels(pixels: IntArray, width: Int, height: Int, radius: Int) {
             if (width <= 0 || height <= 0 || radius <= 0 || pixels.size < width * height) return

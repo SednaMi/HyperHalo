@@ -2908,13 +2908,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         run {
             val initIsImage = SecondaryActions.isImagePayload(payload)
             if (initIsImage && !payload.imagePath.isNullOrBlank()) {
-                val f = File(payload.imagePath)
-                val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(f), f.extension)
+                val initialMime = inferMimeTypeWithoutIo(payload.type, payload.imagePath)
                 collectedItems += StashItem(
                     id = nextCollectId++,
                     kind = StashItemKind.IMAGE,
                     imagePath = payload.imagePath,
-                    mimeType = fmt.mimeType,
+                    mimeType = initialMime,
                     payloadType = payload.type,
                     sourcePackage = payload.sourcePackage,
                     createdAtMs = System.currentTimeMillis()
@@ -6260,61 +6259,136 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
+    private fun computeImageFrameTargetSize(srcWidth: Int, srcHeight: Int): Pair<Int, Int> {
+        val maxSide = dp(108)
+        val safeW = srcWidth.coerceAtLeast(1)
+        val safeH = srcHeight.coerceAtLeast(1)
+        val ratio = safeW.toFloat() / safeH.toFloat()
+        val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
+        val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
+        return targetW to targetH
+    }
+
+    private fun attachLivePhotoBadgeIfNeeded(cardView: View) {
+        val host = cardView as? ViewGroup ?: return
+        if (host.findViewWithTag<View>("live_photo_badge") != null) return
+        val badge = TextView(appContext).apply {
+            tag = "live_photo_badge"
+            text = "实况"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#88000000"))
+                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                leftMargin = dp(8)
+                topMargin = dp(8)
+            }
+        }
+        host.addView(badge)
+    }
+
     private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
-        val animatedPreview = payload.imagePath?.let { path ->
-            val file = File(path)
-            val isAnim = payload.type == PayloadType.GIF ||
-                (file.exists() && GallerySaver.detectImageFormat(
-                    GallerySaver.readFileHeader(file),
-                    file.extension
-                ).isAnimated)
-            if (isAnim) decodeAnimatedPreview(path, dp(140)) else null
-        }
-
-        if (animatedPreview != null) {
-            val (animDrawable, rawW, rawH) = animatedPreview
-            activeAnimatedDrawable = animDrawable
-            animDrawable.start()
-            return buildImageFramePayloadView(isDark, rawW, rawH) { img ->
-                img.setImageDrawable(animDrawable)
+        val imagePath = payload.imagePath?.takeIf { it.isNotBlank() }
+        if (imagePath != null) {
+            val initW = if (payload.contentRight > payload.contentLeft) {
+                payload.contentRight - payload.contentLeft
+            } else {
+                dp(108)
             }
-        }
-
-        val thumbBitmap = payload.imagePath?.let { decodeThumbnail(it, dp(140)) }
-        if (thumbBitmap != null) {
-            val views = buildImageFramePayloadView(isDark, thumbBitmap.width, thumbBitmap.height) { img ->
-                img.setImageBitmap(thumbBitmap)
+            val initH = if (payload.contentBottom > payload.contentTop) {
+                payload.contentBottom - payload.contentTop
+            } else {
+                dp(108)
             }
-            val isLivePhoto = payload.type == PayloadType.LIVE_PHOTO ||
-                payload.imagePath?.let { path ->
-                    val f = File(path)
-                    f.isFile && runCatching {
-                        com.hyperhalo.core.MotionPhotoMuxer.isMotionPhotoFile(f)
-                    }.getOrDefault(false)
-                } == true
-            if (isLivePhoto) {
-                val badge = TextView(appContext).apply {
-                    text = "实况"
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(dp(7), dp(2), dp(7), dp(2))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(10).toFloat()
-                        setColor(Color.parseColor("#88000000"))
-                        setStroke(dp(1), Color.parseColor("#44FFFFFF"))
-                    }
-                    layoutParams = FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP or Gravity.START
-                    ).apply {
-                        leftMargin = dp(8)
-                        topMargin = dp(8)
-                    }
+            val pad = dp(18)
+            var imgViewRef: ImageView? = null
+            val views = buildImageFramePayloadView(isDark, initW, initH) { img ->
+                imgViewRef = img
+                img.setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#14000000"))
+            }
+            val fileName = imagePath.substringAfterLast('/').substringAfterLast('\\')
+            if (payload.type == PayloadType.LIVE_PHOTO || fileName.startsWith("MVIMG_", ignoreCase = true)) {
+                attachLivePhotoBadgeIfNeeded(views.cardView)
+            }
+
+            val sessionTok = overlaySessionToken
+            val reqDimPx = dp(140)
+            controllerScope.launch {
+                val decoded = withContext(Dispatchers.IO) {
+                    val file = File(imagePath)
+                    if (!file.isFile || file.length() <= 0L) return@withContext null
+                    val fmt = GallerySaver.detectFileFormat(file)
+                    val isAnim = payload.type == PayloadType.GIF || fmt.isAnimated
+                    val anim = if (isAnim) decodeAnimatedPreview(imagePath, reqDimPx) else null
+                    val bmp = if (anim == null) decodeThumbnail(imagePath, reqDimPx) else null
+                    Triple(fmt, anim, bmp)
+                } ?: return@launch
+
+                val isStale = dismissing ||
+                    overlaySessionToken != sessionTok ||
+                    activeDragCard !== views.cardView ||
+                    bigBangController != null
+                if (isStale) {
+                    decoded.second?.first?.stop()
+                    decoded.third?.let { if (!it.isRecycled) it.recycle() }
+                    return@launch
                 }
-                (views.cardView as? ViewGroup)?.addView(badge)
+                val imgView = imgViewRef ?: run {
+                    decoded.second?.first?.stop()
+                    decoded.third?.let { if (!it.isRecycled) it.recycle() }
+                    return@launch
+                }
+                val (fmt, animPreview, thumbBitmap) = decoded
+                val decodedW: Int
+                val decodedH: Int
+                if (animPreview != null) {
+                    val (animDrawable, rawW, rawH) = animPreview
+                    activeAnimatedDrawable?.stop()
+                    activeAnimatedDrawable = animDrawable
+                    animDrawable.start()
+                    imgView.background = null
+                    imgView.setImageDrawable(animDrawable)
+                    decodedW = rawW
+                    decodedH = rawH
+                } else if (thumbBitmap != null && !thumbBitmap.isRecycled) {
+                    imgView.background = null
+                    imgView.setImageBitmap(thumbBitmap)
+                    decodedW = thumbBitmap.width
+                    decodedH = thumbBitmap.height
+                    if (payload.type == PayloadType.LIVE_PHOTO || fmt.isLivePhoto) {
+                        attachLivePhotoBadgeIfNeeded(views.cardView)
+                    }
+                } else {
+                    return@launch
+                }
+
+                val (targetW, targetH) = computeImageFrameTargetSize(decodedW, decodedH)
+                val frameLp = views.cardView.layoutParams
+                if (frameLp != null && (frameLp.width != targetW || frameLp.height != targetH)) {
+                    frameLp.width = targetW
+                    frameLp.height = targetH
+                    views.cardView.layoutParams = frameLp
+                    views.haloView?.layoutParams?.let { haloLp ->
+                        haloLp.width = targetW + pad * 2
+                        haloLp.height = targetH + pad * 2
+                        views.haloView.layoutParams = haloLp
+                    }
+                    activeVisibleCardW = targetW
+                    activeVisibleCardH = targetH
+                    activeDragCardW = targetW + pad * 2
+                    activeDragCardH = targetH + pad * 2
+                    views.rootView.requestLayout()
+                }
             }
             return views
         }
@@ -6433,12 +6507,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             clipToPadding = false
             setPadding(pad, pad, pad, pad)
         }
-        val maxSide = dp(108)
-        val safeW = srcWidth.coerceAtLeast(1)
-        val safeH = srcHeight.coerceAtLeast(1)
-        val ratio = safeW.toFloat() / safeH.toFloat()
-        val targetW = if (ratio >= 1f) maxSide else (maxSide * ratio).toInt().coerceAtLeast(dp(64))
-        val targetH = if (ratio >= 1f) (maxSide / ratio).toInt().coerceAtLeast(dp(64)) else maxSide
+        val (targetW, targetH) = computeImageFrameTargetSize(srcWidth, srcHeight)
 
         val frameRadius = dp(OverlayDesignTokens.CARD_RADIUS_DP).toFloat()
         val frame = FrameLayout(appContext).apply {
@@ -7255,6 +7324,22 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val nearFullWidth = rawW >= (screenW * 0.90f).roundToInt() || rawW >= screenW - edgeMarginPx
             val nearFullHeight = rawH >= (screenH * 0.68f).roundToInt()
             return nearFullWidth && nearFullHeight
+        }
+
+        internal fun inferMimeTypeWithoutIo(
+            payloadType: PayloadType,
+            imagePath: String?
+        ): String {
+            if (payloadType == PayloadType.LIVE_PHOTO) return "image/jpeg"
+            val name = imagePath?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+            if (name.startsWith("MVIMG_", ignoreCase = true)) return "image/jpeg"
+            if (payloadType == PayloadType.GIF) return "image/gif"
+            return when (name.substringAfterLast('.', "").lowercase()) {
+                "gif" -> "image/gif"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                else -> "image/jpeg"
+            }
         }
 
         internal fun computeThumbnailSampleSize(
