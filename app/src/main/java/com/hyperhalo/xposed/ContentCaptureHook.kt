@@ -90,10 +90,13 @@ internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
  * Uses per-View TouchState with configurable hold threshold, scroll cancellation guard,
  * per-view coordinates, Glide GIF preservation, and PortalBridgeProvider IPC.
  */
-internal const val X_STATIONARY_HOLD_MAX_MS = 350L
+internal const val X_STATIONARY_HOLD_MAX_MS = 260L
 
 internal fun resolveXHoldTimeoutMs(holdThresholdMs: Long): Long =
     minOf(holdThresholdMs.coerceAtLeast(150L), X_STATIONARY_HOLD_MAX_MS)
+
+internal fun resolveXRequireCharge(isXPkg: Boolean, isStationaryHold: Boolean): Boolean =
+    isXPkg && isStationaryHold
 
 internal fun resolveInflightPreExtractWaitMs(isLivePkg: Boolean, isXPkg: Boolean): Long =
     if (isLivePkg || isXPkg) 180L else 180L
@@ -824,7 +827,7 @@ object ContentCaptureHook {
                 videoCandidates.addAll(XMediaExtractor.findVideoOutputViewsAtPoint(decor, downX, downY))
             }
             if (videoCandidates.isNotEmpty()) {
-                val gifView = videoCandidates.firstOrNull { XMediaExtractor.hasTweetVideoGifAtView(it) }
+                val gifView = videoCandidates.firstOrNull { XMediaExtractor.extractTweetVideoUrlOnUiThread(it) != null }
                 if (gifView != null) {
                     target = gifView
                     hitSource = "gif-surface"
@@ -1056,12 +1059,13 @@ object ContentCaptureHook {
                             view = targetView,
                             pkgName = hostPkg,
                             side = side,
-                            touchX = state.lastRawX,
-                            touchY = state.lastRawY,
+                            touchX = state.downX,
+                            touchY = state.downY,
                             eventDownTime = state.eventDownTime,
                             hitX = state.downX,
                             hitY = state.downY,
-                            preVerifiedXMedia = true
+                            preVerifiedXMedia = true,
+                            requireCharge = resolveXRequireCharge(isXPkg = true, isStationaryHold = true)
                         )
                         if (dispatched) {
                             state.triggered = true
@@ -1138,7 +1142,8 @@ object ContentCaptureHook {
                                     eventDownTime = state.eventDownTime,
                                     hitX = state.downX,
                                     hitY = state.downY,
-                                    preVerifiedXMedia = true
+                                    preVerifiedXMedia = true,
+                                    requireCharge = resolveXRequireCharge(isXPkg = true, isStationaryHold = true)
                                 )
                                 if (dispatched) {
                                     state.triggered = true
@@ -2093,7 +2098,8 @@ object ContentCaptureHook {
         eventDownTime: Long = -1L,
         hitX: Float = touchX,
         hitY: Float = touchY,
-        preVerifiedXMedia: Boolean = false
+        preVerifiedXMedia: Boolean = false,
+        requireCharge: Boolean = false
     ): Boolean {
         val ctx = view.context ?: return false
         val appCtx = ctx.applicationContext ?: ctx
@@ -2162,12 +2168,44 @@ object ContentCaptureHook {
                 val alreadyReady = findReusablePreExtractedMedia(pkgName, view, eventDownTime, hitX, hitY, density)
                 if (alreadyReady != null) {
                     mediaSignalExecutor.execute {
-                        sendToPortal(appCtx, alreadyReady.payloadType, "", alreadyReady.imagePath, pkgName, side, touchX, touchY)
+                        if (isXPkg) {
+                            XposedReflect.logInfo(
+                                xposedRef,
+                                TAG,
+                                "x-extract pkg=$pkgName type=${alreadyReady.payloadType.name} src=pre-ready " +
+                                    "bytes=${runCatching { java.io.File(alreadyReady.imagePath).length() }.getOrDefault(-1L)} " +
+                                    "url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                            )
+                        }
+                        sendToPortal(
+                            context = appCtx,
+                            type = alreadyReady.payloadType,
+                            text = "",
+                            imagePath = alreadyReady.imagePath,
+                            sourcePkg = pkgName,
+                            side = side,
+                            touchX = touchX,
+                            touchY = touchY,
+                            requireCharge = requireCharge
+                        )
                     }
                     return true
                 }
 
                 val isVideoSurface = view is android.view.TextureView || view is android.view.SurfaceView
+                val isXVideoTarget = isXPkg && XMediaExtractor.isXVideoOutputView(view)
+                // For X gif-surface (TextureView / AsyncSurfaceTextureView), grab an instant preview
+                // bitmap synchronously on the UI thread BEFORE spawning captureExecutor so the charging
+                // halo animation starts immediately at 0ms while GIF89a encodes in parallel.
+                val uiXPreviewSnap: Pair<Bitmap, Boolean>? = if (isXVideoTarget) {
+                    val tv = (view as? android.view.TextureView) ?: findFirstTextureViewInHierarchy(view)
+                    tv?.let { captureTextureViewBitmapSync(it) }
+                } else {
+                    null
+                }
+                if (isXVideoTarget && uiXPreviewSnap == null && XMediaExtractor.getCachedTweetVideoUrl(view) == null) {
+                    return false
+                }
                 val viewRef = WeakReference(view)
                 val inflightLatch = if (eventDownTime > 0L && activePreExtractDownTimeMs == eventDownTime) {
                     activePreExtractLatch
@@ -2190,12 +2228,40 @@ object ContentCaptureHook {
                 }
 
                 captureExecutor.execute {
-                    var deferredSnapshot: Pair<Bitmap, Boolean>? = null
+                    var deferredSnapshot: Pair<Bitmap, Boolean>? = uiXPreviewSnap
+                    var sentInstantXPreview = false
                     try {
+                        // 0ms X charging halo: emit TextureView preview immediately and upgrade to GIF89a in place.
+                        if (isXVideoTarget && deferredSnapshot != null && !deferredSnapshot.first.isRecycled) {
+                            val snap = deferredSnapshot
+                            val previewPath = try {
+                                writeRawBitmapViaBridge(appCtx, snap.first)
+                            } finally {
+                                if (snap.second && !snap.first.isRecycled) {
+                                    snap.first.recycle()
+                                }
+                                deferredSnapshot = null
+                            }
+                            if (previewPath != null) {
+                                sendToPortal(
+                                    context = appCtx,
+                                    type = PayloadType.IMAGE,
+                                    text = "",
+                                    imagePath = previewPath,
+                                    sourcePkg = pkgName,
+                                    side = side,
+                                    touchX = touchX,
+                                    touchY = touchY,
+                                    requireCharge = requireCharge
+                                )
+                                sentInstantXPreview = true
+                            }
+                        }
+
                         // If a pre-extract for this exact touch is already running, cap wait at 180ms so the
                         // lifted card pops immediately. If still in flight after 180ms, show an instant static
                         // snapshot and seamlessly upgrade in place when Live Photo / GIF completes.
-                        if (inflightLatch != null) {
+                        if (inflightLatch != null && !sentInstantXPreview) {
                             val completed = runCatching {
                                 inflightLatch.await(
                                     resolveInflightPreExtractWaitMs(isLivePkg, isXPkg),
@@ -2205,7 +2271,26 @@ object ContentCaptureHook {
                             val vCheck = viewRef.get()
                             if (vCheck != null) {
                                 findReusablePreExtractedMedia(pkgName, vCheck, eventDownTime, hitX, hitY, density)?.let { reused ->
-                                    sendToPortal(appCtx, reused.payloadType, "", reused.imagePath, pkgName, side, touchX, touchY)
+                                    if (isXPkg) {
+                                        XposedReflect.logInfo(
+                                            xposedRef,
+                                            TAG,
+                                            "x-extract pkg=$pkgName type=${reused.payloadType.name} src=inflight-reuse " +
+                                                "bytes=${runCatching { java.io.File(reused.imagePath).length() }.getOrDefault(-1L)} " +
+                                                "url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                        )
+                                    }
+                                    sendToPortal(
+                                        context = appCtx,
+                                        type = reused.payloadType,
+                                        text = "",
+                                        imagePath = reused.imagePath,
+                                        sourcePkg = pkgName,
+                                        side = side,
+                                        touchX = touchX,
+                                        touchY = touchY,
+                                        requireCharge = requireCharge
+                                    )
                                     return@execute
                                 }
                                 if (!completed && (isLivePkg || isXPkg)) {
@@ -2228,7 +2313,17 @@ object ContentCaptureHook {
                                         null
                                     }
                                     if (instantPath != null) {
-                                        sendToPortal(appCtx, PayloadType.IMAGE, "", instantPath, pkgName, side, touchX, touchY)
+                                        sendToPortal(
+                                            context = appCtx,
+                                            type = PayloadType.IMAGE,
+                                            text = "",
+                                            imagePath = instantPath,
+                                            sourcePkg = pkgName,
+                                            side = side,
+                                            touchX = touchX,
+                                            touchY = touchY,
+                                            requireCharge = requireCharge
+                                        )
                                         // Keep waiting on pre-extract without cancelling it; upgrade in place on hit.
                                         runCatching { inflightLatch.await(2000L, TimeUnit.MILLISECONDS) }
                                         val vAfter = viewRef.get()
@@ -2244,11 +2339,41 @@ object ContentCaptureHook {
                                                         side = side,
                                                         touchX = touchX,
                                                         touchY = touchY,
+                                                        requireCharge = requireCharge,
                                                         anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                     )
                                                 }
                                             }
                                         }
+                                        return@execute
+                                    }
+                                }
+                            }
+                        } else if (inflightLatch != null && sentInstantXPreview) {
+                            // If the in-flight pre-extract already produced a GIF, upgrade immediately!
+                            val vCheck = viewRef.get()
+                            if (vCheck != null) {
+                                findReusablePreExtractedMedia(pkgName, vCheck, eventDownTime, hitX, hitY, density)?.let { reused ->
+                                    if (reused.payloadType == PayloadType.GIF) {
+                                        XposedReflect.logInfo(
+                                            xposedRef,
+                                            TAG,
+                                            "x-extract pkg=$pkgName type=GIF src=inflight-upgrade " +
+                                                "bytes=${runCatching { java.io.File(reused.imagePath).length() }.getOrDefault(-1L)} " +
+                                                "url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                        )
+                                        sendToPortal(
+                                            context = appCtx,
+                                            type = reused.payloadType,
+                                            text = "",
+                                            imagePath = reused.imagePath,
+                                            sourcePkg = pkgName,
+                                            side = side,
+                                            touchX = touchX,
+                                            touchY = touchY,
+                                            requireCharge = requireCharge,
+                                            anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                        )
                                         return@execute
                                     }
                                 }
@@ -2275,18 +2400,65 @@ object ContentCaptureHook {
                                         is XMediaExtractor.XMediaResult.Gif -> {
                                             val path = writeBytesToBridge(appCtx, "gif", xRes.bytes)
                                             if (path != null) {
-                                                sendToPortal(appCtx, PayloadType.GIF, "", path, pkgName, side, touchX, touchY)
+                                                XposedReflect.logInfo(
+                                                    xposedRef,
+                                                    TAG,
+                                                    "x-extract pkg=$pkgName type=GIF src=${xRes.source} " +
+                                                        "bytes=${xRes.bytes.size} url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                                )
+                                                sendToPortal(
+                                                    context = appCtx,
+                                                    type = PayloadType.GIF,
+                                                    text = "",
+                                                    imagePath = path,
+                                                    sourcePkg = pkgName,
+                                                    side = side,
+                                                    touchX = touchX,
+                                                    touchY = touchY,
+                                                    requireCharge = requireCharge,
+                                                    anchorCharOffset = if (sentInstantXPreview) {
+                                                        PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                                    } else {
+                                                        -1
+                                                    }
+                                                )
                                                 return@execute
                                             }
                                         }
                                         is XMediaExtractor.XMediaResult.Image -> {
-                                            val path = writeBytesToBridge(appCtx, xRes.ext, xRes.bytes)
-                                            if (path != null) {
-                                                sendToPortal(appCtx, PayloadType.IMAGE, "", path, pkgName, side, touchX, touchY)
-                                                return@execute
+                                            if (!sentInstantXPreview) {
+                                                val path = writeBytesToBridge(appCtx, xRes.ext, xRes.bytes)
+                                                if (path != null) {
+                                                    XposedReflect.logInfo(
+                                                        xposedRef,
+                                                        TAG,
+                                                        "x-extract pkg=$pkgName type=IMAGE src=${xRes.source} " +
+                                                            "bytes=${xRes.bytes.size} url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                                    )
+                                                    sendToPortal(
+                                                        context = appCtx,
+                                                        type = PayloadType.IMAGE,
+                                                        text = "",
+                                                        imagePath = path,
+                                                        sourcePkg = pkgName,
+                                                        side = side,
+                                                        touchX = touchX,
+                                                        touchY = touchY,
+                                                        requireCharge = requireCharge
+                                                    )
+                                                    return@execute
+                                                }
                                             }
                                         }
                                     }
+                                }
+                                if (sentInstantXPreview) {
+                                    XposedReflect.logInfo(
+                                        xposedRef,
+                                        TAG,
+                                        "x-extract pkg=$pkgName type=IMAGE src=preview-fallback bytes=-1 url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                    )
+                                    return@execute
                                 }
                             } else if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(
                                     isDedicatedEmoji = isDedicatedEmojiViewClassName(v.javaClass.name),
@@ -2298,18 +2470,18 @@ object ContentCaptureHook {
                                 // LivePhoto BEFORE AnimatedMedia for live-photo apps (unless confirmed GIF/emoji)
                                 val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
                                 if (livePath != null) {
-                                    sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY)
+                                    sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                     return@execute
                                 }
                                 if (!isVideoSurface) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
                                     if (gifPath != null) {
-                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
+                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
                                     }
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
                                     if (staticPath != null) {
-                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY)
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
@@ -2317,21 +2489,21 @@ object ContentCaptureHook {
                                 if (!isVideoSurface) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
                                     if (gifPath != null) {
-                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY)
+                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                                 if (isLivePkg) {
                                     val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
                                     if (livePath != null) {
-                                        sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY)
+                                        sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                                 if (!isVideoSurface) {
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
                                     if (staticPath != null) {
-                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY)
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
@@ -2349,7 +2521,16 @@ object ContentCaptureHook {
                             if (snap != null && !snap.first.isRecycled) {
                                 val imgPath = writeRawBitmapViaBridge(appCtx, snap.first)
                                 if (imgPath != null) {
-                                    sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY)
+                                    if (isXPkg) {
+                                        XposedReflect.logInfo(
+                                            xposedRef,
+                                            TAG,
+                                            "x-extract pkg=$pkgName type=IMAGE src=deferred-snap " +
+                                                "bytes=${runCatching { java.io.File(imgPath).length() }.getOrDefault(-1L)} " +
+                                                "url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                        )
+                                    }
+                                    sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                 }
                             }
                         }
@@ -2420,6 +2601,25 @@ object ContentCaptureHook {
         }
         runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }
         return result
+    }
+
+    private fun findFirstTextureViewInHierarchy(root: View): android.view.TextureView? {
+        if (root is android.view.TextureView) return root
+        if (root !is ViewGroup) return null
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 40) {
+            val v = queue.removeFirst()
+            visited++
+            if (v is android.view.TextureView && v.visibility == View.VISIBLE) return v
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    v.getChildAt(i)?.let { queue.addLast(it) }
+                }
+            }
+        }
+        return null
     }
 
     private fun captureTextureViewBitmapSync(view: View): Pair<Bitmap, Boolean>? {

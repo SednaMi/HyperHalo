@@ -331,8 +331,17 @@ class PortalBridgeMediaMatchTest {
         assertTrue(PortalBridgeProvider.isOnDemandAnimatedPackage("com.twitter.android"))
         assertTrue("com.twitter.android" in PortalBridgeProvider.ON_DEMAND_ANIMATED_PKGS)
         assertTrue(PortalBridgeProvider.isOnDemandAnimatedPackage("com.xingin.xhs"))
-        assertTrue(PortalBridgeProvider.PENDING_WAIT_TIMEOUT_MS >= 1800L)
-        assertTrue(PortalBridgeProvider.ON_DEMAND_WAIT_TIMEOUT_MS >= 1800L)
+        assertEquals(3000L, PortalBridgeProvider.PENDING_WAIT_TIMEOUT_MS)
+        assertEquals(3000L, PortalBridgeProvider.ON_DEMAND_WAIT_TIMEOUT_MS)
+        assertEquals(350L, PortalBridgeProvider.MAIN_THREAD_MAX_WAIT_TIMEOUT_MS)
+        assertEquals(
+            3000L,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(triggeredOnDemand = true, callerOnMainThread = false)
+        )
+        assertEquals(
+            350L,
+            PortalBridgeProvider.resolveConsumeWaitTimeoutMs(triggeredOnDemand = true, callerOnMainThread = true)
+        )
     }
 
     @Test

@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.TextureView
@@ -22,6 +24,9 @@ import java.security.MessageDigest
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
+import java.util.WeakHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
@@ -70,6 +75,8 @@ object XMediaExtractor {
     private const val IMAGE_READ_TIMEOUT_MS = 1500
     private const val GIF_CONNECT_TIMEOUT_MS = 1200
     private const val GIF_READ_TIMEOUT_MS = 2200
+    internal const val TWEET_VIDEO_CACHE_TTL_MS = 15_000L
+    private const val MAIN_THREAD_PLAYER_LOOKUP_TIMEOUT_MS = 80L
 
     private val PBS_MEDIA_REGEX = Regex(
         """https?://pbs\.twimg\.com/media/([A-Za-z0-9_-]+)(?:\.([a-zA-Z0-9]+))?(?::([a-zA-Z0-9]+))?(?:\?[^\s"'<>\\)\]]*)?""",
@@ -91,6 +98,73 @@ object XMediaExtractor {
         maxEntries = 6,
         maxTotalBytes = 6 * 1024 * 1024
     )
+    private val tweetVideoCacheLock = Any()
+    private val uiCachedTweetVideoUrls = WeakHashMap<View, Pair<String, Long>>()
+    @Volatile
+    private var lastUiTweetVideoUrl: Pair<String, Long>? = null
+    @Volatile
+    private var lastResolvedMediaUrlValue: String = ""
+
+    private fun safeUptimeMs(): Long =
+        runCatching { SystemClock.uptimeMillis() }.getOrDefault(0L)
+
+    internal fun cacheTweetVideoUrlForView(
+        view: View,
+        url: String,
+        nowMs: Long = safeUptimeMs()
+    ) {
+        if (!isTweetVideoGifUrl(url)) return
+        synchronized(tweetVideoCacheLock) {
+            uiCachedTweetVideoUrls[view] = url to nowMs
+            lastUiTweetVideoUrl = url to nowMs
+        }
+        lastResolvedMediaUrlValue = url
+    }
+
+    internal fun getCachedTweetVideoUrl(
+        view: View,
+        nowMs: Long = safeUptimeMs()
+    ): String? {
+        synchronized(tweetVideoCacheLock) {
+            val entry = uiCachedTweetVideoUrls[view] ?: return null
+            val ageMs = nowMs - entry.second
+            if (ageMs in 0L..TWEET_VIDEO_CACHE_TTL_MS) {
+                return entry.first
+            }
+            uiCachedTweetVideoUrls.remove(view)
+            return null
+        }
+    }
+
+    internal fun lastUiTweetVideoUrlOrNull(nowMs: Long = safeUptimeMs()): String? {
+        val entry = lastUiTweetVideoUrl ?: return null
+        val ageMs = nowMs - entry.second
+        return if (ageMs in 0L..TWEET_VIDEO_CACHE_TTL_MS) entry.first else null
+    }
+
+    internal fun lastResolvedMediaUrl(): String = lastResolvedMediaUrlValue
+
+    internal fun clearTweetVideoUrlCacheForTest() {
+        synchronized(tweetVideoCacheLock) {
+            uiCachedTweetVideoUrls.clear()
+            lastUiTweetVideoUrl = null
+        }
+        lastResolvedMediaUrlValue = ""
+    }
+
+    internal fun resolveTweetVideoUrlForExtract(
+        view: View,
+        nowMs: Long = safeUptimeMs(),
+        mainThreadLookup: () -> String?
+    ): String? {
+        getCachedTweetVideoUrl(view, nowMs)?.let { cached ->
+            lastResolvedMediaUrlValue = cached
+            return cached
+        }
+        val lookedUp = mainThreadLookup()?.takeIf { isTweetVideoGifUrl(it) } ?: return null
+        cacheTweetVideoUrlForView(view, lookedUp, nowMs)
+        return lookedUp
+    }
 
     fun isSupportedPackage(pkgName: String): Boolean = pkgName == PKG_X
 
@@ -157,14 +231,24 @@ object XMediaExtractor {
     }
 
     /**
+     * Fast non-I/O UI-thread check returning the `tweet_video` GIF URL for an X video/GIF output
+     * view hierarchy, caching `view -> (url, uptimeMs)` so background extraction never touches
+     * `ExoPlayer` off the main thread.
+     */
+    fun extractTweetVideoUrlOnUiThread(view: View): String? {
+        if (!isXVideoOutputView(view) && view !is ViewGroup) return null
+        return runCatching {
+            extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = false)?.also { url ->
+                cacheTweetVideoUrlForView(view, url)
+            }
+        }.getOrNull()
+    }
+
+    /**
      * Fast non-I/O check whether an X video/GIF output view hierarchy exposes a `tweet_video` GIF URL.
      */
-    fun hasTweetVideoGifAtView(view: View): Boolean {
-        if (!isXVideoOutputView(view) && view !is ViewGroup) return false
-        return runCatching {
-            extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = false) != null
-        }.getOrDefault(false)
-    }
+    fun hasTweetVideoGifAtView(view: View): Boolean =
+        extractTweetVideoUrlOnUiThread(view) != null
 
     /**
      * Recursively finds visible X video/GIF output views (`AsyncSurfaceTextureView`, `TextureView`,
@@ -220,8 +304,11 @@ object XMediaExtractor {
 
         // 1. Video/GIF player view path (AsyncSurfaceTextureView / VideoOutputSurfaceView / PlayerView)
         if (isXVideoOutputView(view)) {
-            val tweetVideoUrl = extractTweetVideoUrlFromPlayerHierarchy(view)
+            val tweetVideoUrl = resolveTweetVideoUrlForExtract(view) {
+                extractTweetVideoUrlFromPlayerHierarchyOnMainThread(view, checkDiskFiles = false)
+            }
             if (tweetVideoUrl != null) {
+                lastResolvedMediaUrlValue = tweetVideoUrl
                 return extractGifFromTweetVideoUrl(
                     appCtx = ctx,
                     tweetVideoUrl = tweetVideoUrl,
@@ -242,6 +329,7 @@ object XMediaExtractor {
                 val gifUrl = hit.tweetVideoUrls.firstOrNull()
                     ?: hit.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }
                 if (gifUrl != null) {
+                    lastResolvedMediaUrlValue = gifUrl
                     extractGifFromTweetVideoUrl(
                         appCtx = ctx,
                         tweetVideoUrl = gifUrl,
@@ -253,11 +341,15 @@ object XMediaExtractor {
                 // 2b. Subsampling / direct cached image file
                 for (file in hit.files) {
                     if (isCancelled()) return null
-                    readCachedImageFile(file, "x-file")?.let { return it }
+                    readCachedImageFile(file, "x-file")?.let {
+                        lastResolvedMediaUrlValue = file.name
+                        return it
+                    }
                 }
 
                 // 2c. Coil 3 image_cache lookup + optional name=orig upgrade
                 if (hit.imageUrls.isNotEmpty()) {
+                    lastResolvedMediaUrlValue = hit.imageUrls.first()
                     extractImageFromPbsUrls(
                         appCtx = ctx,
                         urls = hit.imageUrls,
@@ -269,7 +361,10 @@ object XMediaExtractor {
 
                 // 2d. In-memory Compose ImageBitmap fallback
                 hit.bitmap?.let { bmp ->
-                    encodeBitmapToImageResult(bmp, "x-compose-bitmap")?.let { return it }
+                    encodeBitmapToImageResult(bmp, "x-compose-bitmap")?.let {
+                        lastResolvedMediaUrlValue = "compose-bitmap"
+                        return it
+                    }
                 }
             }
         }
@@ -279,6 +374,7 @@ object XMediaExtractor {
         val fallbackGif = fallbackMedia.tweetVideoUrls.firstOrNull()
             ?: fallbackMedia.thumbUrls.firstNotNullOfOrNull { deriveTweetVideoUrlFromThumb(it) }
         if (fallbackGif != null && !isCancelled()) {
+            lastResolvedMediaUrlValue = fallbackGif
             extractGifFromTweetVideoUrl(
                 appCtx = ctx,
                 tweetVideoUrl = fallbackGif,
@@ -287,6 +383,7 @@ object XMediaExtractor {
             )?.let { return it }
         }
         if (fallbackMedia.imageUrls.isNotEmpty() && !isCancelled()) {
+            lastResolvedMediaUrlValue = fallbackMedia.imageUrls.first()
             extractImageFromPbsUrls(
                 appCtx = ctx,
                 urls = fallbackMedia.imageUrls,
@@ -835,6 +932,37 @@ object XMediaExtractor {
 
     // ---- R8-Proof PlayerView / AsyncSurfaceTextureView / ExoPlayer Inspection ----
 
+    private fun extractTweetVideoUrlFromPlayerHierarchyOnMainThread(
+        view: View,
+        checkDiskFiles: Boolean
+    ): String? {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        val myLooper = runCatching { Looper.myLooper() }.getOrNull()
+        if (mainLooper == null || myLooper === mainLooper) {
+            return runCatching {
+                extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = checkDiskFiles)
+            }.getOrNull()
+        }
+        val latch = CountDownLatch(1)
+        val holder = AtomicReference<String?>(null)
+        val posted = runCatching {
+            Handler(mainLooper).post {
+                try {
+                    holder.set(
+                        runCatching {
+                            extractTweetVideoUrlFromPlayerHierarchy(view, checkDiskFiles = checkDiskFiles)
+                        }.getOrNull()
+                    )
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }.getOrDefault(false)
+        if (!posted) return null
+        runCatching { latch.await(MAIN_THREAD_PLAYER_LOOKUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        return holder.get()
+    }
+
     private fun extractTweetVideoUrlFromPlayerHierarchy(
         view: View,
         checkDiskFiles: Boolean = true
@@ -1229,15 +1357,39 @@ object XMediaExtractor {
         var semOwnerFound: Boolean = false
         var semRootFound: Boolean = false
         var semNodesVisited: Int = 0
+        var semRectsOk: Int = 0
+        var semContains: Int = 0
+        var semPlaced: Int = 0
         var semHits: Int = 0
+        var sampleRect: BoundsRect? = null
         var layRootFound: Boolean = false
         var layNodesVisited: Int = 0
         var layHits: Int = 0
         var hitStrategy: String = "none"
 
+        fun recordSampleRect(rect: BoundsRect) {
+            val cur = sampleRect
+            if (cur == null) {
+                sampleRect = rect
+            } else if ((cur.width() < MIN_COMPOSE_NODE_PX || cur.height() < MIN_COMPOSE_NODE_PX) &&
+                rect.width() >= MIN_COMPOSE_NODE_PX && rect.height() >= MIN_COMPOSE_NODE_PX
+            ) {
+                sampleRect = rect
+            }
+        }
+
         fun toSummary(hints: ExtractedXMediaHints?): String {
             val h = hints
-            return "sem=$semOwnerFound/$semRootFound(n=$semNodesVisited,h=$semHits) " +
+            val semDetail = if (semNodesVisited > 0 && semHits == 0) {
+                val sampleStr = sampleRect?.let {
+                    " sample=(${it.left.toInt()},${it.top.toInt()},${it.right.toInt()},${it.bottom.toInt()})"
+                }.orEmpty()
+                "b=$semRectsOk,c=$semContains,p=$semPlaced$sampleStr"
+            } else {
+                ""
+            }
+            return "sem=$semOwnerFound/$semRootFound(n=$semNodesVisited,h=$semHits" +
+                "${if (semDetail.isNotEmpty()) ",$semDetail" else ""}) " +
                 "lay=$layRootFound(n=$layNodesVisited,h=$layHits) " +
                 "strat=$hitStrategy gif=${h?.tweetVideoUrls?.size ?: 0} " +
                 "th=${h?.thumbUrls?.size ?: 0} img=${h?.imageUrls?.size ?: 0} " +
@@ -1269,7 +1421,14 @@ object XMediaExtractor {
         fun width(): Float = right - left
         fun height(): Float = bottom - top
         fun contains(x: Float, y: Float): Boolean = x in left..right && y in top..bottom
+        fun offsetContains(x: Float, y: Float, dx: Float, dy: Float): Boolean =
+            x in (left + dx)..(right + dx) && y in (top + dy)..(bottom + dy)
     }
+
+    internal data class ResolvedBounds(
+        val rect: BoundsRect,
+        val isConfirmedWindowSpace: Boolean
+    )
 
     private fun hitTestComposeMedia(
         composeHost: View,
@@ -1418,21 +1577,32 @@ object XMediaExtractor {
             if (!visited.add(semNode)) return
 
             val layoutNode = findLayoutNodeFromSemanticsNode(semNode, rootLayoutNodeClass)
-            val bounds = readSemanticsBoundsInWindow(
+            val resolved = readSemanticsResolvedBounds(
                 semNode = semNode,
                 layoutNode = layoutNode,
                 hostScreenX = hostScreenX,
                 hostScreenY = hostScreenY
             )
-            if (bounds != null &&
-                bounds.width() >= MIN_COMPOSE_NODE_PX &&
-                bounds.height() >= MIN_COMPOSE_NODE_PX &&
-                bounds.contains(touchX, touchY)
-            ) {
-                if (layoutNode != null && isLayoutNodePlaced(layoutNode)) {
-                    val hints = extractXMediaFromLayoutNode(layoutNode, checkDiskFiles = checkDiskFiles)
-                    if (hints.hasAny) {
-                        hits += ComposeMediaHit(area = bounds.width() * bounds.height(), hints = hints)
+            if (resolved != null) {
+                val bounds = resolved.rect
+                probeStats?.semRectsOk = (probeStats?.semRectsOk ?: 0) + 1
+                probeStats?.recordSampleRect(bounds)
+                val matchesPoint = bounds.contains(touchX, touchY) || (
+                    !resolved.isConfirmedWindowSpace &&
+                        (hostScreenX != 0f || hostScreenY != 0f) &&
+                        bounds.offsetContains(touchX, touchY, hostScreenX, hostScreenY)
+                    )
+                if (bounds.width() >= MIN_COMPOSE_NODE_PX &&
+                    bounds.height() >= MIN_COMPOSE_NODE_PX &&
+                    matchesPoint
+                ) {
+                    probeStats?.semContains = (probeStats?.semContains ?: 0) + 1
+                    if (layoutNode != null && isLayoutNodePlaced(layoutNode)) {
+                        probeStats?.semPlaced = (probeStats?.semPlaced ?: 0) + 1
+                        val hints = extractXMediaFromLayoutNode(layoutNode, checkDiskFiles = checkDiskFiles)
+                        if (hints.hasAny) {
+                            hits += ComposeMediaHit(area = bounds.width() * bounds.height(), hints = hints)
+                        }
                     }
                 }
             }
@@ -1582,17 +1752,27 @@ object XMediaExtractor {
         layoutNode: Any?,
         hostScreenX: Float,
         hostScreenY: Float
-    ): BoundsRect? {
+    ): BoundsRect? = readSemanticsResolvedBounds(semNode, layoutNode, hostScreenX, hostScreenY)?.rect
+
+    private fun readSemanticsResolvedBounds(
+        semNode: Any,
+        layoutNode: Any?,
+        hostScreenX: Float,
+        hostScreenY: Float
+    ): ResolvedBounds? {
         runCatching { semNode.javaClass.getMethod("getBoundsInWindow").invoke(semNode) }.getOrNull()?.let { rectObj ->
-            extractComposeBoundsRect(rectObj)?.let { return it }
+            extractComposeBoundsRect(rectObj)?.let { return ResolvedBounds(it, isConfirmedWindowSpace = true) }
         }
         runCatching { semNode.javaClass.getMethod("getBoundsInRoot").invoke(semNode) }.getOrNull()?.let { rectObj ->
             extractComposeBoundsRect(rectObj)?.let { r ->
-                return BoundsRect(
-                    r.left + hostScreenX,
-                    r.top + hostScreenY,
-                    r.right + hostScreenX,
-                    r.bottom + hostScreenY
+                return ResolvedBounds(
+                    BoundsRect(
+                        r.left + hostScreenX,
+                        r.top + hostScreenY,
+                        r.right + hostScreenX,
+                        r.bottom + hostScreenY
+                    ),
+                    isConfirmedWindowSpace = true
                 )
             }
         }
@@ -1634,12 +1814,12 @@ object XMediaExtractor {
                 for (win in rects) {
                     val hasMatchingRoot = rects.any { root ->
                         root !== win &&
-                            kotlin.math.abs((root.left + hostScreenX) - win.left) <= 2f &&
-                            kotlin.math.abs((root.top + hostScreenY) - win.top) <= 2f &&
-                            kotlin.math.abs(root.width() - win.width()) <= 2f &&
-                            kotlin.math.abs(root.height() - win.height()) <= 2f
+                            kotlin.math.abs((root.left + hostScreenX) - win.left) <= 4f &&
+                            kotlin.math.abs((root.top + hostScreenY) - win.top) <= 4f &&
+                            kotlin.math.abs(root.width() - win.width()) <= 4f &&
+                            kotlin.math.abs(root.height() - win.height()) <= 4f
                     }
-                    if (hasMatchingRoot) return win
+                    if (hasMatchingRoot) return ResolvedBounds(win, isConfirmedWindowSpace = true)
                 }
             }
             // Prefer rect matching the attached LayoutNode coordinator's measured size (excludes boundsInParent/touchBounds)
@@ -1647,15 +1827,17 @@ object XMediaExtractor {
             if (coordSize != null) {
                 val (cw, ch) = coordSize
                 val sizeMatched = rects.filter {
-                    kotlin.math.abs(it.width() - cw) <= 2f && kotlin.math.abs(it.height() - ch) <= 2f
+                    kotlin.math.abs(it.width() - cw) <= 4f && kotlin.math.abs(it.height() - ch) <= 4f
                 }
                 if (sizeMatched.isNotEmpty()) {
                     // Among size-matched rects, window-space rect has the largest top/left (if host offset >= 0)
-                    return sizeMatched.maxByOrNull { it.top + it.left }
+                    val best = sizeMatched.maxByOrNull { it.top + it.left }
+                    if (best != null) return ResolvedBounds(best, isConfirmedWindowSpace = false)
                 }
             }
             // Fallback: pick largest-offset valid rect (avoids parent-local (0,0) rect)
-            return rects.maxByOrNull { if (it.left != 0f || it.top != 0f) it.top * 10000f + it.left else -1f }
+            val best = rects.maxByOrNull { if (it.left != 0f || it.top != 0f) it.top * 10000f + it.left else -1f }
+            if (best != null) return ResolvedBounds(best, isConfirmedWindowSpace = false)
         }
         return null
     }
@@ -1671,19 +1853,33 @@ object XMediaExtractor {
         if (l != null && t != null && r != null && b != null && r > l && b > t) {
             return BoundsRect(l, t, r, b)
         }
-        // R8-proof: androidx.compose.ui.geometry.b (Rect) has exactly 4 float fields (a, b, c, d = left, top, right, bottom)
-        val floats = ArrayList<Float>(4)
+        // R8-proof: androidx.compose.ui.geometry.b (Rect) has exactly 4 float fields.
+        // Read deterministically by name (ART getDeclaredFields() does not guarantee order!).
+        val floatFields = ArrayList<java.lang.reflect.Field>(4)
         for (field in rectObj.javaClass.declaredFields) {
-            if (Modifier.isStatic(field.modifiers) || field.type != java.lang.Float.TYPE) continue
-            val f = runCatching {
-                field.isAccessible = true
-                field.getFloat(rectObj)
-            }.getOrNull() ?: continue
-            if (!f.isFinite()) return null
-            floats += f
+            if (Modifier.isStatic(field.modifiers) || field.isSynthetic || field.type != java.lang.Float.TYPE) continue
+            floatFields += field
         }
-        if (floats.size == 4 && floats[2] > floats[0] && floats[3] > floats[1]) {
-            return BoundsRect(floats[0], floats[1], floats[2], floats[3])
+        if (floatFields.size != 4) return null
+        val byName = floatFields.associateBy { it.name }
+        val orderedFields = when {
+            byName.keys.containsAll(listOf("left", "top", "right", "bottom")) ->
+                listOf(byName.getValue("left"), byName.getValue("top"), byName.getValue("right"), byName.getValue("bottom"))
+            byName.keys.containsAll(listOf("a", "b", "c", "d")) ->
+                listOf(byName.getValue("a"), byName.getValue("b"), byName.getValue("c"), byName.getValue("d"))
+            else -> floatFields.sortedBy { it.name }
+        }
+        val vals = FloatArray(4)
+        for (i in 0 until 4) {
+            val f = runCatching {
+                orderedFields[i].isAccessible = true
+                orderedFields[i].getFloat(rectObj)
+            }.getOrNull() ?: return null
+            if (!f.isFinite()) return null
+            vals[i] = f
+        }
+        if (vals[2] > vals[0] && vals[3] > vals[1]) {
+            return BoundsRect(vals[0], vals[1], vals[2], vals[3])
         }
         return null
     }

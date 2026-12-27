@@ -421,12 +421,17 @@ class PerformanceGuardTest {
     }
 
     @Test
-    fun `X stationary hold timeout beats Android Compose 400ms long press timeout`() {
-        assertEquals(350L, resolveXHoldTimeoutMs(680L))
-        assertEquals(350L, resolveXHoldTimeoutMs(400L))
-        assertEquals(260L, resolveXHoldTimeoutMs(260L))
+    fun `X stationary hold timeout beats X native Compose blur at 260ms and enables charging halo`() {
+        assertEquals(260L, resolveXHoldTimeoutMs(680L))
+        assertEquals(260L, resolveXHoldTimeoutMs(400L))
+        assertEquals(260L, resolveXHoldTimeoutMs(350L))
+        assertEquals(220L, resolveXHoldTimeoutMs(220L))
         assertEquals(150L, resolveXHoldTimeoutMs(50L))
-        assertTrue(X_STATIONARY_HOLD_MAX_MS <= 350L)
+        assertTrue(X_STATIONARY_HOLD_MAX_MS <= 260L)
+
+        assertTrue(resolveXRequireCharge(isXPkg = true, isStationaryHold = true))
+        assertFalse(resolveXRequireCharge(isXPkg = true, isStationaryHold = false))
+        assertFalse(resolveXRequireCharge(isXPkg = false, isStationaryHold = true))
     }
 
     @Test
