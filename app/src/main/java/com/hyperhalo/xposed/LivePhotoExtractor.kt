@@ -56,6 +56,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
@@ -209,6 +210,7 @@ object LivePhotoExtractor {
     private val seenDouyinModelState = LinkedHashMap<Int, Int>(MAX_DOUYIN_SEEN_MODELS + 2, 0.75f, true)
     @Volatile
     private var lastDouyinVidMapUpdateMs = 0L
+    private val lastDouyinSkipLogMs = AtomicLong(0L)
 
     // Per-instance Douyin TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder bindings
     private val douyinSurfaceLock = Any()
@@ -2641,25 +2643,16 @@ object LivePhotoExtractor {
         return true
     }
 
-    private fun hasCoolapkDistinctNonLiveImageOnView(view: View): Boolean {
-        if (view is ImageView && view.drawable != null) {
-            // An explicit ImageView with its own drawable inside a feed/comment or gallery slide
-            // must not inherit an Activity-level main-post livepic URL.
-            return true
-        }
-        val tags = ArrayList<Any>(8)
-        view.tag?.let { tags += it }
-        tags.addAll(collectKeyedTags(view))
+    internal fun hasCoolapkDistinctNonLiveImageMeta(
+        isConfirmedAnimatedGif: Boolean,
+        tagStrings: Iterable<String>
+    ): Boolean {
+        if (isConfirmedAnimatedGif) return true
         var hasOwnLivePic = false
         var hasOwnNonLiveImage = false
-        for (tag in tags) {
-            val s = when (tag) {
-                is String -> tag
-                is Uri -> runCatching { tag.toString() }.getOrNull()
-                else -> null
-            } ?: continue
+        for (s in tagStrings) {
             val lower = s.lowercase(Locale.ROOT)
-            if (isCoolapkLivePicStaticUrl(s)) {
+            if (isCoolapkLivePicStaticUrl(s) || lower.contains("-livepic")) {
                 hasOwnLivePic = true
             } else if (lower.startsWith("http://") || lower.startsWith("https://")) {
                 val path = lower.substringBefore('?').substringBefore('#')
@@ -2671,6 +2664,90 @@ object LivePhotoExtractor {
             }
         }
         return hasOwnNonLiveImage && !hasOwnLivePic
+    }
+
+    internal fun hasCoolapkDistinctNonLiveImageOnView(view: View): Boolean {
+        val isGif = isConfirmedAnimatedGifView(view)
+        val tagStrings = ArrayList<String>(8)
+        view.tag?.let { tag ->
+            when (tag) {
+                is String -> tagStrings += tag
+                is Uri -> runCatching { tag.toString() }.getOrNull()?.let { tagStrings += it }
+            }
+        }
+        for (tag in collectKeyedTags(view)) {
+            when (tag) {
+                is String -> tagStrings += tag
+                is Uri -> runCatching { tag.toString() }.getOrNull()?.let { tagStrings += it }
+            }
+        }
+        return hasCoolapkDistinctNonLiveImageMeta(isGif, tagStrings)
+    }
+
+    internal fun resolveDouyinSurfaceBinding(
+        douyinExactBound: Boolean,
+        surfaceCandidates: List<Any>,
+        lookupSurface: (Any) -> RecordedDouyinPlayer? = { lookupDouyinPlayerBySurface(it) },
+        lookupEngine: (Any) -> RecordedDouyinPlayer? = { lookupDouyinPlayerByEngine(it) }
+    ): RecordedDouyinPlayer? {
+        if (douyinExactBound) return null
+        for (candidate in surfaceCandidates) {
+            val hit = lookupSurface(candidate) ?: lookupEngine(candidate)
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    private fun collectDouyinVisibleSiblingSurfaces(target: View, out: MutableList<View>) {
+        val targetRect = Rect()
+        if (!target.getGlobalVisibleRect(targetRect) || targetRect.isEmpty) return
+        val targetArea = targetRect.width().toLong() * targetRect.height().toLong()
+        if (targetArea <= 0L) return
+        val seen = Collections.newSetFromMap(IdentityHashMap<View, Boolean>())
+        seen += target
+
+        fun search(node: View, depth: Int) {
+            if (depth > 2 || !seen.add(node)) return
+            if (depth > 0 && isPagerOrListContainer(node)) return
+            val isVisible = node.visibility == View.VISIBLE && node.alpha > 0.05f
+            if (isVisible &&
+                (node is TextureView || node is SurfaceView || isPlayerLikeView(node)) &&
+                node.width >= 64 && node.height >= 64
+            ) {
+                val nr = Rect()
+                if (node.getGlobalVisibleRect(nr) && !nr.isEmpty) {
+                    val ix = max(0, min(targetRect.right, nr.right) - max(targetRect.left, nr.left))
+                    val iy = max(0, min(targetRect.bottom, nr.bottom) - max(targetRect.top, nr.top))
+                    val interArea = ix.toLong() * iy.toLong()
+                    if (interArea * 100L >= targetArea * 30L && node !in out) {
+                        out += node
+                    }
+                }
+            }
+            if (node is ViewGroup && depth < 2) {
+                val count = min(node.childCount, 24)
+                for (i in 0 until count) {
+                    val child = node.getChildAt(i) ?: continue
+                    search(child, depth + 1)
+                }
+            }
+        }
+
+        var cur: ViewGroup? = target.parent as? ViewGroup
+        var prev: View = target
+        var up = 0
+        while (cur != null && up < 3) {
+            if (isPagerOrListContainer(cur)) break
+            val count = min(cur.childCount, 24)
+            for (i in 0 until count) {
+                val child = cur.getChildAt(i) ?: continue
+                if (child === prev || child === target) continue
+                search(child, 0)
+            }
+            prev = cur
+            cur = cur.parent as? ViewGroup
+            up++
+        }
     }
 
     internal data class SlideImageUrlMatch(
@@ -2898,41 +2975,42 @@ object LivePhotoExtractor {
                 }
             }
             // Fallback 1b: direct TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder binding
-            if (!douyinExactBound && evidence) {
-                val surfaceCandidates = ArrayList<View>(overlappingPlayers.size + 1)
+            // Intentionally NOT gated on `evidence` so a bound TTVideoEngine surface supplies evidence itself.
+            if (!douyinExactBound) {
+                val surfaceCandidates = ArrayList<View>(overlappingPlayers.size + 4)
                 if (view is TextureView || view is SurfaceView || isPlayerLikeView(view)) {
                     surfaceCandidates += view
                 }
                 for (p in overlappingPlayers) {
                     if (p !in surfaceCandidates) surfaceCandidates += p
                 }
-                var playerHit: RecordedDouyinPlayer? = null
-                for (p in surfaceCandidates) {
-                    if (p is TextureView) {
-                        runCatching { p.surfaceTexture }.getOrNull()?.let { st ->
-                            playerHit = lookupDouyinPlayerBySurface(st)
+                collectDouyinVisibleSiblingSurfaces(view, surfaceCandidates)
+                val playerHit = resolveDouyinSurfaceBinding(
+                    douyinExactBound = douyinExactBound,
+                    surfaceCandidates = surfaceCandidates,
+                    lookupSurface = { p ->
+                        if (p is TextureView) {
+                            runCatching { p.surfaceTexture }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
+                        } else if (p is SurfaceView) {
+                            runCatching { p.holder }.getOrNull()?.let { h ->
+                                lookupDouyinPlayerBySurface(h)
+                                    ?: runCatching { h.surface }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
+                            }
+                        } else {
+                            null
                         }
-                    } else if (p is SurfaceView) {
-                        runCatching { p.holder }.getOrNull()?.let { h ->
-                            playerHit = lookupDouyinPlayerBySurface(h)
-                                ?: runCatching { h.surface }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
-                        }
-                    }
-                    if (playerHit == null) {
-                        playerHit = lookupDouyinPlayerByEngine(p)
-                    }
-                    if (playerHit != null) break
-                }
+                    },
+                    lookupEngine = { p -> lookupDouyinPlayerByEngine(p) }
+                )
                 if (playerHit != null) {
-                    val hit = playerHit!!
                     dySurfHit = true
                     douyinExactBound = true
                     evidence = true
-                    discoveredDouyinVids.addAll(hit.vids)
-                    for ((u, hint) in hit.playableUrls) {
+                    discoveredDouyinVids.addAll(playerHit.vids)
+                    for ((u, hint) in playerHit.playableUrls) {
                         foundUrls += CandidateUrl(u, hint, priority = 100)
                     }
-                    val idSeed = hit.vids.sorted().joinToString(",")
+                    val idSeed = playerHit.vids.sorted().joinToString(",")
                     if (idSeed.isNotEmpty()) {
                         earlyIdentityKey = "dy:$idSeed"
                     }
@@ -3174,6 +3252,19 @@ object LivePhotoExtractor {
 
         // Fast exit for plain static photos: NEVER bypass via unrelated global WeChat _lp or Douyin feed!
         if (!evidence && foundFiles.isEmpty() && foundUrls.isEmpty() && discoveredDouyinVids.isEmpty()) {
+            if (isDouyinPkg && view.width >= 200 && view.height >= 200) {
+                val prevLog = lastDouyinSkipLogMs.get()
+                if (now - prevLog >= 1_000L && lastDouyinSkipLogMs.compareAndSet(prevLog, now)) {
+                    val dyCovSize = synchronized(douyinVidMapLock) { douyinCoverTokenMap.size }
+                    xposedRef?.let {
+                        XposedReflect.logInfo(
+                            it,
+                            TAG,
+                            "dy-skip cls=${view.javaClass.simpleName} ev=false dyCov=$dyCovSize dySurf=$dySurfHit tok=${douyinOwnCoverTokens.size} fresco=$dyFrescoUriCount tags=$dyTagCount"
+                        )
+                    }
+                }
+            }
             return null
         }
 
@@ -3754,6 +3845,99 @@ object LivePhotoExtractor {
             name.endsWith(".TagImageView")
     }
 
+    internal fun scanXhsPlayerStreamUrlsShallow(
+        root: Any?,
+        maxDepth: Int = 2,
+        maxVisited: Int = 48,
+        outUrls: MutableSet<String> = LinkedHashSet(4)
+    ): Set<String> {
+        if (root == null) return outUrls
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+
+        fun collectFromString(s: String) {
+            if (s.length < 16 || s.length > 8192) return
+            val lower = s.lowercase(Locale.ROOT)
+            if (!lower.contains("xhscdn.com/stream") && !lower.contains("sns-video")) return
+            val trimmed = s.trim()
+            if (isXhsWarmableVideoUrl(trimmed)) {
+                outUrls += trimmed
+                return
+            }
+            for (u in extractUrlsFromText(trimmed)) {
+                if (isXhsWarmableVideoUrl(u)) {
+                    outUrls += u
+                }
+            }
+        }
+
+        fun walk(raw: Any?, depth: Int) {
+            if (raw == null || depth > maxDepth || visited.size >= maxVisited) return
+            val obj = when (raw) {
+                is Reference<*> -> raw.get() ?: return
+                is AtomicReference<*> -> raw.get() ?: return
+                is Lazy<*> -> if (raw.isInitialized()) runCatching { raw.value }.getOrNull() ?: return else return
+                else -> raw
+            }
+            if (!visited.add(obj)) return
+            when (obj) {
+                is String -> {
+                    collectFromString(obj)
+                    return
+                }
+                is Uri -> {
+                    runCatching { obj.toString() }.getOrNull()?.let { collectFromString(it) }
+                    return
+                }
+                is Number, is Boolean, is File, is Drawable, is Context -> return
+                is Array<*> -> {
+                    for (i in 0 until min(obj.size, 12)) {
+                        walk(obj[i], depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+                is Map<*, *> -> {
+                    for (v in obj.values.take(12)) {
+                        walk(v, depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+                is Iterable<*> -> {
+                    for (item in obj.take(12)) {
+                        walk(item, depth + 1)
+                        if (visited.size >= maxVisited) return
+                    }
+                    return
+                }
+            }
+            val cn = obj.javaClass.name
+            if (cn.startsWith("java.lang.") || cn.startsWith("android.graphics.") || cn.startsWith("android.content.")) {
+                return
+            }
+            if (depth > 0 && cn.startsWith("android.view.")) return
+
+            var cur: Class<*>? = obj.javaClass
+            var hops = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.view.") && hops < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(obj)
+                    }.getOrNull() ?: continue
+                    walk(v, depth + 1)
+                    if (visited.size >= maxVisited) return
+                }
+                cur = cur.superclass
+                hops++
+            }
+        }
+
+        walk(root, 0)
+        return outUrls
+    }
+
     private fun inspectXhsRedPlayerView(
         playerView: View,
         outSiblingCovers: MutableList<View>,
@@ -3761,8 +3945,10 @@ object LivePhotoExtractor {
         sink: ScanSink
     ) {
         // 1. Direct per-instance WeakHashMap lookup (R8-proof, exact 1-to-1 binding!)
+        var foundBound = false
         for (u in lookupXhsPlayerBoundUrls(playerView)) {
             addXhsBoundSource(u, sink.foundFiles, sink.foundUrls)
+            foundBound = true
         }
         val cover = (XposedReflect.callMethodOrNull(playerView, "getCoverView") as? View)
             ?: (XposedReflect.getObjectFieldOrNull(playerView, "coverView") as? View)
@@ -3774,6 +3960,7 @@ object LivePhotoExtractor {
         if (ds != null) {
             for (u in lookupXhsPlayerBoundUrls(ds)) {
                 addXhsBoundSource(u, sink.foundFiles, sink.foundUrls)
+                foundBound = true
             }
             scanObjectForMedia(ds, 1, visited, sink)
         }
@@ -3782,12 +3969,29 @@ object LivePhotoExtractor {
         if (rp != null) {
             for (u in lookupXhsPlayerBoundUrls(rp)) {
                 addXhsBoundSource(u, sink.foundFiles, sink.foundUrls)
+                foundBound = true
             }
             (XposedReflect.callMethodOrNull(rp, "getPlayUrl") as? String)
                 ?.let { inspectStringForMedia(it, sink) }
             (XposedReflect.callMethodOrNull(rp, "getDataSource") as? String)
                 ?.let { inspectStringForMedia(it, sink) }
             scanObjectForMedia(rp, 1, visited, sink)
+        }
+        // 2. Cold-start fallback: when xhsPlayerUrls has no entry for the player/core
+        // (e.g. player set data source before hooks attached), run a bounded shallow field scan
+        // (depth <= 2) on RedPlayerView/RedVideoView/RedPlayerCore for xhscdn.com/stream / sns-video URLs.
+        if (!foundBound) {
+            val fallbackUrls = LinkedHashSet<String>(4)
+            scanXhsPlayerStreamUrlsShallow(playerView, maxDepth = 2, outUrls = fallbackUrls)
+            if (rp != null) {
+                scanXhsPlayerStreamUrlsShallow(rp, maxDepth = 2, outUrls = fallbackUrls)
+            }
+            if (ds != null) {
+                scanXhsPlayerStreamUrlsShallow(ds, maxDepth = 2, outUrls = fallbackUrls)
+            }
+            for (u in fallbackUrls) {
+                addXhsBoundSource(u, sink.foundFiles, sink.foundUrls)
+            }
         }
     }
 
@@ -4521,14 +4725,12 @@ object LivePhotoExtractor {
             if (classifyCodecHint(name) == CodecHint.UNPLAYABLE) continue
             val nameLower = name.lowercase(Locale.ROOT)
             val matchedToken = tokens.firstOrNull { nameLower.contains(it) } ?: continue
-            if (requireCompleteXhs) {
-                val mapInfo = readXhsCacheMapInfo(f)
-                if (mapInfo != null && !mapInfo.isComplete) continue
-            }
+            val mapInfo = readXhsCacheMapInfo(f)
+            if (requireCompleteXhs && mapInfo != null && !mapInfo.isComplete) continue
             if (!hasMp4HeaderOnDisk(f)) continue
             val isStemMatch = noQueryStem.length >= 8 && nameLower.contains(noQueryStem)
             val hasProfileSuffix = matchedToken.contains('_')
-            val isXhsComplete = readXhsCacheMapInfo(f)?.isComplete != false
+            val isXhsComplete = mapInfo?.isComplete != false
             val score = (if (isXhsComplete) 10 else 0) + (if (isStemMatch) 4 else 0) + (if (hasProfileSuffix) 2 else 0)
             if (score > bestScore) {
                 bestScore = score
