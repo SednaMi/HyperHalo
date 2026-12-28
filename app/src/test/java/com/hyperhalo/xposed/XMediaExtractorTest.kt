@@ -973,4 +973,199 @@ class XMediaExtractorTest {
         assertFalse('\n' in full)
         assertFalse('|' in full)
     }
+
+    private fun writeBe32(out: ByteArrayOutputStream, value: Int) {
+        out.write((value ushr 24) and 0xFF)
+        out.write((value ushr 16) and 0xFF)
+        out.write((value ushr 8) and 0xFF)
+        out.write(value and 0xFF)
+    }
+
+    private fun buildTwitterVorkStyleMp4(cttsFlags: Int = 1): ByteArray {
+        val ftyp = buildBox("ftyp", "iso5\u0000\u0000\u0002\u0000iso6mp41".toByteArray(Charsets.US_ASCII))
+
+        // mvhd v0: timescale=100, duration=25
+        val mvhdPayload = ByteArray(100).apply {
+            this[12] = 0; this[13] = 0; this[14] = 0; this[15] = 100
+            this[19] = 25
+        }
+        val mvhd = buildBox("mvhd", mvhdPayload)
+
+        // tkhd v0 with flags=0x000003 (ISO-mandated track_enabled | track_in_movie), 240x426
+        val tkhdPayload = ByteArray(84).apply {
+            this[3] = 3
+            // identity matrix at offset 40 (a=0x10000, d=0x10000)
+            this[41] = 1
+            this[57] = 1
+            // width = 240 << 16 at offset 76, height = 426 << 16 at offset 80
+            this[77] = 240.toByte()
+            this[80] = ((426 ushr 8) and 0xFF).toByte()
+            this[81] = (426 and 0xFF).toByte()
+        }
+        val tkhd = buildBox("tkhd", tkhdPayload)
+
+        val mdhdPayload = ByteArray(24).apply {
+            this[12] = 0; this[13] = 0; this[14] = 0; this[15] = 100
+            this[19] = 25
+        }
+        val mdhd = buildBox("mdhd", mdhdPayload)
+
+        val hdlrPayload = ByteArray(24).apply {
+            "vide".toByteArray(Charsets.US_ASCII).copyInto(this, destinationOffset = 8)
+        }
+        val hdlr = buildBox("hdlr", hdlrPayload)
+
+        // vmhd with flags=0x000001 (ISO-mandated)
+        val vmhd = buildBox("vmhd", byteArrayOf(0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0))
+
+        // avcC with 1 SPS (0x67, 4 bytes) and 1 PPS (0x68, 3 bytes), nalLengthSize=4 (0xFF)
+        val sps = byteArrayOf(0x67, 0x4D, 0x40, 0x15)
+        val pps = byteArrayOf(0x68, 0xEB.toByte(), 0xE5.toByte())
+        val avccPayload = ByteArrayOutputStream().apply {
+            write(1); write(0x4D); write(0x40); write(0x15); write(0xFF)
+            write(0xE1)
+            write(0); write(sps.size); write(sps)
+            write(1)
+            write(0); write(pps.size); write(pps)
+        }.toByteArray()
+        val avcC = buildBox("avcC", avccPayload)
+
+        val avc1Payload = ByteArray(78).apply {
+            // width=240 at offset 24, height=426 at offset 26
+            this[24] = 0; this[25] = 240.toByte()
+            this[26] = ((426 ushr 8) and 0xFF).toByte(); this[27] = (426 and 0xFF).toByte()
+        } + avcC
+        val avc1 = buildBox("avc1", avc1Payload)
+        val stsd = buildBox("stsd", byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1) + avc1)
+
+        // 2 samples: delta=12, delta=13
+        val stts = buildBox("stts", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 0))
+            writeBe32(this, 2)
+            writeBe32(this, 1); writeBe32(this, 12)
+            writeBe32(this, 1); writeBe32(this, 13)
+        }.toByteArray())
+
+        // stss: sample 1 (index 0) is sync
+        val stss = buildBox("stss", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 0))
+            writeBe32(this, 1)
+            writeBe32(this, 1)
+        }.toByteArray())
+
+        // ctts with Twitter-vork invalid flags=0x000001
+        val ctts = buildBox("ctts", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, ((cttsFlags ushr 16) and 0xFF).toByte(), ((cttsFlags ushr 8) and 0xFF).toByte(), (cttsFlags and 0xFF).toByte()))
+            writeBe32(this, 2)
+            writeBe32(this, 1); writeBe32(this, 25)
+            writeBe32(this, 1); writeBe32(this, 0)
+        }.toByteArray())
+
+        val stsc = buildBox("stsc", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 0))
+            writeBe32(this, 1)
+            writeBe32(this, 1); writeBe32(this, 2); writeBe32(this, 1)
+        }.toByteArray())
+
+        val sample0 = byteArrayOf(0, 0, 0, 4, 0x67, 0x4D, 0x40, 0x15, 0, 0, 0, 3, 0x68, 0xEB.toByte(), 0xE5.toByte())
+        val sample1 = byteArrayOf(0, 0, 0, 4, 0x41, 0x9A.toByte(), 0x24, 0x63)
+        val stsz = buildBox("stsz", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 0))
+            writeBe32(this, 0)
+            writeBe32(this, 2)
+            writeBe32(this, sample0.size)
+            writeBe32(this, sample1.size)
+        }.toByteArray())
+
+        val stcoPlaceholder = buildBox("stco", ByteArray(12))
+        val stbl = buildBox("stbl", stsd + stts + stss + ctts + stsc + stsz + stcoPlaceholder)
+        val minf = buildBox("minf", vmhd + stbl)
+        val mdia = buildBox("mdia", mdhd + hdlr + minf)
+        val trak = buildBox("trak", tkhd + mdia)
+        val moov = buildBox("moov", mvhd + trak)
+        val mdatDataOffset = ftyp.size + moov.size + 8
+
+        val stcoFixed = buildBox("stco", ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 0))
+            writeBe32(this, 1)
+            writeBe32(this, mdatDataOffset)
+        }.toByteArray())
+        val moovFixed = buildBox(
+            "moov",
+            mvhd + buildBox(
+                "trak",
+                tkhd + buildBox("mdia", mdhd + hdlr + buildBox("minf", vmhd + buildBox("stbl", stsd + stts + stss + ctts + stsc + stsz + stcoFixed)))
+            )
+        )
+        val mdat = buildBox("mdat", sample0 + sample1)
+        return ftyp + moovFixed + mdat
+    }
+
+    @Test
+    fun `sanitizeProgressiveMp4ForAndroidExtractor zeroes ctts flags while keeping tkhd and vmhd`() {
+        val dirty = buildTwitterVorkStyleMp4(cttsFlags = 0x000001)
+        val (patched, count) = XMediaExtractor.sanitizeProgressiveMp4ForAndroidExtractor(dirty)
+        assertEquals(1, count)
+
+        fun boxFlags(buf: ByteArray, type: String): Int {
+            val tag = type.toByteArray(Charsets.US_ASCII)
+            for (i in 0..buf.size - 12) {
+                if (buf[i] == tag[0] && buf[i + 1] == tag[1] && buf[i + 2] == tag[2] && buf[i + 3] == tag[3]) {
+                    return ((buf[i + 5].toInt() and 0xFF) shl 16) or
+                        ((buf[i + 6].toInt() and 0xFF) shl 8) or
+                        (buf[i + 7].toInt() and 0xFF)
+                }
+            }
+            return -1
+        }
+        assertEquals(0, boxFlags(patched, "ctts"))
+        assertEquals(3, boxFlags(patched, "tkhd"))
+        assertEquals(1, boxFlags(patched, "vmhd"))
+
+        // Clean MP4 returns patchCount == 0
+        val (_, cleanCount) = XMediaExtractor.sanitizeProgressiveMp4ForAndroidExtractor(patched)
+        assertEquals(0, cleanCount)
+    }
+
+    @Test
+    fun `parseProgressiveMp4VideoTrack and avccSampleToAnnexB decode Twitter-vork style MP4`() {
+        val dirty = buildTwitterVorkStyleMp4(cttsFlags = 0x000001)
+        val track = XMediaExtractor.parseProgressiveMp4VideoTrack(dirty)
+        assertNotNull(track)
+        track!!
+        assertEquals("video/avc", track.mime)
+        assertEquals(240, track.width)
+        assertEquals(426, track.height)
+        assertEquals(0, track.rotationDeg)
+        assertEquals(250L, track.durationMs)
+        assertEquals(4, track.nalLengthSize)
+        assertEquals(2, track.samples.size)
+
+        // csd-0 = Annex-B SPS, csd-1 = Annex-B PPS
+        assertTrue(track.csd0.contentEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x15)))
+        assertNotNull(track.csd1)
+        assertTrue(track.csd1!!.contentEquals(byteArrayOf(0, 0, 0, 1, 0x68, 0xEB.toByte(), 0xE5.toByte())))
+
+        // Sample 0 has ctts=+25 => pts=250_000us, sync=true; Sample 1 has dts=12+cto=0 => pts=120_000us, sync=false
+        assertEquals(250_000L, track.samples[0].ptsUs)
+        assertTrue(track.samples[0].isSync)
+        assertEquals(120_000L, track.samples[1].ptsUs)
+        assertFalse(track.samples[1].isSync)
+
+        val annexB0 = XMediaExtractor.avccSampleToAnnexB(
+            dirty,
+            track.samples[0].offset,
+            track.samples[0].size,
+            track.nalLengthSize
+        )
+        assertNotNull(annexB0)
+        assertTrue(
+            annexB0!!.contentEquals(
+                byteArrayOf(
+                    0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x15,
+                    0, 0, 0, 1, 0x68, 0xEB.toByte(), 0xE5.toByte()
+                )
+            )
+        )
+    }
 }

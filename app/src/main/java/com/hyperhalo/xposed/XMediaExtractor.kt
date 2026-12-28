@@ -80,8 +80,8 @@ object XMediaExtractor {
     private const val OBJECT_SCAN_LIMIT = 140
     private const val IMAGE_CONNECT_TIMEOUT_MS = 1000
     private const val IMAGE_READ_TIMEOUT_MS = 1500
-    private const val GIF_CONNECT_TIMEOUT_MS = 1200
-    private const val GIF_READ_TIMEOUT_MS = 2200
+    private const val GIF_CONNECT_TIMEOUT_MS = 2500
+    private const val GIF_READ_TIMEOUT_MS = 3500
     internal const val TWEET_VIDEO_CACHE_TTL_MS = 15_000L
     private const val MAIN_THREAD_PLAYER_LOOKUP_TIMEOUT_MS = 80L
 
@@ -836,7 +836,7 @@ object XMediaExtractor {
 
         // Tier 2: Bounded HTTPS fallback to public video.twimg.com/tweet_video/<token>.mp4
         if (allowNetwork && !isCancelled()) {
-            val mp4Bytes = downloadBoundedBytes(
+            val (mp4Bytes, dlErr) = downloadBoundedBytesWithReason(
                 url = tweetVideoUrl,
                 maxBytes = MAX_GIF_MP4_BYTES,
                 connectTimeoutMs = GIF_CONNECT_TIMEOUT_MS,
@@ -878,7 +878,7 @@ object XMediaExtractor {
             } else if (isCancelled()) {
                 errors += "cancelled"
             } else {
-                errors += if (mp4Bytes == null) "dlFail:null" else "dlFail:len=${mp4Bytes.size}"
+                errors += if (mp4Bytes == null) "dlFail:${dlErr.ifBlank { "null" }}" else "dlFail:len=${mp4Bytes.size}"
             }
         } else if (isCancelled()) {
             if ("cancelled" !in errors) errors += "cancelled"
@@ -1184,6 +1184,575 @@ object XMediaExtractor {
         return ArgbFrame(out, outW, outH)
     }
 
+    internal data class ParsedMp4Sample(
+        val offset: Int,
+        val size: Int,
+        val ptsUs: Long,
+        val isSync: Boolean
+    )
+
+    internal data class ParsedMp4VideoTrack(
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val rotationDeg: Int,
+        val durationMs: Long,
+        val csd0: ByteArray,
+        val csd1: ByteArray?,
+        val nalLengthSize: Int,
+        val samples: List<ParsedMp4Sample>
+    )
+
+    private val MP4_CONTAINER_BOXES = setOf("moov", "trak", "mdia", "minf", "stbl", "edts", "dinf")
+    private val MP4_ZERO_FLAG_FULLBOXES = setOf(
+        "ctts", "stts", "stss", "stsc", "stsz", "stco", "co64",
+        "elst", "mvhd", "mdhd", "hdlr", "dref", "stsd"
+    )
+
+    private fun readU32Be(buf: ByteArray, off: Int): Long =
+        ((buf[off].toLong() and 0xFFL) shl 24) or
+            ((buf[off + 1].toLong() and 0xFFL) shl 16) or
+            ((buf[off + 2].toLong() and 0xFFL) shl 8) or
+            (buf[off + 3].toLong() and 0xFFL)
+
+    private fun readS32Be(buf: ByteArray, off: Int): Int =
+        ((buf[off].toInt() and 0xFF) shl 24) or
+            ((buf[off + 1].toInt() and 0xFF) shl 16) or
+            ((buf[off + 2].toInt() and 0xFF) shl 8) or
+            (buf[off + 3].toInt() and 0xFF)
+
+    private fun readU16Be(buf: ByteArray, off: Int): Int =
+        ((buf[off].toInt() and 0xFF) shl 8) or (buf[off + 1].toInt() and 0xFF)
+
+    private fun readU64Be(buf: ByteArray, off: Int): Long =
+        (readU32Be(buf, off) shl 32) or readU32Be(buf, off + 4)
+
+    private fun readFourcc(buf: ByteArray, off: Int): String =
+        String(buf, off, 4, Charsets.US_ASCII)
+
+    private fun forEachMp4ChildBox(
+        buf: ByteArray,
+        start: Int,
+        end: Int,
+        onBox: (type: String, boxStart: Int, headerSize: Int, boxEnd: Int) -> Unit
+    ) {
+        var pos = start
+        while (pos + 8 <= end) {
+            val size32 = readU32Be(buf, pos)
+            val type = readFourcc(buf, pos + 4)
+            val headerSize: Int
+            val boxSize: Long
+            when {
+                size32 == 1L -> {
+                    if (pos + 16 > end) return
+                    headerSize = 16
+                    boxSize = readU64Be(buf, pos + 8)
+                }
+                size32 == 0L -> {
+                    headerSize = 8
+                    boxSize = (end - pos).toLong()
+                }
+                else -> {
+                    headerSize = 8
+                    boxSize = size32
+                }
+            }
+            if (boxSize < headerSize.toLong()) return
+            val boxEndLong = pos.toLong() + boxSize
+            if (boxEndLong > end.toLong()) return
+            val boxEnd = boxEndLong.toInt()
+            onBox(type, pos, headerSize, boxEnd)
+            pos = boxEnd
+        }
+    }
+
+    /**
+     * Patches ISO-mandated zero-flag FullBoxes (`ctts`, `stts`, `stss`, `stsc`, `stsz`, `stco`,
+     * `co64`, `elst`, `mvhd`, `mdhd`, `hdlr`, `dref`, `stsd`) whose flags are unexpectedly non-zero
+     * (e.g. Twitter-vork muxer writes `ctts` with `flags=0x000001`, causing AOSP `libmp4extractor`
+     * to reject the entire video track). Leaves `tkhd` (`0x000003`) and `vmhd` (`0x000001`) intact.
+     */
+    internal fun sanitizeProgressiveMp4ForAndroidExtractor(bytes: ByteArray): Pair<ByteArray, Int> {
+        if (bytes.size < 16) return bytes to 0
+        var out = bytes
+        var copied = false
+        var patchCount = 0
+
+        fun walk(start: Int, end: Int) {
+            forEachMp4ChildBox(out, start, end) { type, boxStart, headerSize, boxEnd ->
+                if (type in MP4_CONTAINER_BOXES) {
+                    walk(boxStart + headerSize, boxEnd)
+                } else if (type in MP4_ZERO_FLAG_FULLBOXES) {
+                    val flagsOff = boxStart + headerSize + 1
+                    if (flagsOff + 3 <= boxEnd) {
+                        if (out[flagsOff] != 0.toByte() ||
+                            out[flagsOff + 1] != 0.toByte() ||
+                            out[flagsOff + 2] != 0.toByte()
+                        ) {
+                            if (!copied) {
+                                out = bytes.copyOf()
+                                copied = true
+                            }
+                            out[flagsOff] = 0
+                            out[flagsOff + 1] = 0
+                            out[flagsOff + 2] = 0
+                            patchCount++
+                        }
+                    }
+                }
+            }
+        }
+
+        walk(0, bytes.size)
+        return out to patchCount
+    }
+
+    private fun createSanitizedMp4TempCopy(mp4File: File, tempDir: File?): File? {
+        val fileLen = mp4File.length()
+        if (!mp4File.isFile || fileLen !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) return null
+        val raw = runCatching { mp4File.readBytes() }.getOrNull() ?: return null
+        val (patched, patchCount) = sanitizeProgressiveMp4ForAndroidExtractor(raw)
+        if (patchCount <= 0) return null
+        val dir = tempDir?.takeIf { it.isDirectory } ?: mp4File.parentFile
+        val tmp = runCatching { File.createTempFile("hh_x_san_", ".mp4", dir) }.getOrNull() ?: return null
+        return try {
+            tmp.writeBytes(patched)
+            tmp
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            null
+        }
+    }
+
+    private fun parseRotationFromMp4Matrix(buf: ByteArray, matrixOff: Int): Int {
+        if (matrixOff + 36 > buf.size) return 0
+        val a = readS32Be(buf, matrixOff)
+        val b = readS32Be(buf, matrixOff + 4)
+        val c = readS32Be(buf, matrixOff + 12)
+        val d = readS32Be(buf, matrixOff + 16)
+        return when {
+            a == 0 && b > 0 && c < 0 && d == 0 -> 90
+            a < 0 && b == 0 && c == 0 && d < 0 -> 180
+            a == 0 && b < 0 && c > 0 && d == 0 -> 270
+            else -> 0
+        }
+    }
+
+    internal fun avccSampleToAnnexB(
+        src: ByteArray,
+        offset: Int,
+        size: Int,
+        nalLengthSize: Int
+    ): ByteArray? {
+        if (nalLengthSize !in 1..4) return null
+        if (offset < 0 || size <= nalLengthSize || offset.toLong() + size.toLong() > src.size.toLong()) {
+            return null
+        }
+        val end = offset + size
+        val out = ByteArrayOutputStream(size + 32)
+        var pos = offset
+        var nalCount = 0
+        while (pos + nalLengthSize <= end) {
+            var nalLen = 0
+            for (i in 0 until nalLengthSize) {
+                nalLen = (nalLen shl 8) or (src[pos + i].toInt() and 0xFF)
+            }
+            pos += nalLengthSize
+            if (nalLen <= 0 || pos.toLong() + nalLen.toLong() > end.toLong()) return null
+            out.write(0)
+            out.write(0)
+            out.write(0)
+            out.write(1)
+            out.write(src, pos, nalLen)
+            pos += nalLen
+            nalCount++
+        }
+        return if (nalCount > 0) out.toByteArray() else null
+    }
+
+    private fun parseAvccCsd(buf: ByteArray, start: Int, end: Int): Triple<ByteArray, ByteArray?, Int>? {
+        if (start + 7 > end) return null
+        val nalLengthSize = (buf[start + 4].toInt() and 0x03) + 1
+        val numSps = buf[start + 5].toInt() and 0x1F
+        var pos = start + 6
+        val spsOut = ByteArrayOutputStream(64)
+        repeat(numSps) {
+            if (pos + 2 > end) return null
+            val len = readU16Be(buf, pos)
+            pos += 2
+            if (len <= 0 || pos + len > end) return null
+            spsOut.write(0)
+            spsOut.write(0)
+            spsOut.write(0)
+            spsOut.write(1)
+            spsOut.write(buf, pos, len)
+            pos += len
+        }
+        if (pos + 1 > end) return null
+        val numPps = buf[pos].toInt() and 0xFF
+        pos += 1
+        val ppsOut = ByteArrayOutputStream(32)
+        repeat(numPps) {
+            if (pos + 2 > end) return null
+            val len = readU16Be(buf, pos)
+            pos += 2
+            if (len <= 0 || pos + len > end) return null
+            ppsOut.write(0)
+            ppsOut.write(0)
+            ppsOut.write(0)
+            ppsOut.write(1)
+            ppsOut.write(buf, pos, len)
+            pos += len
+        }
+        val csd0 = spsOut.toByteArray()
+        if (csd0.isEmpty()) return null
+        val csd1 = ppsOut.toByteArray().takeIf { it.isNotEmpty() }
+        return Triple(csd0, csd1, nalLengthSize)
+    }
+
+    private fun parseHvccCsd(buf: ByteArray, start: Int, end: Int): Pair<ByteArray, Int>? {
+        if (start + 23 > end) return null
+        val nalLengthSize = (buf[start + 21].toInt() and 0x03) + 1
+        val numArrays = buf[start + 22].toInt() and 0xFF
+        var pos = start + 23
+        val csdOut = ByteArrayOutputStream(128)
+        repeat(numArrays) {
+            if (pos + 3 > end) return null
+            val numNalus = readU16Be(buf, pos + 1)
+            pos += 3
+            repeat(numNalus) {
+                if (pos + 2 > end) return null
+                val len = readU16Be(buf, pos)
+                pos += 2
+                if (len <= 0 || pos + len > end) return null
+                csdOut.write(0)
+                csdOut.write(0)
+                csdOut.write(0)
+                csdOut.write(1)
+                csdOut.write(buf, pos, len)
+                pos += len
+            }
+        }
+        val csd0 = csdOut.toByteArray()
+        return if (csd0.isNotEmpty()) csd0 to nalLengthSize else null
+    }
+
+    /**
+     * Pure-Kotlin progressive MP4 video track parser used as a fallback when Android's
+     * `MediaExtractor` rejects a file (e.g. non-zero `ctts` flags from `Twitter-vork muxer`).
+     * Intentionally ignores `ctts` FullBox flags.
+     */
+    internal fun parseProgressiveMp4VideoTrack(bytes: ByteArray): ParsedMp4VideoTrack? {
+        if (bytes.size < 32) return null
+        var moovRange: Pair<Int, Int>? = null
+        forEachMp4ChildBox(bytes, 0, bytes.size) { type, boxStart, headerSize, boxEnd ->
+            if (type == "moov" && moovRange == null) {
+                moovRange = (boxStart + headerSize) to boxEnd
+            }
+        }
+        val (moovStart, moovEnd) = moovRange ?: return null
+
+        var mvhdTimescale = 0L
+        var mvhdDuration = 0L
+        var result: ParsedMp4VideoTrack? = null
+
+        forEachMp4ChildBox(bytes, moovStart, moovEnd) { type, boxStart, headerSize, boxEnd ->
+            val pStart = boxStart + headerSize
+            if (type == "mvhd") {
+                if (pStart + 20 <= boxEnd) {
+                    val ver = bytes[pStart].toInt() and 0xFF
+                    if (ver == 0 && pStart + 20 <= boxEnd) {
+                        mvhdTimescale = readU32Be(bytes, pStart + 12)
+                        mvhdDuration = readU32Be(bytes, pStart + 16)
+                    } else if (ver == 1 && pStart + 32 <= boxEnd) {
+                        mvhdTimescale = readU32Be(bytes, pStart + 20)
+                        mvhdDuration = readU64Be(bytes, pStart + 24)
+                    }
+                }
+            } else if (type == "trak" && result == null) {
+                var tkhdW = 0
+                var tkhdH = 0
+                var rotationDeg = 0
+                var handler = ""
+                var mdhdTimescale = 0L
+                var mdhdDuration = 0L
+                var stsdRange: Pair<Int, Int>? = null
+                var sttsRange: Pair<Int, Int>? = null
+                var cttsRange: Pair<Int, Int>? = null
+                var stssRange: Pair<Int, Int>? = null
+                var stscRange: Pair<Int, Int>? = null
+                var stszRange: Pair<Int, Int>? = null
+                var stcoRange: Pair<Int, Int>? = null
+                var co64Range: Pair<Int, Int>? = null
+
+                forEachMp4ChildBox(bytes, pStart, boxEnd) { tType, tStart, tHdr, tEnd ->
+                    val tp = tStart + tHdr
+                    when (tType) {
+                        "tkhd" -> if (tp + 4 <= tEnd) {
+                            val ver = bytes[tp].toInt() and 0xFF
+                            val matrixOff = if (ver == 1) tp + 52 else tp + 40
+                            val whOff = if (ver == 1) tp + 88 else tp + 76
+                            if (whOff + 8 <= tEnd) {
+                                rotationDeg = parseRotationFromMp4Matrix(bytes, matrixOff)
+                                tkhdW = (readU32Be(bytes, whOff) ushr 16).toInt()
+                                tkhdH = (readU32Be(bytes, whOff + 4) ushr 16).toInt()
+                            }
+                        }
+                        "mdia" -> forEachMp4ChildBox(bytes, tp, tEnd) { mType, mStart, mHdr, mEnd ->
+                            val mp = mStart + mHdr
+                            when (mType) {
+                                "hdlr" -> if (mp + 12 <= mEnd) {
+                                    handler = readFourcc(bytes, mp + 8)
+                                }
+                                "mdhd" -> if (mp + 20 <= mEnd) {
+                                    val ver = bytes[mp].toInt() and 0xFF
+                                    if (ver == 0 && mp + 20 <= mEnd) {
+                                        mdhdTimescale = readU32Be(bytes, mp + 12)
+                                        mdhdDuration = readU32Be(bytes, mp + 16)
+                                    } else if (ver == 1 && mp + 32 <= mEnd) {
+                                        mdhdTimescale = readU32Be(bytes, mp + 20)
+                                        mdhdDuration = readU64Be(bytes, mp + 24)
+                                    }
+                                }
+                                "minf" -> forEachMp4ChildBox(bytes, mp, mEnd) { miType, miStart, miHdr, miEnd ->
+                                    if (miType == "stbl") {
+                                        forEachMp4ChildBox(bytes, miStart + miHdr, miEnd) { sType, sStart, sHdr, sEnd ->
+                                            val sp = sStart + sHdr
+                                            when (sType) {
+                                                "stsd" -> stsdRange = sp to sEnd
+                                                "stts" -> sttsRange = sp to sEnd
+                                                "ctts" -> cttsRange = sp to sEnd
+                                                "stss" -> stssRange = sp to sEnd
+                                                "stsc" -> stscRange = sp to sEnd
+                                                "stsz" -> stszRange = sp to sEnd
+                                                "stco" -> stcoRange = sp to sEnd
+                                                "co64" -> co64Range = sp to sEnd
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (handler != "vide") return@forEachMp4ChildBox
+                val (stsdS, stsdE) = stsdRange ?: return@forEachMp4ChildBox
+                if (stsdS + 8 > stsdE) return@forEachMp4ChildBox
+                val entryCount = readU32Be(bytes, stsdS + 4)
+                if (entryCount < 1L) return@forEachMp4ChildBox
+
+                var mime = ""
+                var entryW = 0
+                var entryH = 0
+                var csd0: ByteArray? = null
+                var csd1: ByteArray? = null
+                var nalLenSize = 4
+                forEachMp4ChildBox(bytes, stsdS + 8, stsdE) { eType, eStart, eHdr, eEnd ->
+                    if (mime.isNotEmpty()) return@forEachMp4ChildBox
+                    val ep = eStart + eHdr
+                    // VisualSampleEntry fixed fields are 78 bytes after box header
+                    if (ep + 78 > eEnd) return@forEachMp4ChildBox
+                    when (eType) {
+                        "avc1", "avc3" -> {
+                            entryW = readU16Be(bytes, ep + 24)
+                            entryH = readU16Be(bytes, ep + 26)
+                            forEachMp4ChildBox(bytes, ep + 78, eEnd) { cType, cStart, cHdr, cEnd ->
+                                if (cType == "avcC" && csd0 == null) {
+                                    parseAvccCsd(bytes, cStart + cHdr, cEnd)?.let { (s0, s1, nl) ->
+                                        csd0 = s0
+                                        csd1 = s1
+                                        nalLenSize = nl
+                                        mime = "video/avc"
+                                    }
+                                }
+                            }
+                        }
+                        "hvc1", "hev1" -> {
+                            entryW = readU16Be(bytes, ep + 24)
+                            entryH = readU16Be(bytes, ep + 26)
+                            forEachMp4ChildBox(bytes, ep + 78, eEnd) { cType, cStart, cHdr, cEnd ->
+                                if (cType == "hvcC" && csd0 == null) {
+                                    parseHvccCsd(bytes, cStart + cHdr, cEnd)?.let { (s0, nl) ->
+                                        csd0 = s0
+                                        nalLenSize = nl
+                                        mime = "video/hevc"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                val finalCsd0 = csd0 ?: return@forEachMp4ChildBox
+                val width = if (entryW > 0) entryW else tkhdW
+                val height = if (entryH > 0) entryH else tkhdH
+                if (mime.isEmpty() || width <= 0 || height <= 0) return@forEachMp4ChildBox
+
+                // Parse stsz (sample sizes)
+                val (stszS, stszE) = stszRange ?: return@forEachMp4ChildBox
+                if (stszS + 12 > stszE) return@forEachMp4ChildBox
+                val uniformSampleSize = readU32Be(bytes, stszS + 4).toInt()
+                val sampleCount = readU32Be(bytes, stszS + 8).toInt()
+                if (sampleCount <= 0 || sampleCount > 50_000) return@forEachMp4ChildBox
+                val sampleSizes = IntArray(sampleCount)
+                if (uniformSampleSize > 0) {
+                    sampleSizes.fill(uniformSampleSize)
+                } else {
+                    if (stszS + 12 + sampleCount.toLong() * 4L > stszE.toLong()) return@forEachMp4ChildBox
+                    for (i in 0 until sampleCount) {
+                        sampleSizes[i] = readU32Be(bytes, stszS + 12 + i * 4).toInt()
+                    }
+                }
+
+                // Parse stco / co64 (chunk offsets)
+                val chunkOffsets: LongArray = when {
+                    stcoRange != null -> {
+                        val (cs, ce) = stcoRange!!
+                        if (cs + 8 > ce) return@forEachMp4ChildBox
+                        val cnt = readU32Be(bytes, cs + 4).toInt()
+                        if (cnt <= 0 || cs + 8 + cnt.toLong() * 4L > ce.toLong()) return@forEachMp4ChildBox
+                        LongArray(cnt) { idx -> readU32Be(bytes, cs + 8 + idx * 4) }
+                    }
+                    co64Range != null -> {
+                        val (cs, ce) = co64Range!!
+                        if (cs + 8 > ce) return@forEachMp4ChildBox
+                        val cnt = readU32Be(bytes, cs + 4).toInt()
+                        if (cnt <= 0 || cs + 8 + cnt.toLong() * 8L > ce.toLong()) return@forEachMp4ChildBox
+                        LongArray(cnt) { idx -> readU64Be(bytes, cs + 8 + idx * 8) }
+                    }
+                    else -> return@forEachMp4ChildBox
+                }
+
+                // Parse stsc (sample-to-chunk)
+                val (stscS, stscE) = stscRange ?: return@forEachMp4ChildBox
+                if (stscS + 8 > stscE) return@forEachMp4ChildBox
+                val stscCnt = readU32Be(bytes, stscS + 4).toInt()
+                if (stscCnt <= 0 || stscS + 8 + stscCnt.toLong() * 12L > stscE.toLong()) return@forEachMp4ChildBox
+                val firstChunks = IntArray(stscCnt)
+                val samplesPerChunk = IntArray(stscCnt)
+                for (i in 0 until stscCnt) {
+                    val base = stscS + 8 + i * 12
+                    firstChunks[i] = readU32Be(bytes, base).toInt()
+                    samplesPerChunk[i] = readU32Be(bytes, base + 4).toInt()
+                }
+
+                // Build sample file offsets
+                val sampleOffsets = IntArray(sampleCount)
+                var sampleIdx = 0
+                var stscIdx = 0
+                for (chunkIdx in chunkOffsets.indices) {
+                    val chunkNum = chunkIdx + 1
+                    while (stscIdx + 1 < stscCnt && firstChunks[stscIdx + 1] <= chunkNum) {
+                        stscIdx++
+                    }
+                    val spc = samplesPerChunk[stscIdx].coerceAtLeast(0)
+                    var curOff = chunkOffsets[chunkIdx]
+                    for (j in 0 until spc) {
+                        if (sampleIdx >= sampleCount) break
+                        val sz = sampleSizes[sampleIdx]
+                        if (sz < 0 || curOff < 0L || curOff + sz.toLong() > bytes.size.toLong()) {
+                            return@forEachMp4ChildBox
+                        }
+                        sampleOffsets[sampleIdx] = curOff.toInt()
+                        curOff += sz.toLong()
+                        sampleIdx++
+                    }
+                    if (sampleIdx >= sampleCount) break
+                }
+                if (sampleIdx < sampleCount) return@forEachMp4ChildBox
+
+                // Parse stts (decoding durations)
+                val dtsTicks = LongArray(sampleCount)
+                val ts = if (mdhdTimescale > 0L) mdhdTimescale else 1000L
+                sttsRange?.let { (s, e) ->
+                    if (s + 8 <= e) {
+                        val cnt = readU32Be(bytes, s + 4).toInt()
+                        if (cnt >= 0 && s + 8 + cnt.toLong() * 8L <= e.toLong()) {
+                            var accTicks = 0L
+                            var idx = 0
+                            for (i in 0 until cnt) {
+                                val run = readU32Be(bytes, s + 8 + i * 8).toInt()
+                                val delta = readU32Be(bytes, s + 12 + i * 8)
+                                repeat(run) {
+                                    if (idx < sampleCount) {
+                                        dtsTicks[idx++] = accTicks
+                                        accTicks += delta
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Parse ctts (composition offsets; INTENTIONALLY ignores FullBox flags!)
+                val ctoTicks = LongArray(sampleCount)
+                cttsRange?.let { (s, e) ->
+                    if (s + 8 <= e) {
+                        val ver = bytes[s].toInt() and 0xFF
+                        val cnt = readU32Be(bytes, s + 4).toInt()
+                        if (cnt >= 0 && s + 8 + cnt.toLong() * 8L <= e.toLong()) {
+                            var idx = 0
+                            for (i in 0 until cnt) {
+                                val run = readU32Be(bytes, s + 8 + i * 8).toInt()
+                                val offsetVal = if (ver == 1) {
+                                    readS32Be(bytes, s + 12 + i * 8).toLong()
+                                } else {
+                                    readU32Be(bytes, s + 12 + i * 8)
+                                }
+                                repeat(run) {
+                                    if (idx < sampleCount) {
+                                        ctoTicks[idx++] = offsetVal
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Parse stss (sync samples; absent means all sync)
+                val syncSet: HashSet<Int>? = stssRange?.let { (s, e) ->
+                    if (s + 8 <= e) {
+                        val cnt = readU32Be(bytes, s + 4).toInt()
+                        if (cnt > 0 && s + 8 + cnt.toLong() * 4L <= e.toLong()) {
+                            HashSet<Int>(cnt * 2).apply {
+                                for (i in 0 until cnt) {
+                                    add(readU32Be(bytes, s + 8 + i * 4).toInt() - 1)
+                                }
+                            }
+                        } else null
+                    } else null
+                }
+
+                val samples = ArrayList<ParsedMp4Sample>(sampleCount)
+                for (i in 0 until sampleCount) {
+                    val ptsTicks = (dtsTicks[i] + ctoTicks[i]).coerceAtLeast(0L)
+                    val ptsUs = (ptsTicks * 1_000_000L) / ts
+                    val isSync = syncSet == null || i in syncSet
+                    samples += ParsedMp4Sample(sampleOffsets[i], sampleSizes[i], ptsUs, isSync)
+                }
+
+                val durationMs = when {
+                    mdhdTimescale > 0L && mdhdDuration > 0L -> (mdhdDuration * 1000L) / mdhdTimescale
+                    mvhdTimescale > 0L && mvhdDuration > 0L -> (mvhdDuration * 1000L) / mvhdTimescale
+                    else -> 0L
+                }
+
+                result = ParsedMp4VideoTrack(
+                    mime = mime,
+                    width = width,
+                    height = height,
+                    rotationDeg = rotationDeg,
+                    durationMs = durationMs,
+                    csd0 = finalCsd0,
+                    csd1 = csd1,
+                    nalLengthSize = nalLenSize,
+                    samples = samples
+                )
+            }
+        }
+        return result
+    }
+
     /**
      * Decodes frames directly from a progressive MP4 file (e.g. `.v3.exo` starting at byte 0 with
      * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] (with an open `FileDescriptor`
@@ -1201,6 +1770,10 @@ object XMediaExtractor {
             return null to "inspectFail:len=$fileLen"
         }
         if (isCancelled()) return null to "cancelled"
+
+        val sanitizedTemp = createSanitizedMp4TempCopy(mp4File, tempDir)
+        val decodeFile = sanitizedTemp ?: mp4File
+        val decodeFileLen = decodeFile.length()
 
         val retriever = MediaMetadataRetriever()
         var mmrFis: FileInputStream? = null
@@ -1230,13 +1803,13 @@ object XMediaExtractor {
         }
 
         fun ensureMp4TempCopy(): File? {
-            if (mp4File.name.lowercase(Locale.US).endsWith(".mp4")) return mp4File
+            if (decodeFile.name.lowercase(Locale.US).endsWith(".mp4")) return decodeFile
             mmrTempMp4?.takeIf { it.isFile }?.let { return it }
             val dir = tempDir?.takeIf { it.isDirectory } ?: mp4File.parentFile
             val created = runCatching { File.createTempFile("hh_x_mmr_", ".mp4", dir) }.getOrNull()
                 ?: return null
             return try {
-                mp4File.inputStream().use { input ->
+                decodeFile.inputStream().use { input ->
                     created.outputStream().use { output ->
                         input.copyTo(output)
                     }
@@ -1254,9 +1827,9 @@ object XMediaExtractor {
         try {
             // Keep FileInputStream open until AFTER retriever.release()
             try {
-                val fis = FileInputStream(mp4File)
+                val fis = FileInputStream(decodeFile)
                 mmrFis = fis
-                retriever.setDataSource(fis.fd, 0L, fileLen)
+                retriever.setDataSource(fis.fd, 0L, decodeFileLen)
                 mmrOpened = true
             } catch (t: Throwable) {
                 recordErr(t)
@@ -1401,11 +1974,11 @@ object XMediaExtractor {
                 recycleAndClear()
                 val effectiveDurMs = if (metaDurMs > 0L) metaDurMs else fallbackDurationMs.coerceAtLeast(0L)
                 val (mcFrames, diag) = decodeFramesWithMediaCodec(
-                    mp4File = mp4File,
+                    mp4File = decodeFile,
                     isCancelled = isCancelled,
                     fallbackDurationMs = effectiveDurMs,
                     tempDir = tempDir,
-                    existingMp4Temp = mmrTempMp4
+                    existingMp4Temp = mmrTempMp4 ?: sanitizedTemp
                 )
                 mcDiag = diag
                 if (mcFrames.size >= 2) {
@@ -1440,6 +2013,7 @@ object XMediaExtractor {
         } finally {
             recycleAndClear()
             mmrTempMp4?.let { runCatching { it.delete() } }
+            sanitizedTemp?.let { runCatching { it.delete() } }
         }
     }
 
@@ -1519,26 +2093,50 @@ object XMediaExtractor {
                     }
                 }
             }
-            if (!opened) return emptyList<Pair<Bitmap, Int>>() to "open:$mcErr"
-
             var videoTrack = -1
             var trackFormat: MediaFormat? = null
             var mime = ""
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val trackMime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (trackMime.startsWith("video/")) {
-                    videoTrack = i
-                    trackFormat = fmt
-                    mime = trackMime
-                    break
+            if (opened) {
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val trackMime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (trackMime.startsWith("video/")) {
+                        videoTrack = i
+                        trackFormat = fmt
+                        mime = trackMime
+                        break
+                    }
                 }
             }
-            if (videoTrack < 0 || trackFormat == null || mime.isEmpty()) {
-                return emptyList<Pair<Bitmap, Int>>() to "noTrack"
-            }
 
-            extractor.selectTrack(videoTrack)
+            // Pure-Kotlin MP4 sample parser fallback when MediaExtractor fails or drops track (e.g. Twitter-vork ctts flags)
+            var manualBytes: ByteArray? = null
+            var manualTrack: ParsedMp4VideoTrack? = null
+            var manualSampleIdx = 0
+            if (videoTrack < 0 || trackFormat == null || mime.isEmpty()) {
+                val rawBytes = runCatching { mp4File.readBytes() }.getOrNull()
+                val parsed = rawBytes?.let { parseProgressiveMp4VideoTrack(it) }
+                if (parsed == null || parsed.samples.isEmpty()) {
+                    return emptyList<Pair<Bitmap, Int>>() to (if (!opened) "open:$mcErr" else "noTrack")
+                }
+                manualBytes = rawBytes
+                manualTrack = parsed
+                mime = parsed.mime
+                val fmt = MediaFormat.createVideoFormat(parsed.mime, parsed.width, parsed.height)
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(parsed.csd0))
+                if (parsed.csd1 != null) {
+                    fmt.setByteBuffer("csd-1", ByteBuffer.wrap(parsed.csd1))
+                }
+                if (parsed.durationMs > 0L) {
+                    fmt.setLong(MediaFormat.KEY_DURATION, parsed.durationMs * 1000L)
+                }
+                if (parsed.rotationDeg != 0) {
+                    fmt.setInteger(MediaFormat.KEY_ROTATION, parsed.rotationDeg)
+                }
+                trackFormat = fmt
+            } else {
+                extractor.selectTrack(videoTrack)
+            }
 
             var curWidth = if (trackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
                 trackFormat.getInteger(MediaFormat.KEY_WIDTH)
@@ -1605,16 +2203,46 @@ object XMediaExtractor {
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIdx, 0, 0, 0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                inputEos = true
+                            if (manualTrack != null && manualBytes != null) {
+                                if (manualSampleIdx >= manualTrack.samples.size) {
+                                    codec.queueInputBuffer(
+                                        inIdx, 0, 0, 0L,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    )
+                                    inputEos = true
+                                } else {
+                                    val s = manualTrack.samples[manualSampleIdx++]
+                                    val annexB = avccSampleToAnnexB(
+                                        manualBytes,
+                                        s.offset,
+                                        s.size,
+                                        manualTrack.nalLengthSize
+                                    )
+                                    if (annexB == null || annexB.size > inBuf.capacity()) {
+                                        codec.queueInputBuffer(
+                                            inIdx, 0, 0, 0L,
+                                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                        )
+                                        inputEos = true
+                                    } else {
+                                        inBuf.clear()
+                                        inBuf.put(annexB)
+                                        val flags = if (s.isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                        codec.queueInputBuffer(inIdx, 0, annexB.size, s.ptsUs, flags)
+                                    }
+                                }
                             } else {
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                extractor.advance()
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(
+                                        inIdx, 0, 0, 0L,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    )
+                                    inputEos = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
                             }
                         } else {
                             codec.queueInputBuffer(
@@ -3482,34 +4110,49 @@ object XMediaExtractor {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
         isCancelled: () -> Boolean
-    ): ByteArray? {
-        if (isCancelled()) return null
+    ): ByteArray? = downloadBoundedBytesWithReason(
+        url = url,
+        maxBytes = maxBytes,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        isCancelled = isCancelled
+    ).first
+
+    private fun downloadBoundedBytesWithReason(
+        url: String,
+        maxBytes: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        isCancelled: () -> Boolean
+    ): Pair<ByteArray?, String> {
+        if (isCancelled()) return null to "cancelled"
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as? HttpURLConnection) ?: return null
+            conn = (URL(url).openConnection() as? HttpURLConnection) ?: return null to "badConn"
             conn.connectTimeout = connectTimeoutMs
             conn.readTimeout = readTimeoutMs
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-            if (conn.responseCode !in 200..299) return null
+            val code = conn.responseCode
+            if (code !in 200..299) return null to "http$code"
             val contentLen = conn.contentLengthLong
-            if (contentLen > maxBytes) return null
+            if (contentLen > maxBytes) return null to "tooBig"
             val out = ByteArrayOutputStream(contentLen.takeIf { it in 1024..maxBytes }?.toInt() ?: 65536)
             conn.inputStream.use { input ->
                 val buf = ByteArray(16 * 1024)
                 var total = 0L
                 while (true) {
-                    if (isCancelled()) return null
+                    if (isCancelled()) return null to "cancelled"
                     val n = input.read(buf)
                     if (n <= 0) break
                     total += n
-                    if (total > maxBytes) return null
+                    if (total > maxBytes) return null to "tooBig"
                     out.write(buf, 0, n)
                 }
             }
-            out.toByteArray()
-        } catch (_: Throwable) {
-            null
+            out.toByteArray() to ""
+        } catch (t: Throwable) {
+            null to t.javaClass.simpleName.ifBlank { "ioErr" }
         } finally {
             runCatching { conn?.disconnect() }
         }
