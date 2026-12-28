@@ -1327,4 +1327,23 @@ class LivePhotoExtractorTest {
         assertEquals("meta:dur=16200", LivePhotoExtractor.describeMetadataValidationFailure(insp(16_200L), 0, 0, maxDurationMs = 15_000L))
     }
 
+    @Test
+    fun `findXhsImageInfoLivePhotoByCoverToken matches exact cover token while skipping unrelated slides`() {
+        class FakeImageInfo(
+            @Suppress("unused") val urlDefault: String,
+            @Suppress("unused") val livePhotoUrl: String
+        )
+        val i1 = FakeImageInfo(
+            "https://sns-webpic-qc.xhscdn.com/spectrum/1040g00831aaaaaaaaaaaa!nd_dft",
+            "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb1111111111111111111111_16.mp4"
+        )
+        val i2 = FakeImageInfo(
+            "https://sns-webpic-qc.xhscdn.com/spectrum/1040g00831bbbbbbbbbbbb!nd_dft",
+            "https://sns-video-bd.xhscdn.com/stream/1/12/16/01eb2222222222222222222222_16.mp4"
+        )
+        val tokens = LivePhotoExtractor.extractXhsCoverTokens("https://sns-webpic-qc.xhscdn.com/spectrum/1040g00831bbbbbbbbbbbb!nd_prev")
+        val urls = LivePhotoExtractor.findXhsImageInfoLivePhotoByCoverToken(listOf(listOf(i1, i2)), tokens)
+        assertEquals(1, urls.size)
+        assertTrue(urls.first().contains("01eb2222222222222222222222"))
+    }
 }

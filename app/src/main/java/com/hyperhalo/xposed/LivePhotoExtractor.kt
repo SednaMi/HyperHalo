@@ -4196,17 +4196,33 @@ object LivePhotoExtractor {
             for (u in extractFrescoSourceUrisFast(view)) {
                 xhsOwnCoverTokens.addAll(extractXhsCoverTokens(u))
             }
+            if (xhsOwnCoverTokens.isEmpty()) {
+                val tagCandidates = ArrayList<Any>(6)
+                view.tag?.let { tagCandidates += it }
+                tagCandidates.addAll(collectKeyedTags(view))
+                for (t in tagCandidates) {
+                    when (t) {
+                        is String -> xhsOwnCoverTokens.addAll(extractXhsCoverTokens(t))
+                        is Uri -> runCatching { t.toString() }.getOrNull()?.let {
+                            xhsOwnCoverTokens.addAll(extractXhsCoverTokens(it))
+                        }
+                    }
+                }
+            }
             if (xhsOwnCoverTokens.isNotEmpty()) {
-                val roots = ArrayList<Any>(12)
+                val roots = ArrayList<Any>(16)
+                extractRecyclerViewHolder(view)?.let { roots += it }
                 var anc = view.parent as? ViewGroup
                 var hops = 0
                 while (anc != null && hops < maxAncestorHops) {
+                    extractRecyclerViewHolder(anc)?.let { roots += it }
                     anc.tag?.let { roots += it }
                     roots.addAll(collectKeyedTags(anc))
                     roots += anc
                     anc = anc.parent as? ViewGroup
                     hops++
                 }
+                extractContainerAdapter(stoppedContainer)?.let { roots += it }
                 activity?.let { roots += it }
                 val xhsCoverMatchedUrls = findXhsImageInfoLivePhotoByCoverToken(roots, xhsOwnCoverTokens)
                 if (xhsCoverMatchedUrls.isNotEmpty()) {
@@ -4675,7 +4691,7 @@ object LivePhotoExtractor {
 
             // XHS priority download path: ONLY when no complete local disk file matched above
             if (matchedMp4Bytes == null && matchedMp4File == null && xhsPriorityDownloadUrls.isNotEmpty() && !isCancelled()) {
-                val priorityDeadlineMs = safeUptimeMillis() + 1600L
+                val priorityDeadlineMs = safeUptimeMillis() + 2400L
                 val orderedPriority = xhsPriorityDownloadUrls
                     .sortedWith(
                         compareByDescending<Pair<String, Boolean>> { isVideoCachedInMemory(canonicalMediaCacheKey(pkg, it.first)) }
@@ -7758,7 +7774,7 @@ object LivePhotoExtractor {
     internal fun findXhsImageInfoLivePhotoByCoverToken(
         roots: List<Any>,
         ownCoverTokens: Set<String>,
-        maxVisited: Int = 256
+        maxVisited: Int = 384
     ): Set<String> {
         if (roots.isEmpty() || ownCoverTokens.isEmpty()) return emptySet()
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
@@ -7909,7 +7925,7 @@ object LivePhotoExtractor {
                 }
             }
             val cn = obj.javaClass.name
-            if (cn.startsWith("java.lang.") || cn.startsWith("android.graphics.") || cn.startsWith("android.content.")) {
+            if (isBloatScanClassName(cn)) {
                 return
             }
             if (depth > 0 && cn.startsWith("android.view.")) return

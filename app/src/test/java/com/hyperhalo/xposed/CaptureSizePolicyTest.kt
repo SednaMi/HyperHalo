@@ -1,6 +1,8 @@
 package com.hyperhalo.xposed
 
+import com.hyperhalo.core.PayloadType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -25,5 +27,21 @@ class CaptureSizePolicyTest {
         val origAspect = 20000.0 / 1080.0
         val outAspect = outH.toDouble() / outW.toDouble()
         assertTrue("Expected aspect ratio preserved (orig=$origAspect, out=$outAspect)", abs(origAspect - outAspect) < 0.05)
+    }
+
+    @Test
+    fun livePkg_neverReusesStaticPreExtractWithoutRetryingLivePhoto() {
+        assertTrue(shouldReusePreExtractedImageOnConfirmedCapture(isLivePkg = true, payloadType = PayloadType.LIVE_PHOTO, isConfirmedStatic = true))
+        assertTrue(shouldReusePreExtractedImageOnConfirmedCapture(isLivePkg = true, payloadType = PayloadType.GIF, isConfirmedStatic = true))
+        assertFalse(shouldReusePreExtractedImageOnConfirmedCapture(isLivePkg = true, payloadType = PayloadType.IMAGE, isConfirmedStatic = true))
+        assertTrue(shouldReusePreExtractedImageOnConfirmedCapture(isLivePkg = false, payloadType = PayloadType.IMAGE, isConfirmedStatic = true))
+        assertFalse(shouldReusePreExtractedImageOnConfirmedCapture(isLivePkg = false, payloadType = PayloadType.IMAGE, isConfirmedStatic = false))
+    }
+
+    @Test
+    fun inflightPreExtractWaitMs_givesLivePkgMoreHeadroomThanX() {
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = true, isXPkg = false))
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = true))
+        assertEquals(180L, resolveInflightPreExtractWaitMs(isLivePkg = false, isXPkg = false))
     }
 }

@@ -101,6 +101,16 @@ internal fun resolveXRequireCharge(isXPkg: Boolean, isStationaryHold: Boolean): 
 internal fun resolveInflightPreExtractWaitMs(isLivePkg: Boolean, isXPkg: Boolean): Long =
     if (isLivePkg || isXPkg) 180L else 180L
 
+internal fun shouldReusePreExtractedImageOnConfirmedCapture(
+    isLivePkg: Boolean,
+    payloadType: PayloadType,
+    isConfirmedStatic: Boolean
+): Boolean = when {
+    payloadType == PayloadType.LIVE_PHOTO || payloadType == PayloadType.GIF -> true
+    isLivePkg -> false
+    else -> isConfirmedStatic
+}
+
 internal fun shouldBreakAfterIdx0StaticMiss(
     isLivePkg: Boolean,
     idx: Int,
@@ -1522,6 +1532,27 @@ object ContentCaptureHook {
         return if (dist <= maxDistPx) cached else null
     }
 
+    private fun findPreExtractedStaticFallback(
+        pkgName: String,
+        view: View,
+        eventDownTime: Long,
+        touchX: Float,
+        touchY: Float,
+        density: Float
+    ): LastPreExtractedMedia? {
+        val cached = lastPreExtractedMedia ?: return null
+        if (cached.payloadType != PayloadType.IMAGE) return null
+        if (cached.hostPkg != pkgName || cached.imagePath.isBlank()) return null
+        if (SystemClock.uptimeMillis() - cached.timestampMs > 4000L) return null
+        if (eventDownTime > 0L && cached.eventDownTime > 0L && cached.eventDownTime != eventDownTime) {
+            return null
+        }
+        if (cached.viewIdentity == System.identityHashCode(view)) return cached
+        val maxDistPx = 64f * density.coerceAtLeast(1f)
+        val dist = hypot((touchX - cached.touchX).toDouble(), (touchY - cached.touchY).toDouble()).toFloat()
+        return if (dist <= maxDistPx) cached else null
+    }
+
     private fun dispatchAsyncPreExtract(
         xposed: XposedInterface,
         appCtx: Context,
@@ -1775,7 +1806,12 @@ object ContentCaptureHook {
                                         runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(view) }.getOrDefault(false)
                                     recordPreExtractedMedia(
                                         hostPkg, view, eventDownTime, downX, downY,
-                                        PayloadType.IMAGE, path, reusableOnConfirmedCapture = isConfirmedStatic
+                                        PayloadType.IMAGE, path,
+                                        reusableOnConfirmedCapture = shouldReusePreExtractedImageOnConfirmedCapture(
+                                            isLivePkg = isLivePkg,
+                                            payloadType = PayloadType.IMAGE,
+                                            isConfirmedStatic = isConfirmedStatic
+                                        )
                                     )
                                     break
                                 }
@@ -1802,7 +1838,12 @@ object ContentCaptureHook {
                                 runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(deferredStaticView) }.getOrDefault(false)
                             recordPreExtractedMedia(
                                 hostPkg, deferredStaticView, eventDownTime, downX, downY,
-                                PayloadType.IMAGE, path, reusableOnConfirmedCapture = isConfirmedStatic
+                                PayloadType.IMAGE, path,
+                                reusableOnConfirmedCapture = shouldReusePreExtractedImageOnConfirmedCapture(
+                                    isLivePkg = isLivePkg,
+                                    payloadType = PayloadType.IMAGE,
+                                    isConfirmedStatic = isConfirmedStatic
+                                )
                             )
                             if (BuildConfig.DEBUG) {
                                 XposedReflect.logInfo(
@@ -2387,16 +2428,31 @@ object ContentCaptureHook {
                                             requireCharge = requireCharge
                                         )
                                         // Keep waiting on pre-extract without cancelling it; upgrade in place on hit.
-                                        runCatching { inflightLatch.await(2000L, TimeUnit.MILLISECONDS) }
+                                        runCatching { inflightLatch.await(3000L, TimeUnit.MILLISECONDS) }
                                         val vAfter = viewRef.get()
                                         if (vAfter != null) {
-                                            findReusablePreExtractedMedia(pkgName, vAfter, eventDownTime, hitX, hitY, density)?.let { upgraded ->
-                                                if (upgraded.payloadType == PayloadType.LIVE_PHOTO || upgraded.payloadType == PayloadType.GIF) {
+                                            val upgraded = findReusablePreExtractedMedia(pkgName, vAfter, eventDownTime, hitX, hitY, density)
+                                            if (upgraded != null && (upgraded.payloadType == PayloadType.LIVE_PHOTO || upgraded.payloadType == PayloadType.GIF)) {
+                                                sendToPortal(
+                                                    context = appCtx,
+                                                    type = upgraded.payloadType,
+                                                    text = "",
+                                                    imagePath = upgraded.imagePath,
+                                                    sourcePkg = pkgName,
+                                                    side = side,
+                                                    touchX = touchX,
+                                                    touchY = touchY,
+                                                    requireCharge = requireCharge,
+                                                    anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                                )
+                                            } else if (isLivePkg) {
+                                                val livePath = tryWriteLivePhotoViaBridge(appCtx, vAfter, null) { false }
+                                                if (livePath != null) {
                                                     sendToPortal(
                                                         context = appCtx,
-                                                        type = upgraded.payloadType,
+                                                        type = PayloadType.LIVE_PHOTO,
                                                         text = "",
-                                                        imagePath = upgraded.imagePath,
+                                                        imagePath = livePath,
                                                         sourcePkg = pkgName,
                                                         side = side,
                                                         touchX = touchX,
@@ -2553,6 +2609,12 @@ object ContentCaptureHook {
                                     if (gifPath != null) {
                                         sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
                                         return@execute
+                                    }
+                                    findPreExtractedStaticFallback(pkgName, v, eventDownTime, hitX, hitY, density)?.let { cachedStatic ->
+                                        if (java.io.File(cachedStatic.imagePath).isFile) {
+                                            sendToPortal(appCtx, PayloadType.IMAGE, "", cachedStatic.imagePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                            return@execute
+                                        }
                                     }
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
                                     if (staticPath != null) {
