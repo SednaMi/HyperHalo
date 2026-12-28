@@ -687,4 +687,290 @@ class XMediaExtractorTest {
         XMediaExtractor.clearTweetVideoUrlCacheForTest()
         assertEquals("", XMediaExtractor.lastGifError())
     }
+
+    private fun rgbToYuvBt601(r: Int, g: Int, b: Int): Triple<Int, Int, Int> {
+        val y = (16 + ((66 * r + 129 * g + 25 * b + 128) shr 8)).coerceIn(0, 255)
+        val u = (128 + ((-38 * r - 74 * g + 112 * b + 128) shr 8)).coerceIn(0, 255)
+        val v = (128 + ((112 * r - 94 * g - 18 * b + 128) shr 8)).coerceIn(0, 255)
+        return Triple(y, u, v)
+    }
+
+    private fun assertColorNear(expectedR: Int, expectedG: Int, expectedB: Int, argb: Int, tol: Int = 8) {
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        assertEquals("alpha", 0xFF, a)
+        assertTrue("R expected $expectedR got $r", kotlin.math.abs(r - expectedR) <= tol)
+        assertTrue("G expected $expectedG got $g", kotlin.math.abs(g - expectedG) <= tol)
+        assertTrue("B expected $expectedB got $b", kotlin.math.abs(b - expectedB) <= tol)
+    }
+
+    @Test
+    fun `yuv420ToScaledArgb converts solid colors accurately for planar I420`() {
+        val solids = listOf(
+            Triple(0, 0, 0),
+            Triple(255, 255, 255),
+            Triple(255, 0, 0),
+            Triple(0, 255, 0),
+            Triple(0, 0, 255)
+        )
+        val w = 4
+        val h = 4
+        for ((er, eg, eb) in solids) {
+            val (y, u, v) = rgbToYuvBt601(er, eg, eb)
+            val frame = XMediaExtractor.yuv420ToScaledArgb(
+                yPlane = ByteArray(w * h) { y.toByte() },
+                yRowStride = w,
+                yPixelStride = 1,
+                uPlane = ByteArray((w / 2) * (h / 2)) { u.toByte() },
+                uRowStride = w / 2,
+                uPixelStride = 1,
+                vPlane = ByteArray((w / 2) * (h / 2)) { v.toByte() },
+                vRowStride = w / 2,
+                vPixelStride = 1,
+                srcWidth = w,
+                srcHeight = h,
+                maxSide = 360
+            )
+            assertNotNull(frame)
+            assertEquals(w, frame!!.width)
+            assertEquals(h, frame.height)
+            assertEquals(w * h, frame.pixels.size)
+            for (px in frame.pixels) {
+                assertColorNear(er, eg, eb, px)
+            }
+        }
+    }
+
+    @Test
+    fun `yuv420ToScaledArgb honors NV12 pixelStride 2 rowStride padding and trimmed trailing byte`() {
+        val w = 4
+        val h = 4
+        val yRowStride = 6 // 2 bytes padding per row
+        val uvRowStride = 6 // 2 bytes padding per row (2 chroma samples * pixelStride 2 + 2 pad)
+        val (yr, ur, vr) = rgbToYuvBt601(255, 0, 0) // left half red
+        val (yb, ub, vb) = rgbToYuvBt601(0, 0, 255) // right half blue
+
+        val yPlane = ByteArray(yRowStride * h) { 0x77 }
+        for (row in 0 until h) {
+            for (col in 0 until w) {
+                yPlane[row * yRowStride + col] = (if (col < 2) yr else yb).toByte()
+            }
+        }
+        // Interleaved NV12 UV buffer (trailing unused byte trimmed like Android Image.Plane)
+        val uvSize = uvRowStride * (h / 2 - 1) + (w / 2 - 1) * 2 + 2
+        val uPlane = ByteArray(uvSize - 1) { 0x55 }
+        val vPlane = ByteArray(uvSize - 1) { 0x55 }
+        for (cy in 0 until h / 2) {
+            for (cx in 0 until w / 2) {
+                val off = cy * uvRowStride + cx * 2
+                uPlane[off] = (if (cx == 0) ur else ub).toByte()
+                vPlane[off] = (if (cx == 0) vr else vb).toByte()
+            }
+        }
+
+        val frame = XMediaExtractor.yuv420ToScaledArgb(
+            yPlane = yPlane,
+            yRowStride = yRowStride,
+            yPixelStride = 1,
+            uPlane = uPlane,
+            uRowStride = uvRowStride,
+            uPixelStride = 2,
+            vPlane = vPlane,
+            vRowStride = uvRowStride,
+            vPixelStride = 2,
+            srcWidth = w,
+            srcHeight = h,
+            maxSide = 360
+        )
+        assertNotNull(frame)
+        assertEquals(w, frame!!.width)
+        assertEquals(h, frame.height)
+        for (row in 0 until h) {
+            for (col in 0 until w) {
+                val px = frame.pixels[row * w + col]
+                if (col < 2) assertColorNear(255, 0, 0, px) else assertColorNear(0, 0, 255, px)
+            }
+        }
+    }
+
+    @Test
+    fun `yuv420ToScaledArgb downscales gradients and rotates 0 90 180 270 and negative 90`() {
+        // 1. Horizontal grayscale gradient downscale 8x6 -> maxSide=4 gives 4x3
+        val gw = 8
+        val gh = 6
+        val gradY = ByteArray(gw * gh)
+        for (row in 0 until gh) {
+            for (col in 0 until gw) {
+                val lum = 16 + (col * 219) / (gw - 1)
+                gradY[row * gw + col] = lum.toByte()
+            }
+        }
+        val gradFrame = XMediaExtractor.yuv420ToScaledArgb(
+            yPlane = gradY,
+            yRowStride = gw,
+            yPixelStride = 1,
+            uPlane = ByteArray((gw / 2) * (gh / 2)) { 128.toByte() },
+            uRowStride = gw / 2,
+            uPixelStride = 1,
+            vPlane = ByteArray((gw / 2) * (gh / 2)) { 128.toByte() },
+            vRowStride = gw / 2,
+            vPixelStride = 1,
+            srcWidth = gw,
+            srcHeight = gh,
+            maxSide = 4
+        )
+        assertNotNull(gradFrame)
+        assertEquals(4, gradFrame!!.width)
+        assertEquals(3, gradFrame.height)
+        val r0 = (gradFrame.pixels[0] ushr 16) and 0xFF
+        val r1 = (gradFrame.pixels[1] ushr 16) and 0xFF
+        val r2 = (gradFrame.pixels[2] ushr 16) and 0xFF
+        val r3 = (gradFrame.pixels[3] ushr 16) and 0xFF
+        assertTrue("Expected strictly increasing gradient: $r0,$r1,$r2,$r3", r0 < r1 && r1 < r2 && r2 < r3)
+
+        // 2. Asymmetric 4x4 quadrant frame: TL=Red, TR=Green, BL=Blue, BR=White
+        val qw = 4
+        val qh = 4
+        val qY = ByteArray(qw * qh)
+        val qU = ByteArray(4)
+        val qV = ByteArray(4)
+        val quadColors = arrayOf(
+            Triple(255, 0, 0),     // (cx=0, cy=0) TL = Red
+            Triple(0, 255, 0),     // (cx=1, cy=0) TR = Green
+            Triple(0, 0, 255),     // (cx=0, cy=1) BL = Blue
+            Triple(255, 255, 255)  // (cx=1, cy=1) BR = White
+        )
+        for (cy in 0..1) {
+            for (cx in 0..1) {
+                val (cr, cg, cb) = quadColors[cy * 2 + cx]
+                val (yy, uu, vv) = rgbToYuvBt601(cr, cg, cb)
+                qU[cy * 2 + cx] = uu.toByte()
+                qV[cy * 2 + cx] = vv.toByte()
+                for (dy in 0..1) {
+                    for (dx in 0..1) {
+                        qY[(cy * 2 + dy) * qw + (cx * 2 + dx)] = yy.toByte()
+                    }
+                }
+            }
+        }
+
+        fun decodeRot(deg: Int): XMediaExtractor.ArgbFrame = XMediaExtractor.yuv420ToScaledArgb(
+            yPlane = qY, yRowStride = qw, yPixelStride = 1,
+            uPlane = qU, uRowStride = 2, uPixelStride = 1,
+            vPlane = qV, vRowStride = 2, vPixelStride = 1,
+            srcWidth = qw, srcHeight = qh, maxSide = 360, rotationDeg = deg
+        )!!
+
+        val rot0 = decodeRot(0)
+        assertColorNear(255, 0, 0, rot0.pixels[0])       // TL = Red
+        assertColorNear(0, 255, 0, rot0.pixels[3])       // TR = Green
+        assertColorNear(0, 0, 255, rot0.pixels[12])      // BL = Blue
+        assertColorNear(255, 255, 255, rot0.pixels[15])  // BR = White
+
+        val rot90 = decodeRot(90)
+        assertColorNear(0, 0, 255, rot90.pixels[0])      // TL = Blue (old BL)
+        assertColorNear(255, 0, 0, rot90.pixels[3])      // TR = Red (old TL)
+        assertColorNear(255, 255, 255, rot90.pixels[12]) // BL = White (old BR)
+        assertColorNear(0, 255, 0, rot90.pixels[15])     // BR = Green (old TR)
+
+        val rot180 = decodeRot(180)
+        assertColorNear(255, 255, 255, rot180.pixels[0]) // TL = White
+        assertColorNear(0, 0, 255, rot180.pixels[3])     // TR = Blue
+        assertColorNear(0, 255, 0, rot180.pixels[12])    // BL = Green
+        assertColorNear(255, 0, 0, rot180.pixels[15])    // BR = Red
+
+        val rot270 = decodeRot(270)
+        assertColorNear(0, 255, 0, rot270.pixels[0])     // TL = Green (old TR)
+        assertColorNear(255, 255, 255, rot270.pixels[3]) // TR = White (old BR)
+        assertColorNear(255, 0, 0, rot270.pixels[12])    // BL = Red (old TL)
+        assertColorNear(0, 0, 255, rot270.pixels[15])    // BR = Blue (old BL)
+
+        val rotNeg90 = decodeRot(-90)
+        assertTrue(rot270.pixels.contentEquals(rotNeg90.pixels))
+
+        // Invalid dimensions / undersized planes return null cleanly
+        assertNull(
+            XMediaExtractor.yuv420ToScaledArgb(
+                yPlane = ByteArray(2), yRowStride = 4, yPixelStride = 1,
+                uPlane = ByteArray(4), uRowStride = 2, uPixelStride = 1,
+                vPlane = ByteArray(4), vRowStride = 2, vPixelStride = 1,
+                srcWidth = 4, srcHeight = 4, maxSide = 360
+            )
+        )
+        assertNull(
+            XMediaExtractor.yuv420ToScaledArgb(
+                yPlane = qY, yRowStride = 0, yPixelStride = 1,
+                uPlane = qU, uRowStride = 2, uPixelStride = 1,
+                vPlane = qV, vRowStride = 2, vPixelStride = 1,
+                srcWidth = 4, srcHeight = 4, maxSide = 360
+            )
+        )
+    }
+
+    @Test
+    fun `yuv420ToScaledArgb respects cropLeft and cropTop offsets`() {
+        val bufW = 6
+        val bufH = 6
+        val (yBlack, uBlack, vBlack) = rgbToYuvBt601(0, 0, 0)
+        val (yGreen, uGreen, vGreen) = rgbToYuvBt601(0, 255, 0)
+        val yPlane = ByteArray(bufW * bufH) { yBlack.toByte() }
+        val uPlane = ByteArray(3 * 3) { uBlack.toByte() }
+        val vPlane = ByteArray(3 * 3) { vBlack.toByte() }
+        // Paint bottom-right 4x4 region (offset 2,2) green
+        for (row in 2 until 6) {
+            for (col in 2 until 6) {
+                yPlane[row * bufW + col] = yGreen.toByte()
+            }
+        }
+        for (cy in 1 until 3) {
+            for (cx in 1 until 3) {
+                uPlane[cy * 3 + cx] = uGreen.toByte()
+                vPlane[cy * 3 + cx] = vGreen.toByte()
+            }
+        }
+        val frame = XMediaExtractor.yuv420ToScaledArgb(
+            yPlane = yPlane, yRowStride = bufW, yPixelStride = 1,
+            uPlane = uPlane, uRowStride = 3, uPixelStride = 1,
+            vPlane = vPlane, vRowStride = 3, vPixelStride = 1,
+            srcWidth = 4, srcHeight = 4, maxSide = 360,
+            cropLeft = 2, cropTop = 2
+        )
+        assertNotNull(frame)
+        assertEquals(4, frame!!.width)
+        assertEquals(4, frame.height)
+        for (px in frame.pixels) {
+            assertColorNear(0, 255, 0, px)
+        }
+    }
+
+    @Test
+    fun `formatMmrFailureDiag includes exact metadata counts and sanitizes error text`() {
+        val basic = XMediaExtractor.formatMmrFailureDiag(
+            mmrFrames = 0,
+            metaDurMs = 4720L,
+            metaFrames = 59,
+            rawNulls = 32,
+            scaleNulls = 0
+        )
+        assertEquals("mmrFrames:0(d=4720,f=59,rn=32,sn=0)", basic)
+
+        val full = XMediaExtractor.formatMmrFailureDiag(
+            mmrFrames = 1,
+            metaDurMs = 4720L,
+            metaFrames = 59,
+            rawNulls = 30,
+            scaleNulls = 1,
+            rawCfg = "HARDWARE",
+            firstErr = "IllegalStateException: bad|state,\nline2",
+            mcDiag = "f=0/out=3/noImg=3"
+        )
+        assertEquals(
+            "mmrFrames:1(d=4720,f=59,rn=30,sn=1,cfg=HARDWARE,err=IllegalStateException:_bad_state_line2,mc=f=0/out=3/noImg=3)",
+            full
+        )
+        assertFalse('\n' in full)
+        assertFalse('|' in full)
+    }
 }

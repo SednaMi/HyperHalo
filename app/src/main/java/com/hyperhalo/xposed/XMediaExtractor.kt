@@ -3,7 +3,12 @@ package com.hyperhalo.xposed
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.RectF
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
@@ -21,6 +26,7 @@ import java.lang.ref.Reference
 import java.lang.reflect.Modifier
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -815,7 +821,7 @@ object XMediaExtractor {
         val (exoFile, exoErr) = lookupTweetVideoInExoDbWithReason(appCtx, tweetVideoUrl)
         if (exoFile != null && !isCancelled()) {
             val exoDurHint = MotionPhotoMuxer.inspectMp4File(exoFile).durationMs
-            val (gifBytes, encErr) = encodeTweetVideoMp4ToGifWithReason(exoFile, isCancelled, exoDurHint)
+            val (gifBytes, encErr) = encodeTweetVideoMp4ToGifWithReason(exoFile, isCancelled, exoDurHint, appCtx.cacheDir)
             if (gifBytes != null) {
                 synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
                 lastGifErrorValue = ""
@@ -847,7 +853,8 @@ object XMediaExtractor {
                             val (gifBytes, encErr) = encodeTweetVideoMp4ToGifWithReason(
                                 tmp,
                                 isCancelled,
-                                inspection.durationMs
+                                inspection.durationMs,
+                                appCtx.cacheDir
                             )
                             if (gifBytes != null) {
                                 synchronized(gifCacheLock) { encodedGifCache[tweetVideoUrl] = gifBytes }
@@ -1002,111 +1009,427 @@ object XMediaExtractor {
         return directRes
     }
 
+    internal data class ArgbFrame(
+        val pixels: IntArray,
+        val width: Int,
+        val height: Int
+    )
+
+    internal fun formatMmrFailureDiag(
+        mmrFrames: Int,
+        metaDurMs: Long,
+        metaFrames: Int,
+        rawNulls: Int,
+        scaleNulls: Int,
+        rawCfg: String = "",
+        firstErr: String = "",
+        mcDiag: String = ""
+    ): String {
+        val sb = StringBuilder(96)
+        sb.append("mmrFrames:").append(mmrFrames)
+        sb.append("(d=").append(metaDurMs)
+        sb.append(",f=").append(metaFrames)
+        sb.append(",rn=").append(rawNulls)
+        sb.append(",sn=").append(scaleNulls)
+        if (rawCfg.isNotBlank()) {
+            sb.append(",cfg=").append(sanitizeDiagText(rawCfg, 24))
+        }
+        if (firstErr.isNotBlank()) {
+            sb.append(",err=").append(sanitizeDiagText(firstErr, 60))
+        }
+        if (mcDiag.isNotBlank()) {
+            sb.append(",mc=").append(sanitizeDiagText(mcDiag, 60))
+        }
+        sb.append(')')
+        return sb.toString()
+    }
+
+    private fun sanitizeDiagText(text: String, maxLen: Int): String {
+        if (text.isEmpty()) return ""
+        val sb = StringBuilder(min(text.length, maxLen))
+        var lastWasSep = false
+        for (ch in text) {
+            if (sb.length >= maxLen) break
+            val mapped = when (ch) {
+                '\r', '\n', '\t', ' ', '|', ',', '(', ')' -> {
+                    if (lastWasSep) continue
+                    lastWasSep = true
+                    '_'
+                }
+                else -> {
+                    lastWasSep = false
+                    ch
+                }
+            }
+            sb.append(mapped)
+        }
+        return sb.toString().trim('_')
+    }
+
+    private fun formatThrowableDiag(t: Throwable): String {
+        val name = t.javaClass.simpleName.ifBlank { "Throwable" }
+        val msg = t.message?.trim().orEmpty()
+        return if (msg.isNotEmpty()) "$name:$msg" else name
+    }
+
+    /**
+     * Converts a YUV_420_888 frame (with arbitrary rowStride/pixelStride and optional crop/rotation)
+     * into a downscaled `ARGB_8888` pixel buffer whose longest side is at most [maxSide].
+     * Pure JVM function so it can be unit tested without Android framework dependencies.
+     */
+    internal fun yuv420ToScaledArgb(
+        yPlane: ByteArray,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uPlane: ByteArray,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vPlane: ByteArray,
+        vRowStride: Int,
+        vPixelStride: Int,
+        srcWidth: Int,
+        srcHeight: Int,
+        maxSide: Int,
+        rotationDeg: Int = 0,
+        cropLeft: Int = 0,
+        cropTop: Int = 0
+    ): ArgbFrame? {
+        if (srcWidth <= 0 || srcHeight <= 0 || maxSide <= 0) return null
+        if (yRowStride <= 0 || yPixelStride <= 0 ||
+            uRowStride <= 0 || uPixelStride <= 0 ||
+            vRowStride <= 0 || vPixelStride <= 0
+        ) return null
+        if (cropLeft < 0 || cropTop < 0) return null
+        if (yPlane.isEmpty() || uPlane.isEmpty() || vPlane.isEmpty()) return null
+
+        val maxPx = cropLeft + srcWidth - 1
+        val maxPy = cropTop + srcHeight - 1
+        val maxCx = maxPx ushr 1
+        val maxCy = maxPy ushr 1
+        val maxYIdx = maxPy * yRowStride + maxPx * yPixelStride
+        val maxUIdx = maxCy * uRowStride + maxCx * uPixelStride
+        val maxVIdx = maxCy * vRowStride + maxCx * vPixelStride
+        if (maxYIdx < 0 || maxYIdx >= yPlane.size ||
+            maxUIdx < 0 || maxUIdx >= uPlane.size ||
+            maxVIdx < 0 || maxVIdx >= vPlane.size
+        ) return null
+
+        val normRot = when ((((rotationDeg % 360) + 360) % 360 + 45) / 90 * 90 % 360) {
+            90 -> 90
+            180 -> 180
+            270 -> 270
+            else -> 0
+        }
+        val rotW = if (normRot == 90 || normRot == 270) srcHeight else srcWidth
+        val rotH = if (normRot == 90 || normRot == 270) srcWidth else srcHeight
+        val longest = max(rotW, rotH)
+        val outW: Int
+        val outH: Int
+        if (longest > maxSide) {
+            val scale = maxSide.toFloat() / longest.toFloat()
+            outW = (rotW * scale).roundToInt().coerceAtLeast(1)
+            outH = (rotH * scale).roundToInt().coerceAtLeast(1)
+        } else {
+            outW = rotW
+            outH = rotH
+        }
+
+        val out = IntArray(outW * outH)
+        var outIdx = 0
+        for (dy in 0 until outH) {
+            val ry = (((dy + 0.5f) * rotH) / outH).toInt().coerceIn(0, rotH - 1)
+            for (dx in 0 until outW) {
+                val rx = (((dx + 0.5f) * rotW) / outW).toInt().coerceIn(0, rotW - 1)
+                val sx: Int
+                val sy: Int
+                when (normRot) {
+                    90 -> {
+                        sx = ry
+                        sy = srcHeight - 1 - rx
+                    }
+                    180 -> {
+                        sx = srcWidth - 1 - rx
+                        sy = srcHeight - 1 - ry
+                    }
+                    270 -> {
+                        sx = srcWidth - 1 - ry
+                        sy = rx
+                    }
+                    else -> {
+                        sx = rx
+                        sy = ry
+                    }
+                }
+                val px = cropLeft + sx
+                val py = cropTop + sy
+                val yIdx = py * yRowStride + px * yPixelStride
+                val cx = px ushr 1
+                val cy = py ushr 1
+                val uIdx = cy * uRowStride + cx * uPixelStride
+                val vIdx = cy * vRowStride + cx * vPixelStride
+
+                val y = (yPlane[yIdx].toInt() and 0xFF) - 16
+                val u = (uPlane[uIdx].toInt() and 0xFF) - 128
+                val v = (vPlane[vIdx].toInt() and 0xFF) - 128
+                val y1192 = 1192 * (if (y < 0) 0 else y)
+                var r = (y1192 + 1634 * v) shr 10
+                var g = (y1192 - 833 * v - 400 * u) shr 10
+                var b = (y1192 + 2066 * u) shr 10
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+                out[outIdx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return ArgbFrame(out, outW, outH)
+    }
+
     /**
      * Decodes frames directly from a progressive MP4 file (e.g. `.v3.exo` starting at byte 0 with
-     * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] using a `FileDescriptor` and
-     * encodes them to looping `GIF89a` bytes using [Gif89Encoder.encodeBitmaps].
+     * `ftypiso5` + `moov` + `avc1`) via [MediaMetadataRetriever] (with an open `FileDescriptor`
+     * kept alive until after `release()`, plus a `.mp4`-suffixed temp fallback) and falls back to
+     * headless [MediaExtractor] + [MediaCodec] YUV_420_888 decoding when MMR yields `< 2` frames.
      */
     private fun encodeTweetVideoMp4ToGifWithReason(
         mp4File: File,
         isCancelled: () -> Boolean,
-        fallbackDurationMs: Long = 0L
+        fallbackDurationMs: Long = 0L,
+        tempDir: File? = null
     ): Pair<ByteArray?, String> {
-        if (!mp4File.isFile || mp4File.length() !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) {
-            return null to "inspectFail:len=${mp4File.length()}"
+        val fileLen = mp4File.length()
+        if (!mp4File.isFile || fileLen !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) {
+            return null to "inspectFail:len=$fileLen"
         }
         if (isCancelled()) return null to "cancelled"
+
         val retriever = MediaMetadataRetriever()
+        var mmrFis: FileInputStream? = null
+        var mmrTempMp4: File? = null
         val bitmaps = ArrayList<Pair<Bitmap, Int>>(MAX_GIF_FRAMES)
-        try {
-            try {
-                FileInputStream(mp4File).use { fis ->
-                    retriever.setDataSource(fis.fd)
+
+        var metaDurMs = 0L
+        var metaFrames = 0
+        var rawNulls = 0
+        var scaleNulls = 0
+        var rawCfg = ""
+        var firstErr = ""
+
+        fun recordErr(t: Throwable) {
+            if (firstErr.isEmpty()) firstErr = formatThrowableDiag(t)
+        }
+
+        fun recordErrMsg(msg: String) {
+            if (firstErr.isEmpty() && msg.isNotBlank()) firstErr = msg
+        }
+
+        fun recycleAndClear() {
+            for ((bmp, _) in bitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            bitmaps.clear()
+        }
+
+        fun ensureMp4TempCopy(): File? {
+            if (mp4File.name.lowercase(Locale.US).endsWith(".mp4")) return mp4File
+            mmrTempMp4?.takeIf { it.isFile }?.let { return it }
+            val dir = tempDir?.takeIf { it.isDirectory } ?: mp4File.parentFile
+            val created = runCatching { File.createTempFile("hh_x_mmr_", ".mp4", dir) }.getOrNull()
+                ?: return null
+            return try {
+                mp4File.inputStream().use { input ->
+                    created.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
                 }
+                mmrTempMp4 = created
+                created
             } catch (t: Throwable) {
-                return null to "mmrOpen:${t.javaClass.simpleName}"
+                recordErr(t)
+                runCatching { created.delete() }
+                null
+            }
+        }
+
+        var mmrOpened = false
+        try {
+            // Keep FileInputStream open until AFTER retriever.release()
+            try {
+                val fis = FileInputStream(mp4File)
+                mmrFis = fis
+                retriever.setDataSource(fis.fd, 0L, fileLen)
+                mmrOpened = true
+            } catch (t: Throwable) {
+                recordErr(t)
+                runCatching { mmrFis?.close() }
+                mmrFis = null
+                val fallbackPathFile = ensureMp4TempCopy()
+                if (fallbackPathFile != null) {
+                    try {
+                        retriever.setDataSource(fallbackPathFile.absolutePath)
+                        mmrOpened = true
+                    } catch (t2: Throwable) {
+                        recordErr(t2)
+                    }
+                }
             }
 
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.takeIf { it > 0L } ?: fallbackDurationMs.coerceAtLeast(0L)
-            if (durationMs > MAX_GIF_DURATION_MS) return null to "mmrDur:$durationMs"
-            val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 } ?: 0
-
-            val totalDeadlineMs = SystemClock.uptimeMillis() + 4500L
-            val pass1DeadlineMs = SystemClock.uptimeMillis() + 2600L
-
-            // Pass 1: exact frame-index sampling when frame count is available
-            if (frameCount in 2..900 && !isCancelled()) {
-                val perFrameMs = if (durationMs > 0L) {
-                    (durationMs / frameCount).toInt().coerceIn(20, 1000)
-                } else {
-                    DEFAULT_GIF_DELAY_MS
+            if (mmrOpened) {
+                metaDurMs = runCatching {
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L } ?: 0L
+                }.getOrElse {
+                    recordErr(it)
+                    0L
                 }
-                val schedule = buildUniformFrameSchedule(frameCount, MAX_GIF_FRAMES, perFrameMs)
-                for ((idx, delayMs) in schedule) {
-                    if (isCancelled() || SystemClock.uptimeMillis() > pass1DeadlineMs) break
-                    val raw = runCatching { retriever.getFrameAtIndex(idx) }.getOrNull() ?: continue
-                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
+                val durationMs = if (metaDurMs > 0L) metaDurMs else fallbackDurationMs.coerceAtLeast(0L)
+                if (durationMs > MAX_GIF_DURATION_MS) return null to "mmrDur:$durationMs"
+                metaFrames = runCatching {
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                        ?.toIntOrNull()
+                        ?.takeIf { it > 0 } ?: 0
+                }.getOrElse {
+                    recordErr(it)
+                    0
+                }
+
+                val totalDeadlineMs = SystemClock.uptimeMillis() + 4500L
+                val pass1DeadlineMs = SystemClock.uptimeMillis() + 2600L
+
+                fun consumeRawFrame(raw: Bitmap?, delayMs: Int) {
+                    if (raw == null) {
+                        rawNulls++
+                        return
+                    }
+                    if (rawCfg.isEmpty()) {
+                        rawCfg = runCatching { raw.config?.name }.getOrNull().orEmpty().ifBlank { "null" }
+                    }
+                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) { err -> recordErrMsg(err) }
+                    if (scaled == null) {
+                        scaleNulls++
+                        return
+                    }
                     bitmaps += scaled to delayMs
                 }
-            }
 
-            fun recycleAndClear() {
-                for ((bmp, _) in bitmaps) {
-                    if (!bmp.isRecycled) bmp.recycle()
+                // Pass 1: exact frame-index sampling when frame count is available
+                if (metaFrames in 2..900 && !isCancelled()) {
+                    val perFrameMs = if (durationMs > 0L) {
+                        (durationMs / metaFrames).toInt().coerceIn(20, 1000)
+                    } else {
+                        DEFAULT_GIF_DELAY_MS
+                    }
+                    val schedule = buildUniformFrameSchedule(metaFrames, MAX_GIF_FRAMES, perFrameMs)
+                    for ((idx, delayMs) in schedule) {
+                        if (isCancelled() || SystemClock.uptimeMillis() > pass1DeadlineMs) break
+                        val raw = try {
+                            retriever.getFrameAtIndex(idx)
+                        } catch (t: Throwable) {
+                            recordErr(t)
+                            null
+                        }
+                        consumeRawFrame(raw, delayMs)
+                    }
                 }
-                bitmaps.clear()
-            }
 
-            // Pass 2: scaled timestamp sampling with OPTION_CLOSEST
-            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
-                recycleAndClear()
-                val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 100L).toInt()))
-                val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(40f)
-                for (i in 0 until sampleCount) {
-                    if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
-                    val timeUs = (i * stepMs * 1000f).toLong()
-                    val raw = runCatching {
-                        retriever.getScaledFrameAtTime(
-                            timeUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST,
-                            MAX_GIF_SIDE,
-                            MAX_GIF_SIDE
-                        )
-                    }.getOrNull() ?: continue
-                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
-                    bitmaps += scaled to stepMs.roundToInt().coerceIn(20, 2000)
+                // Pass 2: scaled timestamp sampling with OPTION_CLOSEST
+                if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+                    recycleAndClear()
+                    val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 100L).toInt()))
+                    val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(40f)
+                    for (i in 0 until sampleCount) {
+                        if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
+                        val timeUs = (i * stepMs * 1000f).toLong()
+                        val raw = try {
+                            retriever.getScaledFrameAtTime(
+                                timeUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST,
+                                MAX_GIF_SIDE,
+                                MAX_GIF_SIDE
+                            )
+                        } catch (t: Throwable) {
+                            recordErr(t)
+                            null
+                        }
+                        consumeRawFrame(raw, stepMs.roundToInt().coerceIn(20, 2000))
+                    }
+                }
+
+                // Pass 3: keyframe fallback with OPTION_CLOSEST_SYNC (scaled -> full frame)
+                if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+                    recycleAndClear()
+                    val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 150L).toInt()))
+                    val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(50f)
+                    for (i in 0 until sampleCount) {
+                        if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
+                        val timeUs = (i * stepMs * 1000f).toLong()
+                        val raw = try {
+                            retriever.getScaledFrameAtTime(
+                                timeUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                MAX_GIF_SIDE,
+                                MAX_GIF_SIDE
+                            )
+                        } catch (t: Throwable) {
+                            recordErr(t)
+                            null
+                        } ?: try {
+                            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        } catch (t: Throwable) {
+                            recordErr(t)
+                            null
+                        }
+                        consumeRawFrame(raw, stepMs.roundToInt().coerceIn(20, 2000))
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            recordErr(t)
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { mmrFis?.close() }
+        }
 
-            // Pass 3: keyframe fallback with OPTION_CLOSEST_SYNC (scaled -> full frame)
-            if (bitmaps.size < 2 && durationMs >= 100L && !isCancelled()) {
+        val mmrFrameCount = bitmaps.size
+        var mcDiag = ""
+
+        try {
+            if (isCancelled()) return null to "cancelled"
+
+            // Fallback: headless MediaExtractor + MediaCodec YUV_420_888 decoding when MMR yields < 2 frames
+            if (bitmaps.size < 2) {
                 recycleAndClear()
-                val sampleCount = min(MAX_GIF_FRAMES, max(2, (durationMs / 150L).toInt()))
-                val stepMs = (durationMs.toFloat() / sampleCount.toFloat()).coerceAtLeast(50f)
-                for (i in 0 until sampleCount) {
-                    if (isCancelled() || SystemClock.uptimeMillis() > totalDeadlineMs) break
-                    val timeUs = (i * stepMs * 1000f).toLong()
-                    val raw = runCatching {
-                        retriever.getScaledFrameAtTime(
-                            timeUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            MAX_GIF_SIDE,
-                            MAX_GIF_SIDE
-                        )
-                    }.getOrNull() ?: runCatching {
-                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    }.getOrNull() ?: continue
-                    val scaled = scaleAndRecycle(raw, MAX_GIF_SIDE) ?: continue
-                    bitmaps += scaled to stepMs.roundToInt().coerceIn(20, 2000)
+                val effectiveDurMs = if (metaDurMs > 0L) metaDurMs else fallbackDurationMs.coerceAtLeast(0L)
+                val (mcFrames, diag) = decodeFramesWithMediaCodec(
+                    mp4File = mp4File,
+                    isCancelled = isCancelled,
+                    fallbackDurationMs = effectiveDurMs,
+                    tempDir = tempDir,
+                    existingMp4Temp = mmrTempMp4
+                )
+                mcDiag = diag
+                if (mcFrames.size >= 2) {
+                    bitmaps.addAll(mcFrames)
+                } else {
+                    for ((bmp, _) in mcFrames) {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
                 }
             }
 
             if (isCancelled()) return null to "cancelled"
-            if (bitmaps.size < 2) return null to "mmrFrames:${bitmaps.size}"
+            if (bitmaps.size < 2) {
+                return null to formatMmrFailureDiag(
+                    mmrFrames = mmrFrameCount,
+                    metaDurMs = metaDurMs,
+                    metaFrames = metaFrames,
+                    rawNulls = rawNulls,
+                    scaleNulls = scaleNulls,
+                    rawCfg = rawCfg,
+                    firstErr = firstErr,
+                    mcDiag = mcDiag
+                )
+            }
             val gifBytes = Gif89Encoder.encodeBitmaps(bitmaps, maxSide = MAX_GIF_SIDE)
             if (!isValidGif89aBytes(gifBytes)) {
                 return null to "gifEnc:len=${gifBytes.size}"
@@ -1115,10 +1438,346 @@ object XMediaExtractor {
         } catch (t: Throwable) {
             return null to "gifEnc:${t.javaClass.simpleName}"
         } finally {
-            for ((bmp, _) in bitmaps) {
-                if (!bmp.isRecycled) bmp.recycle()
+            recycleAndClear()
+            mmrTempMp4?.let { runCatching { it.delete() } }
+        }
+    }
+
+    /**
+     * Headless `MediaExtractor` + `MediaCodec` (`COLOR_FormatYUV420Flexible`) decoder fallback.
+     * Returns evenly spaced scaled `ARGB_8888` bitmaps (up to [MAX_GIF_FRAMES]) plus a compact
+     * diagnostic string explaining the outcome if fewer than 2 frames were decoded.
+     */
+    private fun decodeFramesWithMediaCodec(
+        mp4File: File,
+        isCancelled: () -> Boolean,
+        fallbackDurationMs: Long,
+        tempDir: File? = null,
+        existingMp4Temp: File? = null
+    ): Pair<List<Pair<Bitmap, Int>>, String> {
+        val fileLen = mp4File.length()
+        if (!mp4File.isFile || fileLen !in MIN_GIF_MP4_BYTES..MAX_GIF_MP4_BYTES) {
+            return emptyList<Pair<Bitmap, Int>>() to "badLen=$fileLen"
+        }
+        val extractor = MediaExtractor()
+        var fis: FileInputStream? = null
+        var ownedTempMp4: File? = null
+        var codec: MediaCodec? = null
+        var codecStarted = false
+        val frames = ArrayList<Pair<Bitmap, Int>>(MAX_GIF_FRAMES)
+        var outCount = 0
+        var nullImgCount = 0
+        var mcErr = ""
+
+        fun recordMcErr(t: Throwable) {
+            if (mcErr.isEmpty()) mcErr = formatThrowableDiag(t)
+        }
+
+        fun copyPlaneBytes(buf: ByteBuffer, reusable: ByteArray?): ByteArray {
+            val dup = buf.duplicate()
+            val rem = dup.remaining()
+            val arr = if (reusable != null && reusable.size >= rem) reusable else ByteArray(rem)
+            dup.get(arr, 0, rem)
+            return arr
+        }
+
+        try {
+            var opened = false
+            try {
+                val stream = FileInputStream(mp4File)
+                fis = stream
+                extractor.setDataSource(stream.fd, 0L, fileLen)
+                opened = true
+            } catch (t: Throwable) {
+                recordMcErr(t)
+                runCatching { fis?.close() }
+                fis = null
+                val pathFile = when {
+                    mp4File.name.lowercase(Locale.US).endsWith(".mp4") -> mp4File
+                    existingMp4Temp?.isFile == true -> existingMp4Temp
+                    else -> {
+                        val dir = tempDir?.takeIf { it.isDirectory } ?: mp4File.parentFile
+                        runCatching { File.createTempFile("hh_x_mc_", ".mp4", dir) }.getOrNull()?.also { tmp ->
+                            try {
+                                mp4File.inputStream().use { input ->
+                                    tmp.outputStream().use { output -> input.copyTo(output) }
+                                }
+                                ownedTempMp4 = tmp
+                            } catch (ct: Throwable) {
+                                recordMcErr(ct)
+                                runCatching { tmp.delete() }
+                            }
+                        }
+                    }
+                }
+                if (pathFile != null && pathFile.isFile) {
+                    try {
+                        extractor.setDataSource(pathFile.absolutePath)
+                        opened = true
+                    } catch (t2: Throwable) {
+                        recordMcErr(t2)
+                    }
+                }
             }
-            runCatching { retriever.release() }
+            if (!opened) return emptyList<Pair<Bitmap, Int>>() to "open:$mcErr"
+
+            var videoTrack = -1
+            var trackFormat: MediaFormat? = null
+            var mime = ""
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val trackMime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (trackMime.startsWith("video/")) {
+                    videoTrack = i
+                    trackFormat = fmt
+                    mime = trackMime
+                    break
+                }
+            }
+            if (videoTrack < 0 || trackFormat == null || mime.isEmpty()) {
+                return emptyList<Pair<Bitmap, Int>>() to "noTrack"
+            }
+
+            extractor.selectTrack(videoTrack)
+
+            var curWidth = if (trackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+                trackFormat.getInteger(MediaFormat.KEY_WIDTH)
+            } else 0
+            var curHeight = if (trackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+                trackFormat.getInteger(MediaFormat.KEY_HEIGHT)
+            } else 0
+            var curCropLeft = 0
+            var curCropTop = 0
+            var curCropWidth = curWidth
+            var curCropHeight = curHeight
+            val rotationDeg = if (trackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                runCatching { trackFormat.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
+            } else 0
+            val trackDurMs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                (runCatching { trackFormat.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L) / 1000L)
+                    .coerceAtLeast(0L)
+            } else 0L
+            val durationMs = if (trackDurMs > 0L) trackDurMs else fallbackDurationMs.coerceAtLeast(0L)
+            if (durationMs > MAX_GIF_DURATION_MS) {
+                return emptyList<Pair<Bitmap, Int>>() to "dur=$durationMs"
+            }
+
+            trackFormat.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            )
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(trackFormat, null, null, 0)
+            codec.start()
+            codecStarted = true
+
+            val targetCount = if (durationMs >= 100L) {
+                min(MAX_GIF_FRAMES, max(2, (durationMs / 100L).toInt()))
+            } else {
+                MAX_GIF_FRAMES
+            }
+            val stepMs = if (durationMs >= 100L) {
+                (durationMs.toFloat() / targetCount.toFloat()).coerceAtLeast(40f)
+            } else {
+                DEFAULT_GIF_DELAY_MS.toFloat()
+            }
+            val targetTimesUs = if (durationMs >= 100L) {
+                LongArray(targetCount) { idx -> (idx * stepMs * 1000f).toLong() }
+            } else null
+            val defaultDelayMs = stepMs.roundToInt().coerceIn(20, 2000)
+
+            val deadlineMs = SystemClock.uptimeMillis() + 4500L
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputEos = false
+            var outputEos = false
+            var nextTargetIdx = 0
+            var lastCapturedPtsUs = -1L
+            var yBuf: ByteArray? = null
+            var uBuf: ByteArray? = null
+            var vBuf: ByteArray? = null
+            var tryAgainLoops = 0
+
+            while (!outputEos && !isCancelled() && SystemClock.uptimeMillis() <= deadlineMs &&
+                frames.size < MAX_GIF_FRAMES
+            ) {
+                if (!inputEos) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        } else {
+                            codec.queueInputBuffer(
+                                inIdx, 0, 0, 0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputEos = true
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = runCatching { codec.outputFormat }.getOrNull()
+                        if (fmt != null) {
+                            if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                                curWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                            }
+                            if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                curHeight = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                            }
+                            if (fmt.containsKey("crop-left") && fmt.containsKey("crop-right") &&
+                                fmt.containsKey("crop-top") && fmt.containsKey("crop-bottom")
+                            ) {
+                                val cl = fmt.getInteger("crop-left")
+                                val cr = fmt.getInteger("crop-right")
+                                val ct = fmt.getInteger("crop-top")
+                                val cb = fmt.getInteger("crop-bottom")
+                                if (cr >= cl && cb >= ct) {
+                                    curCropLeft = cl
+                                    curCropTop = ct
+                                    curCropWidth = cr - cl + 1
+                                    curCropHeight = cb - ct + 1
+                                }
+                            } else {
+                                curCropLeft = 0
+                                curCropTop = 0
+                                curCropWidth = curWidth
+                                curCropHeight = curHeight
+                            }
+                        }
+                        tryAgainLoops = 0
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        tryAgainLoops++
+                        if (inputEos && tryAgainLoops > 40) break
+                    }
+                    outIdx >= 0 -> {
+                        tryAgainLoops = 0
+                        val ptsUs = bufferInfo.presentationTimeUs
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        if (bufferInfo.size > 0) {
+                            outCount++
+                            val shouldCapture = if (targetTimesUs == null) {
+                                frames.size < MAX_GIF_FRAMES
+                            } else if (nextTargetIdx < targetTimesUs.size && ptsUs >= targetTimesUs[nextTargetIdx]) {
+                                while (nextTargetIdx < targetTimesUs.size && ptsUs >= targetTimesUs[nextTargetIdx]) {
+                                    nextTargetIdx++
+                                }
+                                true
+                            } else {
+                                frames.isEmpty()
+                            }
+
+                            if (shouldCapture) {
+                                val image = runCatching { codec.getOutputImage(outIdx) }.getOrElse {
+                                    recordMcErr(it)
+                                    null
+                                }
+                                if (image == null) {
+                                    nullImgCount++
+                                } else {
+                                    try {
+                                        val planes = image.planes
+                                        if (planes != null && planes.size >= 3) {
+                                            yBuf = copyPlaneBytes(planes[0].buffer, yBuf)
+                                            uBuf = copyPlaneBytes(planes[1].buffer, uBuf)
+                                            vBuf = copyPlaneBytes(planes[2].buffer, vBuf)
+                                            val crop = runCatching { image.cropRect }.getOrNull()
+                                            val srcW = crop?.width()?.takeIf { it > 0 }
+                                                ?: curCropWidth.takeIf { it > 0 }
+                                                ?: image.width.takeIf { it > 0 }
+                                                ?: curWidth
+                                            val srcH = crop?.height()?.takeIf { it > 0 }
+                                                ?: curCropHeight.takeIf { it > 0 }
+                                                ?: image.height.takeIf { it > 0 }
+                                                ?: curHeight
+                                            val cropL = crop?.left?.coerceAtLeast(0) ?: curCropLeft.coerceAtLeast(0)
+                                            val cropT = crop?.top?.coerceAtLeast(0) ?: curCropTop.coerceAtLeast(0)
+                                            val argb = yuv420ToScaledArgb(
+                                                yPlane = yBuf,
+                                                yRowStride = planes[0].rowStride,
+                                                yPixelStride = planes[0].pixelStride,
+                                                uPlane = uBuf,
+                                                uRowStride = planes[1].rowStride,
+                                                uPixelStride = planes[1].pixelStride,
+                                                vPlane = vBuf,
+                                                vRowStride = planes[2].rowStride,
+                                                vPixelStride = planes[2].pixelStride,
+                                                srcWidth = srcW,
+                                                srcHeight = srcH,
+                                                maxSide = MAX_GIF_SIDE,
+                                                rotationDeg = rotationDeg,
+                                                cropLeft = cropL,
+                                                cropTop = cropT
+                                            )
+                                            if (argb != null) {
+                                                val bmp = Bitmap.createBitmap(
+                                                    argb.pixels,
+                                                    argb.width,
+                                                    argb.height,
+                                                    Bitmap.Config.ARGB_8888
+                                                )
+                                                if (frames.isNotEmpty() && lastCapturedPtsUs >= 0L && ptsUs > lastCapturedPtsUs) {
+                                                    val prevIdx = frames.lastIndex
+                                                    val prevDelay = ((ptsUs - lastCapturedPtsUs) / 1000L)
+                                                        .toInt()
+                                                        .coerceIn(20, 2000)
+                                                    frames[prevIdx] = frames[prevIdx].first to prevDelay
+                                                }
+                                                frames += bmp to defaultDelayMs
+                                                lastCapturedPtsUs = ptsUs
+                                            }
+                                        }
+                                    } finally {
+                                        runCatching { image.close() }
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if (isEos) outputEos = true
+                    }
+                }
+            }
+
+            if (isCancelled()) {
+                for ((bmp, _) in frames) if (!bmp.isRecycled) bmp.recycle()
+                return emptyList<Pair<Bitmap, Int>>() to "cancelled"
+            }
+
+            val diag = if (frames.size >= 2) {
+                ""
+            } else {
+                buildString {
+                    append("f=").append(frames.size)
+                    append("/out=").append(outCount)
+                    if (nullImgCount > 0) append("/noImg=").append(nullImgCount)
+                    if (mcErr.isNotEmpty()) append("/err=").append(sanitizeDiagText(mcErr, 40))
+                }
+            }
+            return frames to diag
+        } catch (t: Throwable) {
+            recordMcErr(t)
+            for ((bmp, _) in frames) if (!bmp.isRecycled) bmp.recycle()
+            return emptyList<Pair<Bitmap, Int>>() to "err=${sanitizeDiagText(mcErr, 48)}"
+        } finally {
+            if (codecStarted) runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+            runCatching { fis?.close() }
+            ownedTempMp4?.let { runCatching { it.delete() } }
         }
     }
 
@@ -1146,13 +1805,42 @@ object XMediaExtractor {
         return out
     }
 
-    private fun scaleAndRecycle(src: Bitmap, maxSide: Int): Bitmap? {
-        if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+    private fun scaleAndRecycle(
+        src: Bitmap,
+        maxSide: Int,
+        onError: ((String) -> Unit)? = null
+    ): Bitmap? {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) {
+            onError?.invoke("scale:invalidSrc")
+            return null
+        }
         val longest = max(src.width, src.height)
         val swSrc = if (src.config == Bitmap.Config.HARDWARE) {
-            val copy = runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            val copy = try {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (t: Throwable) {
+                onError?.invoke("hwCopy:${formatThrowableDiag(t)}")
+                null
+            }
+            val drawn = copy ?: try {
+                val bmp = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                try {
+                    Canvas(bmp).drawBitmap(src, 0f, 0f, null)
+                    bmp
+                } catch (dt: Throwable) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    throw dt
+                }
+            } catch (t: Throwable) {
+                onError?.invoke("hwCanvas:${formatThrowableDiag(t)}")
+                null
+            }
             if (!src.isRecycled) src.recycle()
-            copy ?: return null
+            if (drawn == null) {
+                onError?.invoke("hwCopy:null")
+                return null
+            }
+            drawn
         } else {
             src
         }
@@ -1160,11 +1848,15 @@ object XMediaExtractor {
         val scale = maxSide.toFloat() / longest.toFloat()
         val w = (swSrc.width * scale).roundToInt().coerceAtLeast(1)
         val h = (swSrc.height * scale).roundToInt().coerceAtLeast(1)
-        return runCatching {
+        return try {
             val scaled = Bitmap.createScaledBitmap(swSrc, w, h, true)
             if (scaled !== swSrc && !swSrc.isRecycled) swSrc.recycle()
             scaled
-        }.getOrNull()
+        } catch (t: Throwable) {
+            onError?.invoke("scale:${formatThrowableDiag(t)}")
+            if (!swSrc.isRecycled) swSrc.recycle()
+            null
+        }
     }
 
     // ---- R8-Proof PlayerView / AsyncSurfaceTextureView / ExoPlayer Inspection ----
