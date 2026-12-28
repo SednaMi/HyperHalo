@@ -176,9 +176,11 @@ object LivePhotoExtractor {
     private val URL_EXTRACT_REGEX = Regex("""https?://[^\s"'<>\\)\]]{10,1500}""")
     private val DOUYIN_VID_REGEX = Regex("""(?<![0-9a-z])(v[0-9a-z]{20,40})(?![0-9a-z])""", RegexOption.IGNORE_CASE)
     private val COOLAPK_LIVEPIC_STATIC_REGEX = Regex(
-        """https?://[^\s"'<>\\]+livepic[^\s"'<>\\]*@\d+x\d+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>\\]*)?""",
+        """https?://[^\s"'<>\\]+livepic[^\s"'<>\\]*@\d+x\d+\.(?:jpg|jpeg|png|webp)(?:\.[a-z]+)?(?:\?[^\s"'<>\\]*)?""",
         RegexOption.IGNORE_CASE
     )
+    private val COOLAPK_LIVEPIC_DIM_REGEX = Regex("""@(\d{2,5})x(\d{2,5})\.""")
+    private val COOLAPK_THUMB_SUFFIX_REGEX = Regex("""\.(?:s|m|xs|t|n)\.(?:jpg|jpeg|png|webp)$|\.thumbnail$""", RegexOption.IGNORE_CASE)
     private val EXO_CHUNK_NAME_REGEX = Regex("""^(\d+)\.(\d+)\.(\d+)\.v3\.exo$""")
     private val XHS_HEX_STREAM_ID_REGEX = Regex("""(?<![0-9a-fA-F])([0-9a-fA-F]{24,36})(?:_(\d+))?(?![0-9a-fA-F])""")
     private val DOUYIN_IMAGE_HOST_REGEX = Regex("""(?:douyinpic\.com|byteimg\.com|p\d+-sign\.|tplv-)""", RegexOption.IGNORE_CASE)
@@ -321,6 +323,7 @@ object LivePhotoExtractor {
                 val actName = unwrapActivity(view.context)?.javaClass?.name.orEmpty()
                 return actName.contains("PhotoPreview", ignoreCase = true) ||
                     actName.contains("ImagePreview", ignoreCase = true) ||
+                    actName.contains("PhotoView", ignoreCase = true) ||
                     actName.contains("LivePhoto", ignoreCase = true)
             }
             return true
@@ -348,6 +351,7 @@ object LivePhotoExtractor {
             val actName = unwrapActivity(view.context)?.javaClass?.name.orEmpty()
             return actName.contains("PhotoPreview", ignoreCase = true) ||
                 actName.contains("ImagePreview", ignoreCase = true) ||
+                actName.contains("PhotoView", ignoreCase = true) ||
                 actName.contains("LivePhoto", ignoreCase = true)
         }
         return true
@@ -641,14 +645,16 @@ object LivePhotoExtractor {
                     if (method.isSynthetic || Modifier.isAbstract(method.modifiers)) continue
                     if (method.parameterTypes.any { it == String::class.java }) {
                         runCatching {
-                            xposed.hook(method).intercept { chain ->
-                                val res = chain.proceed()
-                                runCatching {
-                                    recordCoolapkStringsFromArgs(chain.args)
-                                    if (res is String) recordCoolapkUrlPairOrSingle(null, res)
-                                }
-                                res
+                        xposed.hook(method).intercept { chain ->
+                            val res = chain.proceed()
+                            runCatching {
+                                val combined = ArrayList<Any?>(chain.args.size + 1)
+                                combined.addAll(chain.args)
+                                if (res is String) combined.add(res)
+                                recordCoolapkStringsFromArgs(combined)
                             }
+                            res
+                        }
                             count++
                         }
                     }
@@ -2338,13 +2344,47 @@ object LivePhotoExtractor {
         recordCoolapkUrlPairOrSingle(staticUrl, dynamicUrl)
     }
 
+    internal fun normalizeCoolapkLivePicKey(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+        if (!lower.contains("coolapk") || !lower.contains("livepic")) return null
+        val noScheme = lower.substringAfter("://")
+        val noQuery = noScheme.substringBefore('?').substringBefore('#')
+        val withoutVideoExt = when {
+            noQuery.endsWith(".mp4") -> noQuery.removeSuffix(".mp4")
+            noQuery.endsWith(".mov") -> noQuery.removeSuffix(".mov")
+            else -> noQuery
+        }
+        val stripped = COOLAPK_THUMB_SUFFIX_REGEX.replace(withoutVideoExt, "")
+        return stripped.takeIf { it.contains("livepic") && it.length >= 16 }
+    }
+
+    internal fun parseCoolapkLivePicDimensions(url: String): Pair<Int, Int>? {
+        val m = COOLAPK_LIVEPIC_DIM_REGEX.find(url) ?: return null
+        val w = m.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val h = m.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return w to h
+    }
+
     private fun recordCoolapkUrlPairOrSingle(staticUrl: String?, dynamicUrl: String?) {
         val dyn = dynamicUrl?.trim()?.takeIf { isLikelyLivePhotoVideoUrl(it) }
-        val stat = staticUrl?.trim()?.takeIf { isCoolapkLivePicStaticUrl(it) }
+        var stat = staticUrl?.trim()?.takeIf { isCoolapkLivePicStaticUrl(it) }
+        if (stat == null && dyn != null) {
+            val derived = dyn.substringBefore('?').substringBefore('#').let { base ->
+                when {
+                    base.endsWith(".mp4", ignoreCase = true) -> base.dropLast(4)
+                    base.endsWith(".mov", ignoreCase = true) -> base.dropLast(4)
+                    else -> base
+                }
+            }
+            if (isCoolapkLivePicStaticUrl(derived)) stat = derived
+        }
         if (dyn != null) {
             recordVideoSource(dyn, cacheKey = stat.orEmpty())
         }
         if (stat != null && dyn != null) {
+            val normKey = normalizeCoolapkLivePicKey(stat)
             synchronized(coolapkMapLock) {
                 while (coolapkStaticToDynamic.size >= MAX_COOLAPK_URL_MAP) {
                     val eldest = coolapkStaticToDynamic.entries.iterator().next().key
@@ -2352,6 +2392,9 @@ object LivePhotoExtractor {
                 }
                 coolapkStaticToDynamic[stat] = dyn
                 coolapkStaticToDynamic[stat.substringBefore('?')] = dyn
+                if (normKey != null) {
+                    coolapkStaticToDynamic[normKey] = dyn
+                }
             }
         }
     }
@@ -2690,6 +2733,22 @@ object LivePhotoExtractor {
         val effectiveVid = videoId.ifEmpty {
             extractDouyinVideoId(cacheKey) ?: extractDouyinVideoId(value).orEmpty()
         }
+        if (isHttp && lower.contains("coolapk") && lower.contains("livepic") &&
+            (lower.substringBefore('?').endsWith(".mp4") || lower.substringBefore('?').endsWith(".mov"))
+        ) {
+            val derivedStat = value.substringBefore('?').substringBefore('#').dropLast(4)
+            if (isCoolapkLivePicStaticUrl(derivedStat)) {
+                val normKey = normalizeCoolapkLivePicKey(derivedStat)
+                synchronized(coolapkMapLock) {
+                    while (coolapkStaticToDynamic.size >= MAX_COOLAPK_URL_MAP) {
+                        val eldest = coolapkStaticToDynamic.entries.iterator().next().key
+                        coolapkStaticToDynamic.remove(eldest)
+                    }
+                    coolapkStaticToDynamic[derivedStat] = value
+                    if (normKey != null) coolapkStaticToDynamic[normKey] = value
+                }
+            }
+        }
         val now = safeUptimeMillis()
         synchronized(recentSourcesLock) {
             pruneRecentLocked(now)
@@ -2895,6 +2954,7 @@ object LivePhotoExtractor {
     private fun isConfirmedAnimatedGifView(view: View): Boolean {
         if (isAnimatedGifDrawableClassName(view.javaClass.name)) return true
         if (view is ImageView && isConfirmedAnimatedGifDrawable(view.drawable)) return true
+        if (runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)) return true
         return false
     }
 
@@ -3028,6 +3088,185 @@ object LivePhotoExtractor {
             cur = cur.parent as? ViewGroup
             up++
         }
+    }
+
+    private fun isBloatScanClassName(clsName: String): Boolean =
+        clsName.startsWith("java.lang.") ||
+            clsName.startsWith("java.util.concurrent.") ||
+            clsName.startsWith("kotlin.coroutines.") ||
+            clsName.startsWith("kotlinx.coroutines.") ||
+            clsName.startsWith("okhttp3.") ||
+            clsName.startsWith("androidx.lifecycle.") ||
+            clsName.startsWith("android.graphics.") ||
+            clsName.startsWith("android.content.") ||
+            clsName.startsWith("android.os.")
+
+    private fun extractRecyclerViewHolder(view: View?): Any? {
+        val lp = view?.layoutParams ?: return null
+        val direct = XposedReflect.getObjectFieldOrNull(lp, "mViewHolder")
+        if (direct != null) return direct
+        var cur: Class<*>? = lp.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.view.") && steps < 3) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                if (field.type.name.contains("ViewHolder")) {
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(lp)
+                    }.getOrNull()
+                    if (v != null) return v
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+        return null
+    }
+
+    internal fun isCoolapkCommentIdentifier(name: String): Boolean {
+        if (name.isBlank()) return false
+        val lower = name.lowercase(Locale.ROOT)
+        return lower.contains("reply") ||
+            lower.contains("comment") ||
+            lower.contains("feed_reply") ||
+            lower.contains("sub_reply") ||
+            lower.contains("reply_list")
+    }
+
+    private fun isCoolapkCommentContext(view: View, activity: Activity?): Boolean {
+        if (isCoolapkCommentIdentifier(activity?.javaClass?.name.orEmpty())) return true
+        var cur: View? = view
+        var up = 0
+        while (cur != null && up < 16) {
+            if (isCoolapkCommentIdentifier(cur.javaClass.name)) return true
+            if (cur.id != View.NO_ID) {
+                val entry = runCatching { cur.resources?.getResourceEntryName(cur.id) }.getOrNull()
+                if (!entry.isNullOrBlank() && isCoolapkCommentIdentifier(entry)) return true
+            }
+            cur = cur.parent as? View
+            up++
+        }
+        return false
+    }
+
+    private fun isCoolapkOwnImageUrlCandidate(s: String): Boolean {
+        if (s.length < 12 || s.length > 2048) return false
+        val lower = s.lowercase(Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if (isCoolapkLivePicStaticUrl(s)) return true
+        val path = lower.substringBefore('?').substringBefore('#')
+        return path.endsWith(".gif") ||
+            path.endsWith(".jpg") ||
+            path.endsWith(".jpeg") ||
+            path.endsWith(".png") ||
+            path.endsWith(".webp") ||
+            path.endsWith(".heic")
+    }
+
+    internal fun extractCoolapkOwnImageUrls(
+        view: View,
+        maxVisited: Int = 64
+    ): List<String> {
+        val out = ArrayList<String>(6)
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+
+        fun addUrl(raw: String) {
+            val trimmed = raw.trim()
+            if (isCoolapkOwnImageUrlCandidate(trimmed) && trimmed !in out) {
+                out += trimmed
+            }
+        }
+
+        fun walk(raw: Any?, depth: Int, skipListModels: Boolean) {
+            if (raw == null || depth > 4 || visited.size >= maxVisited || out.size >= 8) return
+            val obj = when (raw) {
+                is Reference<*> -> raw.get() ?: return
+                is AtomicReference<*> -> raw.get() ?: return
+                is Lazy<*> -> if (raw.isInitialized()) runCatching { raw.value }.getOrNull() ?: return else return
+                else -> raw
+            }
+            if (!visited.add(obj)) return
+            when (obj) {
+                is String -> {
+                    addUrl(obj)
+                    return
+                }
+                is Uri -> {
+                    runCatching { obj.toString() }.getOrNull()?.let { addUrl(it) }
+                    return
+                }
+                is Number, is Boolean, is File, is Drawable, is Context -> return
+                is View -> {
+                    if (depth > 0) return
+                }
+                is Collection<*> -> {
+                    // Skip list collections of URLs when inspecting view tags (avoids Feed.picArr leakage)
+                    if (skipListModels && obj.size > 1) return
+                    for (item in obj.take(4)) {
+                        walk(item, depth + 1, skipListModels)
+                        if (visited.size >= maxVisited || out.size >= 8) return
+                    }
+                    return
+                }
+                is Array<*> -> return
+            }
+            val cn = obj.javaClass.name
+            if (isBloatScanClassName(cn)) return
+            if (depth > 0 && cn.startsWith("android.view.")) return
+            val lowerCn = cn.lowercase(Locale.ROOT)
+            // Never descend into Feed / FeedReply / Entity list models from a view's own URL probe
+            if (lowerCn.contains("feedreply") ||
+                lowerCn.endsWith(".feed") ||
+                lowerCn.endsWith(".entity") ||
+                lowerCn.contains("model.feed")
+            ) {
+                return
+            }
+
+            // Explicit fast-paths for Coil 3 ImageRequest.data and Glide SingleRequest.model
+            for (fname in listOf("data", "model", "mSourceUri", "sourceUri", "currentRequest", "request")) {
+                val fv = XposedReflect.getObjectFieldOrNull(obj, fname) ?: continue
+                when (fv) {
+                    is String -> addUrl(fv)
+                    is Uri -> runCatching { fv.toString() }.getOrNull()?.let { addUrl(it) }
+                    else -> if (!isBloatScanClassName(fv.javaClass.name)) {
+                        walk(fv, depth + 1, skipListModels = true)
+                    }
+                }
+            }
+            if (out.isNotEmpty() || depth >= 4) return
+
+            var cur: Class<*>? = obj.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.view.") && steps < 3) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val fn = field.name
+                    if (fn == "picArr" || fn == "replyRows" || fn == "entities" || fn == "mBackground" || fn == "mForeground") {
+                        continue
+                    }
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(obj)
+                    }.getOrNull() ?: continue
+                    walk(v, depth + 1, skipListModels = true)
+                    if (visited.size >= maxVisited || out.size >= 8) return
+                }
+                cur = cur.superclass
+                steps++
+            }
+        }
+
+        view.tag?.let { walk(it, 0, skipListModels = true) }
+        for (tag in collectKeyedTags(view)) {
+            walk(tag, 0, skipListModels = true)
+            if (out.size >= 8) break
+        }
+        if (out.isEmpty()) {
+            walk(view, 0, skipListModels = true)
+        }
+        return out
     }
 
     internal data class SlideImageUrlMatch(
@@ -3328,22 +3567,39 @@ object LivePhotoExtractor {
             ensureRuntimeHooks(xposedRef, pkg, activity.javaClass.classLoader)
         }
 
-        // CoolApk comment GIF early exit before any Activity/DB/cache scan
-        if (pkg == PKG_COOLAPK && hasDirectGifUriOnView(view, pkg)) {
-            return null
+        // CoolApk comment GIF / own-URL early isolation BEFORE any Activity/DB/cache scan
+        val isCoolapkComment = pkg == PKG_COOLAPK && isCoolapkCommentContext(view, activity)
+        val coolapkOwnUrls = if (pkg == PKG_COOLAPK) extractCoolapkOwnImageUrls(view) else emptyList()
+        val ownCoolapkStaticUrls = LinkedHashSet<String>(4)
+        if (pkg == PKG_COOLAPK) {
+            if (hasDirectGifUriOnView(view, pkg)) return null
+            val ownHasLivePic = coolapkOwnUrls.any { isCoolapkLivePicStaticUrl(it) || it.contains("-livepic", ignoreCase = true) }
+            val ownHasGif = coolapkOwnUrls.any { isGifUrlOrPath(it) }
+            val ownHasNonLiveImg = coolapkOwnUrls.any {
+                !isCoolapkLivePicStaticUrl(it) && !it.contains("-livepic", ignoreCase = true)
+            }
+            if ((ownHasGif && !ownHasLivePic) || (ownHasNonLiveImg && !ownHasLivePic)) {
+                return null
+            }
+            for (u in coolapkOwnUrls) {
+                if (isCoolapkLivePicStaticUrl(u)) ownCoolapkStaticUrls += u
+            }
         }
 
         val foundFiles = LinkedHashSet<File>(10)
         val foundUrls = LinkedHashSet<CandidateUrl>(16)
         val viewOwnCoverFiles = LinkedHashSet<File>(4)
         val coverJpegCandidates = LinkedHashSet<File>(8)
-        val coolapkStaticUrls = LinkedHashSet<String>(6)
+        val coolapkStaticUrls = LinkedHashSet<String>(6).apply { addAll(ownCoolapkStaticUrls) }
         val wechatImagePaths = LinkedHashSet<String>(6)
         val discoveredDouyinVids = LinkedHashSet<String>(6)
 
         val overlappingPlayers = ArrayList<View>(4)
         val siblingCoverImages = ArrayList<View>(4)
         var evidence = hasLivePhotoEvidence(view, pkg, overlappingPlayers, siblingCoverImages)
+        if (ownCoolapkStaticUrls.isNotEmpty()) {
+            evidence = true
+        }
 
         if (!evidence && hasDirectGifUriOnView(view, pkg)) {
             return null
@@ -3525,7 +3781,7 @@ object LivePhotoExtractor {
         }
 
         // Walk ancestors strictly within the current slide/item container; stop at ViewPager / RecyclerView
-        val maxAncestorHops = 5
+        val maxAncestorHops = if (isCoolapkComment) 1 else 5
         var ancestor = view.parent as? ViewGroup
         var up = 0
         while (ancestor != null && up < maxAncestorHops && !isCancelled()) {
@@ -3546,6 +3802,11 @@ object LivePhotoExtractor {
             }
             ancestor.tag?.let { scanObjectForMedia(it, 1, visited, sink) }
             collectKeyedTags(ancestor).forEach { scanObjectForMedia(it, 1, visited, sink) }
+            if (pkg == PKG_COOLAPK && !isCoolapkComment && coolapkStaticUrls.isEmpty()) {
+                extractRecyclerViewHolder(ancestor)?.let { vh ->
+                    scanObjectForMedia(vh, 1, visited, sink)
+                }
+            }
             scanObjectFieldsNonAndroid(ancestor, 1, visited, sink)
             ancestor = ancestor.parent as? ViewGroup
             up++
@@ -3632,8 +3893,8 @@ object LivePhotoExtractor {
             }
         }
 
-        // Bounded Activity inspection ONLY for CoolApk PhotoPreview/PhotoView/ImageViewer (when view has NO distinct own image) & WeChat Gallery.
-        // NEVER scan Douyin Feed Activity, XHS NoteDetailActivity, or CoolApk Feed/Detail Activity!
+        // Bounded Activity inspection ONLY for CoolApk PhotoPreview/PhotoView/ImageViewer (when NOT in comment & view has NO distinct own image) & WeChat Gallery.
+        // NEVER scan Douyin Feed Activity, XHS NoteDetailActivity, or CoolApk Feed/Detail/Comment Activity!
         if (activity != null && !isCancelled() && !douyinExactBound) {
             val actName = activity.javaClass.name
             val coolapkViewer = isCoolapkViewerActivity(actName)
@@ -3642,6 +3903,7 @@ object LivePhotoExtractor {
                 hasCoolapkDistinctNonLiveImageOnView(view)
             val shouldScanActivity = when (pkg) {
                 PKG_COOLAPK -> coolapkViewer &&
+                    !isCoolapkComment &&
                     coolapkStaticUrls.isEmpty() &&
                     !coolapkViewHasDistinctImage
                 PKG_WECHAT -> wechatImagePaths.isEmpty() && foundFiles.isEmpty() && evidence
@@ -3679,11 +3941,30 @@ object LivePhotoExtractor {
 
         // CoolApk: resolve staticUrl (`-livepic@...jpg`) -> signed dynamicUrl (`.jpg.mp4?...`)
         if (pkg == PKG_COOLAPK && !isCancelled() && coolapkStaticUrls.isNotEmpty()) {
-            evidence = true
-            resolveCoolapkDynamicUrls(appCtx, coolapkStaticUrls, evidence, activity, foundUrls)
-            // Exact CoolApk staticUrl matches are view-bound
-            for (cu in foundUrls) {
-                if (cu.priority >= 80) viewBoundUrls += cu
+            val preFilterRecent = synchronized(recentSourcesLock) {
+                pruneRecentLocked(safeUptimeMillis())
+                recentVideoSources.toList().asReversed()
+            }
+            val effectiveStatics = selectCoolapkLivePicCandidates(
+                appCtx = appCtx,
+                staticUrls = coolapkStaticUrls,
+                ownStaticUrls = ownCoolapkStaticUrls,
+                viewW = view.width,
+                viewH = view.height
+            )
+            if (effectiveStatics.isNotEmpty()) {
+                evidence = true
+                resolveCoolapkDynamicUrls(
+                    appCtx = appCtx,
+                    staticUrls = effectiveStatics,
+                    ownStaticUrls = ownCoolapkStaticUrls,
+                    recentSnapshot = preFilterRecent,
+                    outUrls = foundUrls
+                )
+                // Only exact own-view CoolApk staticUrl matches are view-bound
+                for (cu in foundUrls) {
+                    if (cu.priority >= 80) viewBoundUrls += cu
+                }
             }
         }
 
@@ -4269,6 +4550,11 @@ object LivePhotoExtractor {
                 } else {
                     ""
                 }
+                val caDbgSuffix = if (pkg == PKG_COOLAPK) {
+                    " caDbg=cls:${view.javaClass.simpleName},act:${activity?.javaClass?.simpleName ?: "-"},cmt:$isCoolapkComment,own:${coolapkOwnUrls.size}"
+                } else {
+                    ""
+                }
                 xposedRef?.let {
                     XposedReflect.logInfo(
                         it,
@@ -4277,7 +4563,7 @@ object LivePhotoExtractor {
                             "urls=${foundUrls.size} vUrls=${viewBoundUrls.size} recent=${recentSnapshot.size} " +
                             "dirs=${cacheDirs.size} vids=${discoveredDouyinVids.size} dyMap=$dyMapSize " +
                             "dyCov=$dyCovSize cmt=$isDouyinComment exact=$douyinExactBound " +
-                            "lpStatic=${coolapkStaticUrls.size} dlErr=$lastDlErr cacheRej=$lastCacheRej$dyDbgSuffix"
+                            "lpStatic=${coolapkStaticUrls.size} dlErr=$lastDlErr cacheRej=$lastCacheRej$dyDbgSuffix$caDbgSuffix"
                     )
                 }
             }
@@ -4595,27 +4881,101 @@ object LivePhotoExtractor {
         return loaded
     }
 
+    private fun sha256HexLocal(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            sb.append("0123456789abcdef"[v ushr 4])
+            sb.append("0123456789abcdef"[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    internal fun selectCoolapkLivePicCandidates(
+        appCtx: Context,
+        staticUrls: Set<String>,
+        ownStaticUrls: Set<String>,
+        viewW: Int,
+        viewH: Int
+    ): Set<String> {
+        if (ownStaticUrls.isNotEmpty()) return ownStaticUrls
+        if (staticUrls.size <= 1) return staticUrls
+        // Multi-photo container (e.g. Feed.picArr): prefer entries whose image_cache SHA-256 exists or @WxH matches view aspect ratio
+        val imgCache = File(appCtx.cacheDir, "image_cache")
+        if (imgCache.isDirectory) {
+            val cacheMatched = staticUrls.filterTo(LinkedHashSet()) { url ->
+                File(imgCache, "${sha256HexLocal(url)}.1").isFile
+            }
+            if (cacheMatched.size == 1) return cacheMatched
+        }
+        if (viewW > 0 && viewH > 0) {
+            val arMatched = staticUrls.filterTo(LinkedHashSet()) { url ->
+                val dims = parseCoolapkLivePicDimensions(url) ?: return@filterTo false
+                isAspectRatioCompatible(viewW, viewH, dims.first, dims.second, 0)
+            }
+            if (arMatched.isNotEmpty()) return arMatched
+        }
+        return staticUrls
+    }
+
     private fun resolveCoolapkDynamicUrls(
         appCtx: Context,
         staticUrls: Set<String>,
-        evidence: Boolean,
-        activity: Activity?,
+        ownStaticUrls: Set<String>,
+        recentSnapshot: List<RecordedVideoSource>,
         outUrls: MutableSet<CandidateUrl>
     ) {
-        // 1. Check in-memory hooked map first
+        val exactTargets = HashSet<String>(staticUrls.size * 2)
+        val normTargets = HashSet<String>(staticUrls.size * 2)
+        val ownExact = HashSet<String>(ownStaticUrls.size * 2)
+        val ownNorm = HashSet<String>(ownStaticUrls.size * 2)
+        for (s in staticUrls) {
+            val base = s.substringBefore('?')
+            exactTargets += s
+            exactTargets += base
+            normalizeCoolapkLivePicKey(s)?.let { normTargets += it }
+        }
+        for (s in ownStaticUrls) {
+            ownExact += s
+            ownExact += s.substringBefore('?')
+            normalizeCoolapkLivePicKey(s)?.let { ownNorm += it }
+        }
+
+        // 1. Check in-memory hooked map first (exact + normalized key)
         synchronized(coolapkMapLock) {
             for (s in staticUrls) {
+                val base = s.substringBefore('?')
+                val norm = normalizeCoolapkLivePicKey(s)
+                val isOwn = s in ownExact || base in ownExact || (norm != null && norm in ownNorm)
+                val prio = if (isOwn) 90 else 60
                 coolapkStaticToDynamic[s]?.let {
-                    outUrls += CandidateUrl(it, CodecHint.UNKNOWN, priority = 90)
+                    outUrls += CandidateUrl(it, CodecHint.UNKNOWN, priority = prio)
                 }
-                coolapkStaticToDynamic[s.substringBefore('?')]?.let {
-                    outUrls += CandidateUrl(it, CodecHint.UNKNOWN, priority = 90)
+                coolapkStaticToDynamic[base]?.let {
+                    outUrls += CandidateUrl(it, CodecHint.UNKNOWN, priority = prio)
+                }
+                if (norm != null) {
+                    coolapkStaticToDynamic[norm]?.let {
+                        outUrls += CandidateUrl(it, CodecHint.UNKNOWN, priority = prio)
+                    }
                 }
             }
         }
 
-        // 2. Query cached CoolApk SQLite `video_url_db` (`video_url_cache` table)
-        // Strictly require explicit staticUrl match — NEVER fall back to an arbitrary top DB row!
+        // 2. Check recent hooked CoolApk .mp4 URLs via normalized key
+        for (rec in recentSnapshot) {
+            val dyn = rec.pathOrUrl
+            if (!dyn.startsWith("http", ignoreCase = true) || !dyn.contains("coolapk", ignoreCase = true)) continue
+            val normDyn = normalizeCoolapkLivePicKey(dyn) ?: continue
+            if (normDyn in normTargets) {
+                val prio = if (normDyn in ownNorm) 88 else 60
+                outUrls += CandidateUrl(dyn, CodecHint.UNKNOWN, priority = prio)
+            }
+        }
+
+        // 3. Query cached CoolApk SQLite `video_url_db` (`video_url_cache` table)
+        // Strictly require explicit staticUrl / normalized-key match — NEVER fall back to an arbitrary top DB row!
         if (staticUrls.isEmpty()) return
         val entries = loadCoolapkDbEntriesCached(appCtx)
         if (entries.isEmpty()) return
@@ -4623,12 +4983,23 @@ object LivePhotoExtractor {
         val nowMs = System.currentTimeMillis()
         val nowSec = nowMs / 1000L
 
-        val baseTargets = staticUrls.mapTo(HashSet(staticUrls.size * 2)) { it.substringBefore('?') }
         for (entry in entries) {
             val eBase = entry.staticUrl.substringBefore('?')
-            if (entry.staticUrl in staticUrls || eBase in baseTargets) {
+            val eNorm = normalizeCoolapkLivePicKey(entry.staticUrl)
+            val matched = entry.staticUrl in exactTargets ||
+                eBase in exactTargets ||
+                (eNorm != null && eNorm in normTargets)
+            if (matched) {
+                val isOwn = entry.staticUrl in ownExact ||
+                    eBase in ownExact ||
+                    (eNorm != null && eNorm in ownNorm)
                 val notExpired = isCoolapkTimestampFresh(entry.expirationTimestamp, nowSec, nowMs)
-                outUrls += CandidateUrl(entry.dynamicUrl, CodecHint.UNKNOWN, priority = if (notExpired) 85 else 25)
+                val prio = when {
+                    isOwn && notExpired -> 85
+                    !isOwn && notExpired -> 60
+                    else -> 25
+                }
+                outUrls += CandidateUrl(entry.dynamicUrl, CodecHint.UNKNOWN, priority = prio)
             }
         }
     }
@@ -4895,8 +5266,9 @@ object LivePhotoExtractor {
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
         val path = lower.substringBefore('?').substringBefore('#')
         if (path.endsWith(".mp4") || path.endsWith(".mov")) return false
+        val cleanPath = COOLAPK_THUMB_SUFFIX_REGEX.replace(path, "")
         return lower.contains("coolapk") && lower.contains("livepic") &&
-            (path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") || path.endsWith(".webp"))
+            (cleanPath.endsWith(".jpg") || cleanPath.endsWith(".jpeg") || cleanPath.endsWith(".png") || cleanPath.endsWith(".webp"))
     }
 
     internal fun extractCoolapkLivePicStaticUrl(text: String): String? =

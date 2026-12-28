@@ -545,4 +545,22 @@ class AnimatedMediaExtractorTest {
         selfCycleField.set(cycle, cycle)
         assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(cycle))
     }
+
+    private interface Animatable2Compat
+    private class FakeGifImpl : Animatable2Compat
+    private class FakeCrossfade(
+        @Suppress("unused") private val end: Any?
+    )
+    private class FakeWrapper(@Suppress("unused") private val current: Any?) {
+        @Suppress("unused")
+        fun getCurrent(): Any? = current
+    }
+
+    @Test
+    fun `isConfirmedAnimatedObjectForTest detects Animatable2Compat and unwraps CrossfadeDrawable end`() {
+        // Use nested classes so JVM class names do not inherit the test method's "Animatable2" substring.
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeGifImpl()))
+        assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeWrapper(FakeGifImpl())))
+        assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeCrossfade(null)))
+    }
 }

@@ -1193,4 +1193,33 @@ class LivePhotoExtractorTest {
         )
         assertNull(none)
     }
+
+    @Test
+    fun `normalizeCoolapkLivePicKey unifies scheme thumbnail suffix and mp4 dynamic urls`() {
+        val base = "coolapk.com/feed/2026/1225/20/26386257_0d1fd6ca_1363_1361_515-livepic@1120x2436.jpg"
+        assertEquals(
+            "image.$base",
+            LivePhotoExtractor.normalizeCoolapkLivePicKey("http://image.$base")
+        )
+        assertEquals(
+            "image.$base",
+            LivePhotoExtractor.normalizeCoolapkLivePicKey("https://image.$base")
+        )
+        assertEquals(
+            "image.$base",
+            LivePhotoExtractor.normalizeCoolapkLivePicKey("http://image.$base.s.jpg")
+        )
+        assertEquals(
+            "image.$base",
+            LivePhotoExtractor.normalizeCoolapkLivePicKey("https://image.$base.m.webp?from=feed")
+        )
+        assertEquals(
+            "image.$base",
+            LivePhotoExtractor.normalizeCoolapkLivePicKey("http://image.$base.mp4?t=1798397177&sign=d7eabf85")
+        )
+        assertEquals(1120 to 2436, LivePhotoExtractor.parseCoolapkLivePicDimensions("http://image.$base"))
+        assertTrue(LivePhotoExtractor.isCoolapkLivePicStaticUrl("http://image.$base.s.jpg"))
+        assertFalse(LivePhotoExtractor.isCoolapkLivePicStaticUrl("http://image.$base.mp4?t=1"))
+    }
+
 }

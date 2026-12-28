@@ -1405,6 +1405,61 @@ object AnimatedMediaExtractor {
         seen: MutableSet<Any>
     ): Boolean = isConfirmedAnimatedObjectInternal(drawable, depth, seen)
 
+    private fun implementsAnimatable2Compat(clazz: Class<*>): Boolean {
+        var cur: Class<*>? = clazz
+        var hops = 0
+        while (cur != null && cur != Any::class.java && hops < 6) {
+            for (iface in cur.interfaces) {
+                if (iface.name.endsWith("Animatable2Compat")) return true
+                if (iface.interfaces.any { it.name.endsWith("Animatable2Compat") }) return true
+            }
+            cur = cur.superclass
+            hops++
+        }
+        return false
+    }
+
+    private fun isExcludedVectorOrRippleClassName(clsName: String): Boolean =
+        clsName.contains("AnimatedVectorDrawable") ||
+            clsName.contains("AnimatedStateListDrawable") ||
+            clsName.contains("RippleDrawable") ||
+            clsName.contains("ScaleDrawable") ||
+            clsName.contains("ColorDrawable")
+
+    private fun hasAnimatedGifBackingHints(obj: Any): Boolean {
+        if (obj is Drawable) {
+            val iw = obj.intrinsicWidth
+            val ih = obj.intrinsicHeight
+            if ((iw in 1..47) && (ih in 1..47)) return false
+            if (extractFromGlideOrGifDrawable(obj) != null) return true
+        }
+        var cur: Class<*>? = obj.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.") && steps < 3) {
+            if (cur.declaredMethods.any {
+                    it.parameterTypes.isEmpty() && (it.name == "getBuffer" || it.name == "getFrameCount")
+                }
+            ) {
+                return true
+            }
+            if (cur.declaredFields.any { f ->
+                    !Modifier.isStatic(f.modifiers) && (
+                        ByteBuffer::class.java.isAssignableFrom(f.type) ||
+                            f.type.name.contains("GifDecoder") ||
+                            f.type.name.endsWith(".Movie") ||
+                            f.type.name.contains("FrameLoader") ||
+                            f.type.name.contains("FrameSeqDecoder")
+                        )
+                }
+            ) {
+                return true
+            }
+            cur = cur.superclass
+            steps++
+        }
+        return false
+    }
+
     private fun isConfirmedAnimatedObjectInternal(
         obj: Any,
         depth: Int,
@@ -1423,6 +1478,14 @@ object AnimatedMediaExtractor {
         }
         if (isConfirmedAnimatedDrawableClassName(clsName)) {
             return true
+        }
+        if (!isExcludedVectorOrRippleClassName(clsName)) {
+            if (implementsAnimatable2Compat(obj.javaClass)) {
+                return true
+            }
+            if (obj is Drawable && obj is Animatable && hasAnimatedGifBackingHints(obj)) {
+                return true
+            }
         }
         if (obj in drawableSourceBytes) {
             return true
@@ -1502,7 +1565,15 @@ object AnimatedMediaExtractor {
                             return true
                         }
                     }
-                } else if (value is Drawable && value !== obj && field.name.contains("delegate", ignoreCase = true)) {
+                } else if (value is Drawable && value !== obj && (
+                        field.name.equals("delegate", ignoreCase = true) ||
+                            field.name.equals("end", ignoreCase = true) ||
+                            field.name.equals("drawable", ignoreCase = true) ||
+                            field.name.equals("child", ignoreCase = true) ||
+                            field.name.equals("mDrawable", ignoreCase = true) ||
+                            field.name.equals("currentDrawable", ignoreCase = true)
+                        )
+                ) {
                     if (isConfirmedAnimatedObjectInternal(value, depth + 1, seen)) return true
                 }
             }
