@@ -1222,4 +1222,109 @@ class LivePhotoExtractorTest {
         assertFalse(LivePhotoExtractor.isCoolapkLivePicStaticUrl("http://image.$base.mp4?t=1"))
     }
 
+    @Test
+    fun `findDouyinCommentLivePhotoInObject works with obfuscated field names`() {
+        class ObfUrlModel(@Suppress("unused") val z: List<String>)
+        class CommentImageLiveVideoStruct(
+            @Suppress("unused") val xVid: String,
+            @Suppress("unused") val yUrls: List<String>
+        )
+        class CommentImageStruct(
+            @Suppress("unused") val img: ObfUrlModel,
+            @Suppress("unused") val renamedLive: CommentImageLiveVideoStruct?
+        )
+
+        val tok = "tos-cn-i-0813/obfcmtcover99999999"
+        val vid = "v0300fg10000obfcmt999999999999"
+        val url = "https://v3-dy-o.zjcdn.com/video/tos/${vid}_540p.mp4"
+        val c = CommentImageStruct(
+            img = ObfUrlModel(listOf("https://p3-sign.douyinpic.com/$tok.webp")),
+            renamedLive = CommentImageLiveVideoStruct(vid, listOf(url))
+        )
+        // Confirmed sticker check must NOT reject comment .webp thumbnails!
+        assertFalse(LivePhotoExtractor.isConfirmedDouyinStickerOrEmojiUri("https://p3-sign.douyinpic.com/$tok.webp"))
+        assertTrue(LivePhotoExtractor.isConfirmedDouyinStickerOrEmojiUri("https://p3-sign.douyinpic.com/emoji/smile.webp"))
+        assertTrue(LivePhotoExtractor.isConfirmedDouyinStickerOrEmojiUri("https://p3-sign.douyinpic.com/cmt.gif"))
+
+        val matched = LivePhotoExtractor.findDouyinCommentLivePhotoInObject(
+            roots = listOf(c),
+            ownCoverTokens = LivePhotoExtractor.extractDouyinCoverTokens("https://p3-sign.douyinpic.com/$tok.webp"),
+            requireExactToken = true
+        )
+        assertNotNull(matched)
+        assertTrue(matched!!.exactTokenMatch)
+        assertTrue(vid in matched.vids)
+        assertTrue(matched.playableUrls.any { it.first == url })
+    }
+
+    @Test
+    fun `findDouyinImageUrlStructInObject with requireExactToken isolates slide N in multi-image list`() {
+        class VideoUrlModel(
+            @Suppress("unused") val uri: String,
+            @Suppress("unused") val urlList: List<String>,
+            @Suppress("unused") val codecType: Int = 0
+        )
+        class FakeVideo(@Suppress("unused") val playAddr: VideoUrlModel)
+        class ImageUrlStruct(
+            @Suppress("unused") val uri: String,
+            @Suppress("unused") val urlList: List<String>,
+            @Suppress("unused") val video: FakeVideo?
+        )
+
+        val tok1 = "tos-cn-i-0813/slide111111111111"
+        val tok2 = "tos-cn-i-0813/slide222222222222"
+        val vid1 = "v0300fg10000sld111111111111111"
+        val vid2 = "v0300fg10000sld222222222222222"
+        val url1 = "https://v3-dy-o.zjcdn.com/video/tos/${vid1}_h264_540p.mp4"
+        val url2 = "https://v3-dy-o.zjcdn.com/video/tos/${vid2}_h264_540p.mp4"
+
+        val s1 = ImageUrlStruct(tok1, listOf("https://p3-sign.douyinpic.com/$tok1.image"), FakeVideo(VideoUrlModel(vid1, listOf(url1))))
+        val s2 = ImageUrlStruct(tok2, listOf("https://p3-sign.douyinpic.com/$tok2.image"), FakeVideo(VideoUrlModel(vid2, listOf(url2))))
+
+        val exact = LivePhotoExtractor.findDouyinImageUrlStructInObject(
+            roots = listOf(listOf(s1, s2)),
+            ownCoverTokens = LivePhotoExtractor.extractDouyinCoverTokens("https://p3-sign.douyinpic.com/$tok2.image"),
+            requireExactToken = true
+        )
+        assertNotNull(exact)
+        assertTrue(exact!!.exactTokenMatch)
+        assertTrue(vid2 in exact.vids)
+        assertFalse(vid1 in exact.vids)
+
+        val miss = LivePhotoExtractor.findDouyinImageUrlStructInObject(
+            roots = listOf(listOf(s1, s2)),
+            ownCoverTokens = LivePhotoExtractor.extractDouyinCoverTokens("https://p3-sign.douyinpic.com/tos-cn-i-0813/static9999999999.image"),
+            requireExactToken = true
+        )
+        assertNull(miss)
+    }
+
+    @Test
+    fun `exact bound duration allows 12_2s Douyin photo note while rejecting 16_2s BGM`() {
+        fun insp(durationMs: Long) = com.hyperhalo.core.MotionPhotoMuxer.Mp4Inspection(
+            hasFtyp = true,
+            hasMoov = true,
+            hasMdat = true,
+            hasVideoTrack = true,
+            videoCodecFourcc = "avc1",
+            isGalleryPlayableCodec = true,
+            isFragmented = false,
+            videoSampleCount = 60,
+            validByteLength = 128_000L,
+            isTruncated = false,
+            durationMs = durationMs,
+            videoWidth = 1080,
+            videoHeight = 1920,
+            rotationDeg = 0,
+            videoFps = 30f
+        )
+
+        // Default heuristic cap stays 12_000ms
+        assertEquals("meta:dur=12233", LivePhotoExtractor.describeMetadataValidationFailure(insp(12_233L), 0, 0))
+        // Exact-bound allows up to 15_000ms
+        assertNull(LivePhotoExtractor.describeMetadataValidationFailure(insp(12_233L), 0, 0, maxDurationMs = 15_000L))
+        // 16.2s BGM is still rejected even when exact-bound
+        assertEquals("meta:dur=16200", LivePhotoExtractor.describeMetadataValidationFailure(insp(16_200L), 0, 0, maxDurationMs = 15_000L))
+    }
+
 }

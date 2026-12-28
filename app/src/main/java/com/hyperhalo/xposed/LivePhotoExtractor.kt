@@ -154,6 +154,7 @@ object LivePhotoExtractor {
     private const val DOUYIN_SAFE_FALLBACK_TTL_MS = 10_000L
     private const val MIN_DURATION_MS = 300L
     private const val MAX_DURATION_MS = 12_000L
+    private const val MAX_EXACT_BOUND_DURATION_MS = 15_000L
     private const val MAX_REL_ASPECT_DIFF = 0.40
     private const val MAX_PLAYABLE_VIDEO_SIDE = 4096
     private const val MAX_PLAYABLE_FPS = 125
@@ -1158,6 +1159,50 @@ object LivePhotoExtractor {
                             }
                             count++
                         }
+                    } else if (pt.isEmpty() && method.returnType.name.endsWith("CommentImageLiveVideoStruct")) {
+                        // Gson-proof getter hook: O(1) mask guard skips already-recorded models cleanly
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val inst = chain.thisObject
+                                if (inst != null && res != null && !isDouyinModelMaskSet(inst, 3)) {
+                                    runOffMainThread { recordDouyinCommentImageStruct(inst, res) }
+                                }
+                                res
+                            }
+                            count++
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gson-proof batch capture for Douyin Comment.setImageList(List<CommentImageStruct>)
+        runCatching {
+            val cmtCls = XposedReflect.findClass("com.ss.android.ugc.aweme.comment.model.Comment", classLoader)
+            if (shouldHookClassOnce(cmtCls)) {
+                for (method in cmtCls.declaredMethods) {
+                    if (method.isSynthetic || Modifier.isAbstract(method.modifiers)) continue
+                    val pt = method.parameterTypes
+                    if (pt.size == 1 && pt[0] == List::class.java) {
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val list = chain.getArg(0) as? List<*>
+                                val first = list?.firstOrNull { it != null }
+                                if (first != null && first.javaClass.name.endsWith("CommentImageStruct")) {
+                                    runOffMainThread {
+                                        for (item in list.take(24)) {
+                                            if (item == null || isDouyinModelMaskSet(item, 3)) continue
+                                            val lv = findDouyinCommentLiveVideoField(item) ?: continue
+                                            recordDouyinCommentImageStruct(item, lv)
+                                        }
+                                    }
+                                }
+                                res
+                            }
+                            count++
+                        }
                     }
                 }
             }
@@ -1249,7 +1294,7 @@ object LivePhotoExtractor {
                         }
                     }
                 }
-                // Also cover setter-based deserialization if a build variant exposes setVideo()
+                // Also cover setter-based deserialization and Gson-proof video getter (O(1) mask guard)
                 for (method in iusCls.declaredMethods) {
                     if (method.isSynthetic || Modifier.isAbstract(method.modifiers)) continue
                     val pt = method.parameterTypes
@@ -1261,6 +1306,68 @@ object LivePhotoExtractor {
                                 val vidObj = chain.getArg(0)
                                 if (inst != null && vidObj != null) {
                                     runOffMainThread { recordDouyinImageUrlStruct(inst, vidObj) }
+                                }
+                                res
+                            }
+                            count++
+                        }
+                    } else if (pt.isEmpty() && method.returnType.name == "com.ss.android.ugc.aweme.feed.model.Video") {
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val inst = chain.thisObject
+                                if (inst != null && res != null && !isDouyinModelMaskSet(inst, 3)) {
+                                    runOffMainThread { recordDouyinImageUrlStruct(inst, res) }
+                                }
+                                res
+                            }
+                            count++
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gson-proof batch capture for Douyin Aweme.setImages(List<ImageUrlStruct>) / getImages()
+        runCatching {
+            val awemeCls = XposedReflect.findClass("com.ss.android.ugc.aweme.feed.model.Aweme", classLoader)
+            if (shouldHookClassOnce(awemeCls)) {
+                fun dispatchImageList(awemeObj: Any, list: List<*>) {
+                    val first = list.firstOrNull { it != null } ?: return
+                    if (!first.javaClass.name.endsWith("ImageUrlStruct")) return
+                    if (!markDouyinModelMask(awemeObj, 1)) return
+                    runOffMainThread {
+                        for (item in list.take(32)) {
+                            if (item == null || isDouyinModelMaskSet(item, 3)) continue
+                            val vidObj = XposedReflect.getObjectFieldOrNull(item, "video") ?: continue
+                            recordDouyinImageUrlStruct(item, vidObj)
+                        }
+                    }
+                }
+                for (method in awemeCls.declaredMethods) {
+                    if (method.isSynthetic || Modifier.isAbstract(method.modifiers)) continue
+                    val pt = method.parameterTypes
+                    if (method.name == "setImages" && pt.size == 1 && pt[0] == List::class.java) {
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val inst = chain.thisObject
+                                val list = chain.getArg(0) as? List<*>
+                                if (inst != null && !list.isNullOrEmpty()) {
+                                    dispatchImageList(inst, list)
+                                }
+                                res
+                            }
+                            count++
+                        }
+                    } else if (method.name == "getImages" && pt.isEmpty() && method.returnType == List::class.java) {
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val inst = chain.thisObject
+                                val list = res as? List<*>
+                                if (inst != null && !list.isNullOrEmpty() && !isDouyinModelMaskSet(inst, 1)) {
+                                    dispatchImageList(inst, list)
                                 }
                                 res
                             }
@@ -1285,17 +1392,76 @@ object LivePhotoExtractor {
         }
     }
 
+    internal fun findDouyinCommentLiveVideoField(commentImgStruct: Any): Any? {
+        var cur: Class<*>? = commentImgStruct.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 3) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                if (field.type.name.endsWith("CommentImageLiveVideoStruct")) {
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(commentImgStruct)
+                    }.getOrNull()
+                    if (v != null) return v
+                }
+            }
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(commentImgStruct)
+                }.getOrNull() ?: continue
+                if (v.javaClass.name.endsWith("CommentImageLiveVideoStruct")) return v
+            }
+            cur = cur.superclass
+            steps++
+        }
+        for (fallbackName in listOf("g", "liveVideo", "livePhoto")) {
+            XposedReflect.getObjectFieldOrNull(commentImgStruct, fallbackName)?.let { return it }
+        }
+        return null
+    }
+
+    internal fun collectDouyinCommentImageCoverTokens(commentImgStruct: Any): Set<String> {
+        val coverTokens = LinkedHashSet<String>(8)
+        var cur: Class<*>? = commentImgStruct.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 3) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                if (field.type.name.endsWith("CommentImageLiveVideoStruct")) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(commentImgStruct)
+                }.getOrNull() ?: continue
+                when (v) {
+                    is String -> coverTokens.addAll(extractDouyinCoverTokens(v))
+                    is Collection<*> -> {
+                        for (item in v.take(12)) {
+                            if (item is String) coverTokens.addAll(extractDouyinCoverTokens(item))
+                        }
+                    }
+                    else -> {
+                        if (!v.javaClass.name.endsWith("CommentImageLiveVideoStruct")) {
+                            collectDouyinCoverTokensFromUrlModel(v, coverTokens)
+                        }
+                    }
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+        return coverTokens
+    }
+
     private fun recordDouyinCommentImageStruct(commentImgStruct: Any, liveVideoStruct: Any) {
         val vids = LinkedHashSet<String>(4)
         val playable = ArrayList<Pair<String, CodecHint>>(6)
         extractFromDouyinCommentLiveVideoStruct(liveVideoStruct, vids, playable)
         if (vids.isEmpty() && playable.isEmpty()) return
 
-        val coverTokens = LinkedHashSet<String>(8)
-        for (fname in listOf("a", "b", "d", "e", "f", "i", "localUrl")) {
-            val um = XposedReflect.getObjectFieldOrNull(commentImgStruct, fname) ?: continue
-            collectDouyinCoverTokensFromUrlModel(um, coverTokens)
-        }
+        val coverTokens = collectDouyinCommentImageCoverTokens(commentImgStruct)
         val mask = if (coverTokens.isNotEmpty()) 3 else 1
         if (!markDouyinModelMask(commentImgStruct, mask)) return
         bindDouyinCoverAndVids(coverTokens, vids, playable, isComment = true)
@@ -1346,14 +1512,84 @@ object LivePhotoExtractor {
 
         val urlList = (XposedReflect.getObjectFieldOrNull(liveVideo, "b") as? Collection<*>)
             ?: (XposedReflect.callMethodOrNull(liveVideo, "LIZJ") as? Collection<*>)
-            ?: return
-        for (item in urlList) {
-            val u = item as? String ?: continue
-            extractDouyinVideoId(u)?.let { outVids += it }
-            if (!u.startsWith("http")) continue
-            val hint = classifyCodecHint(u)
-            if (hint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(u)) {
-                outPlayable += u to hint
+        if (urlList != null) {
+            for (item in urlList) {
+                val u = item as? String ?: continue
+                extractDouyinVideoId(u)?.let { outVids += it }
+                if (!u.startsWith("http")) continue
+                val hint = classifyCodecHint(u)
+                if (hint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(u)) {
+                    outPlayable += u to hint
+                }
+            }
+        }
+
+        // Obfuscation-proof type-based scan when hardcoded "a"/"b" fields miss
+        if (outPlayable.isEmpty()) {
+            var cur: Class<*>? = liveVideo.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && steps < 3) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(liveVideo)
+                    }.getOrNull() ?: continue
+                    when (v) {
+                        is String -> {
+                            extractDouyinVideoId(v)?.let { outVids += it }
+                            if (v.startsWith("http")) {
+                                val hint = classifyCodecHint(v)
+                                if (hint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(v)) {
+                                    outPlayable += v to hint
+                                }
+                            } else if (v.length >= 12 && outVids.isEmpty() && v.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+                                outVids += v.lowercase(Locale.ROOT)
+                            }
+                        }
+                        is Collection<*> -> {
+                            for (item in v.take(16)) {
+                                when (item) {
+                                    is String -> {
+                                        extractDouyinVideoId(item)?.let { outVids += it }
+                                        if (item.startsWith("http")) {
+                                            val hint = classifyCodecHint(item)
+                                            if (hint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(item)) {
+                                                outPlayable += item to hint
+                                            }
+                                        }
+                                    }
+                                    else -> if (item != null && item.javaClass.name.contains("BitRate")) {
+                                        extractFromDouyinBitRateObject(item, outVids, outPlayable)
+                                    }
+                                }
+                            }
+                        }
+                        is Array<*> -> {
+                            for (item in v.take(16)) {
+                                if (item is String) {
+                                    extractDouyinVideoId(item)?.let { outVids += it }
+                                    if (item.startsWith("http")) {
+                                        val hint = classifyCodecHint(item)
+                                        if (hint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(item)) {
+                                            outPlayable += item to hint
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            val cn = v.javaClass.name
+                            when {
+                                cn.endsWith(".Video") -> extractFromDouyinVideoObject(v, outVids, outPlayable)
+                                cn.endsWith("UrlModel") -> extractFromDouyinUrlModelFields(v, outVids, outPlayable)
+                                cn.contains("BitRate") -> extractFromDouyinBitRateObject(v, outVids, outPlayable)
+                            }
+                        }
+                    }
+                }
+                cur = cur.superclass
+                steps++
             }
         }
     }
@@ -1363,24 +1599,30 @@ object LivePhotoExtractor {
         outVids: MutableSet<String>,
         outPlayable: MutableList<Pair<String, CodecHint>>
     ) {
-        for (field in videoObj.javaClass.declaredFields) {
-            if (Modifier.isStatic(field.modifiers)) continue
-            val ft = field.type.name
-            if (ft.endsWith("VideoUrlModel") || ft == "java.util.List") {
-                val v = runCatching {
-                    field.isAccessible = true
-                    field.get(videoObj)
-                }.getOrNull() ?: continue
-                if (v is Collection<*>) {
-                    for (elem in v.take(12)) {
-                        if (elem != null && elem.javaClass.name.contains("BitRate")) {
-                            extractFromDouyinBitRateObject(elem, outVids, outPlayable)
+        var cur: Class<*>? = videoObj.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 3) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val ft = field.type.name
+                if (ft.endsWith("UrlModel") || ft == "java.util.List") {
+                    val v = runCatching {
+                        field.isAccessible = true
+                        field.get(videoObj)
+                    }.getOrNull() ?: continue
+                    if (v is Collection<*>) {
+                        for (elem in v.take(12)) {
+                            if (elem != null && elem.javaClass.name.contains("BitRate")) {
+                                extractFromDouyinBitRateObject(elem, outVids, outPlayable)
+                            }
                         }
+                    } else {
+                        extractFromDouyinUrlModelFields(v, outVids, outPlayable)
                     }
-                } else {
-                    extractFromDouyinUrlModelFields(v, outVids, outPlayable)
                 }
             }
+            cur = cur.superclass
+            steps++
         }
     }
 
@@ -1425,6 +1667,7 @@ object LivePhotoExtractor {
     }
 
     private fun collectDouyinCoverTokensFromUrlModel(urlModel: Any, outTokens: MutableSet<String>) {
+        val before = outTokens.size
         (XposedReflect.getObjectFieldOrNull(urlModel, "uri") as? String)
             ?.let { outTokens.addAll(extractDouyinCoverTokens(it)) }
         for (listField in listOf("urlList", "downUrlList")) {
@@ -1432,6 +1675,35 @@ object LivePhotoExtractor {
                 ?: continue
             for (item in list) {
                 if (item is String) outTokens.addAll(extractDouyinCoverTokens(item))
+            }
+        }
+        if (outTokens.size == before) {
+            var cls: Class<*>? = urlModel.javaClass
+            var depth = 0
+            while (cls != null && cls != Any::class.java && depth <= 2) {
+                val fields = runCatching { cls.declaredFields }.getOrNull().orEmpty()
+                for (field in fields) {
+                    if (java.lang.reflect.Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val value = runCatching {
+                        field.isAccessible = true
+                        field.get(urlModel)
+                    }.getOrNull() ?: continue
+                    when (value) {
+                        is String -> outTokens.addAll(extractDouyinCoverTokens(value))
+                        is Collection<*> -> {
+                            var seen = 0
+                            for (item in value) {
+                                if (item is String) {
+                                    outTokens.addAll(extractDouyinCoverTokens(item))
+                                    seen++
+                                    if (seen >= 12) break
+                                }
+                            }
+                        }
+                    }
+                }
+                cls = cls.superclass
+                depth++
             }
         }
     }
@@ -1910,18 +2182,23 @@ object LivePhotoExtractor {
         return under260Dp || under15Pct
     }
 
-    internal fun isDouyinStickerOrEmojiUri(raw: String, isSmallView: Boolean): Boolean {
+    internal fun isConfirmedDouyinStickerOrEmojiUri(raw: String): Boolean {
         if (raw.isBlank()) return false
         val lower = raw.lowercase(Locale.ROOT)
         val path = lower.substringBefore('?').substringBefore('#')
-        if (lower.contains("p14lwwcsbr") ||
+        return lower.contains("p14lwwcsbr") ||
             lower.contains("/emoji") ||
             lower.contains("/sticker") ||
             lower.contains("/emoticon") ||
+            lower.contains("im_emoji") ||
+            lower.contains("comment_sticker") ||
+            lower.contains("emoticon_") ||
             path.endsWith(".gif")
-        ) {
-            return true
-        }
+    }
+
+    internal fun isDouyinStickerOrEmojiUri(raw: String, isSmallView: Boolean): Boolean {
+        if (isConfirmedDouyinStickerOrEmojiUri(raw)) return true
+        val path = raw.lowercase(Locale.ROOT).substringBefore('?').substringBefore('#')
         return isSmallView && path.endsWith(".webp")
     }
 
@@ -1956,6 +2233,14 @@ object LivePhotoExtractor {
      * Marks [mask] bits as processed for [obj] in a bounded LRU table (never bulk-cleared).
      * Returns `true` if at least one new bit in [mask] was set (caller should process), `false` if already seen.
      */
+    private fun isDouyinModelMaskSet(obj: Any, mask: Int): Boolean {
+        val id = System.identityHashCode(obj)
+        synchronized(douyinVidMapLock) {
+            val prev = seenDouyinModelState[id] ?: return false
+            return (prev and mask) == mask
+        }
+    }
+
     internal fun markDouyinModelMask(obj: Any, mask: Int): Boolean {
         val id = System.identityHashCode(obj)
         synchronized(douyinVidMapLock) {
@@ -3124,6 +3409,15 @@ object LivePhotoExtractor {
         return null
     }
 
+    private fun extractContainerAdapter(container: View?): Any? {
+        if (container == null) return null
+        XposedReflect.callMethodOrNull(container, "getAdapter")?.let { return it }
+        for (fname in listOf("mAdapter", "adapter")) {
+            XposedReflect.getObjectFieldOrNull(container, fname)?.let { return it }
+        }
+        return null
+    }
+
     internal fun isCoolapkCommentIdentifier(name: String): Boolean {
         if (name.isBlank()) return false
         val lower = name.lowercase(Locale.ROOT)
@@ -3279,7 +3573,8 @@ object LivePhotoExtractor {
     internal fun findDouyinImageUrlStructInObject(
         roots: List<Any>,
         ownCoverTokens: Set<String>,
-        maxVisited: Int = 96
+        maxVisited: Int = 96,
+        requireExactToken: Boolean = false
     ): SlideImageUrlMatch? {
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         val exactVids = LinkedHashSet<String>(4)
@@ -3357,7 +3652,7 @@ object LivePhotoExtractor {
                 handleStruct(obj)
                 return
             }
-            if (cn.startsWith("java.lang.") || cn.startsWith("android.graphics.") || cn.startsWith("android.content.")) {
+            if (isBloatScanClassName(cn)) {
                 return
             }
             if (depth > 0 && cn.startsWith("android.view.")) return
@@ -3392,6 +3687,7 @@ object LivePhotoExtractor {
                 exactTokenMatch = true
             )
         }
+        if (requireExactToken) return null
         // Only accept fallback when there is unambiguously 1 live ImageUrlStruct inside the slide
         // and the touched view had no distinct own cover tokens.
         return if (ownCoverTokens.isEmpty() && liveStructCount == 1) singleFallback else null
@@ -3400,7 +3696,8 @@ object LivePhotoExtractor {
     internal fun findDouyinCommentLivePhotoInObject(
         roots: List<Any>,
         ownCoverTokens: Set<String>,
-        maxVisited: Int = 96
+        maxVisited: Int = 96,
+        requireExactToken: Boolean = false
     ): SlideImageUrlMatch? {
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         val exactVids = LinkedHashSet<String>(4)
@@ -3410,16 +3707,12 @@ object LivePhotoExtractor {
         var liveStructCount = 0
 
         fun handleCommentStruct(obj: Any) {
-            val liveVid = XposedReflect.getObjectFieldOrNull(obj, "g") ?: return
+            val liveVid = findDouyinCommentLiveVideoField(obj) ?: return
             val vids = LinkedHashSet<String>(4)
             val playable = ArrayList<Pair<String, CodecHint>>(6)
             extractFromDouyinCommentLiveVideoStruct(liveVid, vids, playable)
             if (vids.isEmpty() && playable.isEmpty()) return
-            val coverTokens = LinkedHashSet<String>(8)
-            for (fname in listOf("a", "b", "d", "e", "f", "i", "localUrl")) {
-                val um = XposedReflect.getObjectFieldOrNull(obj, fname) ?: continue
-                collectDouyinCoverTokensFromUrlModel(um, coverTokens)
-            }
+            val coverTokens = collectDouyinCommentImageCoverTokens(obj)
             recordDouyinCommentImageStruct(obj, liveVid)
             liveStructCount++
             if (ownCoverTokens.isNotEmpty() && coverTokens.any { it in ownCoverTokens }) {
@@ -3503,7 +3796,7 @@ object LivePhotoExtractor {
                 handleLiveVideoStruct(obj)
                 return
             }
-            if (cn.startsWith("java.lang.") || cn.startsWith("android.graphics.") || cn.startsWith("android.content.")) {
+            if (isBloatScanClassName(cn)) {
                 return
             }
             if (depth > 0 && cn.startsWith("android.view.")) return
@@ -3539,6 +3832,7 @@ object LivePhotoExtractor {
                 exactTokenMatch = true
             )
         }
+        if (requireExactToken) return null
         return if (liveStructCount == 1) singleFallback else null
     }
 
@@ -3632,8 +3926,11 @@ object LivePhotoExtractor {
                 douyinOwnCoverTokens.addAll(extractDouyinCoverTokens(u))
             }
             var bound = lookupDouyinBoundByCoverTokens(douyinOwnCoverTokens)
-            val hasStickerUri = frescoUris.any { isDouyinStickerOrEmojiUri(it, isSmallDouyinView) }
-            if (hasStickerUri && bound?.isComment != true) {
+            val hasConfirmedStickerUri = frescoUris.any { isConfirmedDouyinStickerOrEmojiUri(it) }
+            val hasAmbiguousSmallWebp = isSmallDouyinView && frescoUris.any {
+                it.lowercase(Locale.ROOT).substringBefore('?').substringBefore('#').endsWith(".webp")
+            }
+            if (hasConfirmedStickerUri && bound?.isComment != true) {
                 return null
             }
             val isTouchedImageWithOwnUri = douyinOwnCoverTokens.isNotEmpty() &&
@@ -3782,10 +4079,14 @@ object LivePhotoExtractor {
 
         // Walk ancestors strictly within the current slide/item container; stop at ViewPager / RecyclerView
         val maxAncestorHops = if (isCoolapkComment) 1 else 5
+        var stoppedContainer: ViewGroup? = null
         var ancestor = view.parent as? ViewGroup
         var up = 0
         while (ancestor != null && up < maxAncestorHops && !isCancelled()) {
-            if (isPagerOrListContainer(ancestor)) break
+            if (isPagerOrListContainer(ancestor)) {
+                stoppedContainer = ancestor
+                break
+            }
             if (pkg == PKG_XIAOHONGSHU && ancestor.javaClass.name.contains("RedPlayerView")) {
                 evidence = true
                 inspectXhsRedPlayerView(ancestor, siblingCoverImages, visited, sink)
@@ -3813,17 +4114,19 @@ object LivePhotoExtractor {
         }
 
         // Douyin fallback 1c: capture-time slide-scoped ImageUrlStruct / CommentImageStruct scan
-        // (works even when Wire/Gson skipped hooks). Comment holders strictly stop at RecyclerView!
+        // (works even when Wire/Gson skipped hooks), including RecyclerView ViewHolder & exact-token adapter lookup.
         if (isDouyinPkg && !douyinExactBound && !isCancelled()) {
-            val slideRoots = ArrayList<Any>(16)
+            val slideRoots = ArrayList<Any>(20)
             slideRoots.addAll(collectKeyedTags(view))
             view.tag?.let { slideRoots += it }
+            extractRecyclerViewHolder(view)?.let { slideRoots += it }
             if (!isDouyinComment && !isSmallDouyinView) {
                 slideRoots.addAll(overlappingPlayers)
             }
             var anc = view.parent as? ViewGroup
             var hops = 0
             while (anc != null && hops < maxAncestorHops) {
+                extractRecyclerViewHolder(anc)?.let { slideRoots += it }
                 if (isPagerOrListContainer(anc)) break
                 anc.tag?.let { slideRoots += it }
                 slideRoots.addAll(collectKeyedTags(anc))
@@ -3831,12 +4134,33 @@ object LivePhotoExtractor {
                 anc = anc.parent as? ViewGroup
                 hops++
             }
-            val iusMatch = if (isDouyinComment) {
+            var iusMatch = if (isDouyinComment) {
                 findDouyinCommentLivePhotoInObject(slideRoots, douyinOwnCoverTokens)
-            } else if (!isSmallDouyinView) {
-                findDouyinImageUrlStructInObject(slideRoots, douyinOwnCoverTokens)
             } else {
-                null
+                (if (!isSmallDouyinView) findDouyinImageUrlStructInObject(slideRoots, douyinOwnCoverTokens) else null)
+                    ?: findDouyinCommentLivePhotoInObject(slideRoots, douyinOwnCoverTokens)
+            }
+            // Exact-token adapter scan across ViewPager / RecyclerView adapter & ViewHolder
+            if (iusMatch == null && douyinOwnCoverTokens.isNotEmpty() && stoppedContainer != null) {
+                val adapterRoots = ArrayList<Any>(6)
+                extractContainerAdapter(stoppedContainer)?.let { adapterRoots += it }
+                extractRecyclerViewHolder(stoppedContainer)?.let { adapterRoots += it }
+                (stoppedContainer.parent as? View)?.let { p ->
+                    extractRecyclerViewHolder(p)?.let { adapterRoots += it }
+                }
+                if (adapterRoots.isNotEmpty()) {
+                    iusMatch = findDouyinImageUrlStructInObject(
+                        roots = adapterRoots,
+                        ownCoverTokens = douyinOwnCoverTokens,
+                        maxVisited = 192,
+                        requireExactToken = true
+                    ) ?: findDouyinCommentLivePhotoInObject(
+                        roots = adapterRoots,
+                        ownCoverTokens = douyinOwnCoverTokens,
+                        maxVisited = 192,
+                        requireExactToken = true
+                    )
+                }
             }
             if (iusMatch != null && (iusMatch.vids.isNotEmpty() || iusMatch.playableUrls.isNotEmpty())) {
                 dySlideIusHit = true
@@ -3851,6 +4175,12 @@ object LivePhotoExtractor {
                 if (earlyIdentityKey.isEmpty() && iusMatch.vids.isNotEmpty()) {
                     earlyIdentityKey = "dy:${iusMatch.vids.sorted().joinToString(",")}"
                 }
+            } else if (isSmallDouyinView && !isDouyinComment) {
+                // Defer generic small .webp rejection until AFTER comment live-photo discovery missed
+                val hasSmallWebp = extractFrescoSourceUrisFast(view).any {
+                    it.lowercase(Locale.ROOT).substringBefore('?').substringBefore('#').endsWith(".webp")
+                }
+                if (hasSmallWebp) return null
             }
         }
 
@@ -4360,8 +4690,9 @@ object LivePhotoExtractor {
                     if (key in rejectedContentKeys) continue
                     val checkW = if (isExactBound) 0 else viewW
                     val checkH = if (isExactBound) 0 else viewH
+                    val maxDur = if (isExactBound) MAX_EXACT_BOUND_DURATION_MS else MAX_DURATION_MS
                     var err = ""
-                    val downloaded = downloadAndValidateVideoUrl(appCtx, pkg, url, checkW, checkH, isCancelled) {
+                    val downloaded = downloadAndValidateVideoUrl(appCtx, pkg, url, checkW, checkH, isCancelled, maxDurationMs = maxDur) {
                         err = it
                         lastDlErr = it
                     }
@@ -4444,9 +4775,10 @@ object LivePhotoExtractor {
                 val isDirectExactFile = candidate in viewBoundFiles || candidate in foundFiles
                 val checkW = if (isDirectExactFile) 0 else viewW
                 val checkH = if (isDirectExactFile) 0 else viewH
-                val metadataValid = validateInspectionMetadata(candidate, inspection, checkW, checkH)
+                val maxDur = if (isDirectExactFile || douyinExactBound) MAX_EXACT_BOUND_DURATION_MS else MAX_DURATION_MS
+                val metadataValid = validateInspectionMetadata(candidate, inspection, checkW, checkH, maxDurationMs = maxDur)
                 if (!metadataValid) {
-                    lastCacheRej = describeMetadataValidationFailure(inspection, checkW, checkH)
+                    lastCacheRej = describeMetadataValidationFailure(inspection, checkW, checkH, maxDurationMs = maxDur)
                         ?: "meta(${checkW}x${checkH},dur=${inspection.durationMs})"
                     continue
                 }
@@ -4517,8 +4849,9 @@ object LivePhotoExtractor {
                     val isExactBound = douyinExactBound || cu.priority >= 80 || cu.url in viewBoundUrlStrings
                     val checkW = if (isExactBound) 0 else viewW
                     val checkH = if (isExactBound) 0 else viewH
+                    val maxDur = if (isExactBound) MAX_EXACT_BOUND_DURATION_MS else MAX_DURATION_MS
                     var err = ""
-                    val downloaded = downloadAndValidateVideoUrl(appCtx, pkg, cu.url, checkW, checkH, isCancelled) {
+                    val downloaded = downloadAndValidateVideoUrl(appCtx, pkg, cu.url, checkW, checkH, isCancelled, maxDurationMs = maxDur) {
                         err = it
                         lastDlErr = it
                     }
@@ -5889,7 +6222,8 @@ object LivePhotoExtractor {
     internal fun describeMetadataValidationFailure(
         inspection: MotionPhotoMuxer.Mp4Inspection,
         viewW: Int,
-        viewH: Int
+        viewH: Int,
+        maxDurationMs: Long = MAX_DURATION_MS
     ): String? {
         if (!inspection.isPlayableMotionPhotoMp4) return "unplayable"
         if (inspection.videoWidth > MAX_PLAYABLE_VIDEO_SIDE || inspection.videoHeight > MAX_PLAYABLE_VIDEO_SIDE) {
@@ -5899,7 +6233,7 @@ object LivePhotoExtractor {
             return "meta:fps=${inspection.videoFps.roundToInt()}"
         }
         if (inspection.durationMs > 0L) {
-            if (!isLivePhotoDurationValid(inspection.durationMs)) {
+            if (!isLivePhotoDurationValid(inspection.durationMs, maxDurationMs)) {
                 return "meta:dur=${inspection.durationMs}"
             }
             if (viewW > 0 && viewH > 0 && inspection.videoWidth > 0 && inspection.videoHeight > 0) {
@@ -5917,9 +6251,10 @@ object LivePhotoExtractor {
     internal fun validateInspectionMetadataInMemory(
         inspection: MotionPhotoMuxer.Mp4Inspection,
         viewW: Int,
-        viewH: Int
+        viewH: Int,
+        maxDurationMs: Long = MAX_DURATION_MS
     ): CachedMp4Meta? {
-        if (describeMetadataValidationFailure(inspection, viewW, viewH) != null) return null
+        if (describeMetadataValidationFailure(inspection, viewW, viewH, maxDurationMs) != null) return null
         if (inspection.durationMs > 0L) {
             return CachedMp4Meta(
                 fourcc = inspection.videoCodecFourcc ?: "mp4",
@@ -5936,14 +6271,15 @@ object LivePhotoExtractor {
         file: File,
         inspection: MotionPhotoMuxer.Mp4Inspection,
         viewW: Int,
-        viewH: Int
+        viewH: Int,
+        maxDurationMs: Long = MAX_DURATION_MS
     ): Boolean {
         if (!inspection.isPlayableMotionPhotoMp4) return false
         if (inspection.durationMs > 0L) {
-            return validateInspectionMetadataInMemory(inspection, viewW, viewH) != null
+            return validateInspectionMetadataInMemory(inspection, viewW, viewH, maxDurationMs) != null
         }
         // Rare fallback when `moov` lacked duration fields: single MMR check directly on disk file (no temp copy!)
-        return inspectWithMmrFallback(file, viewW, viewH, inspection.videoCodecFourcc ?: "mp4") != null
+        return inspectWithMmrFallback(file, viewW, viewH, inspection.videoCodecFourcc ?: "mp4", maxDurationMs) != null
     }
 
     private fun downloadAndValidateVideoUrl(
@@ -5953,6 +6289,7 @@ object LivePhotoExtractor {
         viewW: Int,
         viewH: Int,
         isCancelled: () -> Boolean,
+        maxDurationMs: Long = MAX_DURATION_MS,
         onError: ((String) -> Unit)? = null
     ): Pair<ByteArray, String>? {
         val cacheKey = canonicalMediaCacheKey(pkg, url)
@@ -5960,7 +6297,7 @@ object LivePhotoExtractor {
         val cachedMeta = synchronized(downloadCacheLock) { validatedDownloadMeta[cacheKey] }
         if (cachedBytes != null && cachedMeta != null) {
             val cachedReason = when {
-                !isLivePhotoDurationValid(cachedMeta.durationMs) -> "cachedMeta:dur=${cachedMeta.durationMs}"
+                !isLivePhotoDurationValid(cachedMeta.durationMs, maxDurationMs) -> "cachedMeta:dur=${cachedMeta.durationMs}"
                 viewW > 0 && viewH > 0 && cachedMeta.width > 0 && cachedMeta.height > 0 &&
                     !isAspectRatioCompatible(viewW, viewH, cachedMeta.width, cachedMeta.height, cachedMeta.rotation) -> {
                     val normRot = ((cachedMeta.rotation % 360) + 360) % 360
@@ -6101,7 +6438,7 @@ object LivePhotoExtractor {
         val postMeta = synchronized(downloadCacheLock) { validatedDownloadMeta[cacheKey] }
         if (postMeta != null) {
             val postReason = when {
-                !isLivePhotoDurationValid(postMeta.durationMs) -> "cachedMeta:dur=${postMeta.durationMs}"
+                !isLivePhotoDurationValid(postMeta.durationMs, maxDurationMs) -> "cachedMeta:dur=${postMeta.durationMs}"
                 viewW > 0 && viewH > 0 && postMeta.width > 0 && postMeta.height > 0 &&
                     !isAspectRatioCompatible(viewW, viewH, postMeta.width, postMeta.height, postMeta.rotation) -> {
                     val normRot = ((postMeta.rotation % 360) + 360) % 360
@@ -6140,7 +6477,7 @@ object LivePhotoExtractor {
             onError?.invoke("codec:${MotionPhotoMuxer.describePlayabilityFailure(inspection)}")
             return null
         }
-        validateInspectionMetadataInMemory(inspection, viewW, viewH)?.let { meta ->
+        validateInspectionMetadataInMemory(inspection, viewW, viewH, maxDurationMs)?.let { meta ->
             synchronized(downloadCacheLock) {
                 while (validatedDownloadMeta.size >= 32) {
                     val eldest = validatedDownloadMeta.entries.iterator().next().key
@@ -6152,7 +6489,7 @@ object LivePhotoExtractor {
         }
         if (inspection.durationMs > 0L) {
             // `moov` had duration/dims and explicitly failed duration/aspect/fps rules
-            onError?.invoke(describeMetadataValidationFailure(inspection, viewW, viewH) ?: "meta")
+            onError?.invoke(describeMetadataValidationFailure(inspection, viewW, viewH, maxDurationMs) ?: "meta")
             return null
         }
 
@@ -6161,7 +6498,7 @@ object LivePhotoExtractor {
             ?: return null
         return try {
             tmpFile.writeBytes(bytes)
-            val meta = inspectWithMmrFallback(tmpFile, viewW, viewH, inspection.videoCodecFourcc ?: "mp4")
+            val meta = inspectWithMmrFallback(tmpFile, viewW, viewH, inspection.videoCodecFourcc ?: "mp4", maxDurationMs)
             if (meta != null) {
                 synchronized(downloadCacheLock) {
                     while (validatedDownloadMeta.size >= 32) {
@@ -6187,7 +6524,8 @@ object LivePhotoExtractor {
         file: File,
         viewW: Int,
         viewH: Int,
-        fourcc: String
+        fourcc: String,
+        maxDurationMs: Long = MAX_DURATION_MS
     ): CachedMp4Meta? {
         if (!file.isFile || file.length() !in MIN_MP4_BYTES..MAX_MP4_BYTES) return null
         val mmr = MediaMetadataRetriever()
@@ -6195,7 +6533,7 @@ object LivePhotoExtractor {
             mmr.setDataSource(file.absolutePath)
             val durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: return null
-            if (!isLivePhotoDurationValid(durationMs)) return null
+            if (!isLivePhotoDurationValid(durationMs, maxDurationMs)) return null
             val vidW = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                 ?.toIntOrNull() ?: 0
             val vidH = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
@@ -7032,18 +7370,26 @@ object LivePhotoExtractor {
             }
         }
         val clsName = obj.javaClass.name
-        if (clsName.startsWith("java.lang.") ||
-            clsName.startsWith("android.graphics.") ||
-            clsName.startsWith("android.content.") ||
+        if (isBloatScanClassName(clsName) ||
             (depth > 0 && clsName.startsWith("android.view."))
         ) {
             return
         }
 
-        // Special-case Douyin VideoInfo / VideoModel / VideoUrlModel / Video / CommentImageStruct / ImageUrlStruct
+        // Special-case Douyin VideoInfo / VideoModel / VideoUrlModel / Video / Aweme / CommentImageStruct / ImageUrlStruct
         if (sink.pkg == PKG_DOUYIN || sink.pkg == PKG_DOUYIN_LITE) {
+            if (clsName == "com.ss.android.ugc.aweme.feed.model.Aweme") {
+                // On photo-notes, NEVER descend into Aweme.video (16s–106s slideshow BGM track!)
+                val images = XposedReflect.getObjectFieldOrNull(obj, "images") as? Collection<*>
+                if (!images.isNullOrEmpty()) {
+                    for (img in images.take(32)) {
+                        if (img != null) scanObjectForMedia(img, depth + 1, visited, sink)
+                    }
+                    return
+                }
+            }
             if (clsName.endsWith("CommentImageStruct")) {
-                val liveVid = XposedReflect.getObjectFieldOrNull(obj, "g")
+                val liveVid = findDouyinCommentLiveVideoField(obj)
                 if (liveVid != null) {
                     recordDouyinCommentImageStruct(obj, liveVid)
                     val vids = LinkedHashSet<String>(4)
@@ -7235,8 +7581,8 @@ object LivePhotoExtractor {
         return sb.toString()
     }
 
-    internal fun isLivePhotoDurationValid(durationMs: Long): Boolean =
-        durationMs in MIN_DURATION_MS..MAX_DURATION_MS
+    internal fun isLivePhotoDurationValid(durationMs: Long, maxDurationMs: Long = MAX_DURATION_MS): Boolean =
+        durationMs in MIN_DURATION_MS..maxDurationMs
 
     internal fun isAspectRatioCompatible(
         viewW: Int,
