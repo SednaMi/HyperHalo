@@ -160,6 +160,10 @@ object LivePhotoExtractor {
     private const val SCAN_VISITED_LIMIT = 160
     private const val SNAPSHOT_MAX_SIDE = 1440
     private const val MIN_COVER_JPEG_BYTES = 2048
+    private const val UNIFORM_CHECK_MAX_JPEG_BYTES = 24 * 1024
+    private const val UNIFORM_CHANNEL_TOLERANCE = 12
+    private const val UNIFORM_ALPHA_TRANSPARENT_MAX = 16
+    private const val UNIFORM_SAMPLE_GRID = 12
     private const val MAX_DOUYIN_VID_MAP = 160
     private const val MAX_DOUYIN_COVER_MAP = 256
     private const val MAX_DOUYIN_SEEN_MODELS = 512
@@ -4285,9 +4289,9 @@ object LivePhotoExtractor {
             findCoolapkCoverInImageCache(appCtx, coolapkStaticUrls)?.let { viewOwnCoverFiles += it }
         }
 
-        // Layer 3: resolve crisp non-black cover JPEG bytes (ALWAYS prefer touchedView FIRST!)
+        // Layer 3: resolve crisp non-uniform cover JPEG bytes (ALWAYS prefer touchedView FIRST!)
         val hasMatchedMp4 = matchedMp4Bytes != null || matchedMp4File != null
-        val coverJpeg = resolveCoverJpegBytes(
+        val resolvedCover = resolveCoverWithSource(
             appCtx = appCtx,
             pkg = pkg,
             primaryView = coverViewForHint,
@@ -4313,6 +4317,7 @@ object LivePhotoExtractor {
             }
             return null
         }
+        val coverJpeg = resolvedCover.bytes
 
         val muxed = if (matchedMp4File != null) {
             MotionPhotoMuxer.muxFromFile(coverJpeg, matchedMp4File, matchedMp4ValidLen)
@@ -4329,7 +4334,7 @@ object LivePhotoExtractor {
             XposedReflect.logInfo(
                 it,
                 TAG,
-                "hit pkg=$pkg src=$matchedSource cover=${coverJpeg.size} mp4=${matchedMp4Bytes?.size ?: matchedMp4ValidLen} out=${muxed.size}"
+                "hit pkg=$pkg src=$matchedSource cover=${coverJpeg.size} covSrc=${resolvedCover.source} mp4=${matchedMp4Bytes?.size ?: matchedMp4ValidLen} out=${muxed.size}"
             )
         }
         return finalResult
@@ -5911,7 +5916,33 @@ object LivePhotoExtractor {
         }.getOrNull()
     }
 
-    private fun tryExtractCoverFromImageView(view: View, isCancelled: () -> Boolean): ByteArray? {
+    internal data class ResolvedCover(
+        val bytes: ByteArray,
+        val source: String
+    )
+
+    internal data class CoverCandidate(
+        val source: String,
+        val provider: () -> ByteArray?
+    )
+
+    internal fun selectFirstValidCover(
+        candidates: List<CoverCandidate>,
+        isUniformJpeg: (ByteArray) -> Boolean = ::isNearlyUniformJpegBytes
+    ): ResolvedCover? {
+        for (cand in candidates) {
+            val bytes = cand.provider() ?: continue
+            if (bytes.size < MIN_COVER_JPEG_BYTES || !isJpegSoiBytes(bytes)) continue
+            if (isUniformJpeg(bytes)) continue
+            return ResolvedCover(bytes, cand.source)
+        }
+        return null
+    }
+
+    private fun tryExtractCoverFromImageView(view: View, isCancelled: () -> Boolean): ByteArray? =
+        tryExtractCoverFromImageViewWithSource(view, isCancelled)?.bytes
+
+    private fun tryExtractCoverFromImageViewWithSource(view: View, isCancelled: () -> Boolean): ResolvedCover? {
         if (isCancelled()) return null
         if (view is ImageView || isCustomCoverImageView(view)) {
             val staticMedia = runCatching {
@@ -5919,21 +5950,28 @@ object LivePhotoExtractor {
             }.getOrNull()
             if (staticMedia != null && staticMedia.bytes.size >= MIN_COVER_JPEG_BYTES) {
                 if (isJpegSoiBytes(staticMedia.bytes)) {
-                    return staticMedia.bytes
-                }
-                val bmp = runCatching {
-                    BitmapFactory.decodeByteArray(staticMedia.bytes, 0, staticMedia.bytes.size)
-                }.getOrNull()
-                if (bmp != null) {
-                    try {
-                        compressNonBlackBitmapToJpeg(bmp)?.let { return it }
-                    } finally {
-                        if (!bmp.isRecycled) bmp.recycle()
+                    if (!isNearlyUniformJpegBytes(staticMedia.bytes)) {
+                        return ResolvedCover(staticMedia.bytes, "ownBytes")
+                    }
+                } else {
+                    val bmp = runCatching {
+                        BitmapFactory.decodeByteArray(staticMedia.bytes, 0, staticMedia.bytes.size)
+                    }.getOrNull()
+                    if (bmp != null) {
+                        try {
+                            compressNonBlackBitmapToJpeg(bmp)?.let {
+                                return ResolvedCover(it, "ownBytes")
+                            }
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
                     }
                 }
             }
             extractBitmapFromView(view)?.let { bmp ->
-                compressNonBlackBitmapToJpeg(bmp)?.let { return it }
+                compressNonBlackBitmapToJpeg(bmp)?.let {
+                    return ResolvedCover(it, "ownBmp")
+                }
             }
         }
         return null
@@ -5944,7 +5982,9 @@ object LivePhotoExtractor {
             if (isCancelled()) return null
             if (f.isFile && f.length() in MIN_COVER_JPEG_BYTES.toLong()..(12L * 1024L * 1024L) && hasJpegSoiOnDisk(f)) {
                 val bytes = runCatching { f.readBytes() }.getOrNull()
-                if (bytes != null && bytes.size >= MIN_COVER_JPEG_BYTES && isJpegSoiBytes(bytes)) {
+                if (bytes != null && bytes.size >= MIN_COVER_JPEG_BYTES && isJpegSoiBytes(bytes) &&
+                    !isNearlyUniformJpegBytes(bytes)
+                ) {
                     return bytes
                 }
             }
@@ -6088,12 +6128,46 @@ object LivePhotoExtractor {
         allowMp4KeyframeFallback: Boolean,
         isMp4ViewBound: Boolean = allowMp4KeyframeFallback,
         isCancelled: () -> Boolean
-    ): ByteArray? {
+    ): ByteArray? = resolveCoverWithSource(
+        appCtx = appCtx,
+        pkg = pkg,
+        primaryView = primaryView,
+        touchedView = touchedView,
+        overlappingPlayers = overlappingPlayers,
+        siblingCoverImages = siblingCoverImages,
+        viewOwnCoverFiles = viewOwnCoverFiles,
+        coverJpegCandidates = coverJpegCandidates,
+        coverBitmapHint = coverBitmapHint,
+        mp4Bytes = mp4Bytes,
+        mp4File = mp4File,
+        mp4ValidLen = mp4ValidLen,
+        allowMp4KeyframeFallback = allowMp4KeyframeFallback,
+        isMp4ViewBound = isMp4ViewBound,
+        isCancelled = isCancelled
+    )?.bytes
+
+    private fun resolveCoverWithSource(
+        appCtx: Context,
+        pkg: String,
+        primaryView: View,
+        touchedView: View,
+        overlappingPlayers: List<View>,
+        siblingCoverImages: List<View>,
+        viewOwnCoverFiles: Set<File>,
+        coverJpegCandidates: Set<File>,
+        coverBitmapHint: Bitmap?,
+        mp4Bytes: ByteArray?,
+        mp4File: File?,
+        mp4ValidLen: Long,
+        allowMp4KeyframeFallback: Boolean,
+        isMp4ViewBound: Boolean = allowMp4KeyframeFallback,
+        isCancelled: () -> Boolean
+    ): ResolvedCover? {
         // 1. ALWAYS prefer touchedView's own image/drawable FIRST (prevents ancestor/recycled cover hijack!)
-        tryExtractCoverFromImageView(touchedView, isCancelled)?.let { return it }
+        tryExtractCoverFromImageViewWithSource(touchedView, isCancelled)?.let { return it }
 
         // 2. Cover files discovered directly on touchedView (e.g. WeChat WxImageView / CoolApk staticUrl image_cache)
-        tryReadJpegCoverFiles(viewOwnCoverFiles, isCancelled)?.let { return it }
+        tryReadJpegCoverFiles(viewOwnCoverFiles, isCancelled)?.let { return ResolvedCover(it, "ownBytes") }
 
         // 3. Primary cover view & visible sibling cover views (e.g. when touchedView is a playing TextureView)
         val secondaryViews = LinkedHashSet<View>(4).apply {
@@ -6103,20 +6177,24 @@ object LivePhotoExtractor {
             }
         }
         for (cv in secondaryViews) {
-            tryExtractCoverFromImageView(cv, isCancelled)?.let { return it }
+            tryExtractCoverFromImageViewWithSource(cv, isCancelled)?.let {
+                return ResolvedCover(it.bytes, "sib")
+            }
         }
 
         // 4. Ancestor-collected JPEG cover candidates
-        tryReadJpegCoverFiles(coverJpegCandidates, isCancelled)?.let { return it }
+        tryReadJpegCoverFiles(coverJpegCandidates, isCancelled)?.let { return ResolvedCover(it, "cand") }
 
-        // 5. Keyframe from the validated MP4 before lossy UI snapshot when view-bound
-        if (allowMp4KeyframeFallback && isMp4ViewBound) {
-            extractKeyframeJpegFromMp4(appCtx, mp4Bytes, mp4File, mp4ValidLen, isCancelled)?.let { return it }
+        // 5. Keyframe from the validated MP4 before lossy/letterboxed UI snapshots!
+        if (allowMp4KeyframeFallback) {
+            extractKeyframeJpegFromMp4(appCtx, mp4Bytes, mp4File, mp4ValidLen, isCancelled)?.let {
+                return ResolvedCover(it, "kf")
+            }
         }
 
         // 6. Last-resort UI snapshot fallbacks
         coverBitmapHint?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.let { bmp ->
-            compressNonBlackBitmapToJpeg(bmp)?.let { return it }
+            compressNonBlackBitmapToJpeg(bmp)?.let { return ResolvedCover(it, "draw") }
         }
 
         val textureViews = LinkedHashSet<TextureView>(2).apply {
@@ -6125,7 +6203,7 @@ object LivePhotoExtractor {
         }
         for (tv in textureViews) {
             if (isCancelled()) return null
-            captureTextureViewJpeg(tv, isCancelled)?.let { return it }
+            captureTextureViewJpeg(tv, isCancelled)?.let { return ResolvedCover(it, "tex") }
         }
 
         val snapshotTarget = when {
@@ -6134,12 +6212,7 @@ object LivePhotoExtractor {
             else -> null
         }
         if (snapshotTarget != null && !snapshotTarget.javaClass.name.contains("AndroidComposeView")) {
-            captureViewSnapshotJpeg(snapshotTarget, isCancelled)?.let { return it }
-        }
-
-        // 7. Guaranteed final fallback: NEVER fail with miss-cover when we have a valid matched MP4!
-        if (allowMp4KeyframeFallback && !isMp4ViewBound) {
-            extractKeyframeJpegFromMp4(appCtx, mp4Bytes, mp4File, mp4ValidLen, isCancelled)?.let { return it }
+            captureViewSnapshotJpeg(snapshotTarget, isCancelled)?.let { return ResolvedCover(it, "draw") }
         }
 
         return null
@@ -6355,8 +6428,8 @@ object LivePhotoExtractor {
     }
 
     /**
-     * Combines black-frame detection + JPEG compression into a SINGLE `HARDWARE -> ARGB_8888` copy
-     * (avoids double GPU readback on hardware bitmaps).
+     * Combines uniform/blank/black-frame detection + JPEG compression into a SINGLE
+     * `HARDWARE -> ARGB_8888` copy (avoids double GPU readback on hardware bitmaps).
      */
     private fun compressNonBlackBitmapToJpeg(bitmap: Bitmap): ByteArray? {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
@@ -6368,20 +6441,7 @@ object LivePhotoExtractor {
             bitmap
         }
         return try {
-            val w = readable.width
-            val h = readable.height
-            val cols = min(8, w)
-            val rows = min(8, h)
-            val samples = IntArray(cols * rows)
-            var idx = 0
-            for (r in 0 until rows) {
-                val y = ((r + 0.5f) * h / rows).toInt().coerceIn(0, h - 1)
-                for (c in 0 until cols) {
-                    val x = ((c + 0.5f) * w / cols).toInt().coerceIn(0, w - 1)
-                    samples[idx++] = readable.getPixel(x, y)
-                }
-            }
-            if (isNearlyUniformBlackPixels(samples)) return null
+            if (isNearlyUniformCoverBitmap(readable)) return null
             val out = ByteArrayOutputStream()
             val ok = readable.compress(Bitmap.CompressFormat.JPEG, 95, out)
             if (ok) out.toByteArray() else null
@@ -6391,6 +6451,78 @@ object LivePhotoExtractor {
             val copied = swCopy
             if (copied != null && !copied.isRecycled) copied.recycle()
         }
+    }
+
+    internal fun isNearlyUniformCoverBitmap(readable: Bitmap): Boolean {
+        if (readable.isRecycled || readable.width <= 0 || readable.height <= 0) return true
+        val w = readable.width
+        val h = readable.height
+        val cols = min(UNIFORM_SAMPLE_GRID, w)
+        val rows = min(UNIFORM_SAMPLE_GRID, h)
+        val samples = IntArray(cols * rows)
+        var idx = 0
+        for (r in 0 until rows) {
+            val y = ((r + 0.5f) * h / rows).toInt().coerceIn(0, h - 1)
+            for (c in 0 until cols) {
+                val x = ((c + 0.5f) * w / cols).toInt().coerceIn(0, w - 1)
+                samples[idx++] = readable.getPixel(x, y)
+            }
+        }
+        return isNearlyUniformPixels(samples)
+    }
+
+    private fun isNearlyUniformJpegBytes(jpegBytes: ByteArray): Boolean {
+        if (jpegBytes.size > UNIFORM_CHECK_MAX_JPEG_BYTES) return false
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = 4
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = runCatching {
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+        }.getOrNull() ?: return false
+        return try {
+            isNearlyUniformCoverBitmap(bmp)
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
+    /**
+     * Rejects blank/transparent or solid/placeholder fills (black, white, gray, flat color)
+     * when strictly more than 98% of sampled pixels are transparent or within ±12 per RGB
+     * channel of a reference pixel.
+     */
+    internal fun isNearlyUniformPixels(argbPixels: IntArray): Boolean {
+        val total = argbPixels.size
+        if (total == 0) return true
+        var transparentCount = 0
+        for (px in argbPixels) {
+            val a = (px ushr 24) and 0xFF
+            if (a <= UNIFORM_ALPHA_TRANSPARENT_MAX) transparentCount++
+        }
+        if (transparentCount * 100 > total * 98) return true
+
+        val anchorIndices = intArrayOf(0, total / 3, total / 2)
+        for (anchorIdx in anchorIndices) {
+            val anchor = argbPixels[anchorIdx]
+            val ar = (anchor ushr 16) and 0xFF
+            val ag = (anchor ushr 8) and 0xFF
+            val ab = anchor and 0xFF
+            var matchCount = 0
+            for (px in argbPixels) {
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (abs(r - ar) <= UNIFORM_CHANNEL_TOLERANCE &&
+                    abs(g - ag) <= UNIFORM_CHANNEL_TOLERANCE &&
+                    abs(b - ab) <= UNIFORM_CHANNEL_TOLERANCE
+                ) {
+                    matchCount++
+                }
+            }
+            if (matchCount * 100 > total * 98) return true
+        }
+        return false
     }
 
     internal fun isNearlyUniformBlackPixels(argbPixels: IntArray): Boolean {

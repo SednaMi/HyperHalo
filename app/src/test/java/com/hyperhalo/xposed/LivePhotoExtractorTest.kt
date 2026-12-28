@@ -1116,4 +1116,81 @@ class LivePhotoExtractorTest {
         )
         assertNull(ambiguous)
     }
+
+    @Test
+    fun `isNearlyUniformPixels rejects solid black white gray transparent and 99pct flat placeholders`() {
+        // Empty
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(0)))
+
+        // Solid black, white, gray, and Douyin dark placeholder
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0xFF000000.toInt() }))
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0xFFFFFFFF.toInt() }))
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0xFF808080.toInt() }))
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0xFF161823.toInt() }))
+
+        // Near-uniform gray within ±12 channel tolerance
+        val jitteredGray = IntArray(144) { idx ->
+            val v = 0x80 + (idx % 5) - 2
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(jitteredGray))
+
+        // Mostly transparent (alpha <= 16)
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0x00FFFFFF }))
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(IntArray(144) { 0x08000000 }))
+
+        // 99% flat white with 1 stray dark pixel -> rejected as uniform (> 98%)
+        val almostWhite = IntArray(100) { 0xFFFFFFFF.toInt() }
+        almostWhite[0] = 0xFF000000.toInt()
+        assertTrue(LivePhotoExtractor.isNearlyUniformPixels(almostWhite))
+
+        // 95% white with 5% subject -> accepted (<= 98%)
+        val minimalReal = IntArray(100) { if (it < 5) 0xFF103050.toInt() else 0xFFFFFFFF.toInt() }
+        assertFalse(LivePhotoExtractor.isNearlyUniformPixels(minimalReal))
+
+        // Textured gradient image -> accepted
+        val textured = IntArray(144) { idx ->
+            val r = (idx * 7) and 0xFF
+            val g = (idx * 13) and 0xFF
+            val b = (idx * 19) and 0xFF
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        assertFalse(LivePhotoExtractor.isNearlyUniformPixels(textured))
+    }
+
+    @Test
+    fun `selectFirstValidCover skips uniform placeholder and returns winning covSrc`() {
+        fun fakeJpeg(size: Int, marker: Byte): ByteArray = ByteArray(size) { marker }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte()
+            this[3] = 0xE0.toByte()
+        }
+
+        val placeholderBytes = fakeJpeg(6431, 0x11)
+        val realBytes = fakeJpeg(48_000, 0x55)
+
+        val resolved = LivePhotoExtractor.selectFirstValidCover(
+            candidates = listOf(
+                LivePhotoExtractor.CoverCandidate("ownBytes") { placeholderBytes },
+                LivePhotoExtractor.CoverCandidate("ownBmp") { null },
+                LivePhotoExtractor.CoverCandidate("kf") { realBytes },
+                LivePhotoExtractor.CoverCandidate("draw") { fakeJpeg(23_104, 0x33) }
+            ),
+            isUniformJpeg = { it === placeholderBytes }
+        )
+        assertNotNull(resolved)
+        assertEquals("kf", resolved!!.source)
+        assertTrue(resolved.bytes === realBytes)
+
+        // All uniform / missing -> null
+        val none = LivePhotoExtractor.selectFirstValidCover(
+            candidates = listOf(
+                LivePhotoExtractor.CoverCandidate("ownBytes") { placeholderBytes },
+                LivePhotoExtractor.CoverCandidate("cand") { fakeJpeg(1024, 0x22) } // too small
+            ),
+            isUniformJpeg = { it === placeholderBytes }
+        )
+        assertNull(none)
+    }
 }
