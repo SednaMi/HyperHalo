@@ -454,6 +454,27 @@ object SystemServerHook {
 
     @Volatile
     private var gestureBarCaptureEnabled: Boolean = true
+    @Volatile
+    private var overlayBackInterceptActive: Boolean = false
+    @Volatile
+    private var overlayBackInterceptUpdatedAtMs: Long = 0L
+    @Volatile
+    private var lastSelfInjectBackUptimeMs: Long = 0L
+    @Volatile
+    private var lastOverlayBackDispatchUptimeMs: Long = 0L
+
+    internal fun shouldInterceptOverlayBackKey(
+        overlayActive: Boolean,
+        updatedAtMs: Long,
+        nowMs: Long,
+        lastSelfInjectMs: Long,
+        keyCode: Int
+    ): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_BACK || !overlayActive) return false
+        if (lastSelfInjectMs > 0L && (nowMs - lastSelfInjectMs) < 180L) return false
+        val age = nowMs - updatedAtMs
+        return age in 0L..120_000L
+    }
 
     internal fun isGestureBarLongPressVoiceIntent(
         action: String?,
@@ -873,6 +894,116 @@ object SystemServerHook {
         hookDragStateMove(xposed, classLoader)
         hookPassWindowBlurWhitelist(xposed, classLoader)
         hookNativeSidebarWindows(xposed, classLoader)
+        hookOverlayBackIntercept(xposed, classLoader)
+    }
+
+    private fun isFocusedWindowHyperHalo(): Boolean {
+        val wms = wmsInstanceRef?.get() ?: return false
+        return runCatching {
+            val focused = runCatching { XposedReflect.callMethod(wms, "getFocusedWindow") }.getOrNull()
+                ?: runCatching { XposedReflect.getObjectField(wms, "mCurrentFocus") }.getOrNull()
+                ?: return false
+            val attrs = XposedReflect.getObjectFieldOrNull(focused, "mAttrs")
+            val title = attrs?.let { XposedReflect.callMethodOrNull(it, "getTitle")?.toString() }.orEmpty()
+            val pkg = attrs?.let { XposedReflect.getObjectFieldOrNull(it, "packageName")?.toString() }.orEmpty()
+            pkg == PortalBridgeProvider.AUTHORITY.substringBefore(".bridge") ||
+                title.contains("HyperHaloRegionCrop") ||
+                title.contains("HyperHaloBackdrop")
+        }.getOrDefault(false)
+    }
+
+    private fun dispatchOverlayBackDismissAsync(xposed: XposedInterface) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastOverlayBackDispatchUptimeMs < 200L) return
+        lastOverlayBackDispatchUptimeMs = now
+        val ctx = wmsContext ?: return
+        executeSafe(bridgeIpcExecutor, "overlayBackDismiss") {
+            val identity = Binder.clearCallingIdentity()
+            try {
+                val res = runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_DISMISS_ACTIVE_OVERLAY,
+                        null,
+                        null
+                    )
+                }.onFailure { err ->
+                    XposedReflect.logWarn(xposed, TAG, "dismiss_active_overlay failed: ${err.message}")
+                }.getOrNull()
+                if (res != null && !res.getBoolean("handled", false)) {
+                    overlayBackInterceptActive = false
+                }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+    }
+
+    private fun hookOverlayBackIntercept(xposed: XposedInterface, classLoader: ClassLoader) {
+        runCatching {
+            val pwmClass = XposedReflect.findClass(
+                "com.android.server.policy.PhoneWindowManager",
+                classLoader
+            )
+            XposedReflect.hookAllMethods(xposed, pwmClass, "interceptKeyBeforeQueueing") { chain ->
+                if (!overlayBackInterceptActive) return@hookAllMethods chain.proceed()
+                val event = chain.getArg(0) as? KeyEvent ?: return@hookAllMethods chain.proceed()
+                val now = SystemClock.uptimeMillis()
+                if (!shouldInterceptOverlayBackKey(
+                        overlayActive = overlayBackInterceptActive,
+                        updatedAtMs = overlayBackInterceptUpdatedAtMs,
+                        nowMs = now,
+                        lastSelfInjectMs = lastSelfInjectBackUptimeMs,
+                        keyCode = event.keyCode
+                    )
+                ) {
+                    return@hookAllMethods chain.proceed()
+                }
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    return@hookAllMethods 0
+                }
+                if (event.action == KeyEvent.ACTION_UP) {
+                    if (!event.isCanceled) {
+                        dispatchOverlayBackDismissAsync(xposed)
+                    }
+                    return@hookAllMethods 0
+                }
+                chain.proceed()
+            }
+            XposedReflect.logInfo(xposed, TAG, "PhoneWindowManager.interceptKeyBeforeQueueing hook installed")
+        }.onFailure {
+            XposedReflect.logWarn(xposed, TAG, "PhoneWindowManager back hook skipped (${it.message})")
+        }
+
+        // Best-effort predictive back intercept when system attempts to route edge-back to the underlying app
+        runCatching {
+            val bncClass = XposedReflect.findClass(
+                "com.android.server.wm.BackNavigationController",
+                classLoader
+            )
+            XposedReflect.hookAllMethods(xposed, bncClass, "startBackNavigation") { chain ->
+                if (!overlayBackInterceptActive) return@hookAllMethods chain.proceed()
+                val now = SystemClock.uptimeMillis()
+                if (!shouldInterceptOverlayBackKey(
+                        overlayActive = overlayBackInterceptActive,
+                        updatedAtMs = overlayBackInterceptUpdatedAtMs,
+                        nowMs = now,
+                        lastSelfInjectMs = lastSelfInjectBackUptimeMs,
+                        keyCode = KeyEvent.KEYCODE_BACK
+                    )
+                ) {
+                    return@hookAllMethods chain.proceed()
+                }
+                if (isFocusedWindowHyperHalo()) {
+                    return@hookAllMethods chain.proceed()
+                }
+                dispatchOverlayBackDismissAsync(xposed)
+                null
+            }
+            XposedReflect.logInfo(xposed, TAG, "BackNavigationController.startBackNavigation hook installed")
+        }.onFailure {
+            XposedReflect.logWarn(xposed, TAG, "BackNavigationController hook skipped (${it.message})")
+        }
     }
 
     private fun hookPassWindowBlurWhitelist(xposed: XposedInterface, classLoader: ClassLoader) {
@@ -1408,7 +1539,8 @@ object SystemServerHook {
                             action != ACTION_DISMISS_RECENT_APP_POPUP &&
                             action != ACTION_READ_HYPERHALO_LOGCAT &&
                             action != ACTION_SCHEDULE_TEMP_MEDIA_CLEANUP &&
-                            action != ACTION_REPLAY_HOST_MESSENGER
+                            action != ACTION_REPLAY_HOST_MESSENGER &&
+                            action != PortalBridgeProvider.ACTION_OVERLAY_BACK_STATE
                         ) {
                             return@intercept chain.proceed()
                         }
@@ -1551,6 +1683,14 @@ object SystemServerHook {
 
                         if (action == ACTION_LUMA_WATCH) {
                             handleLumaWatchBroadcast(xposed, intent)
+                            return@intercept defaultBroadcastReturn(chain.executable as? Method)
+                        }
+
+                        if (action == PortalBridgeProvider.ACTION_OVERLAY_BACK_STATE) {
+                            overlayBackInterceptActive = runCatching {
+                                intent.getBooleanExtra("active", false)
+                            }.getOrDefault(false)
+                            overlayBackInterceptUpdatedAtMs = SystemClock.uptimeMillis()
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
 
@@ -2963,6 +3103,7 @@ object SystemServerHook {
                 return
             }
             val now = SystemClock.uptimeMillis()
+            lastSelfInjectBackUptimeMs = now
             val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
             val up = KeyEvent(now, now + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
             injectSystemInputEvent(xposed, down)
@@ -3014,6 +3155,7 @@ object SystemServerHook {
         val identity = Binder.clearCallingIdentity()
         try {
             val now = SystemClock.uptimeMillis()
+            lastSelfInjectBackUptimeMs = now
             val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
             val up = KeyEvent(now, now + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
             injectSystemInputEvent(xposed, down)

@@ -128,4 +128,57 @@ class SystemServerPopupDismissTest {
             )
         )
     }
+
+    @Test
+    fun `shouldInterceptOverlayBackKey enforces active state self-inject guard expiry and keyCode`() {
+        val base = 10_000L
+        assertTrue(
+            SystemServerHook.shouldInterceptOverlayBackKey(
+                overlayActive = true,
+                updatedAtMs = base,
+                nowMs = base + 500L,
+                lastSelfInjectMs = 0L,
+                keyCode = android.view.KeyEvent.KEYCODE_BACK
+            )
+        )
+        // Suppress self-injected BACK within 180ms
+        assertFalse(
+            SystemServerHook.shouldInterceptOverlayBackKey(
+                overlayActive = true,
+                updatedAtMs = base,
+                nowMs = base + 100L,
+                lastSelfInjectMs = base + 10L,
+                keyCode = android.view.KeyEvent.KEYCODE_BACK
+            )
+        )
+        // Expire stale active state after 120s safety cap
+        assertFalse(
+            SystemServerHook.shouldInterceptOverlayBackKey(
+                overlayActive = true,
+                updatedAtMs = base,
+                nowMs = base + 121_000L,
+                lastSelfInjectMs = 0L,
+                keyCode = android.view.KeyEvent.KEYCODE_BACK
+            )
+        )
+        // Pass through non-BACK keys and inactive state
+        assertFalse(
+            SystemServerHook.shouldInterceptOverlayBackKey(
+                overlayActive = true,
+                updatedAtMs = base,
+                nowMs = base + 500L,
+                lastSelfInjectMs = 0L,
+                keyCode = android.view.KeyEvent.KEYCODE_VOLUME_UP
+            )
+        )
+        assertFalse(
+            SystemServerHook.shouldInterceptOverlayBackKey(
+                overlayActive = false,
+                updatedAtMs = base,
+                nowMs = base + 500L,
+                lastSelfInjectMs = 0L,
+                keyCode = android.view.KeyEvent.KEYCODE_BACK
+            )
+        )
+    }
 }
