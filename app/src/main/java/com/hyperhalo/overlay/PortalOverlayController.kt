@@ -247,6 +247,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var captureJob: Job? = null
     private var ocrJob: Job? = null
     private var screenRegionCaptureController: ScreenRegionCaptureController? = null
+    private var lastOverlayBackInterceptActive: Boolean = false
+    private var activePortalPayloadType: PayloadType? = null
     @Volatile
     private var gestureBarChargeView: GestureBarChargeView? = null
     @Volatile
@@ -891,8 +893,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         runCatching { windowManager?.updateViewLayout(view, lp) }
         if (touchable) {
+            (view as? BackDismissFrameLayout)?.rebindBackCallback()
             view.requestFocus()
         }
+        syncOverlayBackInterceptState()
     }
 
     private fun sendHostCommand(targetPkg: String, what: Int, arg1: Int = 0, arg2: Int = 0): Boolean {
@@ -1173,8 +1177,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     title = "HyperHaloBackdrop"
@@ -1186,6 +1189,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 backdropView = backdrop
                 runCatching { windowManager?.addView(backdrop, backdropParams) }
                 backdrop.animate().alpha(1f).setDuration(150L).start()
+                syncOverlayBackInterceptState()
             }
         }
         attachTransferBackdrop()
@@ -2365,7 +2369,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         payloadType: PayloadType,
         imagePath: String
     ): Boolean {
-        if (payloadType != PayloadType.LIVE_PHOTO && payloadType != PayloadType.GIF) return false
+        if (payloadType != PayloadType.LIVE_PHOTO &&
+            payloadType != PayloadType.GIF &&
+            payloadType != PayloadType.IMAGE
+        ) {
+            return false
+        }
         if (imagePath.isBlank()) return false
         val file = File(imagePath)
         if (!file.isFile || file.length() <= 0L) return false
@@ -2375,6 +2384,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         // 1. Charging halo active -> swap pending payload directly so showPortalNow launches upgraded.
         val charging = activeChargingPayload
         if (isCharging && charging != null) {
+            if (payloadType == PayloadType.IMAGE && charging.type != PayloadType.IMAGE) return false
             if (!shouldUpgradeSessionMatch(
                     activeSourcePkg = charging.sourcePackage,
                     activeTouchX = charging.touchX,
@@ -2395,6 +2405,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         // 2. Lifted card already visible -> swap payload, badge, and preview smoothly in place.
         val upgradeHandler = activePortalUpgradeHandler
         if (!dismissing && activeDragCard != null && bigBangController == null && upgradeHandler != null) {
+            if (payloadType == PayloadType.IMAGE && activePortalPayloadType != PayloadType.IMAGE) return false
             if (!shouldUpgradeSessionMatch(
                     activeSourcePkg = activePortalSourcePkg,
                     activeTouchX = activePortalTouchX,
@@ -2893,7 +2904,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         val initiallyUntouchable = fromLiveCharge || pointerSessionActive || startPointerSession
         val backdropFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             if (initiallyUntouchable) {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -2921,6 +2931,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return
         }
         backdrop.animate().alpha(1f).setDuration(150).start()
+        syncOverlayBackInterceptState()
 
         // Window 2: Side Icon Dock Dialog (Hardware Blur)
         val dDialog = createOverlayDialog(touchable = true, noLimits = true)
@@ -3018,16 +3029,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         activePortalSourcePkg = payload.sourcePackage
+        activePortalPayloadType = payload.type
         activePortalTouchX = payload.touchX
         activePortalTouchY = payload.touchY
         activePortalUpgradeHandler = { upgradedType, upgradedPath ->
             if (!dismissing && activeDragCard != null && bigBangController == null && dragDialog === pDialog) {
                 val prevPath = activePayload.imagePath
                 activePayload = activePayload.copy(type = upgradedType, imagePath = upgradedPath)
-                if (collectedItems.size == 1 && collectedItems[0].kind == StashItemKind.IMAGE &&
-                    collectedItems[0].imagePath == prevPath
-                ) {
-                    collectedItems[0] = collectedItems[0].copy(
+                activePortalPayloadType = upgradedType
+                val matchIdx = collectedItems.indexOfFirst {
+                    it.kind == StashItemKind.IMAGE && it.imagePath == prevPath
+                }
+                if (matchIdx >= 0) {
+                    collectedItems[matchIdx] = collectedItems[matchIdx].copy(
                         imagePath = upgradedPath,
                         mimeType = inferMimeTypeWithoutIo(upgradedType, upgradedPath),
                         payloadType = upgradedType
@@ -4360,13 +4374,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     val hadBackStackBefore = collectedItems.size > 1
                     val hadTextBefore = collectedItems.any { it.kind == StashItemKind.TEXT && it.text.isNotBlank() }
                     val newItem = if (isIncomingImage) {
-                        val f = File(incoming.imagePath!!)
-                        val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(f), f.extension)
+                        val path = incoming.imagePath!!
                         StashItem(
                             id = nextCollectId++,
                             kind = StashItemKind.IMAGE,
-                            imagePath = incoming.imagePath,
-                            mimeType = fmt.mimeType,
+                            imagePath = path,
+                            mimeType = inferMimeTypeWithoutIo(incoming.type, path),
                             payloadType = incoming.type,
                             sourcePackage = incoming.sourcePackage.ifBlank { activePayload.sourcePackage },
                             createdAtMs = System.currentTimeMillis()
@@ -6297,6 +6310,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeAutoScrollStop = null
         setPointerSessionActive(false)
         activePointerCallback = null
+        syncOverlayBackInterceptState(forceActive = false)
 
         activeCapsule?.dismiss(animate = true)
         bigBangController?.let { bb ->
@@ -7090,6 +7104,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     imagePath = resolvedPath,
                     onRegionCropped = { croppedPath, screenRect, liveDrag, touchX, touchY ->
                         screenRegionCaptureController = null
+                        syncOverlayBackInterceptState()
                         val preferredSide = when (PortalPrefs.settings.value.defaultDockSide) {
                             "LEFT" -> PortalSide.LEFT
                             else -> PortalSide.RIGHT
@@ -7117,13 +7132,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     },
                     onDismissed = {
                         screenRegionCaptureController = null
+                        syncOverlayBackInterceptState()
                     },
                     ambientEdgeHalo = true
                 )
                 screenRegionCaptureController = controller
                 if (!controller.show()) {
                     screenRegionCaptureController = null
+                    syncOverlayBackInterceptState()
                     SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
+                } else {
+                    syncOverlayBackInterceptState(forceActive = true)
                 }
             }
         }
@@ -7146,6 +7165,56 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
                 }
             }
+        }
+    }
+
+    fun handleSystemBackPress(): Boolean {
+        val region = screenRegionCaptureController
+        if (region != null && region.isShowing) {
+            region.dismissAnimatedFromBack()
+            return true
+        }
+        val bb = bigBangController
+        if (bb != null) {
+            bb.dismissImmediate()
+            bigBangController = null
+            animateAndDismiss(activeDragCard, backdropView)
+            return true
+        }
+        if (!dismissing && (
+                backdropView != null ||
+                    dockDialog != null ||
+                    dragDialog != null ||
+                    transferStationController.isPanelOpen
+                )
+        ) {
+            animateAndDismiss(activeDragCard, backdropView)
+            return true
+        }
+        return false
+    }
+
+    private fun syncOverlayBackInterceptState(forceActive: Boolean? = null) {
+        val backdropTouchable = backdropView?.let { v ->
+            val lp = v.layoutParams as? WindowManager.LayoutParams
+            lp != null && (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+        } == true
+        val active = forceActive ?: (
+            !dismissing && (
+                screenRegionCaptureController?.isShowing == true ||
+                    backdropTouchable ||
+                    bigBangController != null ||
+                    transferStationController.isPanelOpen
+                )
+            )
+        if (active == lastOverlayBackInterceptActive) return
+        lastOverlayBackInterceptActive = active
+        runCatching {
+            val intent = Intent(PortalBridgeProvider.ACTION_OVERLAY_BACK_STATE).apply {
+                setPackage(appContext.packageName)
+                putExtra("active", active)
+            }
+            appContext.sendBroadcast(intent)
         }
     }
 
@@ -7198,6 +7267,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeCollectBadgeView = null
         activePortalUpgradeHandler = null
         activePortalSourcePkg = ""
+        activePortalPayloadType = null
         activePortalTouchX = -1f
         activePortalTouchY = -1f
         activeTextUseLight = null
@@ -7276,6 +7346,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dockDialog = null
         backdropView = null
         activeDragCard = null
+        syncOverlayBackInterceptState(forceActive = false)
     }
 
     private class BackDismissFrameLayout(
@@ -7313,12 +7384,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         @RequiresApi(Build.VERSION_CODES.TIRAMISU)
         private fun registerBackCallbackApi33() {
+            unregisterBackCallbackApi33()
             val cb = OnBackInvokedCallback { onBackTriggered() }
             backInvokedCallback = cb
             findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 cb
             )
+        }
+
+        fun rebindBackCallback() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerBackCallbackApi33()
+            }
         }
 
         @RequiresApi(Build.VERSION_CODES.TIRAMISU)

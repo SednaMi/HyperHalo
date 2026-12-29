@@ -224,7 +224,8 @@ object AnimatedMediaExtractor {
 
     private data class ImageDecoderSourceFields(
         val fileFields: List<java.lang.reflect.Field>,
-        val bufferFields: List<java.lang.reflect.Field>
+        val bufferFields: List<java.lang.reflect.Field>,
+        val byteArrayFields: List<java.lang.reflect.Field> = emptyList()
     )
 
     private const val MAX_MEDIA_BYTES = 20L * 1024L * 1024L
@@ -232,9 +233,9 @@ object AnimatedMediaExtractor {
     private const val MIN_STATIC_ORIGINAL_BYTES = 1024L
     private const val MIN_STATIC_LONG_SIDE = 240
     private const val MIN_STATIC_SHORT_SIDE = 80
-    private const val MAX_CACHED_BYTES = 2 * 1024 * 1024
+    private const val MAX_CACHED_BYTES = 10 * 1024 * 1024
     private const val DRAWABLE_BYTE_CACHE_MAX_ENTRIES = 10
-    private const val DRAWABLE_BYTE_CACHE_TOTAL_BYTES = 6 * 1024 * 1024
+    private const val DRAWABLE_BYTE_CACHE_TOTAL_BYTES = 16 * 1024 * 1024
     private const val WECHAT_SINGLE_CACHE_TOTAL_BYTES = 4 * 1024 * 1024
     private const val CACHE_ROOT_EMPTY_RETRY_MS = 30_000L
     private const val CLASS_CACHE_MAX = 512
@@ -404,6 +405,7 @@ object AnimatedMediaExtractor {
         imageDecoderSourceFieldCache[sourceClass]?.let { return it }
         val fileFields = ArrayList<java.lang.reflect.Field>(2)
         val bufferFields = ArrayList<java.lang.reflect.Field>(2)
+        val byteArrayFields = ArrayList<java.lang.reflect.Field>(2)
         var cur: Class<*>? = sourceClass
         var steps = 0
         while (cur != null && cur != Any::class.java && steps < 4) {
@@ -419,12 +421,16 @@ object AnimatedMediaExtractor {
                         runCatching { field.isAccessible = true }
                         if (field.name == "mBuffer") bufferFields.add(0, field) else bufferFields.add(field)
                     }
+                    fType == ByteArray::class.java -> {
+                        runCatching { field.isAccessible = true }
+                        if (field.name == "mData") byteArrayFields.add(0, field) else byteArrayFields.add(field)
+                    }
                 }
             }
             cur = cur.superclass
             steps++
         }
-        val cached = ImageDecoderSourceFields(fileFields, bufferFields)
+        val cached = ImageDecoderSourceFields(fileFields, bufferFields, byteArrayFields)
         if (imageDecoderSourceFieldCache.size < 64) {
             imageDecoderSourceFieldCache[sourceClass] = cached
         }
@@ -447,6 +453,13 @@ object AnimatedMediaExtractor {
                 val bytes = ByteArray(remaining)
                 dup.get(bytes)
                 drawableSourceBytes[drawable] = bytes
+                return
+            }
+        }
+        for (field in cachedFields.byteArrayFields) {
+            val arr = runCatching { field.get(source) as? ByteArray }.getOrNull() ?: continue
+            if (arr.size in 16..MAX_CACHED_BYTES) {
+                drawableSourceBytes[drawable] = arr.copyOf()
                 return
             }
         }
@@ -569,10 +582,11 @@ object AnimatedMediaExtractor {
             }
         }
 
-        // 2. Fresco DraweeController -> ImageRequest -> source file / file URI / disk cache
+        // 2. Fresco DraweeController -> ImageRequest -> source file / file URI / disk cache (incl. R8 v2.ols100.1 .cnt)
+        val frescoRoots = if (isFresco) findFrescoCacheRoots(view.context) else emptyList()
         for (ctrl in controllerPair.controllers) {
             if (isCancelled()) return null
-            extractStaticFromFrescoController(view.javaClass.classLoader, ctrl)?.let { return it }
+            extractStaticFromFrescoController(view.javaClass.classLoader, ctrl, frescoRoots)?.let { return it }
         }
 
         // 3. Fast bounded object scan (depth <= 2) on view & drawables for local File / file:// Uri
@@ -648,8 +662,12 @@ object AnimatedMediaExtractor {
         }.getOrNull()
     }
 
-    private fun extractStaticFromFrescoController(cl: ClassLoader?, controller: Any): ExtractedMedia? {
-        val imageRequests = ArrayList<Any>(2)
+    private fun extractStaticFromFrescoController(
+        cl: ClassLoader?,
+        controller: Any,
+        frescoRoots: List<File> = emptyList()
+    ): ExtractedMedia? {
+        val imageRequests = ArrayList<Any>(4)
         runCatching { XposedReflect.callMethod(controller, "getImageRequest") }.getOrNull()?.let { imageRequests += it }
         for (fname in listOf("mImageRequest", "y", "v", "n")) {
             val v = runCatching { XposedReflect.getObjectField(controller, fname) }.getOrNull() ?: continue
@@ -657,20 +675,109 @@ object AnimatedMediaExtractor {
                 imageRequests += v
             }
         }
+        // R8-safe type-based scan for ImageRequest / first-available ImageRequest[] on obfuscated controllers
+        if (imageRequests.isEmpty()) {
+            var cur: Class<*>? = controller.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && steps < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers)) continue
+                    val tName = field.type.name
+                    if (tName.endsWith("ImageRequest")) {
+                        val v = runCatching { field.isAccessible = true; field.get(controller) }.getOrNull()
+                        if (v != null && v !in imageRequests) imageRequests += v
+                    } else if (field.type.isArray && field.type.componentType?.name?.endsWith("ImageRequest") == true) {
+                        val arr = runCatching { field.isAccessible = true; field.get(controller) as? Array<*> }.getOrNull()
+                        arr?.forEach { item ->
+                            if (item != null && item !in imageRequests) imageRequests += item
+                        }
+                    }
+                }
+                cur = cur.superclass
+                steps++
+            }
+        }
+
+        val candidateUrls = LinkedHashSet<String>(8)
+        val candidateResourceIds = LinkedHashSet<String>(4)
         for (req in imageRequests) {
             runCatching { XposedReflect.callMethod(req, "getSourceFile") as? File }
                 .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
             runCatching { XposedReflect.getObjectField(req, "LJFF") as? File }
                 .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+            val uris = ArrayList<Uri>(4)
             runCatching { XposedReflect.callMethod(req, "getSourceUri") as? Uri }
-                .getOrNull()?.let { uri ->
-                    if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                        inspectStaticOriginalFile(File(uri.path!!))?.let { m -> return m }
+                .getOrNull()?.let { uris += it }
+            for (uField in listOf("LIZIZ", "LIZJ")) {
+                runCatching { XposedReflect.getObjectField(req, uField) as? Uri }
+                    .getOrNull()?.let { if (it !in uris) uris += it }
+            }
+            runCatching { XposedReflect.getObjectField(req, "LIZLLL") as? List<*> }
+                .getOrNull()?.forEach { item ->
+                    when (item) {
+                        is Uri -> if (item !in uris) uris += item
+                        is String -> recordUrlOrResourceId(item, candidateUrls, candidateResourceIds)
                     }
                 }
+            for (uri in uris) {
+                if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                    inspectStaticOriginalFile(File(uri.path!!))?.let { m -> return m }
+                } else {
+                    recordUrlOrResourceId(uri.toString(), candidateUrls, candidateResourceIds)
+                }
+            }
             if (cl != null) {
                 queryFrescoDiskCacheForStaticFile(cl, req)?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
             }
+        }
+
+        // Also scan CacheKey fields directly on controller (R8-safe)
+        var cur: Class<*>? = controller.javaClass
+        var steps = 0
+        while (cur != null && cur != Any::class.java && steps < 4) {
+            for (field in cur.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                if (field.type.name.contains("CacheKey")) {
+                    val ck = runCatching { field.isAccessible = true; field.get(controller) }.getOrNull() ?: continue
+                    runCatching { XposedReflect.callMethod(ck, "getUriString") as? String }
+                        .getOrNull()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResourceIds) }
+                    runCatching { ck.toString() }
+                        .getOrNull()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResourceIds) }
+                }
+            }
+            cur = cur.superclass
+            steps++
+        }
+
+        // Direct Fresco v2.ols100.1/<hash%100>/<resId>.cnt disk lookup bypasses ResizeOptions RAM downscaling!
+        if (frescoRoots.isNotEmpty() && (candidateUrls.isNotEmpty() || candidateResourceIds.isNotEmpty())) {
+            val allResIds = LinkedHashSet<String>(candidateResourceIds)
+            for (url in candidateUrls) {
+                val baseVariants = if ('?' in url) listOf(url, url.substringBefore('?')) else listOf(url)
+                for (variant in baseVariants) {
+                    runCatching { frescoResourceId(variant) }.getOrNull()?.let { allResIds += it }
+                }
+            }
+            var bestStatic: ExtractedMedia? = null
+            var bestArea = 0L
+            for (resId in allResIds) {
+                val subdir = abs(resId.hashCode() % 100)
+                val relPath = "v2.ols100.1/$subdir/$resId.cnt"
+                for (root in frescoRoots) {
+                    val candidate = File(root, relPath)
+                    if (!candidate.isFile) continue
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeFile(candidate.absolutePath, opts) }
+                    val area = opts.outWidth.toLong() * opts.outHeight.toLong()
+                    if (area > bestArea) {
+                        inspectStaticOriginalFile(candidate)?.let { media ->
+                            bestStatic = media
+                            bestArea = area
+                        }
+                    }
+                }
+            }
+            if (bestStatic != null) return bestStatic
         }
         return null
     }
@@ -1565,16 +1672,17 @@ object AnimatedMediaExtractor {
                             return true
                         }
                     }
-                } else if (value is Drawable && value !== obj && (
-                        field.name.equals("delegate", ignoreCase = true) ||
-                            field.name.equals("end", ignoreCase = true) ||
-                            field.name.equals("drawable", ignoreCase = true) ||
-                            field.name.equals("child", ignoreCase = true) ||
-                            field.name.equals("mDrawable", ignoreCase = true) ||
-                            field.name.equals("currentDrawable", ignoreCase = true)
-                        )
-                ) {
-                    if (isConfirmedAnimatedObjectInternal(value, depth + 1, seen)) return true
+                } else if (value is Drawable && value !== obj) {
+                    val fLower = field.name.lowercase(java.util.Locale.ROOT)
+                    val isExcludedWrapperField = fLower.contains("placeholder") ||
+                        fLower.contains("loading") ||
+                        fLower.contains("progress") ||
+                        fLower.contains("error") ||
+                        fLower == "start" ||
+                        fLower == "mstart"
+                    if (!isExcludedWrapperField && isConfirmedAnimatedObjectInternal(value, depth + 1, seen)) {
+                        return true
+                    }
                 }
             }
             cls = cls.superclass
@@ -1673,12 +1781,19 @@ object AnimatedMediaExtractor {
         var fallbackContainer: DiskContainerHit? = null
         val wcDiagBuilder = StringBuilder()
 
+        fun shouldBypassTinyIconFilter(source: String): Boolean =
+            source.startsWith("hook-drawable") ||
+                source.startsWith("glide-or-gif") ||
+                source.startsWith("qq-url") ||
+                source.startsWith("coil-cache")
+
         fun handleHit(hit: DiskContainerHit): ExtractionResult? {
+            val bypassTinyFilter = shouldBypassTinyIconFilter(hit.source)
             if (hit.format == "gif") {
                 val raw = hit.bytes ?: hit.file?.let { runCatching { it.readBytes() }.getOrNull() }
                 if (raw != null && raw.size >= 16) {
                     val dims = parseAnimatedDimensions(raw, "gif")
-                    if (dims != null && isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
+                    if (!bypassTinyFilter && dims != null && isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
                         return null
                     }
                     return ExtractionResult(ExtractedMedia("gif", raw), hit.source)
@@ -1686,7 +1801,7 @@ object AnimatedMediaExtractor {
             } else if (fallbackContainer == null) {
                 val headerBytes = hit.bytes ?: hit.file?.let { readHeaderPrefix(it, 64) }
                 val dims = headerBytes?.let { parseAnimatedDimensions(it, hit.format) }
-                if (dims == null || !isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
+                if (bypassTinyFilter || dims == null || !isTinyIconGifForLargeView(dims.first, dims.second, viewW, viewH)) {
                     fallbackContainer = hit
                 }
             }
@@ -1788,6 +1903,11 @@ object AnimatedMediaExtractor {
             lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
+            if (fallbackContainer == null && hostPkg == PKG_COOLAPK) {
+                lookupCoilImageCacheByUrls(view.context, ownUrls, hostPkg, viewW, viewH)?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
+            }
         }
 
         if (isCancelled()) return ExtractionResult(null, "cancelled")
@@ -1825,6 +1945,42 @@ object AnimatedMediaExtractor {
             // Phase 4: match any newly discovered view-owned URLs & resourceIds
             lookupFrescoCandidates(ownUrls, ownResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
+            }
+            if (fallbackContainer == null && hostPkg == PKG_COOLAPK && ownUrls.isNotEmpty()) {
+                lookupCoilImageCacheByUrls(view.context, ownUrls, hostPkg, viewW, viewH)?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
+            }
+        }
+
+        // CoolApk PhotoPreviewActivity uses AndroidComposeView (no ImageView drawable).
+        // Scan viewer Activity fields for GIF URLs / DrawablePainter AnimatedImageDrawables and check Coil image_cache.
+        if (fallbackContainer == null && hostPkg == PKG_COOLAPK && view is android.view.ViewGroup) {
+            val previewAct = unwrapHostActivity(view.context)
+            val actName = previewAct?.javaClass?.name.orEmpty().lowercase(java.util.Locale.ROOT)
+            if (previewAct != null && (actName.contains("photopreview") || actName.contains("photoview") || actName.contains("imageviewer"))) {
+                val previewUrls = LinkedHashSet<String>(12)
+                val previewResIds = LinkedHashSet<String>(4)
+                val visitedAct = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                scanObjectForContainerOrUrls(
+                    rawObj = previewAct,
+                    depth = 0,
+                    visited = visitedAct,
+                    candidateUrls = previewUrls,
+                    candidateResourceIds = previewResIds,
+                    skipDrawables = false
+                )?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
+                if (previewUrls.isNotEmpty()) {
+                    lookupCoilImageCacheByUrls(view.context, previewUrls, hostPkg, viewW, viewH)?.let { hit ->
+                        handleHit(hit)?.let { return it }
+                    }
+                }
+                // Fallback: pick most-recent GIF/animated entry directly from CoolApk Coil cache when activity holds no plain URL
+                lookupRecentCoolapkCoilGif(view.context, viewW, viewH)?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
             }
         }
 
@@ -1865,6 +2021,11 @@ object AnimatedMediaExtractor {
             }
             lookupFrescoCandidates(parentUrls, parentResourceIds, frescoRoots, viewW, viewH)?.let { hit ->
                 handleHit(hit)?.let { return it }
+            }
+            if (fallbackContainer == null && hostPkg == PKG_COOLAPK && parentUrls.isNotEmpty()) {
+                lookupCoilImageCacheByUrls(view.context, parentUrls, hostPkg, viewW, viewH)?.let { hit ->
+                    handleHit(hit)?.let { return it }
+                }
             }
         }
 
@@ -2543,6 +2704,126 @@ object AnimatedMediaExtractor {
         val list = roots.toList()
         frescoRootsCache[pkg] = CachedRoots(now, list)
         return list
+    }
+
+    internal fun normalizeCoolapkGifUrlVariants(rawUrl: String): List<String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val out = LinkedHashSet<String>(8)
+        out += trimmed
+        val noQuery = trimmed.substringBefore('?')
+        out += noQuery
+        // Strip CoolApk thumbnail suffixes (.gif.s.jpg / .gif.m.jpg / .gif.xs.jpg / .gif.t.jpg / .gif.n.jpg -> .gif)
+        val thumbRegex = Regex("""(\.gif)\.(?:xs|s|m|n|t|l)\.jpe?g$""", RegexOption.IGNORE_CASE)
+        val stripped = noQuery.replace(thumbRegex, "$1")
+        if (stripped != noQuery) out += stripped
+        val snapshot = out.toList()
+        for (u in snapshot) {
+            when {
+                u.startsWith("https://") -> out += "http://" + u.removePrefix("https://")
+                u.startsWith("http://") -> out += "https://" + u.removePrefix("http://")
+            }
+        }
+        return out.toList()
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val chars = CharArray(digest.size * 2)
+        val hex = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = hex[v ushr 4]
+            chars[i * 2 + 1] = hex[v and 0x0F]
+        }
+        return String(chars)
+    }
+
+    private fun unwrapHostActivity(ctx: Context?): android.app.Activity? {
+        var cur = ctx
+        var hops = 0
+        while (cur is android.content.ContextWrapper && hops < 8) {
+            if (cur is android.app.Activity) return cur
+            cur = cur.baseContext
+            hops++
+        }
+        return null
+    }
+
+    private fun collectCoilCacheDirs(ctx: Context?): List<File> {
+        if (ctx == null) return emptyList()
+        val appCtx = ctx.applicationContext ?: ctx
+        val candidates = ArrayList<File>(4)
+        appCtx.cacheDir?.let { candidates += File(it, "image_cache") }
+        appCtx.externalCacheDir?.let { candidates += File(it, "image_cache") }
+        appCtx.cacheDir?.let { candidates += File(it, "image_manager_disk_cache") }
+        return candidates.filter { it.isDirectory }
+    }
+
+    private fun lookupCoilImageCacheByUrls(
+        ctx: Context?,
+        urls: Set<String>,
+        hostPkg: String,
+        viewW: Int = 0,
+        viewH: Int = 0
+    ): DiskContainerHit? {
+        if (urls.isEmpty()) return null
+        val cacheDirs = collectCoilCacheDirs(ctx)
+        if (cacheDirs.isEmpty()) return null
+        var fallback: DiskContainerHit? = null
+        val gifStems = LinkedHashSet<String>(4)
+        for (url in urls) {
+            val variants = if (hostPkg == PKG_COOLAPK) normalizeCoolapkGifUrlVariants(url) else listOf(url)
+            for (v in variants) {
+                if (v.contains(".gif", ignoreCase = true)) {
+                    val stem = v.substringBefore('?').substringAfterLast('/').substringBefore(".gif")
+                    if (stem.length >= 6) gifStems += stem
+                }
+                val hash = runCatching { sha256Hex(v) }.getOrNull() ?: continue
+                for (dir in cacheDirs) {
+                    val body = File(dir, "$hash.1")
+                    if (!body.isFile) continue
+                    val hit = inspectContainerFile(body, "coil-cache:${v.take(40)}", viewW, viewH) ?: continue
+                    if (hit.format == "gif") return hit
+                    if (fallback == null) fallback = hit
+                }
+            }
+        }
+        // Fallback: scan up to 120 most-recent Coil .0 metadata headers for matching CoolApk GIF filename stem
+        if (hostPkg == PKG_COOLAPK && gifStems.isNotEmpty()) {
+            for (dir in cacheDirs) {
+                if (dir.name != "image_cache") continue
+                val metas = dir.listFiles { f -> f.isFile && f.name.endsWith(".0") && f.length() in 1..4096L }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.take(120) ?: continue
+                for (meta in metas) {
+                    val headerText = runCatching { meta.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                    if (gifStems.none { headerText.contains(it, ignoreCase = true) }) continue
+                    val body = File(dir, meta.name.removeSuffix(".0") + ".1")
+                    if (!body.isFile) continue
+                    val hit = inspectContainerFile(body, "coil-cache-meta:${meta.name.take(12)}", viewW, viewH) ?: continue
+                    if (hit.format == "gif") return hit
+                    if (fallback == null) fallback = hit
+                }
+            }
+        }
+        return fallback
+    }
+
+    private fun lookupRecentCoolapkCoilGif(ctx: Context?, viewW: Int, viewH: Int): DiskContainerHit? {
+        val now = System.currentTimeMillis()
+        for (dir in collectCoilCacheDirs(ctx)) {
+            if (dir.name != "image_cache") continue
+            val bodies = dir.listFiles { f ->
+                f.isFile && f.name.endsWith(".1") && f.length() in 1024L..MAX_MEDIA_BYTES &&
+                    (now - f.lastModified()) <= 60_000L
+            }?.sortedByDescending { it.lastModified() }?.take(24) ?: continue
+            for (body in bodies) {
+                val hit = inspectContainerFile(body, "coil-cache-recent:${body.name.take(12)}", viewW, viewH) ?: continue
+                if (hit.format == "gif") return hit
+            }
+        }
+        return null
     }
 
     private fun lookupFrescoCandidates(

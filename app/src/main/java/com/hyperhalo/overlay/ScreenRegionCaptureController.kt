@@ -524,7 +524,9 @@ internal class ScreenRegionCaptureController(
         val safeMetrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
         val physicalCornerPx = resolveCornerRadiusPx()
 
-        val root = FrameLayout(appContext).apply {
+        val root = BackAwareFrameLayout(appContext) {
+            dismissAnimated(notifyDismissed = true)
+        }.apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -585,18 +587,6 @@ internal class ScreenRegionCaptureController(
                 }
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val cb = OnBackInvokedCallback {
-                dismissAnimated(notifyDismissed = true)
-            }
-            backInvokedCallback = cb
-            runCatching {
-                dlg.onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                    cb
-                )
-            }
-        }
         dlg.window?.let { win ->
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             win.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
@@ -638,6 +628,10 @@ internal class ScreenRegionCaptureController(
         return true
     }
 
+    internal fun dismissAnimatedFromBack() {
+        dismissAnimated(notifyDismissed = true)
+    }
+
     private fun dismissAnimated(notifyDismissed: Boolean) {
         if (dismissing) return
         dismissing = true
@@ -661,15 +655,8 @@ internal class ScreenRegionCaptureController(
         rootLayout?.animate()?.cancel()
         val dlg = dialog
         dialog = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && dlg != null) {
-            val cb = backInvokedCallback as? OnBackInvokedCallback
-            backInvokedCallback = null
-            if (cb != null) {
-                runCatching { dlg.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
-            }
-        } else {
-            backInvokedCallback = null
-        }
+        (rootLayout as? BackAwareFrameLayout)?.unregisterBackCallback()
+        backInvokedCallback = null
         backdropBlurView?.setImageDrawable(null)
         backdropBlurView = null
         cropView = null
@@ -882,6 +869,12 @@ internal class ScreenRegionCaptureController(
         private var outsideSwitchedToDraw = false
         private var idlePendingDraw = false
         private var idleHoldFired = false
+        private var edgeDownSide: Int = 0
+        private var edgeSwipeTriggered: Boolean = false
+        private val edgeZonePx: Float = dpF(32f)
+        private val edgeSwipeThresholdPx: Float = dpF(28f)
+        private val cardEdgeMarginPx: Float = dpF(20f)
+        private val fallbackWavePath = Path()
 
         // Choreography & animation state
         private var floatProgress = 0f          // 0 = full screen, 1 = floating giant card
@@ -998,13 +991,13 @@ internal class ScreenRegionCaptureController(
         fun startEntranceChoreography() {
             ensureAmbientClock()
 
-            // 1. Water-ripple confirmation wave immediately from bottom gesture bar!
+            // 1. Water-ripple confirmation wave sweeping bottom-to-top across full screen
             rippleActive = true
             rippleProgress = 0f
             entranceRippleAnimator?.cancel()
             entranceRippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 560L
-                interpolator = PathInterpolator(0.14f, 0.86f, 0.24f, 1.0f)
+                duration = 640L
+                interpolator = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
                 addUpdateListener { a ->
                     rippleProgress = a.animatedValue as Float
                     invalidate()
@@ -1025,7 +1018,7 @@ internal class ScreenRegionCaptureController(
                 bezelAuraIntensity = 0.62f
                 bezelFadeAnimator?.cancel()
                 bezelFadeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 720L
+                    duration = 780L
                     interpolator = LinearInterpolator()
                     addUpdateListener { a ->
                         val t = a.animatedValue as Float
@@ -1050,8 +1043,8 @@ internal class ScreenRegionCaptureController(
             // 3. Smooth float-back into the centered borderless giant card over blurred+dimmed backdrop
             entranceFloatAnimator?.cancel()
             entranceFloatAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                startDelay = 95L
-                duration = 410L
+                startDelay = 240L
+                duration = 390L
                 interpolator = PathInterpolator(0.16f, 1.0f, 0.30f, 1.0f)
                 addUpdateListener { a ->
                     floatProgress = a.animatedValue as Float
@@ -1365,8 +1358,8 @@ internal class ScreenRegionCaptureController(
 
         private fun drawBezelConfirmationAura(canvas: Canvas, w: Float, h: Float) {
             if (!showAmbientEdgeBezel || bezelAuraIntensity <= 0.005f) return
-            val rippleY = if (rippleActive) (1f - rippleProgress * 1.15f).coerceIn(-0.2f, 1.05f) else -1f
-            val rippleBoost = if (rippleActive) (1f - rippleProgress * 0.7f).coerceIn(0f, 1f) else 0f
+            val rippleY = if (rippleActive) (1.08f - rippleProgress * 1.26f).coerceIn(-0.2f, 1.10f) else -1f
+            val rippleBoost = if (rippleActive) (sin(rippleProgress * Math.PI).toFloat().coerceIn(0f, 1f) * 1.05f).coerceIn(0f, 1f) else 0f
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val rs = bezelAuroraShader as? RuntimeShader
@@ -1401,19 +1394,22 @@ internal class ScreenRegionCaptureController(
         }
 
         private fun drawFallbackWaterRipple(canvas: Canvas, cardRect: RectF) {
-            val ox = cardRect.centerX()
-            val oy = cardRect.bottom - dpF(8f)
-            val maxR = hypot(cardRect.width() * 0.55f, cardRect.height()) * 1.1f
-            val r = rippleProgress * maxR
-            val env = sin(rippleProgress * Math.PI).toFloat().coerceIn(0f, 1f)
-            val s = updateRibbonShader(ox, oy, shaderTimeSec * 55f)
+            val p = rippleProgress.coerceIn(0f, 1f)
+            val centerY = cardRect.top + cardRect.height() * lerp(1.08f, -0.18f, p)
+            val edgeY = centerY + cardRect.height() * 0.085f
+            val env = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
+            fallbackWavePath.rewind()
+            fallbackWavePath.moveTo(cardRect.left, edgeY)
+            fallbackWavePath.quadTo(cardRect.centerX(), centerY, cardRect.right, edgeY)
+            val s = updateRibbonShader(cardRect.centerX(), centerY, shaderTimeSec * 55f)
             fallbackRippleRingPaint.shader = s
-            fallbackRippleRingPaint.strokeWidth = dpF(34f)
-            fallbackRippleRingPaint.alpha = (72 * env).roundToInt().coerceIn(0, 255)
-            canvas.drawCircle(ox, oy, r, fallbackRippleRingPaint)
-            fallbackRippleRingPaint.strokeWidth = dpF(12f)
-            fallbackRippleRingPaint.alpha = (135 * env).roundToInt().coerceIn(0, 255)
-            canvas.drawCircle(ox, oy, r, fallbackRippleRingPaint)
+            fallbackRippleRingPaint.strokeCap = Paint.Cap.ROUND
+            fallbackRippleRingPaint.strokeWidth = dpF(42f)
+            fallbackRippleRingPaint.alpha = (76 * env).roundToInt().coerceIn(0, 255)
+            canvas.drawPath(fallbackWavePath, fallbackRippleRingPaint)
+            fallbackRippleRingPaint.strokeWidth = dpF(14f)
+            fallbackRippleRingPaint.alpha = (150 * env).roundToInt().coerceIn(0, 255)
+            canvas.drawPath(fallbackWavePath, fallbackRippleRingPaint)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1464,7 +1460,7 @@ internal class ScreenRegionCaptureController(
                         rs.setFloatUniform("uResolution", w, h)
                         rs.setFloatUniform("uOrigin", effectiveCardRect.centerX(), effectiveCardRect.bottom - dpF(6f))
                         rs.setFloatUniform("uProgress", rippleProgress)
-                        rs.setFloatUniform("uAmplitude", dpF(13f))
+                        rs.setFloatUniform("uAmplitude", dpF(26f))
                         rs.setFloatUniform("uTime", shaderTimeSec)
                         rippleBitmapPaint.shader = rs
                         canvas.drawRect(effectiveCardRect, rippleBitmapPaint)
@@ -1897,6 +1893,19 @@ internal class ScreenRegionCaptureController(
                     outsideSwitchedToDraw = false
                     idlePendingDraw = false
                     idleHoldFired = false
+                    edgeSwipeTriggered = false
+                    val nearOuterEdge = !isInsideFloatingCard(event.x, event.y) ||
+                        event.x <= cardEdgeMarginPx ||
+                        event.x >= width - cardEdgeMarginPx
+                    edgeDownSide = if (nearOuterEdge) {
+                        when {
+                            event.rawX <= edgeZonePx -> -1
+                            width > 0 && event.rawX >= width - edgeZonePx -> 1
+                            else -> 0
+                        }
+                    } else {
+                        0
+                    }
 
                     if (state == CanvasState.ADJUSTING) {
                         val effectiveSlop = min(
@@ -1962,6 +1971,24 @@ internal class ScreenRegionCaptureController(
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    if (edgeDownSide != 0 && !edgeSwipeTriggered && event.pointerCount == 1) {
+                        val inwardDx = if (edgeDownSide < 0) event.rawX - downX else downX - event.rawX
+                        val dy = abs(event.rawY - downY)
+                        if (inwardDx >= edgeSwipeThresholdPx && inwardDx > dy * 1.25f) {
+                            edgeSwipeTriggered = true
+                            edgeDownSide = 0
+                            trackingFreshDown = false
+                            idlePendingDraw = false
+                            cancelCenterLongPressTimers()
+                            cancelIdleCardLongPressTimers()
+                            if (state == CanvasState.DRAWING) {
+                                state = CanvasState.IDLE
+                                strokePoints.clear()
+                            }
+                            dismissAnimated(notifyDismissed = true)
+                            return true
+                        }
+                    }
                     if (!trackingFreshDown || event.pointerCount != 1) return true
                     val prevMoveX = lastMoveX
                     val prevMoveY = lastMoveY
@@ -2069,6 +2096,10 @@ internal class ScreenRegionCaptureController(
                 }
 
                 MotionEvent.ACTION_UP -> {
+                    val wasEdgeSwipe = edgeSwipeTriggered
+                    edgeDownSide = 0
+                    edgeSwipeTriggered = false
+                    if (wasEdgeSwipe) return true
                     if (!trackingFreshDown) return true
                     trackingFreshDown = false
 
@@ -2172,6 +2203,10 @@ internal class ScreenRegionCaptureController(
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
+                    val pendingEdgeSide = edgeDownSide
+                    val wasEdgeSwipe = edgeSwipeTriggered
+                    edgeDownSide = 0
+                    edgeSwipeTriggered = false
                     trackingFreshDown = false
                     idlePendingDraw = false
                     cancelCenterLongPressTimers()
@@ -2187,10 +2222,72 @@ internal class ScreenRegionCaptureController(
                         stopAmbientClockIfIdle()
                     }
                     activeHandle = SelectionHandle.OUTSIDE
+                    if (pendingEdgeSide != 0 && !wasEdgeSwipe) {
+                        dismissAnimated(notifyDismissed = true)
+                    }
                     return true
                 }
             }
             return super.onTouchEvent(event)
+        }
+    }
+
+    private class BackAwareFrameLayout(
+        context: Context,
+        private val onBackTriggered: () -> Unit
+    ) : FrameLayout(context) {
+        private var backInvokedCallback: Any? = null
+
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val cb = OnBackInvokedCallback { onBackTriggered() }
+                backInvokedCallback = cb
+                runCatching {
+                    findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                        cb
+                    )
+                }
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            unregisterBackCallback()
+            super.onDetachedFromWindow()
+        }
+
+        fun unregisterBackCallback() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val cb = backInvokedCallback as? OnBackInvokedCallback
+                backInvokedCallback = null
+                if (cb != null) {
+                    runCatching { findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(cb) }
+                }
+            } else {
+                backInvokedCallback = null
+            }
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    keyDispatcherState?.startTracking(event, this)
+                    return true
+                }
+                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                    onBackTriggered()
+                    return true
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
         }
     }
 

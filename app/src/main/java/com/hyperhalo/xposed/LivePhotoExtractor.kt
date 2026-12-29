@@ -240,6 +240,22 @@ object LivePhotoExtractor {
     private val xhsPlayerUrlsLock = Any()
     private val xhsPlayerUrls: MutableMap<Any, List<String>> = WeakHashMap()
 
+    // Bounded O(1) XHS cover token -> live-photo URLs cache (avoids repeated 544-object reflection walks)
+    private data class XhsCoverTokenCacheEntry(val urls: Set<String>, val savedAtMs: Long)
+    private val xhsCoverTokenCacheLock = Any()
+    private val xhsCoverTokenCache = LinkedHashMap<String, XhsCoverTokenCacheEntry>(130, 0.75f, true)
+
+    // Per-instance WeChat player / FlexibleLivePhotoView source binding
+    private val wechatBoundSourcesLock = Any()
+    private val wechatBoundSourcesByObj: MutableMap<Any, MutableSet<String>> = WeakHashMap()
+    @Volatile private var wechatTpHooked = false
+    @Volatile private var wechatFlexibleHooked = false
+
+    // Short-TTL snapshot cache for video cache directories (prevents FUSE re-walking 4,096 files per tap)
+    private data class CachedVideoSnapshot(val key: String, val savedAtMs: Long, val files: List<File>)
+    private val videoSnapshotCacheLock = Any()
+    private var videoSnapshotCache: CachedVideoSnapshot? = null
+
     private val coolapkMapLock = Any()
     private val coolapkStaticToDynamic = LinkedHashMap<String, String>(MAX_COOLAPK_URL_MAP + 2, 0.75f, true)
 
@@ -481,7 +497,11 @@ object LivePhotoExtractor {
 
         // Only lock out future lazy retries once app-specific hooks actually resolved & installed,
         // so packed APKs (CoolApk) and dynamic Tinker loaders (WeChat) retry cleanly in Activity.onResume.
-        if (appCount > 0) {
+        val shouldLockLoader = when (pkgName) {
+            PKG_WECHAT -> wechatTpHooked && wechatFlexibleHooked
+            else -> appCount > 0
+        }
+        if (shouldLockLoader) {
             hookedClassLoaders[classLoader] = java.lang.Boolean.TRUE
         }
 
@@ -814,50 +834,102 @@ object LivePhotoExtractor {
         return count
     }
 
+    private fun recordWeChatBoundSource(owner: Any?, raw: String?) {
+        val value = raw?.trim()?.takeIf { it.length >= 6 && it.length < 2048 } ?: return
+        val lower = value.lowercase(Locale.ROOT)
+        if (!lower.startsWith("/") && !lower.startsWith("file://") && !lower.startsWith("http://") && !lower.startsWith("https://")) {
+            return
+        }
+        recordVideoSource(value)
+        if (owner == null) return
+        synchronized(wechatBoundSourcesLock) {
+            val set = wechatBoundSourcesByObj.getOrPut(owner) { LinkedHashSet(4) }
+            if (set.size < 8) set += value
+        }
+    }
+
+    private fun lookupWeChatBoundSources(owner: Any?): Set<String> {
+        if (owner == null) return emptySet()
+        return synchronized(wechatBoundSourcesLock) {
+            wechatBoundSourcesByObj[owner]?.toSet().orEmpty()
+        }
+    }
+
     private fun installWeChatHooks(xposed: XposedInterface, classLoader: ClassLoader): Int {
         var count = 0
 
-        // WeChat Tencent ThumbPlayer (used for Chat & Moments Live Photo playback)
-        runCatching {
-            val cls = XposedReflect.findClass("com.tencent.thumbplayer.tplayer.TPPlayer", classLoader)
-            if (shouldHookClassOnce(cls)) {
-                for (method in cls.declaredMethods) {
-                    if (method.name != "setDataSource" || method.isSynthetic || Modifier.isAbstract(method.modifiers)) {
-                        continue
-                    }
-                    val pt = method.parameterTypes
-                    if (pt.isNotEmpty() && pt[0] == String::class.java) {
-                        runCatching {
-                            xposed.hook(method).intercept { chain ->
-                                runCatching { recordVideoSource(chain.getArg(0) as? String) }
-                                chain.proceed()
-                            }
-                            count++
+        // WeChat Tencent ThumbPlayer (TP1 / TP2 / MMTPPlayer) used for Chat & Moments Live Photo playback
+        val tpClasses = listOf(
+            "com.tencent.thumbplayer.tplayer.TPPlayer",
+            "com.tencent.thumbplayer.tpplayer.TPPlayer",
+            "com.tencent.mm.plugin.thumbplayer.player.MMTPPlayer"
+        )
+        for (tpClsName in tpClasses) {
+            runCatching {
+                val cls = XposedReflect.findClass(tpClsName, classLoader)
+                if (shouldHookClassOnce(cls)) {
+                    for (method in cls.declaredMethods) {
+                        if (method.name != "setDataSource" || method.isSynthetic || Modifier.isAbstract(method.modifiers)) {
+                            continue
                         }
-                    } else if (pt.size == 1 && pt[0].name.contains("ITPMediaAsset")) {
-                        runCatching {
-                            xposed.hook(method).intercept { chain ->
-                                runCatching {
-                                    val asset = chain.getArg(0)
-                                    if (asset != null) {
-                                        val url = XposedReflect.callMethodOrNull(asset, "getUrl") as? String
-                                        if (!url.isNullOrBlank()) {
-                                            recordVideoSource(url)
-                                        } else {
-                                            recordStringsFromShallowObject(asset, isCoolapk = false)
+                        val pt = method.parameterTypes
+                        if (pt.isNotEmpty() && pt[0] == String::class.java) {
+                            runCatching {
+                                xposed.hook(method).intercept { chain ->
+                                    runCatching { recordWeChatBoundSource(chain.thisObject, chain.getArg(0) as? String) }
+                                    chain.proceed()
+                                }
+                                count++
+                                wechatTpHooked = true
+                            }
+                        } else if (pt.size == 1 && pt[0].name.contains("ITPMediaAsset")) {
+                            runCatching {
+                                xposed.hook(method).intercept { chain ->
+                                    runCatching {
+                                        val asset = chain.getArg(0)
+                                        if (asset != null) {
+                                            val url = XposedReflect.callMethodOrNull(asset, "getUrl") as? String
+                                            if (!url.isNullOrBlank()) {
+                                                recordWeChatBoundSource(chain.thisObject, url)
+                                            } else {
+                                                recordStringsFromShallowObject(asset, isCoolapk = false)
+                                            }
                                         }
                                     }
+                                    chain.proceed()
                                 }
-                                chain.proceed()
+                                count++
+                                wechatTpHooked = true
                             }
-                            count++
                         }
                     }
                 }
             }
         }
 
-        // WeChat Moments FlexibleLivePhotoView.l(String)
+        // WeChat VideoPlayerTextureView.setVideoPath(String)
+        runCatching {
+            val cls = XposedReflect.findClass("com.tencent.mm.pluginsdk.ui.tools.VideoPlayerTextureView", classLoader)
+            if (shouldHookClassOnce(cls)) {
+                for (method in cls.declaredMethods) {
+                    if (method.name == "setVideoPath" && method.parameterTypes.size == 1 &&
+                        method.parameterTypes[0] == String::class.java &&
+                        !method.isSynthetic && !Modifier.isAbstract(method.modifiers)
+                    ) {
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                runCatching { recordWeChatBoundSource(chain.thisObject, chain.getArg(0) as? String) }
+                                chain.proceed()
+                            }
+                            count++
+                            wechatTpHooked = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // WeChat Moments FlexibleLivePhotoView (bind source path/URL directly to view instance)
         runCatching {
             val cls = XposedReflect.findClass(
                 "com.tencent.mm.plugin.sns.ui.improve.view.flexible.FlexibleLivePhotoView",
@@ -865,20 +937,21 @@ object LivePhotoExtractor {
             )
             if (shouldHookClassOnce(cls)) {
                 for (method in cls.declaredMethods) {
-                    if (method.parameterTypes.size == 1 && method.parameterTypes[0] == String::class.java &&
-                        !method.isSynthetic && !Modifier.isAbstract(method.modifiers)
-                    ) {
+                    if (method.isSynthetic || Modifier.isAbstract(method.modifiers)) continue
+                    val pt = method.parameterTypes
+                    if (pt.isNotEmpty() && pt[0] == String::class.java) {
                         runCatching {
                             xposed.hook(method).intercept { chain ->
                                 runCatching {
                                     val s = chain.getArg(0) as? String
                                     if (!s.isNullOrBlank() && (s.startsWith("/") || s.startsWith("http"))) {
-                                        recordVideoSource(s)
+                                        recordWeChatBoundSource(chain.thisObject, s)
                                     }
                                 }
                                 chain.proceed()
                             }
                             count++
+                            wechatFlexibleHooked = true
                         }
                     }
                 }
@@ -1203,6 +1276,30 @@ object LivePhotoExtractor {
                             }
                             count++
                         }
+                    } else if (pt.isEmpty() && method.name == "getImageList" && method.returnType == List::class.java) {
+                        // Gson-proof getter hook: O(1) mask guard avoids re-scanning already recorded Comment objects
+                        runCatching {
+                            xposed.hook(method).intercept { chain ->
+                                val res = chain.proceed()
+                                val inst = chain.thisObject
+                                val list = res as? List<*>
+                                if (inst != null && !list.isNullOrEmpty() && !isDouyinModelMaskSet(inst, 3)) {
+                                    val first = list.firstOrNull { it != null }
+                                    if (first != null && first.javaClass.name.endsWith("CommentImageStruct")) {
+                                        markDouyinModelMask(inst, 3)
+                                        runOffMainThread {
+                                            for (item in list.take(24)) {
+                                                if (item == null || isDouyinModelMaskSet(item, 3)) continue
+                                                val lv = findDouyinCommentLiveVideoField(item) ?: continue
+                                                recordDouyinCommentImageStruct(item, lv)
+                                            }
+                                        }
+                                    }
+                                }
+                                res
+                            }
+                            count++
+                        }
                     }
                 }
             }
@@ -1398,7 +1495,12 @@ object LivePhotoExtractor {
         while (cur != null && cur != Any::class.java && steps < 3) {
             for (field in cur.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                if (field.type.name.endsWith("CommentImageLiveVideoStruct")) {
+                val tName = field.type.name
+                if (tName.endsWith("CommentImageLiveVideoStruct") ||
+                    tName.endsWith("CommentVideoStruct") ||
+                    tName.endsWith("LivePhotoStruct") ||
+                    tName.endsWith(".feed.model.Video")
+                ) {
                     val v = runCatching {
                         field.isAccessible = true
                         field.get(commentImgStruct)
@@ -1412,13 +1514,29 @@ object LivePhotoExtractor {
                     field.isAccessible = true
                     field.get(commentImgStruct)
                 }.getOrNull() ?: continue
-                if (v.javaClass.name.endsWith("CommentImageLiveVideoStruct")) return v
+                val cn = v.javaClass.name
+                if (cn.endsWith("CommentImageLiveVideoStruct") ||
+                    cn.endsWith("CommentVideoStruct") ||
+                    cn.endsWith("LivePhotoStruct") ||
+                    cn.endsWith(".feed.model.Video")
+                ) {
+                    return v
+                }
             }
             cur = cur.superclass
             steps++
         }
-        for (fallbackName in listOf("g", "liveVideo", "livePhoto")) {
+        for (fallbackName in listOf("liveVideo", "livePhoto", "video")) {
             XposedReflect.getObjectFieldOrNull(commentImgStruct, fallbackName)?.let { return it }
+        }
+        XposedReflect.getObjectFieldOrNull(commentImgStruct, "g")?.let { v ->
+            val cn = v.javaClass.name
+            if (cn.contains("Live", ignoreCase = true) ||
+                cn.contains("Video", ignoreCase = true) ||
+                cn.endsWith("UrlModel")
+            ) {
+                return v
+            }
         }
         return null
     }
@@ -1502,6 +1620,14 @@ object LivePhotoExtractor {
         outVids: MutableSet<String>,
         outPlayable: MutableList<Pair<String, CodecHint>>
     ) {
+        val selfCn = liveVideo.javaClass.name
+        if (selfCn.endsWith(".Video")) {
+            extractFromDouyinVideoObject(liveVideo, outVids, outPlayable)
+            if (outPlayable.isNotEmpty() || outVids.isNotEmpty()) return
+        } else if (selfCn.endsWith("UrlModel")) {
+            extractFromDouyinUrlModelFields(liveVideo, outVids, outPlayable)
+            if (outPlayable.isNotEmpty() || outVids.isNotEmpty()) return
+        }
         val vid = (XposedReflect.getObjectFieldOrNull(liveVideo, "a") as? String)?.takeIf { it.isNotBlank() }
             ?: (XposedReflect.callMethodOrNull(liveVideo, "getVid") as? String)
             ?: ""
@@ -1662,6 +1788,46 @@ object LivePhotoExtractor {
         if (!bitRates.isNullOrEmpty()) {
             for (br in bitRates) {
                 if (br != null) extractFromDouyinBitRateObject(br, outVids, outPlayable)
+            }
+        }
+        // Obfuscated-field fallback when Gson/R8 renames uri/urlKey/urlList
+        if (outPlayable.isEmpty()) {
+            var cur: Class<*>? = modelObj.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("java.") && steps < 3) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val v = runCatching { field.isAccessible = true; field.get(modelObj) }.getOrNull() ?: continue
+                    when (v) {
+                        is String -> {
+                            extractDouyinVideoId(v)?.let { outVids += it }
+                            if (v.startsWith("http")) {
+                                val hint = if (modelHint != CodecHint.UNKNOWN) modelHint else classifyCodecHint(v)
+                                if (hint != CodecHint.UNPLAYABLE && classifyCodecHint(v) != CodecHint.UNPLAYABLE &&
+                                    isLikelyLivePhotoVideoUrl(v)
+                                ) {
+                                    outPlayable += v to hint
+                                }
+                            }
+                        }
+                        is Collection<*> -> {
+                            for (item in v.take(12)) {
+                                val u = item as? String ?: continue
+                                extractDouyinVideoId(u)?.let { outVids += it }
+                                if (u.startsWith("http")) {
+                                    val hint = if (modelHint != CodecHint.UNKNOWN) modelHint else classifyCodecHint(u)
+                                    if (hint != CodecHint.UNPLAYABLE && classifyCodecHint(u) != CodecHint.UNPLAYABLE &&
+                                        isLikelyLivePhotoVideoUrl(u)
+                                    ) {
+                                        outPlayable += u to hint
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = cur.superclass
+                steps++
             }
         }
     }
@@ -2038,6 +2204,26 @@ object LivePhotoExtractor {
         addController(XposedReflect.callMethodOrNull(view, "getController"))
         addController(XposedReflect.getObjectFieldOrNull(view, "mDraweeHolder"))
         addController(XposedReflect.callMethodOrNull(view, "getDraweeHolder"))
+
+        // View-subclass field scan for obfuscated DraweeHolder / DraweeController (XHS R8 builds)
+        if (controllers.isEmpty()) {
+            var cur: Class<*>? = view.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.") && steps < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val ft = field.type.name
+                    if (ft.contains("DraweeHolder") || ft.contains("DraweeController") ||
+                        isDraweeHolderSubclass(field.type)
+                    ) {
+                        val v = runCatching { field.isAccessible = true; field.get(view) }.getOrNull()
+                        if (v != null) addController(v)
+                    }
+                }
+                cur = cur.superclass
+                steps++
+            }
+        }
 
         // Douyin `mKeyedTags` stores `X.1GSd` holding an initialized `Lazy<X.1GMg>` where `X.1GMg` extends `DraweeHolder`
         if (controllers.isEmpty()) {
@@ -2725,15 +2911,21 @@ object LivePhotoExtractor {
         return collectedUrls
     }
 
-    private fun isLocalLivePhotoCachePath(raw: String): Boolean {
+    internal fun isLocalLivePhotoCachePath(raw: String): Boolean {
         val lower = raw.lowercase(Locale.ROOT)
         if (!lower.startsWith("/") && !lower.startsWith("file://")) return false
         if (lower.contains("/hh_lp_") || lower.contains("/hh_exo_")) return false
         val name = raw.substringAfterLast('/')
         return isVideoCacheFileName(name) ||
             lower.contains("/live_photo") ||
+            lower.contains("/livephoto") ||
             lower.contains("/preload/") ||
             lower.contains("/video") ||
+            lower.contains("/sns/") ||
+            lower.contains("snslp") ||
+            lower.contains("sns_lp") ||
+            lower.contains("sns_tmp") ||
+            lower.contains("sight_") ||
             lower.contains("_lp")
     }
 
@@ -3010,6 +3202,11 @@ object LivePhotoExtractor {
             !lower.contains("/live") &&
             !lower.contains("/preload") &&
             !lower.contains("/cachev2") &&
+            !lower.contains("/sns/") &&
+            !lower.contains("snslp") &&
+            !lower.contains("sns_lp") &&
+            !lower.contains("sns_tmp") &&
+            !lower.contains("sight_") &&
             !lower.contains("_lp")
         ) {
             return
@@ -3792,9 +3989,22 @@ object LivePhotoExtractor {
                 handleCommentStruct(obj)
                 return
             }
-            if (cn.endsWith("CommentImageLiveVideoStruct")) {
+            if (cn.endsWith("CommentImageLiveVideoStruct") ||
+                cn.endsWith("CommentVideoStruct") ||
+                cn.endsWith("LivePhotoStruct")
+            ) {
                 handleLiveVideoStruct(obj)
                 return
+            }
+            if (cn.endsWith(".Aweme")) {
+                val imgs = XposedReflect.getObjectFieldOrNull(obj, "images") as? Collection<*>
+                if (imgs.isNullOrEmpty()) {
+                    val video = XposedReflect.getObjectFieldOrNull(obj, "video")
+                    if (video != null) {
+                        handleLiveVideoStruct(video)
+                        return
+                    }
+                }
             }
             if (isBloatScanClassName(cn)) {
                 return
@@ -3936,9 +4146,12 @@ object LivePhotoExtractor {
             val isTouchedImageWithOwnUri = douyinOwnCoverTokens.isNotEmpty() &&
                 (view is ImageView || view.javaClass.name.contains("Drawee"))
             // Only consult siblingCoverImages tokens when touchedView has NO own Fresco URI
-            // (e.g. touchedView is a TextureView/player surface rather than an ImageView) and NOT in comment/small-view context.
+            // (e.g. touchedView is a TextureView/player surface rather than an ImageView).
+            // In comment context, allow siblingCoverImages ONLY when touchedView is a player/surface
+            // (overlappingPlayers / siblingCoverImages are already bounded by >=40% overlap & same item).
+            val touchedIsPlayerSurface = view is TextureView || view is SurfaceView || isPlayerLikeView(view)
             val matchedTokens = LinkedHashSet<String>(douyinOwnCoverTokens)
-            if (bound == null && !isTouchedImageWithOwnUri && !isDouyinComment && !isSmallDouyinView) {
+            if (bound == null && !isTouchedImageWithOwnUri && (touchedIsPlayerSurface || (!isDouyinComment && !isSmallDouyinView))) {
                 val siblingTokens = LinkedHashSet<String>(6)
                 for (cv in siblingCoverImages) {
                     for (u in extractFrescoSourceUrisFast(cv)) {
@@ -3950,7 +4163,8 @@ object LivePhotoExtractor {
                     matchedTokens.addAll(siblingTokens)
                 }
             }
-            if (bound != null && (!isDouyinComment || bound.isComment)) {
+            val matchedExactOwnToken = bound != null && douyinOwnCoverTokens.isNotEmpty() && isTouchedImageWithOwnUri
+            if (bound != null && (!isDouyinComment || bound.isComment || matchedExactOwnToken)) {
                 douyinExactBound = true
                 evidence = true
                 discoveredDouyinVids.addAll(bound.vids)
@@ -3966,10 +4180,10 @@ object LivePhotoExtractor {
                     earlyIdentityKey = "dy:$idSeed"
                 }
             }
-            // Fallback 1b: direct TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder binding
-            // Intentionally NOT gated on `evidence` so a bound TTVideoEngine surface supplies evidence itself.
-            // Never bind a background feed surface onto a comment/small view!
-            if (!douyinExactBound && !isDouyinComment && !isSmallDouyinView) {
+            // Fallback 1b: direct TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder binding.
+            // In comments, only inspect `view` itself (if player/surface) or vetted non-oversized `overlappingPlayers`
+            // (already filtered by `!isPlayerAreaOversizedForTarget` & same container) so background feed never leaks.
+            if (!douyinExactBound) {
                 val surfaceCandidates = ArrayList<View>(overlappingPlayers.size + 4)
                 if (view is TextureView || view is SurfaceView || isPlayerLikeView(view)) {
                     surfaceCandidates += view
@@ -3977,24 +4191,30 @@ object LivePhotoExtractor {
                 for (p in overlappingPlayers) {
                     if (p !in surfaceCandidates) surfaceCandidates += p
                 }
-                collectDouyinVisibleSiblingSurfaces(view, surfaceCandidates)
-                val playerHit = resolveDouyinSurfaceBinding(
-                    douyinExactBound = douyinExactBound,
-                    surfaceCandidates = surfaceCandidates,
-                    lookupSurface = { p ->
-                        if (p is TextureView) {
-                            runCatching { p.surfaceTexture }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
-                        } else if (p is SurfaceView) {
-                            runCatching { p.holder }.getOrNull()?.let { h ->
-                                lookupDouyinPlayerBySurface(h)
-                                    ?: runCatching { h.surface }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
+                if (!isDouyinComment && !isSmallDouyinView) {
+                    collectDouyinVisibleSiblingSurfaces(view, surfaceCandidates)
+                }
+                val playerHit = if (surfaceCandidates.isNotEmpty()) {
+                    resolveDouyinSurfaceBinding(
+                        douyinExactBound = douyinExactBound,
+                        surfaceCandidates = surfaceCandidates,
+                        lookupSurface = { p ->
+                            if (p is TextureView) {
+                                runCatching { p.surfaceTexture }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
+                            } else if (p is SurfaceView) {
+                                runCatching { p.holder }.getOrNull()?.let { h ->
+                                    lookupDouyinPlayerBySurface(h)
+                                        ?: runCatching { h.surface }.getOrNull()?.let { lookupDouyinPlayerBySurface(it) }
+                                }
+                            } else {
+                                null
                             }
-                        } else {
-                            null
-                        }
-                    },
-                    lookupEngine = { p -> lookupDouyinPlayerByEngine(p) }
-                )
+                        },
+                        lookupEngine = { p -> lookupDouyinPlayerByEngine(p) }
+                    )
+                } else {
+                    null
+                }
                 if (playerHit != null) {
                     dySurfHit = true
                     douyinExactBound = true
@@ -4029,6 +4249,35 @@ object LivePhotoExtractor {
                     it.startsWith("http://") || it.startsWith("https://")
                 } ?: xhsBoundUrls.first()
                 earlyIdentityKey = "xhs:${canonicalMediaCacheKey(pkg, keySource)}"
+            }
+        }
+
+        // WeChat fast-path: per-instance WeakHashMap player / FlexibleLivePhotoView binding
+        if (pkg == PKG_WECHAT && !isCancelled()) {
+            val wcBound = LinkedHashSet<String>(4)
+            wcBound.addAll(lookupWeChatBoundSources(view))
+            for (player in overlappingPlayers) {
+                wcBound.addAll(lookupWeChatBoundSources(player))
+            }
+            for (bs in wcBound) {
+                if (bs.startsWith("/")) {
+                    val bf = File(bs)
+                    if (bf.isFile && bf.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
+                        foundFiles += bf
+                        evidence = true
+                    }
+                } else if (bs.startsWith("file://")) {
+                    runCatching { Uri.parse(bs).path }.getOrNull()?.let { p ->
+                        val bf = File(p)
+                        if (bf.isFile && bf.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
+                            foundFiles += bf
+                            evidence = true
+                        }
+                    }
+                } else if (bs.startsWith("http://") || bs.startsWith("https://")) {
+                    foundUrls += CandidateUrl(bs, classifyCodecHint(bs), priority = 95)
+                    evidence = true
+                }
             }
         }
 
@@ -4078,7 +4327,12 @@ object LivePhotoExtractor {
         }
 
         // Walk ancestors strictly within the current slide/item container; stop at ViewPager / RecyclerView
-        val maxAncestorHops = if (isCoolapkComment) 1 else 5
+        val maxAncestorHops = when {
+            isCoolapkComment -> 1
+            pkg == PKG_XIAOHONGSHU || pkg == PKG_WECHAT -> 12
+            else -> 6
+        }
+        val ancestorVisited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         var stoppedContainer: ViewGroup? = null
         var ancestor = view.parent as? ViewGroup
         var up = 0
@@ -4089,26 +4343,46 @@ object LivePhotoExtractor {
             }
             if (pkg == PKG_XIAOHONGSHU && ancestor.javaClass.name.contains("RedPlayerView")) {
                 evidence = true
-                inspectXhsRedPlayerView(ancestor, siblingCoverImages, visited, sink)
+                inspectXhsRedPlayerView(ancestor, siblingCoverImages, ancestorVisited, sink)
             }
-            if (pkg == PKG_WECHAT && (
-                    ancestor.javaClass.name.contains("LivePhoto") ||
-                        ancestor.javaClass.name.contains("FlexibleLivePhoto")
-                    )
-            ) {
-                evidence = true
-                (XposedReflect.callMethodOrNull(ancestor, "getThumbImageView") as? View)?.let { thumb ->
-                    if (thumb !in siblingCoverImages) siblingCoverImages += thumb
+            if (pkg == PKG_WECHAT) {
+                for (bs in lookupWeChatBoundSources(ancestor)) {
+                    if (bs.startsWith("/")) {
+                        val bf = File(bs)
+                        if (bf.isFile && bf.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
+                            foundFiles += bf
+                            evidence = true
+                        }
+                    } else if (bs.startsWith("file://")) {
+                        runCatching { Uri.parse(bs).path }.getOrNull()?.let { p ->
+                            val bf = File(p)
+                            if (bf.isFile && bf.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
+                                foundFiles += bf
+                                evidence = true
+                            }
+                        }
+                    } else if (bs.startsWith("http://") || bs.startsWith("https://")) {
+                        foundUrls += CandidateUrl(bs, classifyCodecHint(bs), priority = 95)
+                        evidence = true
+                    }
+                }
+                if (ancestor.javaClass.name.contains("LivePhoto") ||
+                    ancestor.javaClass.name.contains("FlexibleLivePhoto")
+                ) {
+                    evidence = true
+                    (XposedReflect.callMethodOrNull(ancestor, "getThumbImageView") as? View)?.let { thumb ->
+                        if (thumb !in siblingCoverImages) siblingCoverImages += thumb
+                    }
                 }
             }
-            ancestor.tag?.let { scanObjectForMedia(it, 1, visited, sink) }
-            collectKeyedTags(ancestor).forEach { scanObjectForMedia(it, 1, visited, sink) }
+            ancestor.tag?.let { scanObjectForMedia(it, 1, ancestorVisited, sink) }
+            collectKeyedTags(ancestor).forEach { scanObjectForMedia(it, 1, ancestorVisited, sink) }
             if (pkg == PKG_COOLAPK && !isCoolapkComment && coolapkStaticUrls.isEmpty()) {
                 extractRecyclerViewHolder(ancestor)?.let { vh ->
-                    scanObjectForMedia(vh, 1, visited, sink)
+                    scanObjectForMedia(vh, 1, ancestorVisited, sink)
                 }
             }
-            scanObjectFieldsNonAndroid(ancestor, 1, visited, sink)
+            scanObjectFieldsNonAndroid(ancestor, 1, ancestorVisited, sink)
             ancestor = ancestor.parent as? ViewGroup
             up++
         }
@@ -4120,9 +4394,7 @@ object LivePhotoExtractor {
             slideRoots.addAll(collectKeyedTags(view))
             view.tag?.let { slideRoots += it }
             extractRecyclerViewHolder(view)?.let { slideRoots += it }
-            if (!isDouyinComment && !isSmallDouyinView) {
-                slideRoots.addAll(overlappingPlayers)
-            }
+            slideRoots.addAll(overlappingPlayers)
             var anc = view.parent as? ViewGroup
             var hops = 0
             while (anc != null && hops < maxAncestorHops) {
@@ -4136,6 +4408,11 @@ object LivePhotoExtractor {
             }
             var iusMatch = if (isDouyinComment) {
                 findDouyinCommentLivePhotoInObject(slideRoots, douyinOwnCoverTokens)
+                    ?: findDouyinImageUrlStructInObject(
+                        roots = slideRoots,
+                        ownCoverTokens = douyinOwnCoverTokens,
+                        requireExactToken = douyinOwnCoverTokens.isNotEmpty()
+                    )
             } else {
                 (if (!isSmallDouyinView) findDouyinImageUrlStructInObject(slideRoots, douyinOwnCoverTokens) else null)
                     ?: findDouyinCommentLivePhotoInObject(slideRoots, douyinOwnCoverTokens)
@@ -4210,21 +4487,53 @@ object LivePhotoExtractor {
                 }
             }
             if (xhsOwnCoverTokens.isNotEmpty()) {
-                val roots = ArrayList<Any>(16)
-                extractRecyclerViewHolder(view)?.let { roots += it }
-                var anc = view.parent as? ViewGroup
-                var hops = 0
-                while (anc != null && hops < maxAncestorHops) {
-                    extractRecyclerViewHolder(anc)?.let { roots += it }
-                    anc.tag?.let { roots += it }
-                    roots.addAll(collectKeyedTags(anc))
-                    roots += anc
-                    anc = anc.parent as? ViewGroup
-                    hops++
+                val nowTokMs = safeUptimeMillis()
+                val cachedXhsUrls = synchronized(xhsCoverTokenCacheLock) {
+                    xhsOwnCoverTokens.firstNotNullOfOrNull { tok ->
+                        val e = xhsCoverTokenCache[tok]
+                        if (e != null && (nowTokMs - e.savedAtMs) <= 60_000L) e.urls else null
+                    }
                 }
-                extractContainerAdapter(stoppedContainer)?.let { roots += it }
-                activity?.let { roots += it }
-                val xhsCoverMatchedUrls = findXhsImageInfoLivePhotoByCoverToken(roots, xhsOwnCoverTokens)
+                val xhsCoverMatchedUrls = if (!cachedXhsUrls.isNullOrEmpty()) {
+                    cachedXhsUrls
+                } else {
+                    // Prioritize ViewHolder -> Adapter -> keyed tags BEFORE ViewGroups to avoid burning maxVisited
+                    val holderRoots = ArrayList<Any>(8)
+                    val tagRoots = ArrayList<Any>(8)
+                    val viewGroupRoots = ArrayList<Any>(8)
+                    extractRecyclerViewHolder(view)?.let { holderRoots += it }
+                    var anc = view.parent as? ViewGroup
+                    var hops = 0
+                    while (anc != null && hops < maxAncestorHops) {
+                        extractRecyclerViewHolder(anc)?.let { if (it !in holderRoots) holderRoots += it }
+                        anc.tag?.let { tagRoots += it }
+                        tagRoots.addAll(collectKeyedTags(anc))
+                        viewGroupRoots += anc
+                        if (isPagerOrListContainer(anc)) break
+                        anc = anc.parent as? ViewGroup
+                        hops++
+                    }
+                    extractContainerAdapter(stoppedContainer)?.let { holderRoots += it }
+                    val roots = ArrayList<Any>(holderRoots.size + tagRoots.size + viewGroupRoots.size + 1).apply {
+                        addAll(holderRoots)
+                        addAll(tagRoots)
+                        addAll(viewGroupRoots)
+                        activity?.let { add(it) }
+                    }
+                    findXhsImageInfoLivePhotoByCoverToken(roots, xhsOwnCoverTokens).also { found ->
+                        if (found.isNotEmpty()) {
+                            synchronized(xhsCoverTokenCacheLock) {
+                                for (tok in xhsOwnCoverTokens) {
+                                    while (xhsCoverTokenCache.size >= 128) {
+                                        val oldest = xhsCoverTokenCache.entries.iterator().next().key
+                                        xhsCoverTokenCache.remove(oldest)
+                                    }
+                                    xhsCoverTokenCache[tok] = XhsCoverTokenCacheEntry(found, nowTokMs)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (xhsCoverMatchedUrls.isNotEmpty()) {
                     evidence = true
                     for (u in xhsCoverMatchedUrls) {
@@ -4256,15 +4565,20 @@ object LivePhotoExtractor {
                 else -> false
             }
             if (shouldScanActivity) {
-                scanObjectFieldsNonAndroid(activity, 1, visited, sink)
+                val actVisited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                scanObjectFieldsNonAndroid(activity, 1, actVisited, sink)
             }
         }
 
-        // WeChat: derive `<path>_lp` / `<base>.jpg_lp` sibling files directly from discovered image paths
+        // WeChat: derive `<path>_lp` / `<base>.jpg_lp` sibling files directly AND probe `/sns/` bucket siblings
         val wechatImageStems = LinkedHashSet<String>(6)
         if (pkg == PKG_WECHAT && !isCancelled()) {
-            for (imgPath in wechatImagePaths) {
-                extractWeChatFileStem(imgPath)?.let { wechatImageStems += it }
+            val allWeChatPaths = LinkedHashSet<String>(wechatImagePaths.size + coverJpegCandidates.size)
+            allWeChatPaths.addAll(wechatImagePaths)
+            coverJpegCandidates.forEach { allWeChatPaths += it.absolutePath }
+            for (imgPath in allWeChatPaths) {
+                val stem = extractWeChatFileStem(imgPath)
+                if (stem != null) wechatImageStems += stem
                 for (lpCandidate in deriveWeChatLivePhotoVideoPaths(imgPath)) {
                     val f = File(lpCandidate)
                     if (f.isFile && f.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
@@ -4272,14 +4586,23 @@ object LivePhotoExtractor {
                         evidence = true
                     }
                 }
-            }
-            for (coverFile in coverJpegCandidates.toList()) {
-                extractWeChatFileStem(coverFile.absolutePath)?.let { wechatImageStems += it }
-                for (lpCandidate in deriveWeChatLivePhotoVideoPaths(coverFile.absolutePath)) {
-                    val f = File(lpCandidate)
-                    if (f.isFile && f.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
-                        foundFiles += f
-                        evidence = true
+                // Moments SNS bucket sibling discovery (bounded <= 64 entries)
+                if (stem != null && imgPath.contains("/sns/", ignoreCase = true)) {
+                    val parentDir = File(imgPath).parentFile
+                    if (parentDir != null && parentDir.isDirectory) {
+                        val entries = parentDir.listFiles()
+                        if (entries != null) {
+                            var scanned = 0
+                            for (sib in entries) {
+                                if (scanned++ >= 64) break
+                                if (!sib.isFile || sib.absolutePath == imgPath) continue
+                                if (sib.length() !in MIN_MP4_BYTES..MAX_MP4_BYTES) continue
+                                if (sib.name.contains(stem, ignoreCase = true) && hasMp4HeaderOnDisk(sib)) {
+                                    foundFiles += sib
+                                    evidence = true
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4470,13 +4793,16 @@ object LivePhotoExtractor {
             // Full unsorted-truncation-free cache snapshot (ordered by lastModified descending)
             val cacheSnapshot = snapshotVideoCacheFiles(cacheDirs)
             val viewBoundUrlStrings = viewBoundUrls.mapTo(HashSet(viewBoundUrls.size)) { it.url }
+            val resolvedCacheByUrl = HashMap<String, File?>(foundUrls.size)
             for (cu in foundUrls) {
-                resolveUrlInCacheSnapshot(
+                val hit = resolveUrlInCacheSnapshot(
                     cu.url,
                     cacheDirs,
                     cacheSnapshot,
                     requireCompleteXhs = (pkg == PKG_XIAOHONGSHU)
-                )?.let { hit ->
+                )
+                resolvedCacheByUrl[cu.url] = hit
+                if (hit != null) {
                     mp4Candidates += hit
                     if (cu.url in viewBoundUrlStrings || cu.priority >= 80) {
                         viewBoundFiles += hit
@@ -4501,7 +4827,11 @@ object LivePhotoExtractor {
                     viewBoundUrls.filter { it.codecHint != CodecHint.UNPLAYABLE && isLikelyLivePhotoVideoUrl(it.url) }
                 }
                 for (cu in preferredSourceUrls) {
-                    val cached = resolveUrlInCacheSnapshot(cu.url, cacheDirs, cacheSnapshot, requireCompleteXhs = true)
+                    val cached = if (cu.url in resolvedCacheByUrl) {
+                        resolvedCacheByUrl[cu.url]
+                    } else {
+                        resolveUrlInCacheSnapshot(cu.url, cacheDirs, cacheSnapshot, requireCompleteXhs = true)
+                    }
                     val diskPlayable = cached != null && isXhsDiskFilePlayable(cached)
                     if (diskPlayable && cached != null) {
                         mp4Candidates += cached
@@ -4552,12 +4882,20 @@ object LivePhotoExtractor {
                         val f = File(s)
                         if (f.isFile && f.length() in MIN_MP4_BYTES..MAX_MP4_BYTES) {
                             if (pkg == PKG_WECHAT) {
-                                val isWeChatLp = s.lowercase(Locale.ROOT).endsWith("_lp")
+                                val sLower = s.lowercase(Locale.ROOT)
+                                val isWeChatLp = sLower.endsWith("_lp") ||
+                                    sLower.endsWith(".mp4") ||
+                                    sLower.contains("/sns/") ||
+                                    sLower.contains("/livephoto") ||
+                                    sLower.contains("/live_photo") ||
+                                    sLower.contains("/video/") ||
+                                    sLower.contains("sight_") ||
+                                    sLower.contains("snslp")
                                 val stemMatches = wechatImageStems.isNotEmpty() &&
                                     wechatImageStems.any { stem -> s.contains(stem, ignoreCase = true) }
                                 val freshWithEvidence = evidence && isWeChatLp &&
                                     (now - rec.timestampMs <= WECHAT_RECENT_FALLBACK_TTL_MS)
-                                if (stemMatches || freshWithEvidence) {
+                                if ((stemMatches || freshWithEvidence) && hasMp4HeaderOnDisk(f)) {
                                     mp4Candidates += f
                                     if (stemMatches) {
                                         viewBoundFiles += f
@@ -4975,12 +5313,25 @@ object LivePhotoExtractor {
         return finalResult
     }
 
-    private fun extractWeChatFileStem(path: String): String? {
+    internal fun extractWeChatFileStem(path: String): String? {
         val clean = path.trim().trimEnd(WECHAT_REF_CHAR)
         val name = clean.substringAfterLast('/')
-        if (name.length < 16) return null
-        val stem = name.removePrefix("th_").removeSuffix("hd").substringBefore('.')
-        return stem.takeIf { it.length >= 16 }
+        if (name.length < 10) return null
+        val snsPrefixes = arrayOf(
+            "snstblur_src_", "sns_tmpb_", "sns_tmps_", "sns_tmpt_",
+            "snsblurt_", "snsblurb_", "sns_live_", "sns_lp_",
+            "sighttmp_", "snslp_", "sight_", "snst_", "snsb_", "snsu_", "th_"
+        )
+        var stem = name.substringBefore('.')
+        for (p in snsPrefixes) {
+            if (stem.startsWith(p, ignoreCase = true)) {
+                stem = stem.substring(p.length)
+                break
+            }
+        }
+        stem = stem.removeSuffix("hd").removeSuffix("_lp")
+        val minLen = if (clean.contains("/sns/", ignoreCase = true)) 10 else 16
+        return stem.takeIf { it.length >= minLen }
     }
 
     private fun codecDownloadRank(hint: CodecHint): Int = when (hint) {
@@ -5441,8 +5792,8 @@ object LivePhotoExtractor {
                         foundEvidence = true
                     }
                 }
-            } else if (pkg == PKG_XIAOHONGSHU &&
-                node.visibility == View.GONE &&
+            } else if ((pkg == PKG_XIAOHONGSHU || pkg == PKG_WECHAT) &&
+                (node.visibility == View.GONE || (pkg == PKG_WECHAT && node.visibility == View.INVISIBLE)) &&
                 parentUp <= 1 &&
                 goneXhsPlayers.size < 2 &&
                 isPlayerLikeView(node)
@@ -5690,7 +6041,11 @@ object LivePhotoExtractor {
             lower.contains("video") ||
             lower.contains("livephoto") ||
             lower.contains("live_photo") ||
-            lower.contains("stream_")
+            lower.contains("stream_") ||
+            lower.contains("mmsns.qpic.cn") ||
+            lower.contains("shmmsns.qpic.cn") ||
+            lower.contains("szmmsns.qpic.cn") ||
+            lower.contains("vweixinf.tc.qq.com")
     }
 
     internal fun classifyCodecHint(text: String): CodecHint {
@@ -5905,12 +6260,21 @@ object LivePhotoExtractor {
             }
             PKG_XIAOHONGSHU -> {
                 // Primary Live Photo cache on XHS 9.x: external Android/data/com.xingin.xhs/files/rescache/live_photo_netcache/preload
+                // Avoid adding both parent `live_photo_netcache` and child `preload` (prevents triple FUSE walks).
+                var hasXhsPreload = false
                 extFiles?.let {
-                    dirs += File(it, "rescache/live_photo_netcache/preload")
-                    dirs += File(it, "rescache/live_photo_netcache")
+                    val preload = File(it, "rescache/live_photo_netcache/preload")
+                    if (preload.isDirectory) {
+                        dirs += preload
+                        hasXhsPreload = true
+                    } else {
+                        dirs += File(it, "rescache/live_photo_netcache")
+                    }
                 }
-                runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { extRoot ->
-                    dirs += File(extRoot, "Android/data/$PKG_XIAOHONGSHU/files/rescache/live_photo_netcache/preload")
+                if (!hasXhsPreload) {
+                    runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { extRoot ->
+                        dirs += File(extRoot, "Android/data/$PKG_XIAOHONGSHU/files/rescache/live_photo_netcache/preload")
+                    }
                 }
                 extCache?.let {
                     dirs += File(it, "preload")
@@ -5929,20 +6293,31 @@ object LivePhotoExtractor {
                 extCache?.let { dirs += File(it, "cachev2") }
             }
             PKG_WECHAT -> {
-                // WeChat uses direct `<path>_lp` & TPPlayer hooks; avoid brute-walking 65k image2 buckets.
-                val dataRoot = filesDir?.parentFile
-                val microMsg = dataRoot?.let { File(it, "MicroMsg") }
-                if (microMsg != null && microMsg.isDirectory) {
+                // WeChat uses direct `<path>_lp` & TPPlayer hooks; also include Moments `/sns/` & `/video/` dirs
+                // on both internal and external Android/data storage.
+                val mmRoots = ArrayList<File>(4)
+                filesDir?.parentFile?.let { mmRoots += File(it, "MicroMsg") }
+                extFiles?.parentFile?.let { mmRoots += File(it, "MicroMsg") }
+                extCache?.let { mmRoots += it }
+                for (microMsg in mmRoots) {
+                    if (!microMsg.isDirectory) continue
                     microMsg.listFiles()?.forEach { acct ->
                         if (acct.isDirectory && acct.name.length == 32) {
                             File(acct, "sns").takeIf { it.isDirectory }?.let { dirs += it }
                             File(acct, "video").takeIf { it.isDirectory }?.let { dirs += it }
+                            File(acct, "livephoto").takeIf { it.isDirectory }?.let { dirs += it }
+                            File(acct, "live_photo").takeIf { it.isDirectory }?.let { dirs += it }
                         }
                     }
                 }
             }
         }
-        return dirs.filter { it.isDirectory }
+        val seenCanonical = HashSet<String>(dirs.size)
+        return dirs.filter { dir ->
+            if (!dir.isDirectory) return@filter false
+            val canon = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            seenCanonical.add(canon)
+        }
     }
 
     private fun resolveDouyinCacheKey(cacheKey: String, cacheDirs: List<File>): File? {
@@ -5959,6 +6334,15 @@ object LivePhotoExtractor {
      * then returns them sorted newest-first by `lastModified()`. Never opens/reads file contents here.
      */
     internal fun snapshotVideoCacheFiles(cacheDirs: List<File>): List<File> {
+        if (cacheDirs.isEmpty()) return emptyList()
+        val cacheKey = cacheDirs.joinToString("|") { it.absolutePath }
+        val nowMs = safeUptimeMillis()
+        synchronized(videoSnapshotCacheLock) {
+            val cached = videoSnapshotCache
+            if (cached != null && cached.key == cacheKey && (nowMs - cached.savedAtMs) in 0L..1500L) {
+                return cached.files
+            }
+        }
         val out = ArrayList<Pair<File, Long>>(128)
         val maxEntries = 4096
         fun walk(dir: File, depth: Int) {
@@ -5982,7 +6366,11 @@ object LivePhotoExtractor {
         if (out.size > 1) {
             out.sortByDescending { it.second }
         }
-        return out.map { it.first }
+        val sortedFiles = out.map { it.first }
+        synchronized(videoSnapshotCacheLock) {
+            videoSnapshotCache = CachedVideoSnapshot(cacheKey, nowMs, sortedFiles)
+        }
+        return sortedFiles
     }
 
     private fun findDouyinPlayableCacheFileInSnapshot(vid: String, snapshot: List<File>): File? {
@@ -6890,7 +7278,28 @@ object LivePhotoExtractor {
         isCancelled: () -> Boolean
     ): ResolvedCover? {
         // 1. ALWAYS prefer touchedView's own image/drawable FIRST (prevents ancestor/recycled cover hijack!)
-        tryExtractCoverFromImageViewWithSource(touchedView, isCancelled)?.let { return it }
+        // If XHS view only holds a low-res preview thumbnail compared to a matched HD MP4,
+        // upgrade to higher-res cover candidate or crisp native HD keyframe from the MP4!
+        val ownCover = tryExtractCoverFromImageViewWithSource(touchedView, isCancelled)
+        if (ownCover != null) {
+            val shouldUpgradeLowRes = pkg == PKG_XIAOHONGSHU && allowMp4KeyframeFallback &&
+                isCoverSignificantlyLowerResThanMp4(appCtx, ownCover.bytes, mp4Bytes, mp4File, mp4ValidLen)
+            if (!shouldUpgradeLowRes) return ownCover
+            val ownLong = decodeJpegLongSide(ownCover.bytes)
+            // Try disk cover candidates first
+            tryReadJpegCoverFiles(viewOwnCoverFiles + coverJpegCandidates, isCancelled)?.let { candBytes ->
+                if (decodeJpegLongSide(candBytes) > ownLong + 160) {
+                    return ResolvedCover(candBytes, "ownBytesHd")
+                }
+            }
+            // Fall back to crisp native HD frame extracted directly from the matched MP4
+            extractKeyframeJpegFromMp4(appCtx, mp4Bytes, mp4File, mp4ValidLen, isCancelled)?.let { kfBytes ->
+                if (decodeJpegLongSide(kfBytes) > ownLong + 80) {
+                    return ResolvedCover(kfBytes, "kfHd")
+                }
+            }
+            return ownCover
+        }
 
         // 2. Cover files discovered directly on touchedView (e.g. WeChat WxImageView / CoolApk staticUrl image_cache)
         tryReadJpegCoverFiles(viewOwnCoverFiles, isCancelled)?.let { return ResolvedCover(it, "ownBytes") }
@@ -6942,6 +7351,51 @@ object LivePhotoExtractor {
         }
 
         return null
+    }
+
+    internal fun shouldUpgradeCoverForMp4(coverLongSide: Int, mp4LongSide: Int): Boolean {
+        if (coverLongSide <= 0 || mp4LongSide < 720) return false
+        return coverLongSide < (mp4LongSide * 0.65f).toInt()
+    }
+
+    private fun decodeJpegLongSide(bytes: ByteArray): Int {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }
+        return max(opts.outWidth, opts.outHeight)
+    }
+
+    private fun isCoverSignificantlyLowerResThanMp4(
+        appCtx: Context,
+        coverBytes: ByteArray,
+        mp4Bytes: ByteArray?,
+        mp4File: File?,
+        mp4ValidLen: Long
+    ): Boolean {
+        val coverLong = decodeJpegLongSide(coverBytes)
+        if (coverLong <= 0 || coverLong >= 960) return false
+        val mmr = android.media.MediaMetadataRetriever()
+        var tempFile: File? = null
+        return try {
+            val fileToProbe = when {
+                mp4File != null && mp4File.isFile -> mp4File
+                mp4Bytes != null && mp4Bytes.size >= MIN_MP4_BYTES -> {
+                    File.createTempFile("hh_probe_", ".mp4", appCtx.cacheDir).also {
+                        it.writeBytes(mp4Bytes)
+                        tempFile = it
+                    }
+                }
+                else -> return false
+            }
+            mmr.setDataSource(fileToProbe.absolutePath)
+            val vw = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val vh = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            shouldUpgradeCoverForMp4(coverLong, max(vw, vh))
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { mmr.release() }
+            runCatching { tempFile?.delete() }
+        }
     }
 
     private fun extractKeyframeJpegFromMp4(
@@ -7340,6 +7794,13 @@ object LivePhotoExtractor {
                 val lower = obj.name.lowercase(Locale.ROOT)
                 if (isVideoCacheFileName(lower)) {
                     sink.foundFiles += obj
+                } else if (sink.pkg == PKG_WECHAT &&
+                    obj.absolutePath.contains("/sns/", ignoreCase = true) &&
+                    obj.isFile &&
+                    obj.length() in MIN_MP4_BYTES..MAX_MP4_BYTES &&
+                    hasMp4HeaderOnDisk(obj)
+                ) {
+                    sink.foundFiles += obj
                 } else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".cnt") || lower.endsWith(".1")) {
                     sink.coverJpegCandidates += obj
                     if (sink.pkg == PKG_WECHAT) {
@@ -7512,7 +7973,7 @@ object LivePhotoExtractor {
 
         var cur: Class<*>? = obj.javaClass
         var steps = 0
-        while (cur != null && cur != Any::class.java && steps < 4) {
+        while (cur != null && cur != Any::class.java && !cur.name.startsWith("android.") && steps < 4) {
             for (field in cur.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
                 val valObj = runCatching {
@@ -7548,7 +8009,12 @@ object LivePhotoExtractor {
                     sink.wechatImagePaths += trimmed
                 }
             } else if (sink.pkg == PKG_WECHAT && (lower.contains("/image2/") || lower.contains("/sns/"))) {
-                sink.wechatImagePaths += trimmed
+                val f = File(trimmed)
+                if (lower.contains("/sns/") && f.isFile && f.length() in MIN_MP4_BYTES..MAX_MP4_BYTES && hasMp4HeaderOnDisk(f)) {
+                    sink.foundFiles += f
+                } else {
+                    sink.wechatImagePaths += trimmed
+                }
             }
             return
         }
@@ -7780,7 +8246,12 @@ object LivePhotoExtractor {
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         val matchedUrls = LinkedHashSet<String>(6)
 
-        fun collectDirectStringsAndTokens(obj: Any, outCoverTokens: MutableSet<String>, outVideoUrls: MutableSet<String>) {
+        fun collectDirectStringsAndTokens(
+            obj: Any,
+            outCoverTokens: MutableSet<String>,
+            outVideoUrls: MutableSet<String>,
+            allowNestedCoverStructs: Boolean = true
+        ) {
             fun addStr(s: String) {
                 if (s.length < 12 || s.length > 4096) return
                 val lower = s.lowercase(Locale.ROOT)
@@ -7810,6 +8281,7 @@ object LivePhotoExtractor {
                         field.isAccessible = true
                         field.get(obj)
                     }.getOrNull() ?: continue
+                    val fnLower = field.name.lowercase(Locale.ROOT)
                     when (v) {
                         is String -> addStr(v)
                         is Uri -> runCatching { v.toString() }.getOrNull()?.let { addStr(it) }
@@ -7818,6 +8290,15 @@ object LivePhotoExtractor {
                                 when (item) {
                                     is String -> addStr(item)
                                     is Uri -> runCatching { item.toString() }.getOrNull()?.let { addStr(it) }
+                                    else -> if (allowNestedCoverStructs && item != null &&
+                                        (fnLower.contains("scene") || fnLower.contains("info") || fnLower.contains("url"))
+                                    ) {
+                                        val childCov = LinkedHashSet<String>(2)
+                                        val childVid = LinkedHashSet<String>(2)
+                                        collectDirectStringsAndTokens(item, childCov, childVid, allowNestedCoverStructs = false)
+                                        outCoverTokens.addAll(childCov)
+                                        outVideoUrls.addAll(childVid)
+                                    }
                                 }
                             }
                         }

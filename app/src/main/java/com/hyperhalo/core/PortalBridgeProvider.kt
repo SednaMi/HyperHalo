@@ -626,6 +626,27 @@ class PortalBridgeProvider : ContentProvider() {
                 Bundle().apply { putBoolean("ok", true) }
             }
 
+            METHOD_DISMISS_ACTIVE_OVERLAY -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var handled = false
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    handled = runCatching {
+                        com.hyperhalo.overlay.PortalOverlayController.getInstance(appCtx)
+                            .handleSystemBackPress()
+                    }.getOrDefault(false)
+                    latch.countDown()
+                }
+                runCatching { latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean("handled", handled)
+                }
+            }
+
             else -> super.call(method, arg, extras)
         }
     }
@@ -713,6 +734,8 @@ class PortalBridgeProvider : ContentProvider() {
         const val METHOD_CLEANUP_TEMP_MEDIA = "cleanup_temp_media"
         const val METHOD_COLLECT_ITEM = "collect_item"
         const val METHOD_REGISTER_HOST_MESSENGER = "register_host_messenger"
+        const val METHOD_DISMISS_ACTIVE_OVERLAY = "dismiss_active_overlay"
+        const val ACTION_OVERLAY_BACK_STATE = "com.hyperhalo.INTERNAL_OVERLAY_BACK_STATE"
 
         const val KEY_FILENAME = "filename"
         const val KEY_IMAGE_PATH = "image_path"

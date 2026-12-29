@@ -577,4 +577,44 @@ class PerformanceGuardTest {
         assertTrue(isCustomContentImageViewClassName("com.ss.android.ugc.aweme.feed.widget.AssembleScaleView"))
         assertFalse(isDecorativeImageClassName("com.ss.android.ugc.aweme.feed.widget.AssembleScaleView"))
     }
+
+    @Test
+    fun `Douyin comment fallback allows compatible same-container TextureView but blocks oversized background player`() {
+        val douyin = "com.ss.android.ugc.aweme"
+        // Compatible comment TextureView inside same comment item -> allowed
+        assertFalse(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = douyin,
+                idx = 0,
+                viewWidth = 360,
+                viewHeight = 480,
+                density = 3.0f,
+                inCommentContainer = true,
+                nextViewWidth = 360,
+                nextViewHeight = 480,
+                nextInSameCommentContainer = true,
+                screenWidth = 1080,
+                screenHeight = 2400
+            )
+        )
+        // Oversized fullscreen background feed player -> still blocked!
+        assertTrue(
+            shouldBlockDouyinFallbackToIdx1(
+                hostPkg = douyin,
+                idx = 0,
+                viewWidth = 360,
+                viewHeight = 480,
+                density = 3.0f,
+                inCommentContainer = true,
+                nextViewWidth = 1080,
+                nextViewHeight = 2400,
+                nextInSameCommentContainer = true,
+                screenWidth = 1080,
+                screenHeight = 2400
+            )
+        )
+        // WeChat generic LivePhoto / FlexibleVideoView containers allowed
+        assertTrue(isAllowedLongPressViewGroupClassName("com.tencent.mm.plugin.sns.ui.SnsLivePhotoLayout", "com.tencent.mm"))
+        assertTrue(isAllowedLongPressViewGroupClassName("com.tencent.mm.plugin.sns.ui.FlexibleVideoView", "com.tencent.mm"))
+    }
 }

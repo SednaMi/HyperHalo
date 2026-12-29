@@ -1346,4 +1346,48 @@ class LivePhotoExtractorTest {
         assertEquals(1, urls.size)
         assertTrue(urls.first().contains("01eb2222222222222222222222"))
     }
+
+    @Test
+    fun `WeChat Moments SNS stem stripping and local path acceptance cover non-_lp files`() {
+        assertEquals("9876543210abc", LivePhotoExtractor.extractWeChatFileStem("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/snst_9876543210abc"))
+        assertEquals("9876543210abc", LivePhotoExtractor.extractWeChatFileStem("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/snsb_9876543210abc"))
+        assertEquals("9876543210abc", LivePhotoExtractor.extractWeChatFileStem("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/snslp_9876543210abc"))
+        assertEquals("9876543210abc", LivePhotoExtractor.extractWeChatFileStem("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/sight_9876543210abc.mp4"))
+        assertTrue(LivePhotoExtractor.isLocalLivePhotoCachePath("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/snslp_9876543210abc"))
+        assertTrue(LivePhotoExtractor.isLocalLivePhotoCachePath("/data/user/0/com.tencent.mm/MicroMsg/abcd/sns/12/34/sight_9876543210abc"))
+    }
+
+    @Test
+    fun `shouldUpgradeCoverForMp4 flags low-res preview thumbnails paired with HD video`() {
+        assertTrue(LivePhotoExtractor.shouldUpgradeCoverForMp4(coverLongSide = 480, mp4LongSide = 1440))
+        assertTrue(LivePhotoExtractor.shouldUpgradeCoverForMp4(coverLongSide = 600, mp4LongSide = 1080))
+        assertFalse(LivePhotoExtractor.shouldUpgradeCoverForMp4(coverLongSide = 1280, mp4LongSide = 1440))
+        assertFalse(LivePhotoExtractor.shouldUpgradeCoverForMp4(coverLongSide = 480, mp4LongSide = 640))
+    }
+
+    @Test
+    fun `findDouyinCommentLiveVideoField recognizes CommentVideoStruct and Video fields`() {
+        class CommentVideoStruct(@Suppress("unused") val url: String)
+        class CommentImageWithVideo(@Suppress("unused") val media: CommentVideoStruct)
+        val vid = CommentVideoStruct("https://v.douyinvod.com/video/tos/test.mp4")
+        val found = LivePhotoExtractor.findDouyinCommentLiveVideoField(CommentImageWithVideo(vid))
+        assertTrue(found === vid)
+    }
+
+    @Test
+    fun `findXhsImageInfoLivePhotoByCoverToken matches nested ImageScene cover URLs`() {
+        class ImageScene(@Suppress("unused") val url: String)
+        class FakeNestedImageInfo(
+            @Suppress("unused") val infoList: List<ImageScene>,
+            @Suppress("unused") val livePhotoUrl: String
+        )
+        val nested = FakeNestedImageInfo(
+            infoList = listOf(ImageScene("https://sns-webpic-qc.xhscdn.com/spectrum/1040g00831nestedtok123!nd_dft")),
+            livePhotoUrl = "https://sns-video-qc.xhscdn.com/stream/1/12/16/01eb9999999999999999999999_16.mp4"
+        )
+        val tokens = LivePhotoExtractor.extractXhsCoverTokens("https://sns-webpic-qc.xhscdn.com/spectrum/1040g00831nestedtok123!nd_prev")
+        val urls = LivePhotoExtractor.findXhsImageInfoLivePhotoByCoverToken(listOf(listOf(nested)), tokens)
+        assertEquals(1, urls.size)
+        assertTrue(urls.first().contains("01eb9999999999999999999999"))
+    }
 }

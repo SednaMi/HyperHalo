@@ -191,29 +191,32 @@ half4 main(float2 fragCoord) {
     if (uProgress <= 0.001 || uProgress >= 0.999 || uAmplitude <= 0.05) {
         return uContent.eval(fragCoord);
     }
-    float2 delta = fragCoord - uOrigin;
-    float dist = length(delta);
-    float maxDx = max(uOrigin.x, res.x - uOrigin.x);
-    float maxDy = max(uOrigin.y, res.y - uOrigin.y);
-    float maxRadius = length(float2(maxDx, maxDy)) * 1.12;
-    float radius = uProgress * maxRadius;
+    float p = clamp(uProgress, 0.0, 1.0);
+    float2 norm = fragCoord / res;
+    float nx = (fragCoord.x - res.x * 0.5) / max(res.x * 0.5, 1.0);
 
-    float bandW = max(min(res.x, res.y) * 0.17, 48.0);
-    float dWave = (dist - radius) / bandW;
+    // Full-width curved liquid wavefront sweeping strictly from bottom to top
+    // (same optical feel as HyperOS Super-XiaoAi power-key wake-up, traveling upward)
+    float waveCenterY = mix(1.08, -0.18, p);
+    float bow = 0.085 * nx * nx;
+    float waveY = waveCenterY + bow;
+
+    float dWave = (norm.y - waveY) / 0.135;
     float env = exp(-(dWave * dWave) * 2.1);
 
-    float fadeIn = smoothstep(0.0, 0.08, uProgress);
-    float fadeOut = 1.0 - smoothstep(0.64, 1.0, uProgress);
+    float fadeIn = smoothstep(0.0, 0.07, p);
+    float fadeOut = 1.0 - smoothstep(0.76, 1.0, p);
     float strength = env * fadeIn * fadeOut;
 
     if (strength < 0.002) {
         return uContent.eval(fragCoord);
     }
 
-    float2 dir = delta / max(dist, 0.001);
-    float waveProfile = sin(dWave * 4.2) * strength;
-    float2 offset = dir * (waveProfile * uAmplitude);
-    float chroma = strength * uAmplitude * 0.26;
+    // Single smooth lens bulge (no jagged multi-ring sine oscillation)
+    float refract = -dWave * strength;
+    float2 dir = normalize(float2(nx * 0.22, -1.0));
+    float2 offset = dir * (refract * uAmplitude * 1.45);
+    float chroma = strength * uAmplitude * 0.42;
 
     float2 maxCoord = res - float2(1.0);
     float2 uvR = clamp(fragCoord + offset + dir * chroma, float2(0.0), maxCoord);
@@ -225,13 +228,13 @@ half4 main(float2 fragCoord) {
     half b = uContent.eval(uvB).b;
     half3 rgb = half3(r, g, b);
 
-    // Subtle Super-XiaoAi iridescent caustic shimmer riding along the liquid crest
-    float dCrest = dWave - 0.12;
-    float crest = exp(-(dCrest * dCrest) * 5.2) * fadeIn * fadeOut;
-    float angle = atan(delta.y, delta.x + 0.0001) / 6.2831853 + 0.5;
-    half3 shimmerCol = mix(xiaomiAurora(angle + uTime * 0.22), half3(1.0, 0.98, 0.96), half(0.42));
-    half sheenAlpha = half(clamp(crest * 0.36 + strength * 0.10, 0.0, 0.45));
-    // Soft screen blend keeps highlights luminous on both pure white and pure black screens
+    // Luminous iridescent wavefront crest + subtle trailing shimmer
+    float dCrest = dWave + 0.10;
+    float crest = exp(-(dCrest * dCrest) * 4.8) * fadeIn * fadeOut;
+    float trailT = (dWave - 0.55) / 0.9;
+    float trail = exp(-(trailT * trailT)) * step(0.0, dWave) * fadeIn * fadeOut * 0.16;
+    half3 shimmerCol = mix(xiaomiAurora(nx * 0.44 + 0.50 + uTime * 0.22), half3(1.0, 0.98, 0.96), half(0.45));
+    half sheenAlpha = half(clamp(crest * 0.46 + trail, 0.0, 0.52));
     half3 screened = half3(1.0) - (half3(1.0) - rgb) * (half3(1.0) - shimmerCol * half(0.85));
     half3 outRgb = mix(rgb, screened, sheenAlpha);
     return half4(outRgb, half(1.0));

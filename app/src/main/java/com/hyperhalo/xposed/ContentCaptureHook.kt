@@ -155,9 +155,23 @@ internal fun shouldBlockDouyinFallbackToIdx1(
     viewWidth: Int,
     viewHeight: Int,
     density: Float,
-    inCommentContainer: Boolean
+    inCommentContainer: Boolean,
+    nextViewWidth: Int = -1,
+    nextViewHeight: Int = -1,
+    nextInSameCommentContainer: Boolean = false,
+    screenWidth: Int = 0,
+    screenHeight: Int = 0
 ): Boolean {
     if (!isDouyinPackageName(hostPkg) || idx != 0) return false
+    // Allow fallback when next candidate is a size-compatible player inside the same comment item.
+    if (inCommentContainer && nextInSameCommentContainer && nextViewWidth > 0 && nextViewHeight > 0 && viewWidth > 0 && viewHeight > 0) {
+        val targetArea = viewWidth.toLong() * viewHeight.toLong()
+        val nextArea = nextViewWidth.toLong() * nextViewHeight.toLong()
+        val screenArea = if (screenWidth > 0 && screenHeight > 0) screenWidth.toLong() * screenHeight.toLong() else 0L
+        val oversizedForTarget = nextArea > (targetArea * 2.5).toLong()
+        val fullScreenBg = screenArea > 0L && nextArea >= (screenArea * 0.70).toLong()
+        if (!oversizedForTarget && !fullScreenBg) return false
+    }
     if (inCommentContainer) return true
     if (viewWidth > 0 && viewHeight > 0) {
         val safeDensity = density.coerceAtLeast(1f)
@@ -273,7 +287,10 @@ internal fun isAllowedLongPressViewGroupClassName(clsName: String, pkgName: Stri
     return when (pkgName) {
         "com.coolapk.market" -> clsName.contains("AndroidComposeView") || clsName.contains("ComposeView")
         "com.xingin.xhs" -> clsName.contains("RedPlayerView") || clsName.contains("RedVideoView")
-        "com.tencent.mm" -> clsName.contains("FlexibleLivePhotoView") || clsName.contains("MMLivePhoto")
+        "com.tencent.mm" -> clsName.contains("FlexibleLivePhotoView") ||
+            clsName.contains("MMLivePhoto") ||
+            clsName.contains("LivePhoto") ||
+            clsName.contains("FlexibleVideoView")
         else -> false
     }
 }
@@ -1654,12 +1671,18 @@ object ContentCaptureHook {
                         continue
                     }
 
+                    val isCoolApkComposePreview = hostPkg == "com.coolapk.market" &&
+                        isCoolApkComposePreviewView(view)
                     val canExtractImage = view is ImageView ||
                         isCustomContentImageView(view) ||
-                        AnimatedMediaExtractor.isLikelyAnimatedView(view)
+                        AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
+                        isCoolApkComposePreview
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
                     val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
                         runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
+                    val nextCandidateView = if (isDouyinPackageName(hostPkg) && idx == 0) candidateRefs.getOrNull(idx + 1)?.get() else null
+                    val inComment = isDouyinPackageName(hostPkg) && idx == 0 && isInsideDouyinCommentContainer(view)
+                    val nextInSameComment = inComment && nextCandidateView != null && isInsideDouyinCommentContainer(nextCandidateView)
                     val blockDouyinIdx1 = isDouyinPackageName(hostPkg) && idx == 0 &&
                         shouldBlockDouyinFallbackToIdx1(
                             hostPkg = hostPkg,
@@ -1667,7 +1690,12 @@ object ContentCaptureHook {
                             viewWidth = view.width,
                             viewHeight = view.height,
                             density = view.resources.displayMetrics.density,
-                            inCommentContainer = isInsideDouyinCommentContainer(view)
+                            inCommentContainer = inComment,
+                            nextViewWidth = nextCandidateView?.width ?: -1,
+                            nextViewHeight = nextCandidateView?.height ?: -1,
+                            nextInSameCommentContainer = nextInSameComment,
+                            screenWidth = view.resources.displayMetrics.widthPixels,
+                            screenHeight = view.resources.displayMetrics.heightPixels
                         )
 
                     if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
@@ -1717,7 +1745,7 @@ object ContentCaptureHook {
                         val isLoadedStatic = canExtractImage && runCatching {
                             AnimatedMediaExtractor.isLoadedStaticImageView(view)
                         }.getOrDefault(false)
-                        if (idx == 0 && isLoadedStatic) {
+                        if (idx == 0 && isLoadedStatic && hostPkg != "com.coolapk.market") {
                             val nextView = candidateRefs.getOrNull(idx + 1)?.get()
                             val hasNextLiveCandidate = isLivePkg && !blockDouyinIdx1 && nextView != null &&
                                 runCatching { LivePhotoExtractor.isLikelyLivePhotoView(nextView, hostPkg) }.getOrDefault(false)
@@ -2432,7 +2460,12 @@ object ContentCaptureHook {
                                         val vAfter = viewRef.get()
                                         if (vAfter != null) {
                                             val upgraded = findReusablePreExtractedMedia(pkgName, vAfter, eventDownTime, hitX, hitY, density)
-                                            if (upgraded != null && (upgraded.payloadType == PayloadType.LIVE_PHOTO || upgraded.payloadType == PayloadType.GIF)) {
+                                            if (upgraded != null && (
+                                                    upgraded.payloadType == PayloadType.LIVE_PHOTO ||
+                                                        upgraded.payloadType == PayloadType.GIF ||
+                                                        (upgraded.payloadType == PayloadType.IMAGE && upgraded.imagePath != instantPath)
+                                                    )
+                                            ) {
                                                 sendToPortal(
                                                     context = appCtx,
                                                     type = upgraded.payloadType,
@@ -2460,6 +2493,42 @@ object ContentCaptureHook {
                                                         requireCharge = requireCharge,
                                                         anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                     )
+                                                } else if (!isVideoSurface) {
+                                                    val gifPath = runCatching {
+                                                        tryWriteAnimatedMediaViaBridge(appCtx, vAfter) { false }
+                                                    }.getOrNull()
+                                                    if (gifPath != null) {
+                                                        sendToPortal(
+                                                            context = appCtx,
+                                                            type = PayloadType.GIF,
+                                                            text = "",
+                                                            imagePath = gifPath,
+                                                            sourcePkg = pkgName,
+                                                            side = side,
+                                                            touchX = touchX,
+                                                            touchY = touchY,
+                                                            requireCharge = requireCharge,
+                                                            anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                                        )
+                                                    } else {
+                                                        val staticPath = runCatching {
+                                                            tryWriteStaticOriginalViaBridge(appCtx, vAfter) { false }
+                                                        }.getOrNull()
+                                                        if (staticPath != null && staticPath != instantPath) {
+                                                            sendToPortal(
+                                                                context = appCtx,
+                                                                type = PayloadType.IMAGE,
+                                                                text = "",
+                                                                imagePath = staticPath,
+                                                                sourcePkg = pkgName,
+                                                                side = side,
+                                                                touchX = touchX,
+                                                                touchY = touchY,
+                                                                requireCharge = requireCharge,
+                                                                anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -3010,8 +3079,24 @@ object ContentCaptureHook {
         }.getOrNull()
     }
 
+    private fun isCoolApkComposePreviewView(view: View): Boolean {
+        val cn = view.javaClass.name
+        if (!cn.contains("AndroidComposeView") && !cn.contains("ComposeView")) return false
+        var ctx: Context? = view.context
+        var hops = 0
+        while (ctx is android.content.ContextWrapper && hops < 8) {
+            if (ctx is Activity) {
+                val actName = ctx.javaClass.name.lowercase(java.util.Locale.ROOT)
+                return actName.contains("photopreview") || actName.contains("photoview") || actName.contains("imageviewer")
+            }
+            ctx = ctx.baseContext
+            hops++
+        }
+        return false
+    }
+
     private fun unwrapBitmapDrawable(drawable: Drawable?, depth: Int = 0): Bitmap? {
-        if (drawable == null || depth > 5) return null
+        if (drawable == null || depth > 8) return null
         if (drawable is BitmapDrawable) {
             val bmp = drawable.bitmap
             return if (bmp != null && !bmp.isRecycled && bmp.width > 1 && bmp.height > 1) bmp else null
@@ -3050,6 +3135,64 @@ object ContentCaptureHook {
             }.getOrNull()
             if (reflected != null && !reflected.isRecycled && reflected.width > 1 && reflected.height > 1) {
                 return reflected
+            }
+            // Fresco GenericDraweeHierarchy (RootDrawable -> ForwardingDrawable -> FadeDrawable -> ScaleTypeDrawable -> BitmapDrawable)
+            // and Coil/custom wrapper drawables.
+            val delegateDrawable = runCatching {
+                drawable.javaClass.getMethod("getCurrent").invoke(drawable) as? Drawable
+            }.getOrNull() ?: runCatching {
+                drawable.javaClass.getMethod("getDrawable").invoke(drawable) as? Drawable
+            }.getOrNull()
+            if (delegateDrawable != null && delegateDrawable !== drawable) {
+                unwrapBitmapDrawable(delegateDrawable, depth + 1)?.let { return it }
+            }
+            val fieldNames = arrayOf("mCurrentDelegate", "mDrawable", "drawable", "delegate", "end")
+            for (fname in fieldNames) {
+                var c: Class<*>? = drawable.javaClass
+                while (c != null && c != Any::class.java && !c.name.startsWith("android.")) {
+                    try {
+                        val f = c.getDeclaredField(fname)
+                        f.isAccessible = true
+                        val inner = f.get(drawable) as? Drawable
+                        if (inner != null && inner !== drawable) {
+                            unwrapBitmapDrawable(inner, depth + 1)?.let { return it }
+                        }
+                        break
+                    } catch (_: NoSuchFieldException) {
+                        c = c.superclass
+                    } catch (_: Throwable) {
+                        break
+                    }
+                }
+            }
+            // Fresco FadeDrawable stores active image layer in mLayers (typically index 2).
+            var fc: Class<*>? = drawable.javaClass
+            while (fc != null && fc != Any::class.java && !fc.name.startsWith("android.")) {
+                try {
+                    val f = fc.getDeclaredField("mLayers")
+                    f.isAccessible = true
+                    val layers = f.get(drawable) as? Array<*>
+                    if (layers != null) {
+                        if (layers.size > 2) {
+                            (layers[2] as? Drawable)?.let { l2 ->
+                                unwrapBitmapDrawable(l2, depth + 1)?.let { return it }
+                            }
+                        }
+                        for (i in layers.indices.reversed()) {
+                            if (i == 2) continue
+                            (layers[i] as? Drawable)?.let { l ->
+                                if (l.isVisible && l.alpha > 0) {
+                                    unwrapBitmapDrawable(l, depth + 1)?.let { return it }
+                                }
+                            }
+                        }
+                    }
+                    break
+                } catch (_: NoSuchFieldException) {
+                    fc = fc.superclass
+                } catch (_: Throwable) {
+                    break
+                }
             }
         }
         return null
@@ -3915,12 +4058,18 @@ object ContentCaptureHook {
                         continue
                     }
 
+                    val isCoolApkComposePreview = hostPkg == "com.coolapk.market" &&
+                        isCoolApkComposePreviewView(view)
                     val canExtractImage = view is ImageView ||
                         isCustomContentImageView(view) ||
-                        AnimatedMediaExtractor.isLikelyAnimatedView(view)
+                        AnimatedMediaExtractor.isLikelyAnimatedView(view) ||
+                        isCoolApkComposePreview
                     val isDedicatedEmoji = isDedicatedEmojiViewClassName(view.javaClass.name)
                     val isConfirmedAnimated = isLivePkg && canExtractImage && !isDedicatedEmoji &&
                         runCatching { AnimatedMediaExtractor.isConfirmedAnimatedDrawable(view) }.getOrDefault(false)
+                    val nextCandidateView = if (isDouyinPackageName(hostPkg) && idx == 0) candidateRefs.getOrNull(idx + 1)?.get() else null
+                    val inComment = isDouyinPackageName(hostPkg) && idx == 0 && isInsideDouyinCommentContainer(view)
+                    val nextInSameComment = inComment && nextCandidateView != null && isInsideDouyinCommentContainer(nextCandidateView)
                     val blockDouyinIdx1 = isDouyinPackageName(hostPkg) && idx == 0 &&
                         shouldBlockDouyinFallbackToIdx1(
                             hostPkg = hostPkg,
@@ -3928,7 +4077,12 @@ object ContentCaptureHook {
                             viewWidth = view.width,
                             viewHeight = view.height,
                             density = view.resources.displayMetrics.density,
-                            inCommentContainer = isInsideDouyinCommentContainer(view)
+                            inCommentContainer = inComment,
+                            nextViewWidth = nextCandidateView?.width ?: -1,
+                            nextViewHeight = nextCandidateView?.height ?: -1,
+                            nextInSameCommentContainer = nextInSameComment,
+                            screenWidth = view.resources.displayMetrics.widthPixels,
+                            screenHeight = view.resources.displayMetrics.heightPixels
                         )
 
                     if (isLivePkg && !shouldPrioritizeAnimatedBeforeLive(isDedicatedEmoji, isConfirmedAnimated)) {
@@ -3958,7 +4112,7 @@ object ContentCaptureHook {
                         val isLoadedStatic = canExtractImage && runCatching {
                             AnimatedMediaExtractor.isLoadedStaticImageView(view)
                         }.getOrDefault(false)
-                        if (idx == 0 && isLoadedStatic) {
+                        if (idx == 0 && isLoadedStatic && hostPkg != "com.coolapk.market") {
                             break
                         }
                         if (canExtractImage && !isCancelled()) {
@@ -4029,7 +4183,7 @@ object ContentCaptureHook {
     }
 
     private fun handleTapCaptureAtPoint(appCtx: Context, hostPkg: String, tapX: Float, tapY: Float) {
-        registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = true)
+        registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = false)
         val roots = collectVisibleWindowRoots()
         val loc = IntArray(2)
         for (root in roots) {
@@ -4321,8 +4475,9 @@ object ContentCaptureHook {
         val capturedRect = hit.rect
         val isVideoSurface = targetView is android.view.TextureView || targetView is android.view.SurfaceView
         val viewRef = WeakReference(targetView)
-        val tapSeq = mediaTokenSeq.incrementAndGet()
-        val isCancelled: () -> Boolean = { mediaTokenSeq.get() != tapSeq }
+        // Independent per-tap deadline so tapping photo #3 never cancels photo #2's live-photo extraction.
+        val tapDeadlineMs = SystemClock.uptimeMillis() + 3500L
+        val isCancelled: () -> Boolean = { SystemClock.uptimeMillis() > tapDeadlineMs }
         captureExecutor.execute {
             var deferredSnapshot: Pair<Bitmap, Boolean>? = null
             try {

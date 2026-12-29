@@ -563,4 +563,20 @@ class AnimatedMediaExtractorTest {
         assertTrue(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeWrapper(FakeGifImpl())))
         assertFalse(AnimatedMediaExtractor.isConfirmedAnimatedObjectForTest(FakeCrossfade(null)))
     }
+
+    @Test
+    fun `normalizeCoolapkGifUrlVariants strips thumbnail suffixes and swaps scheme`() {
+        val variants = AnimatedMediaExtractor.normalizeCoolapkGifUrlVariants(
+            "https://image.coolapk.com/feed/2026/1229/12/abc123.gif.s.jpg?sign=1"
+        )
+        assertTrue("https://image.coolapk.com/feed/2026/1229/12/abc123.gif.s.jpg" in variants)
+        assertTrue("https://image.coolapk.com/feed/2026/1229/12/abc123.gif" in variants)
+        assertTrue("http://image.coolapk.com/feed/2026/1229/12/abc123.gif" in variants)
+
+        val mVariants = AnimatedMediaExtractor.normalizeCoolapkGifUrlVariants(
+            "http://image.coolapk.com/feed/2026/1229/12/xyz789.gif.m.jpg"
+        )
+        assertTrue("http://image.coolapk.com/feed/2026/1229/12/xyz789.gif" in mVariants)
+        assertTrue("https://image.coolapk.com/feed/2026/1229/12/xyz789.gif" in mVariants)
+    }
 }
