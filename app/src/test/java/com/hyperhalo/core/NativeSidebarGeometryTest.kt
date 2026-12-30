@@ -595,4 +595,20 @@ class NativeSidebarGeometryTest {
             )
         )
     }
+
+    @Test
+    fun isCollapsedToolboxButtonRect_acceptsCompactEdgeButtonAndRejectsThinSwipeStripOrLandscape() {
+        val screenW = 1120
+        val screenH = 2436
+        val density = 3.0f
+        val compactBtn = NativeSidebarGeometry.ScreenRect(960, 1200, 1104, 1344) // 48x48dp near right edge
+        val thinSwipeBar = NativeSidebarGeometry.ScreenRect(1080, 1100, 1120, 1300) // 13x66dp
+        val centeredIcon = NativeSidebarGeometry.ScreenRect(450, 1200, 600, 1350) // not near edge
+
+        assertTrue(NativeSidebarGeometry.isCollapsedToolboxButtonRect(compactBtn, screenW, screenH, density))
+        assertTrue(NativeSidebarGeometry.isVisibleSidebarOrCollapsedToolboxRect(compactBtn, screenW, screenH, density))
+        assertFalse(NativeSidebarGeometry.isCollapsedToolboxButtonRect(thinSwipeBar, screenW, screenH, density))
+        assertFalse(NativeSidebarGeometry.isCollapsedToolboxButtonRect(centeredIcon, screenW, screenH, density))
+        assertFalse(NativeSidebarGeometry.isCollapsedToolboxButtonRect(compactBtn, 2436, 1120, density))
+    }
 }

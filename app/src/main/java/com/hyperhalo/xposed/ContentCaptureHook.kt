@@ -224,14 +224,55 @@ private val CUSTOM_CONTENT_IMAGE_SUFFIXES = arrayOf(
     ".MMImageView"
 )
 
+private val ZOOM_IMAGE_VIEWER_NAMES = arrayOf(
+    "SubsamplingScaleImageView",
+    "PhotoView",
+    "WxImageView",
+    "MultiTouchImageView",
+    "ZoomImageView",
+    "ZoomableImageView",
+    "BigImageView",
+    "LargeImageView",
+    "GestureImageView",
+    "TouchImageView",
+    "ScaleImageView",
+    "PinchImageView",
+    "BigPictureView",
+    "ImageViewerView"
+)
+
 private val IMAGE_ACCESSIBILITY_DESC_REGEX = Regex(
     """^(?:图片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|第\s*\d+\s*张[，,\s]*共\s*\d+\s*张|照片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|image(?:\s+\d+\s+of\s+\d+)?|photo(?:\s+\d+\s+of\s+\d+)?)$""",
     RegexOption.IGNORE_CASE
 )
 
+internal fun isZoomImageViewerClassName(className: String): Boolean {
+    val simple = className.substringAfterLast('.')
+    return ZOOM_IMAGE_VIEWER_NAMES.any { simple.equals(it, ignoreCase = true) || simple.endsWith(it, ignoreCase = true) }
+}
+
+internal fun isLargeImageViewerBounds(
+    viewW: Int,
+    viewH: Int,
+    screenW: Int,
+    screenH: Int,
+    isZoomViewerClass: Boolean
+): Boolean {
+    if (viewW <= 0 || viewH <= 0 || screenW <= 0 || screenH <= 0) return false
+    return if (isZoomViewerClass) {
+        viewW >= (screenW * 0.35f) && viewH >= (screenH * 0.25f)
+    } else {
+        viewW >= (screenW * 0.58f) && viewH >= (screenH * 0.36f)
+    }
+}
+
+internal fun resolveBigImageHoldTimeoutMs(configuredHoldMs: Long): Long =
+    configuredHoldMs.coerceIn(280L, 380L)
+
 internal fun isCustomContentImageViewClassName(className: String): Boolean {
     if (className in CUSTOM_CONTENT_IMAGE_EXACT_CLASSES) return true
     if (className.contains("AssembleScaleView")) return true
+    if (isZoomImageViewerClassName(className)) return true
     return className.startsWith("com.tencent.mm.") &&
         CUSTOM_CONTENT_IMAGE_SUFFIXES.any { className.endsWith(it) }
 }
@@ -364,7 +405,8 @@ object ContentCaptureHook {
         val holdThresholdMs: Long,
         val moveSlopSqPx: Float,
         val dragThresholdPx: Float,
-        var triggered: Boolean = false
+        var triggered: Boolean = false,
+        var bigImageHoldRunnable: Runnable? = null
     )
 
     private val touchStatesLock = Any()
@@ -2065,6 +2107,8 @@ object ContentCaptureHook {
                     // Cancel if user moved finger before reaching holdThresholdMs (normal scroll/swipe)
                     if (heldMs < state.holdThresholdMs) {
                         if (dx * dx + dy * dy > state.moveSlopSqPx) {
+                            state.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
+                            state.bigImageHoldRunnable = null
                             removeTouchState(view)
                             if (pendingPreExtractRunnable != null && pendingDownTimeMs == state.eventDownTime) {
                                 cancelPendingPreExtract()
@@ -2156,18 +2200,79 @@ object ContentCaptureHook {
                     val density = view.resources.displayMetrics.density
                     val slopPx = MOVE_SLOP_DP * density
                     val dragPx = DRAG_THRESHOLD_DP * density
-                    putTouchState(
-                        view,
-                        TouchState(
-                            downX = event.rawX,
-                            downY = event.rawY,
-                            downTime = SystemClock.uptimeMillis(),
-                            eventDownTime = event.downTime,
-                            holdThresholdMs = cachedHoldThresholdMs,
-                            moveSlopSqPx = slopPx * slopPx,
-                            dragThresholdPx = dragPx
-                        )
+                    val state = TouchState(
+                        downX = event.rawX,
+                        downY = event.rawY,
+                        downTime = SystemClock.uptimeMillis(),
+                        eventDownTime = event.downTime,
+                        holdThresholdMs = cachedHoldThresholdMs,
+                        moveSlopSqPx = slopPx * slopPx,
+                        dragThresholdPx = dragPx
                     )
+                    putTouchState(view, state)
+
+                    // Big-image viewer fast stationary takeover: beats host apps' 400-500ms secondary popup menus.
+                    val isBigImageCandidate = !isText &&
+                        !XMediaExtractor.isSupportedPackage(pkgName) &&
+                        (isImage || isAnimatedCustom || isLiveCustom) &&
+                        isLargeImageViewerBounds(
+                            viewW = view.width,
+                            viewH = view.height,
+                            screenW = view.resources.displayMetrics.widthPixels,
+                            screenH = view.resources.displayMetrics.heightPixels,
+                            isZoomViewerClass = isZoomImageViewerClassName(view.javaClass.name)
+                        )
+                    if (isBigImageCandidate) {
+                        val viewRef = WeakReference(view)
+                        val downEventTime = event.downTime
+                        val downEventSource = event.source
+                        val localDownX = event.x
+                        val localDownY = event.y
+                        val bigHoldMs = resolveBigImageHoldTimeoutMs(cachedHoldThresholdMs)
+                        val holdRunnable = Runnable {
+                            val targetView = viewRef.get() ?: return@Runnable
+                            if (getTouchState(targetView) !== state || state.triggered || !targetView.isAttachedToWindow) {
+                                return@Runnable
+                            }
+                            state.bigImageHoldRunnable = null
+                            val dm = targetView.resources.displayMetrics
+                            val appCtx = targetView.context?.applicationContext ?: targetView.context
+                            val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
+                            val blockedByEdgeZone = PortalContentFilter.isVideoEdgeSpeedZone(
+                                sourcePkg = hostPkg,
+                                touchX = state.downX,
+                                screenWidth = dm.widthPixels,
+                                viewWidth = targetView.width,
+                                viewHeight = targetView.height,
+                                screenHeight = dm.heightPixels,
+                                isVideoOrFeedSurface = false
+                            )
+                            if (blockedByEdgeZone) return@Runnable
+                            captureBaselineWindowsIfNeeded()
+                            val side = resolveLongPressDockSide(cachedDockSide, 0f)
+                            val dispatched = dispatchCapturedView(
+                                view = targetView,
+                                pkgName = hostPkg,
+                                side = side,
+                                touchX = state.downX,
+                                touchY = state.downY,
+                                eventDownTime = downEventTime,
+                                hitX = state.downX,
+                                hitY = state.downY,
+                                requireCharge = true
+                            )
+                            if (dispatched) {
+                                state.triggered = true
+                                val rootDecor = targetView.rootView
+                                if (rootDecor != null && rootDecor !== targetView) {
+                                    cancelHostGestureAt(rootDecor, downEventTime, state.downX, state.downY, downEventSource)
+                                }
+                                cancelHostGestureAt(targetView, downEventTime, localDownX, localDownY, downEventSource)
+                            }
+                        }
+                        state.bigImageHoldRunnable = holdRunnable
+                        mainHandler.postDelayed(holdRunnable, bigHoldMs)
+                    }
                     // Fallback for PopupWindows where DecorView did not observe ACTION_DOWN
                     if (pendingDownTimeMs != event.downTime &&
                         (isImage || isAnimatedCustom || isLiveCustom || isXTarget || isAllowedGroup)
@@ -2180,6 +2285,7 @@ object ContentCaptureHook {
                     if (activeTrackedCount > 0) {
                         val view = chain.thisObject as? View
                         if (view != null && (view !is ViewGroup || isAllowedLongPressViewGroup(view, pkgName))) {
+                            getTouchState(view)?.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
                             removeTouchState(view)
                         }
                     }
@@ -2194,6 +2300,7 @@ object ContentCaptureHook {
                     }
                     val view = chain.thisObject as? View
                     if (view != null && (view !is ViewGroup || isAllowedLongPressViewGroup(view, pkgName))) {
+                        getTouchState(view)?.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
                         removeTouchState(view)
                     }
                     if (pendingPreExtractRunnable != null && pendingDownTimeMs == event.downTime) {

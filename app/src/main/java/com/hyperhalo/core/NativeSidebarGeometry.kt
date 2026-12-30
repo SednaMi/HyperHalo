@@ -72,6 +72,38 @@ object NativeSidebarGeometry {
         return rect.width in minW..maxW && rect.height in minH..maxH
     }
 
+    /**
+     * HyperOS OS4.0.100.4+ beta collapses the video/game toolbox into a single small
+     * edge-anchored button before expanding its secondary menu.
+     */
+    fun isCollapsedToolboxButtonRect(
+        rect: ScreenRect,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): Boolean {
+        if (screenW <= 0 || screenH <= 0 || density <= 0f) return false
+        if (isCompactLandscape(screenW, screenH, density)) return false
+        val minDim = (36f * density).toInt()
+        val maxDim = (120f * density).toInt()
+        val edgeTol = (48f * density).toInt()
+        val nearLeft = rect.left in -edgeTol..edgeTol
+        val nearRight = (screenW - rect.right) in -edgeTol..edgeTol
+        return rect.width in minDim..maxDim &&
+            rect.height in minDim..maxDim &&
+            (nearLeft || nearRight) &&
+            rect.top >= 0 &&
+            rect.bottom <= screenH + edgeTol
+    }
+
+    fun isVisibleSidebarOrCollapsedToolboxRect(
+        rect: ScreenRect,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): Boolean = isExpandedSidebarRect(rect, screenW, screenH, density) ||
+        isCollapsedToolboxButtonRect(rect, screenW, screenH, density)
+
     fun parseSidebarBounds(raw: String?): ScreenRect? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null

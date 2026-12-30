@@ -303,9 +303,23 @@ object SecurityCenterSidebarHook {
         mainHandler.postDelayed(poll, delayMs)
     }
 
+    internal fun shouldAllowWithoutToolBoxState(
+        rootTouchable: Boolean,
+        rect: NativeSidebarGeometry.ScreenRect?,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): Boolean = rootTouchable && rect != null &&
+        NativeSidebarGeometry.isVisibleSidebarOrCollapsedToolboxRect(rect, screenW, screenH, density)
+
     private fun isNativeToolBoxShowing(ctx: Context): Boolean = runCatching {
         Settings.Global.getInt(ctx.contentResolver, "tool_box_show_state", 0) != 0
     }.getOrDefault(false)
+
+    private fun isRootWindowTouchable(root: View): Boolean {
+        val lp = root.layoutParams as? WindowManager.LayoutParams ?: return true
+        return (lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+    }
 
     private fun pollStabilityStep(root: View) {
         val tracked = trackedRoots[root] ?: return
@@ -331,7 +345,12 @@ object SecurityCenterSidebarHook {
             cancelRootWatchers(tracked)
             return
         }
-        if (!isNativeToolBoxShowing(ctx)) {
+        val toolBoxShowing = isNativeToolBoxShowing(ctx)
+        val rootTouchable = isRootWindowTouchable(root)
+        val scan = findSidebarPillRect(root, screenW, screenH, density)
+        val pillRect = scan?.rect
+        val allowWithoutFlag = shouldAllowWithoutToolBoxState(rootTouchable, pillRect, screenW, screenH, density)
+        if (!toolBoxShowing && !allowWithoutFlag) {
             if (lastReportedVisible) {
                 cancelRootWatchers(tracked)
                 reportHidden(ctx)
@@ -342,9 +361,6 @@ object SecurityCenterSidebarHook {
             }
             return
         }
-
-        val scan = findSidebarPillRect(root, screenW, screenH, density)
-        val pillRect = scan?.rect
         if (scan == null || pillRect == null) {
             tracked.lastCandidateRect = null
             tracked.firstCandidateMs = 0L
@@ -384,7 +400,7 @@ object SecurityCenterSidebarHook {
                 "exact rect=$pillRect stable=$isStable waitMs=${now - tracked.firstCandidateMs} totalMs=${now - tracked.watchStartedMs} tx=${scan.tx} ty=${scan.ty} sx=${"%.2f".format(scan.sx)} sy=${"%.2f".format(scan.sy)}"
             )
         }
-        dispatchExactRect(root, ctx, tracked.title, pillRect)
+        dispatchExactRect(root, ctx, tracked.title, pillRect, allowWithoutToolBoxFlag = allowWithoutFlag)
 
         tracked.pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
         val rootRef = WeakReference(root)
@@ -396,14 +412,12 @@ object SecurityCenterSidebarHook {
                 if (activeRootRef?.get() === v) reportHidden(ctx)
                 return@Runnable
             }
-            if (!isNativeToolBoxShowing(ctx)) {
-                if (lastReportedVisible) reportHidden(ctx)
-                return@Runnable
-            }
             val (sw, sh, d) = readRealScreenMetrics(v, ctx)
             if (sw <= 0 || sh <= 0 || NativeSidebarGeometry.isCompactLandscape(sw, sh, d)) return@Runnable
             val recheck = findSidebarPillRect(v, sw, sh, d)
-            if (recheck == null) {
+            val recheckAllowed = isNativeToolBoxShowing(ctx) ||
+                shouldAllowWithoutToolBoxState(isRootWindowTouchable(v), recheck?.rect, sw, sh, d)
+            if (!recheckAllowed || recheck == null) {
                 if (lastReportedVisible && activeRootRef?.get() === v) reportHidden(ctx)
             } else if (!NativeSidebarGeometry.isRectNearSame(lastReportedRect, recheck.rect, tolerancePx = SETTLE_DRIFT_THRESHOLD_PX)) {
                 scheduleStabilityWatch(v)
@@ -417,14 +431,15 @@ object SecurityCenterSidebarHook {
         root: View,
         ctx: Context,
         trackedTitle: String,
-        pillRect: NativeSidebarGeometry.ScreenRect
+        pillRect: NativeSidebarGeometry.ScreenRect,
+        allowWithoutToolBoxFlag: Boolean = false
     ) {
         desiredVisible = true
         val seq = reportSeq.incrementAndGet()
         ipcExecutor.execute {
             runCatching {
                 if (reportSeq.get() != seq) return@runCatching
-                if (!isNativeToolBoxShowing(ctx)) {
+                if (!allowWithoutToolBoxFlag && !isNativeToolBoxShowing(ctx)) {
                     desiredVisible = false
                     lastReportedRect = null
                     if (activeRootRef?.get() === root) {
@@ -548,17 +563,18 @@ object SecurityCenterSidebarHook {
         val rootWinScreenX = (rootScreenLoc[0] - rootWinLoc[0]).toFloat()
         val rootWinScreenY = (rootScreenLoc[1] - rootWinLoc[1]).toFloat()
 
-        val minW = (44f * density).toInt()
+        val minW = (36f * density).toInt()
         val maxW = minOf((220f * density).toInt(), (screenW * 0.55f).toInt())
         val minH = (120f * density).toInt()
         val maxH = (screenH * 0.88f).toInt()
-        val maxEdgeDist = (40f * density).toInt()
+        val maxEdgeDist = (48f * density).toInt()
         val visRect = Rect()
         val rootLp = root.layoutParams as? WindowManager.LayoutParams
         val rootForcesRight = rootLp != null &&
             (((rootLp.gravity and 0x07) == 0x05) || rootLp.x > screenW / 2)
 
         val candidates = ArrayList<CandidateMeta>()
+        val compactCandidates = ArrayList<CandidateMeta>()
         val extraParts = ArrayList<NativeSidebarGeometry.ScreenRect>()
         val minPartW = (36f * density).toInt()
 
@@ -601,6 +617,16 @@ object SecurityCenterSidebarHook {
                 if (clamped.width > 0 && clamped.height > 0) {
                     if (clamped.width in minW..maxW && clamped.height in minH..maxH) {
                         candidates.add(
+                            CandidateMeta(
+                                rect = clamped,
+                                tx = accTx.roundToInt(),
+                                ty = accTy.roundToInt(),
+                                sx = accSx,
+                                sy = accSy
+                            )
+                        )
+                    } else if (NativeSidebarGeometry.isCollapsedToolboxButtonRect(clamped, screenW, screenH, density)) {
+                        compactCandidates.add(
                             CandidateMeta(
                                 rect = clamped,
                                 tx = accTx.roundToInt(),
@@ -710,7 +736,18 @@ object SecurityCenterSidebarHook {
             root.scaleX,
             root.scaleY
         )
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) {
+            val compactAnchor = compactCandidates.maxByOrNull {
+                it.rect.width.toLong() * it.rect.height.toLong()
+            } ?: return null
+            return SidebarScanResult(
+                rect = compactAnchor.rect,
+                tx = compactAnchor.tx,
+                ty = compactAnchor.ty,
+                sx = compactAnchor.sx,
+                sy = compactAnchor.sy
+            )
+        }
 
         // Pick the tallest enclosing pill container (breaking ties by largest area)
         // so an inner RecyclerView never shadows the outer capsule or bottom "更多应用" footer.

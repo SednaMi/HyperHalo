@@ -181,4 +181,28 @@ class SystemServerPopupDismissTest {
             )
         )
     }
+
+    @Test
+    fun shouldTriggerOverlayEdgeBack_detectsInwardSwipesSymmetrically() {
+        assertTrue(SystemServerHook.shouldTriggerOverlayEdgeBack(true, 10f, 900f, 120f, 920f, 84f))
+        assertTrue(SystemServerHook.shouldTriggerOverlayEdgeBack(false, 1110f, 900f, 990f, 915f, 84f))
+        assertFalse(SystemServerHook.shouldTriggerOverlayEdgeBack(true, 10f, 900f, 50f, 900f, 84f))
+        assertFalse(SystemServerHook.shouldTriggerOverlayEdgeBack(true, 10f, 900f, 120f, 1100f, 84f))
+    }
+
+    @Test
+    fun bigImageViewerHelpers_recognizeZoomClassesBoundsAndFastTimeout() {
+        assertTrue(isZoomImageViewerClassName("com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView"))
+        assertTrue(isZoomImageViewerClassName("com.github.chrisbanes.photoview.PhotoView"))
+        assertTrue(isZoomImageViewerClassName("com.tencent.mm.ui.base.WxImageView"))
+        assertTrue(isCustomContentImageViewClassName("com.github.chrisbanes.photoview.PhotoView"))
+        assertFalse(isDecorativeImageClassName("com.tencent.mm.ui.base.WxImageView"))
+
+        assertTrue(isLargeImageViewerBounds(500, 700, 1080, 2400, isZoomViewerClass = true))
+        assertTrue(isLargeImageViewerBounds(800, 1000, 1080, 2400, isZoomViewerClass = false))
+        assertFalse(isLargeImageViewerBounds(220, 220, 1080, 2400, isZoomViewerClass = false))
+
+        assertTrue(resolveBigImageHoldTimeoutMs(680L) in 280L..380L)
+        assertTrue(resolveBigImageHoldTimeoutMs(100L) == 280L)
+    }
 }

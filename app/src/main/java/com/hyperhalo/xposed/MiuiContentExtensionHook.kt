@@ -35,6 +35,7 @@ object MiuiContentExtensionHook {
 
     @Volatile
     private var lastTriggerTimeMs: Long = 0L
+    private val staleCloudBlacklistCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val taplusDispatchExecutor = Executors.newFixedThreadPool(2) { runnable ->
         Thread(runnable, "HyperHalo-TaplusDispatch").apply { isDaemon = true }
@@ -66,6 +67,9 @@ object MiuiContentExtensionHook {
                 try {
                     val svc = chain.thisObject as? Service ?: return@hookAllMethods chain.proceed()
                     val sourcePkg = readSourcePackage(svcClass, svc, pkgName)
+                    if (shouldBypassCloudBlacklist(prefs)) {
+                        clearStaleCloudTaplusBlacklist(svc, prefs)
+                    }
                     if (isSourceBlacklisted(sourcePkg, prefs)) return@hookAllMethods chain.proceed()
 
                     val text = (readField(svcClass, svc, "sContent", "mContent") as? String)
@@ -151,6 +155,9 @@ object MiuiContentExtensionHook {
                 try {
                     val svc = chain.thisObject as? Service ?: return@hookAllMethods chain.proceed()
                     val sourcePkg = readSourcePackage(svcClass, svc, pkgName)
+                    if (shouldBypassCloudBlacklist(prefs)) {
+                        clearStaleCloudTaplusBlacklist(svc, prefs)
+                    }
                     if (isSourceBlacklisted(sourcePkg, prefs)) return@hookAllMethods chain.proceed()
 
                     val (touchX, touchY) = readTouchCoordinates(svcClass, svc)
@@ -384,6 +391,71 @@ object MiuiContentExtensionHook {
     private fun shouldBypassCloudBlacklist(prefs: SharedPreferences?): Boolean =
         runCatching { prefs?.getBoolean("bypass_taplus_cloud_blacklist", true) ?: true }.getOrDefault(true)
 
+    internal fun cleanCloudTaplusBlacklistJson(
+        rawJson: String?,
+        userLocalBlacklist: Set<String> = emptySet()
+    ): String? {
+        val raw = rawJson?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return runCatching {
+            if (raw.startsWith("{")) {
+                val root = kotlinx.serialization.json.Json.parseToJsonElement(raw)
+                    as? kotlinx.serialization.json.JsonObject ?: return null
+                val arr = root["taplus_blacklist"]
+                    as? kotlinx.serialization.json.JsonArray ?: return null
+                val kept = ArrayList<kotlinx.serialization.json.JsonElement>()
+                var changed = false
+                for (item in arr) {
+                    val pkg = (item as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+                    if (pkg.isEmpty()) {
+                        changed = true
+                        continue
+                    }
+                    if (pkg in userLocalBlacklist) {
+                        kept.add(kotlinx.serialization.json.JsonPrimitive(pkg))
+                    } else {
+                        changed = true
+                    }
+                }
+                if (!changed) return null
+                val updated = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(root)
+                updated["taplus_blacklist"] = kotlinx.serialization.json.JsonArray(kept)
+                kotlinx.serialization.json.JsonObject(updated).toString()
+            } else {
+                val parts = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val kept = parts.filter { it in userLocalBlacklist }
+                if (kept.size == parts.size) null else kept.joinToString(",")
+            }
+        }.getOrNull()
+    }
+
+    internal fun emptyResultForBlacklistReturnType(rt: Class<*>): Any? = when {
+        rt == Void.TYPE || rt.name == "kotlin.Unit" -> null
+        rt == Boolean::class.javaPrimitiveType || rt == Boolean::class.javaObjectType -> false
+        rt == String::class.java -> ""
+        rt == Array<String>::class.java -> emptyArray<String>()
+        rt.isAssignableFrom(HashSet::class.java) -> HashSet<String>()
+        rt.isAssignableFrom(ArrayList::class.java) -> ArrayList<String>()
+        rt.isAssignableFrom(HashMap::class.java) -> HashMap<Any, Any>()
+        Set::class.java.isAssignableFrom(rt) -> HashSet<String>()
+        List::class.java.isAssignableFrom(rt) || Collection::class.java.isAssignableFrom(rt) -> ArrayList<String>()
+        Map::class.java.isAssignableFrom(rt) -> HashMap<Any, Any>()
+        else -> null
+    }
+
+    private fun clearStaleCloudTaplusBlacklist(context: Context, prefs: SharedPreferences?) {
+        if (!staleCloudBlacklistCleaned.compareAndSet(false, true)) return
+        runCatching {
+            val cr = context.contentResolver
+            val raw = android.provider.Settings.Global.getString(cr, "taplus_blacklist")
+            val userLocal = runCatching {
+                prefs?.getStringSet("blacklisted_packages", emptySet()).orEmpty()
+            }.getOrDefault(emptySet())
+            val cleaned = cleanCloudTaplusBlacklistJson(raw, userLocal) ?: return@runCatching
+            android.provider.Settings.Global.putString(cr, "taplus_blacklist", cleaned)
+        }
+    }
+
     /**
      * Unlocks Xiaomi Taplus cloud-control app blacklists inside com.miui.contentextension,
      * while still strictly honoring HyperHalo's own user-configured blacklist.
@@ -409,7 +481,8 @@ object MiuiContentExtensionHook {
                 "getBlacklistFromAssets",
                 "getBlacklistFromCloudOrAssets",
                 "getBlackListFromSP",
-                "getAllBlacklist"
+                "getAllBlacklist",
+                "getCloudBlacklist"
             )
             val exactMapMethods = setOf(
                 "getBlackPageConfig",
@@ -421,11 +494,30 @@ object MiuiContentExtensionHook {
                 val name = method.name
                 val rt = method.returnType
                 val handler: ((io.github.libxposed.api.XposedInterface.Chain) -> Any?)? = when {
-                    name in exactListMethods && rt.isAssignableFrom(ArrayList::class.java) -> { chain ->
-                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else ArrayList<String>()
+                    name == "getBlacklistIfNeed" -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) {
+                            chain.proceed()
+                        } else {
+                            val ctxArg = chain.args.firstOrNull { it is Context } as? Context
+                            if (ctxArg != null) {
+                                clearStaleCloudTaplusBlacklist(ctxArg, prefs)
+                            }
+                            defaultInterceptResult(method)
+                        }
                     }
-                    name in exactMapMethods && rt.isAssignableFrom(HashMap::class.java) -> { chain ->
-                        if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else HashMap<Any, Any>()
+                    name in exactListMethods -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) {
+                            chain.proceed()
+                        } else {
+                            emptyResultForBlacklistReturnType(rt) ?: chain.proceed()
+                        }
+                    }
+                    name in exactMapMethods -> { chain ->
+                        if (!shouldBypassCloudBlacklist(prefs)) {
+                            chain.proceed()
+                        } else {
+                            emptyResultForBlacklistReturnType(rt) ?: chain.proceed()
+                        }
                     }
                     name == "getCurrentSettingBlacklist" && rt == String::class.java -> { chain ->
                         if (!shouldBypassCloudBlacklist(prefs)) chain.proceed() else ""

@@ -579,4 +579,31 @@ class AnimatedMediaExtractorTest {
         assertTrue("http://image.coolapk.com/feed/2026/1229/12/xyz789.gif" in mVariants)
         assertTrue("https://image.coolapk.com/feed/2026/1229/12/xyz789.gif" in mVariants)
     }
+
+    @Test
+    fun `upgradeThumbnailUrlToOriginal upgrades major CDN thumbnails`() {
+        assertEquals(
+            "https://image.coolapk.com/feed/abc.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://image.coolapk.com/feed/abc.jpg.s.jpg")
+        )
+        assertEquals(
+            "https://wx1.sinaimg.cn/large/abc123.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://wx1.sinaimg.cn/mw690/abc123.jpg")
+        )
+        assertEquals(
+            "https://sns-webpic-qc.xhscdn.com/2026/12/abc",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://sns-webpic-qc.xhscdn.com/2026/12/abc!nd_dft_wlteh_jpg_3")
+        )
+        assertEquals(
+            "https://i0.hdslb.com/bfs/archive/abc.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://i0.hdslb.com/bfs/archive/abc.jpg@672w_378h_1c.webp")
+        )
+        assertEquals(
+            "https://pic1.zhimg.com/v2-abc_r.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://pic1.zhimg.com/v2-abc_720w.jpg")
+        )
+        assertNull(
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://example.com/already-original.jpg")
+        )
+    }
 }

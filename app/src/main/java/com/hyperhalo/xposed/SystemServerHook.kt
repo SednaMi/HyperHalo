@@ -161,6 +161,7 @@ object SystemServerHook {
         val identity: WindowIdentity,
         val visible: Boolean,
         val alphaVisible: Boolean,
+        val touchableWindow: Boolean,
         val frame: NativeSidebarGeometry.ScreenRect?,
         val touchable: NativeSidebarGeometry.ScreenRect?,
         val displayWidth: Int,
@@ -460,6 +461,80 @@ object SystemServerHook {
     private var overlayBackInterceptUpdatedAtMs: Long = 0L
     @Volatile
     private var lastSelfInjectBackUptimeMs: Long = 0L
+
+    private var edgeBackActive = false
+    private var edgeBackFromLeft = true
+    private var edgeBackStartX = 0f
+    private var edgeBackStartY = 0f
+
+    internal fun shouldTriggerOverlayEdgeBack(
+        fromLeft: Boolean,
+        startX: Float,
+        startY: Float,
+        curX: Float,
+        curY: Float,
+        triggerPx: Float
+    ): Boolean {
+        val inwardDx = if (fromLeft) curX - startX else startX - curX
+        val absDy = kotlin.math.abs(curY - startY)
+        return inwardDx >= triggerPx && inwardDx > absDy * 1.3f
+    }
+
+    private fun handleOverlayEdgeBackGesture(xposed: XposedInterface, event: MotionEvent) {
+        if (!overlayBackInterceptActive || activePointerSessionRef.get() != null) {
+            edgeBackActive = false
+            return
+        }
+        val ctx = wmsContext ?: resolveSystemContext() ?: return
+        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
+        if (screenW <= 0 || screenH <= 0) return
+        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
+        val edgeZonePx = 28f * density
+        val triggerPx = 28f * density
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (event.pointerCount != 1) {
+                    edgeBackActive = false
+                    return
+                }
+                val x = rawXAt(event, 0)
+                val y = rawYAt(event, 0)
+                val inSafeVertical = y in (screenH * 0.10f)..(screenH * 0.88f)
+                when {
+                    inSafeVertical && x <= edgeZonePx -> {
+                        edgeBackActive = true
+                        edgeBackFromLeft = true
+                        edgeBackStartX = x
+                        edgeBackStartY = y
+                    }
+                    inSafeVertical && x >= screenW - edgeZonePx -> {
+                        edgeBackActive = true
+                        edgeBackFromLeft = false
+                        edgeBackStartX = x
+                        edgeBackStartY = y
+                    }
+                    else -> edgeBackActive = false
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!edgeBackActive || event.pointerCount != 1) {
+                    edgeBackActive = false
+                    return
+                }
+                val x = rawXAt(event, 0)
+                val y = rawYAt(event, 0)
+                if (shouldTriggerOverlayEdgeBack(edgeBackFromLeft, edgeBackStartX, edgeBackStartY, x, y, triggerPx)) {
+                    edgeBackActive = false
+                    dispatchOverlayBackDismissAsync(xposed)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                edgeBackActive = false
+            }
+        }
+    }
     @Volatile
     private var lastOverlayBackDispatchUptimeMs: Long = 0L
 
@@ -992,9 +1067,6 @@ object SystemServerHook {
                         keyCode = KeyEvent.KEYCODE_BACK
                     )
                 ) {
-                    return@hookAllMethods chain.proceed()
-                }
-                if (isFocusedWindowHyperHalo()) {
                     return@hookAllMethods chain.proceed()
                 }
                 dispatchOverlayBackDismissAsync(xposed)
@@ -1983,9 +2055,11 @@ object SystemServerHook {
             }
         }
         if (activePointerSessionRef.get() != null) {
+            edgeBackActive = false
             cancelGestureBarHold()
             dispatchGlobalPointerEvent(event)
         } else {
+            xposedInstance?.let { handleOverlayEdgeBackGesture(it, event) }
             handleGestureBarHoldEvent(event)
         }
     }
@@ -2435,10 +2509,7 @@ object SystemServerHook {
     private fun scanCurrentNativeSidebar(wms: Any?) {
         if (wms == null || !isStashObservationActive()) return
         val ctx = wmsContext ?: resolveSystemContext() ?: return
-        if (!isNativeToolBoxShowing(ctx)) {
-            notifySidebarHidden()
-            return
-        }
+        val toolBoxShowing = isNativeToolBoxShowing(ctx)
         val (fallbackW, fallbackH, density) = readRealDisplaySize(null, ctx)
         val (snapshots, topAppPkg) = snapshotSidebarWindowsAndTopApp(wms)
         var bestSnap: SidebarWindowSnapshot? = null
@@ -2459,12 +2530,26 @@ object SystemServerHook {
                 frame != null && NativeSidebarGeometry.isExpandedSidebarRect(frame, screenW, screenH, density) -> frame
                 else -> null
             }
-            val isLargeContainer = frame != null && frame.width >= minW && frame.height >= minH
+            val collapsedCandidate = if (snap.touchableWindow) {
+                when {
+                    touchable != null && NativeSidebarGeometry.isCollapsedToolboxButtonRect(touchable, screenW, screenH, density) -> touchable
+                    frame != null && NativeSidebarGeometry.isCollapsedToolboxButtonRect(frame, screenW, screenH, density) -> frame
+                    else -> null
+                }
+            } else {
+                null
+            }
+            if (!toolBoxShowing && collapsedCandidate == null && !(snap.touchableWindow && exactCandidate != null)) {
+                continue
+            }
+            val isLargeContainer = toolBoxShowing && frame != null && frame.width >= minW && frame.height >= minH
             val rank = when {
-                exactCandidate != null -> 2
+                exactCandidate != null -> 3
+                collapsedCandidate != null -> 2
                 isLargeContainer -> 1
                 else -> 0
             }
+            if (rank == 0) continue
             val widthDelta = if (exactCandidate != null) kotlin.math.abs(exactCandidate.width - targetPillW) else Int.MAX_VALUE
             if (bestSnap == null || rank > bestRank || (rank == bestRank && widthDelta < bestWidthDelta)) {
                 bestSnap = snap
@@ -2690,6 +2775,7 @@ object SystemServerHook {
                             identity = id,
                             visible = (vis == 0),
                             alphaVisible = alphaVisible,
+                            touchableWindow = isWindowTouchableLocked(ws),
                             frame = frame,
                             touchable = touchable,
                             displayWidth = dw,
@@ -2893,7 +2979,16 @@ object SystemServerHook {
             preferredY = recentEdgeTouchY,
             dockLineLocation = dockLineLocation
         )
-        val visualRect = NativeSidebarGeometry.resolveVisualSidebarRect(
+        val collapsedFallback = if (snap.touchableWindow) {
+            when {
+                touchableRect != null && NativeSidebarGeometry.isCollapsedToolboxButtonRect(touchableRect, screenW, screenH, density) -> touchableRect
+                frameRect != null && NativeSidebarGeometry.isCollapsedToolboxButtonRect(frameRect, screenW, screenH, density) -> frameRect
+                else -> null
+            }
+        } else {
+            null
+        }
+        val visualRect = collapsedFallback ?: NativeSidebarGeometry.resolveVisualSidebarRect(
             windowFrame = frameRect,
             windowType = targetId.windowType,
             windowGravity = targetId.windowGravity,

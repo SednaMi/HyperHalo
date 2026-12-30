@@ -607,8 +607,17 @@ object AnimatedMediaExtractor {
             if (bestBmp != null) {
                 val w = bestBmp.width
                 val h = bestBmp.height
-                val minLong = if (isFresco) 320 else 900
-                val minPixels = if (isFresco) 100_000L else 480_000L
+                val sharperThanView = max(w, h) >= max(view.width, view.height) && max(view.width, view.height) > 0
+                val minLong = when {
+                    isFresco -> 320
+                    sharperThanView -> 480
+                    else -> 900
+                }
+                val minPixels = when {
+                    isFresco -> 100_000L
+                    sharperThanView -> 160_000L
+                    else -> 480_000L
+                }
                 if (max(w, h) >= minLong && w.toLong() * h.toLong() >= minPixels) {
                     val (outW, outH) = computeCaptureTargetSize(w, h)
                     val safeBmp = runCatching {
@@ -750,9 +759,17 @@ object AnimatedMediaExtractor {
         }
 
         // Direct Fresco v2.ols100.1/<hash%100>/<resId>.cnt disk lookup bypasses ResizeOptions RAM downscaling!
+        // Probe upgraded original URLs (Weibo/CoolApk/XHS/Bilibili/Zhihu) ahead of thumbnail URLs.
         if (frescoRoots.isNotEmpty() && (candidateUrls.isNotEmpty() || candidateResourceIds.isNotEmpty())) {
             val allResIds = LinkedHashSet<String>(candidateResourceIds)
+            val expandedUrls = LinkedHashSet<String>(candidateUrls.size * 2)
             for (url in candidateUrls) {
+                upgradeThumbnailUrlToOriginal(url)?.let { expandedUrls += it }
+            }
+            for (url in candidateUrls) {
+                expandedUrls += url
+            }
+            for (url in expandedUrls) {
                 val baseVariants = if ('?' in url) listOf(url, url.substringBefore('?')) else listOf(url)
                 for (variant in baseVariants) {
                     runCatching { frescoResourceId(variant) }.getOrNull()?.let { allResIds += it }
@@ -2704,6 +2721,56 @@ object AnimatedMediaExtractor {
         val list = roots.toList()
         frescoRootsCache[pkg] = CachedRoots(now, list)
         return list
+    }
+
+    private val staticThumbSuffixRegex = Regex("""(\.(?:jpe?g|png|webp))\.(?:xs|s|m|n|t|l)\.jpe?g$""", RegexOption.IGNORE_CASE)
+    private val weiboSizePathRegex = Regex("""/(?:orj360|mw690|bmiddle|thumbnail|thumb150|thumb180)/""", RegexOption.IGNORE_CASE)
+    private val bilibiliResizeSuffixRegex = Regex("""@\d+w(?:_\d+h)?[^/]*\.(?:webp|jpe?g|png)$""", RegexOption.IGNORE_CASE)
+    private val zhihuThumbSuffixRegex = Regex("""_(?:720w|l|m|s|xs)\.(jpe?g|png|webp)$""", RegexOption.IGNORE_CASE)
+    private val xhsStyleBangRegex = Regex("""![a-z0-9_]+$""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Rewrites known CDN thumbnail URLs to their full-resolution original URL variants so disk
+     * cache probing prefers crisp originals over feed thumbnails. Returns null if unchanged.
+     */
+    internal fun upgradeThumbnailUrlToOriginal(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        var candidate = trimmed
+
+        // Strip OSS / Qiniu / COS image resizing query params
+        if (lower.contains("?imageview2/") || lower.contains("?imagemogr2/") || lower.contains("?x-oss-process=")) {
+            candidate = candidate.substringBefore('?')
+        }
+
+        // CoolApk static thumbnail suffix: .jpg.s.jpg / .png.m.jpg -> .jpg / .png
+        val coolapkStripped = candidate.replace(staticThumbSuffixRegex, "$1")
+        if (coolapkStripped != candidate) {
+            candidate = coolapkStripped
+        }
+
+        // Weibo CDN sizes -> /large/
+        if ("sinaimg.cn/" in lower) {
+            candidate = weiboSizePathRegex.replace(candidate, "/large/")
+        }
+
+        // Xiaohongshu style bang suffix (!nd_dft_wlteh_jpg_3 / !nc_n_webp_mw_1)
+        if ("xhscdn.com/" in lower) {
+            candidate = xhsStyleBangRegex.replace(candidate, "")
+        }
+
+        // Bilibili hdslb resize suffix (@672w_378h_1c.webp)
+        if ("hdslb.com/" in lower && "@" in candidate) {
+            candidate = bilibiliResizeSuffixRegex.replace(candidate, "")
+        }
+
+        // Zhihu thumbnail suffix (_720w.jpg / _l.jpg -> _r.jpg)
+        if ("zhimg.com/" in lower) {
+            candidate = zhihuThumbSuffixRegex.replace(candidate, "_r.$1")
+        }
+
+        return if (candidate != trimmed && candidate.isNotBlank()) candidate else null
     }
 
     internal fun normalizeCoolapkGifUrlVariants(rawUrl: String): List<String> {
