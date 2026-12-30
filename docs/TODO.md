@@ -19,6 +19,12 @@
 - **状态**：`[ ]` 待处理（2026-12-29 Dennis 记录）
 - **反馈现象**：水波纹动画偶发不出现，具体触发场景待复现确认。
 
+### `[P2]` 传送门云端黑名单绕过没生效
+- **状态**：`[ ]` 待处理（2026-12-30 Dennis 感觉内置白名单/绕过没用，Nami 对比 TaplusEnhance 代码后定位）
+- **现状**：`MiuiContentExtensionHook.hookCloudBlacklistBypass` 已拦 `BlacklistUtils` 的 `getBlackListFromCloud` / `getBlacklistFromAssets` / `getBlacklistFromCloudOrAssets` / `getBlackListFromSP` / `getAllBlacklist` 等读名单方法，作用域含 `com.miui.contentextension`，开关 `bypass_taplus_cloud_blacklist` 默认开，不是空壳。
+- **疑似根因**：漏拦 `getBlacklistIfNeed(Context)`——它负责去云端拉名单并写回 `Settings.Global` 的 `taplus_blacklist`，部分放行判定读的是系统设置里那份，不经过已拦的读方法，云端名单照样生效。TaplusEnhance 的 `BlacklistHook` 正是只拦 `getBlacklistFromCloudOrAssets`、`getBlackListFromCloud`、`getBlacklistIfNeed` 三个。
+- **修复方向**：补拦 `getBlacklistIfNeed` 跳过云端拉取；清理已写入 `Settings.Global(taplus_blacklist)` 的存量云端名单（注意保留用户本地勾选那份）；检查读名单方法的返回类型匹配是否过严导致静默跳过。另需确认验证方式：该绕过只影响原生传送门触发，HyperHalo 自身长按接管不查小米黑名单，不能拿自家抓取验证。
+
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
 - `#1`：WhatsApp 图片拖拽适配（已在 `v0.6.0` 回复，等待反馈者实测确认）。
