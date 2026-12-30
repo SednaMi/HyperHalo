@@ -30,6 +30,7 @@
 
 - `[ ]` **侧边栏应用列表补全**：读取应用列表，尽量把常用的应用都塞到侧边栏列表里面。（2026-12-29 Dennis 记录）
 - `[ ]` **转发规则进二级菜单**：读取应用注册的转发规则，然后塞到侧边栏应用二级菜单里面。（2026-12-29 Dennis 记录）
+- `[ ]` **抓取去重**：抓过的图片如果再抓就不要重复抓了，避免误触。（2026-12-30 Dennis 记录）
 
 - `[~]` **支持实况图（Live Photo）抓取与转发**（待真机验证：酷安 / 小红书 / 抖音 / 微信 / 相册）：
   - 新增 [`MotionPhotoMuxer.kt`](../app/src/main/java/com/hyperhalo/core/MotionPhotoMuxer.kt)（`MVIMG_*.jpg`，标准 APP1 XMP `GCamera:MotionPhoto="1"` + `Container:Directory` + `MicroVideo` 与 O(1) `ftyp` 校验）。
