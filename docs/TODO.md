@@ -11,26 +11,34 @@
 ## Bug 列表
 
 ### `[P1]` 新测试版工具箱收纳后中转站入口不出现
-- **状态**：`[x]` 已修复（2026-12-30）
+- **状态**：`[ ]` 待处理（2026-12-29 Dennis 在 OS4.0.100.4 测试版实测发现）
 - **反馈现象**：新测试版系统中，视频/游戏工具箱被收纳进一个单独的小按钮，按动才会展开二级菜单。中转站只有二级菜单出现时才会出现，二级菜单隐藏时什么都没有。
-- **修复内容**：[`NativeSidebarGeometry.kt`](../app/src/main/java/com/hyperhalo/core/NativeSidebarGeometry.kt) 新增 `isCollapsedToolboxButtonRect` 与 `isVisibleSidebarOrCollapsedToolboxRect`；[`SecurityCenterSidebarHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SecurityCenterSidebarHook.kt) 与 [`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 在 `tool_box_show_state == 0` 时也识别可触摸的边缘收纳按钮并独立上报锚点，中转站有内容时入口可常驻出现。
+- **待排查**：中转站贴边入口的显示是否依赖旧侧边栏/工具箱展开状态，需适配新的收纳按钮形态，存了东西时入口应能独立出现。
 
 ### `[P2]` 水波纹动画有时候会缺失
-- **状态**：`[x]` 已修复（2026-12-30）
+- **状态**：`[ ]` 待处理（2026-12-29 Dennis 记录）
 - **反馈现象**：水波纹动画偶发不出现，具体触发场景待复现确认。
-- **修复内容**：[`ScreenRegionCaptureController.kt`](../app/src/main/java/com/hyperhalo/overlay/ScreenRegionCaptureController.kt) 新增 `scheduleEntranceWhenLaidOut` 等待视图 attach 且有非零宽高后再经过一帧启动水波纹；AGSL `RuntimeShader` 绘制增加 `isHardwareAccelerated` 检查与 `runCatching` 自动降级；当系统动画缩放为 0 时回退到单调 `postOnAnimation` 帧驱动，确保波纹稳定播放。
 
 ### `[P2]` 传送门云端黑名单绕过没生效
-- **状态**：`[x]` 已修复（2026-12-30）
-- **修复内容**：[`MiuiContentExtensionHook.kt`](../app/src/main/java/com/hyperhalo/xposed/MiuiContentExtensionHook.kt) 补拦 `BlacklistUtils.getBlacklistIfNeed` 跳过云端拉取；新增 `cleanCloudTaplusBlacklistJson` 与一次性清理逻辑清除 `Settings.Global(taplus_blacklist)` 中存量云端名单（保留用户本地黑名单）；新增 `emptyResultForBlacklistReturnType` 兼容 `List`/`Set`/`Array`/`String`/`Map` 等多种返回类型。
+- **状态**：`[ ]` 待处理（2026-12-30 Dennis 感觉内置白名单/绕过没用，Nami 对比 TaplusEnhance 代码后定位）
+- **现状**：`MiuiContentExtensionHook.hookCloudBlacklistBypass` 已拦 `BlacklistUtils` 的 `getBlackListFromCloud` / `getBlacklistFromAssets` / `getBlacklistFromCloudOrAssets` / `getBlackListFromSP` / `getAllBlacklist` 等读名单方法，作用域含 `com.miui.contentextension`，开关 `bypass_taplus_cloud_blacklist` 默认开，不是空壳。
+- **疑似根因**：漏拦 `getBlacklistIfNeed(Context)`——它负责去云端拉名单并写回 `Settings.Global` 的 `taplus_blacklist`，部分放行判定读的是系统设置里那份，不经过已拦的读方法，云端名单照样生效。TaplusEnhance 的 `BlacklistHook` 正是只拦 `getBlacklistFromCloudOrAssets`、`getBlackListFromCloud`、`getBlacklistIfNeed` 三个。
+- **修复方向**：补拦 `getBlacklistIfNeed` 跳过云端拉取；清理已写入 `Settings.Global(taplus_blacklist)` 的存量云端名单（注意保留用户本地勾选那份）；检查读名单方法的返回类型匹配是否过严导致静默跳过。另需确认验证方式：该绕过只影响原生传送门触发，HyperHalo 自身长按接管不查小米黑名单，不能拿自家抓取验证。
 
 ### `[P2]` 桌面长按小白条触发识屏后侧边手势无法返回
-- **状态**：`[x]` 已修复（2026-12-30）
-- **修复内容**：[`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 移除 `BackNavigationController.startBackNavigation` 对 `isFocusedWindowHyperHalo()` 的早退，并在全局手势监听器中新增 `handleOverlayEdgeBackGesture` / `shouldTriggerOverlayEdgeBack`，确保桌面场景侧边滑返稳定收起识屏浮层。
+- **状态**：`[ ]` 待处理（2026-12-30 Dennis 记录）
+- **反馈现象**：手机在桌面时长按小白条（手势条）触发识屏后，无法通过侧边手势返回。
+- **待排查**：识屏浮层在桌面场景下是否吞掉/拦截了侧边返回手势，或返回手势的窗口层级、焦点状态异常；需确认是浮层未释放手势区域，还是桌面本身的手势冲突。
 
 ### `[P2]` 大图状态长按总触发自带二级菜单、无法触发模块
-- **状态**：`[x]` 已修复（2026-12-30）
-- **修复内容**：[`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 扩展大图查看器类名识别（`PhotoView`、`SubsamplingScaleImageView`、`WxImageView` 等）并新增 `isLargeImageViewerBounds` 与 `resolveBigImageHoldTimeoutMs`（280–380ms，抢先宿主 400–500ms 二级菜单并取消根 `DecorView` 手势）；[`AnimatedMediaExtractor.kt`](../app/src/main/java/com/hyperhalo/xposed/AnimatedMediaExtractor.kt) 新增 `upgradeThumbnailUrlToOriginal`（酷安/微博/小红书/B站/知乎）优先命中原图缓存并下调清晰内存图回退阈值。
+- **状态**：`[ ]` 待处理（2026-12-30 Dennis 记录）
+- **反馈现象**：大图状态下长按总是触发应用自带的二级菜单，无法触发模块抓取；小图状态能触发，但抓到的又不是原图。
+- **待排查**：大图页长按的接管时机/手势冲突——应用自带长按菜单抢先弹出，模块未能接管；同时小图抓取应尽量拿到原图（原图 URL/高清源），避免只能抓缩略图。
+
+### `[P2]` 酷安评论区小图抓取拿不到原图、大图无法抓取
+- **状态**：`[ ]` 待处理（2026-12-30 Dennis 实测记录）
+- **反馈现象**：在酷安抓取评论区小图片时，抓到的是 60.79KB、720x1565px 的压缩图，而不是点击下载原图得到的 1200x2608px 原图；点开酷安大图后又无法抓取。
+- **待排查**：评论区小图应尽量解析原图 URL/高清源再抓取，避免只拿界面显示的压缩图；大图页长按接管失败与「大图状态长按总触发自带二级菜单」一条相关，需一并确认酷安大图页的长按冲突与接管时机。
 
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
@@ -41,10 +49,11 @@
 
 ## Feature（计划中的新功能）
 
-- `[x]` **侧边栏应用列表补全**：新增 [`ShareTargetScanner.kt`](../app/src/main/java/com/hyperhalo/core/ShareTargetScanner.kt) 自动扫描系统 `ACTION_SEND`（`image/*`、`text/plain`）应用并过滤系统工具包，接入 [`IntentRouter.kt`](../app/src/main/java/com/hyperhalo/core/IntentRouter.kt)、[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 与 [`RoutesScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/RoutesScreen.kt)（可开关、可排序，并同步升级已覆盖应用图片分享能力）。（2026-12-30 已实现）
-- `[x]` **转发规则进二级菜单**：按应用归类并排序去重 `ACTION_SEND` 入口，接入 [`SecondaryActions.kt`](../app/src/main/java/com/hyperhalo/core/SecondaryActions.kt) 与 [`HyperFreeformLauncher.kt`](../app/src/main/java/com/hyperhalo/core/HyperFreeformLauncher.kt) 支持精准拉起指定 `ComponentName`；同时重构 [`SecondaryCapsule.kt`](../app/src/main/java/com/hyperhalo/overlay/SecondaryCapsule.kt) 为竖排（1–4 项）/ 双列网格（5–8 项，上限 8）+ 二维命中判定，避免多入口应用拉成一长条气泡。（2026-12-30 已实现）
-- `[x]` **抓取去重**：新增 [`ImageDeduplicator.kt`](../app/src/main/java/com/hyperhalo/core/ImageDeduplicator.kt)（SHA-256 + 64 位 dHash 感知哈希 + LRU 缓存），接入 [`TransferStationStore.kt`](../app/src/main/java/com/hyperhalo/core/TransferStationStore.kt) 与 [`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt)，避免重复抓取/重复入站/多选重复收集相同图片。（2026-12-30 已实现）
-- `[x]` **智能识别正则规则可读性整理**：新增 [`RegexRuleDescriber.kt`](../app/src/main/java/com/hyperhalo/core/RegexRuleDescriber.kt) 并在 `RouteRule` / `UrlCleanRule` 中增加 `description` 字段；[`RoutesScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/RoutesScreen.kt) 新增「智能识别与正则规则」独立分组卡片（内置识别说明 + 正则直达 + 网址清洗，用通俗中文替代晦涩正则）。（2026-12-30 已实现）
+- `[ ]` **侧边栏应用列表补全**：读取应用列表，尽量把常用的应用都塞到侧边栏列表里面。（2026-12-29 Dennis 记录）
+- `[ ]` **转发规则进二级菜单**：读取应用注册的转发规则，然后塞到侧边栏应用二级菜单里面。（2026-12-29 Dennis 记录）
+- `[ ]` **抓取去重**：抓过的图片如果再抓就不要重复抓了，避免误触。（2026-12-30 Dennis 记录）
+- `[ ]` **智能识别正则规则可读性整理**：现在的正则规则太乱了，给人看不懂；需整理默认规则的命名、分组与说明，让用户能看懂每条规则是干什么的。（2026-12-30 Dennis 记录）
+- `[ ]` **QQ/微信 GIF 抓取替代方案**（2026-12-30 讨论记录）：HyperPortal 靠 AES 在系统底层截数据抓原图，HyperHalo 轻量路线不走 AES；直接 hook QQ 会触发风控掉登录。替代方案按优先级：① 逐帧录制选中区域合成 APNG/GIF（参考 TaplusEnhance，不 hook QQ、不掉登录，清晰度受显示尺寸限制）；② 深挖缓存目录扫描命中率（微信 WXGF 需转码）；③ 注册为分享目标借 QQ/微信自带分享拿原文件作兜底；④ AES 做成独立可选附加包压箱底（HyperPortal 与 HyperHalo 同为 GPL-3.0，可借鉴需署名），不进主线。
 
 - `[~]` **支持实况图（Live Photo）抓取与转发**（待真机验证：酷安 / 小红书 / 抖音 / 微信 / 相册）：
   - 新增 [`MotionPhotoMuxer.kt`](../app/src/main/java/com/hyperhalo/core/MotionPhotoMuxer.kt)（`MVIMG_*.jpg`，标准 APP1 XMP `GCamera:MotionPhoto="1"` + `Container:Directory` + `MicroVideo` 与 O(1) `ftyp` 校验）。
