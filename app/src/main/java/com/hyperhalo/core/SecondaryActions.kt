@@ -22,7 +22,7 @@ data class SubAction(
  */
 object SecondaryActions {
     const val SCHEME_STASH_TRANSFER = "action://stash_transfer"
-    const val MAX_SUB_ACTIONS = 8
+    const val MAX_SUB_ACTIONS = 15
     private const val PKG_WECHAT = "com.tencent.mm"
 
     private val whitespaceRegex = Regex("""\s+""")

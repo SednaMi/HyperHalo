@@ -5,10 +5,16 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
@@ -17,36 +23,189 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import com.hyperhalo.core.HyperLightSoftGlassClient
 import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.SubAction
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
 /**
- * Pure layout geometry and 2D hit-testing for [SecondaryCapsule].
+ * Pure layout geometry, positioning, and bridge hit-zone classification for [SecondaryCapsule].
  */
 internal object SecondaryCapsuleLayout {
-    const val MAX_ACTIONS = 8
+    const val DEFAULT_WIDTH_DP = 176
+    const val MAX_WIDTH_DP = 184
+    const val MIN_WIDTH_DP = 124
+    const val OUTER_RADIUS_DP = 20
+    const val PADDING_DP = 8
+    const val GAP_DP = 6
+    const val INNER_RADIUS_DP = 12 // OUTER_RADIUS_DP - PADDING_DP (strict concentric corners)
+    const val SIDEBAR_GAP_DP = 10
+    const val SCREEN_MARGIN_DP = 16
+    const val SINGLE_BANNER_HEIGHT_DP = 48
+    const val TOP_BANNER_HEIGHT_DP = 46
+    const val GRID_CELL_HEIGHT_DP = 64
 
     data class RectBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
-    data class Spec(val columns: Int, val rows: Int, val maxBubbleWidthPx: Int)
+    data class RowSpec(val isBanner: Boolean, val startIndex: Int, val count: Int, val heightPx: Int)
+    data class LayoutSpec(
+        val widthPx: Int,
+        val rows: List<RowSpec>,
+        val contentHeightPx: Int,
+        val windowHeightPx: Int,
+        val scrollable: Boolean
+    )
 
-    fun resolveSpec(
+    enum class PointerZone {
+        INSIDE_BUBBLE,
+        IN_BRIDGE,
+        ON_TRIGGER,
+        OUTSIDE
+    }
+
+    fun resolveLayoutSpec(
         actionCount: Int,
-        availableWidthPx: Int,
-        minTwoColWidthPx: Int,
-        maxSingleColWidthPx: Int,
-        maxTwoColWidthPx: Int
-    ): Spec {
-        val count = actionCount.coerceIn(1, MAX_ACTIONS)
-        val useTwoCols = count >= 5 && availableWidthPx >= minTwoColWidthPx
-        val columns = if (useTwoCols) 2 else 1
-        val rows = (count + columns - 1) / columns
-        val safeAvail = availableWidthPx.coerceAtLeast(1)
-        val maxBubbleWidthPx = minOf(safeAvail, if (useTwoCols) maxTwoColWidthPx else maxSingleColWidthPx)
-        return Spec(columns = columns, rows = rows, maxBubbleWidthPx = maxBubbleWidthPx)
+        availableSideSpacePx: Int,
+        maxSafeHeightPx: Int,
+        defaultWidthPx: Int,
+        maxWidthPx: Int,
+        minWidthPx: Int,
+        sidebarGapPx: Int,
+        screenMarginPx: Int,
+        paddingPx: Int,
+        cellGapPx: Int,
+        singleBannerHeightPx: Int,
+        topBannerHeightPx: Int,
+        gridCellHeightPx: Int
+    ): LayoutSpec {
+        val count = actionCount.coerceAtLeast(0)
+        if (count == 0) {
+            return LayoutSpec(0, emptyList(), 0, 0, false)
+        }
+        val hardCap = minOf(
+            maxWidthPx.coerceAtLeast(1),
+            (availableSideSpacePx - sidebarGapPx - screenMarginPx).coerceAtLeast(1)
+        )
+        val widthPx = minOf(defaultWidthPx.coerceAtLeast(1), hardCap)
+            .coerceAtLeast(minOf(minWidthPx.coerceAtLeast(1), hardCap))
+
+        val rows = ArrayList<RowSpec>()
+        when {
+            count == 1 -> {
+                rows += RowSpec(isBanner = true, startIndex = 0, count = 1, heightPx = singleBannerHeightPx)
+            }
+            count % 2 == 1 -> {
+                rows += RowSpec(isBanner = true, startIndex = 0, count = 1, heightPx = topBannerHeightPx)
+                var idx = 1
+                while (idx < count) {
+                    rows += RowSpec(
+                        isBanner = false,
+                        startIndex = idx,
+                        count = minOf(2, count - idx),
+                        heightPx = gridCellHeightPx
+                    )
+                    idx += 2
+                }
+            }
+            else -> {
+                var idx = 0
+                while (idx < count) {
+                    rows += RowSpec(
+                        isBanner = false,
+                        startIndex = idx,
+                        count = minOf(2, count - idx),
+                        heightPx = gridCellHeightPx
+                    )
+                    idx += 2
+                }
+            }
+        }
+
+        val contentHeightPx = paddingPx * 2 +
+            rows.sumOf { it.heightPx } +
+            (rows.size - 1).coerceAtLeast(0) * cellGapPx
+        val safeMaxH = maxSafeHeightPx.coerceAtLeast(paddingPx * 2 + singleBannerHeightPx)
+        val scrollable = contentHeightPx > safeMaxH
+        val windowHeightPx = if (scrollable) safeMaxH else contentHeightPx
+        return LayoutSpec(
+            widthPx = widthPx,
+            rows = rows,
+            contentHeightPx = contentHeightPx,
+            windowHeightPx = windowHeightPx,
+            scrollable = scrollable
+        )
+    }
+
+    fun computeWindowPosition(
+        bubbleWidthPx: Int,
+        bubbleHeightPx: Int,
+        row0HeightPx: Int,
+        paddingPx: Int,
+        slotCenterY: Int,
+        dockLeft: Int,
+        dockRight: Int,
+        capsuleOnLeft: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+        leftSafePx: Int,
+        rightSafePx: Int,
+        topSafePx: Int,
+        bottomSafePx: Int,
+        sidebarGapPx: Int
+    ): Pair<Int, Int> {
+        val maxX = (screenWidth - rightSafePx - bubbleWidthPx).coerceAtLeast(leftSafePx)
+        val rawX = if (capsuleOnLeft) {
+            dockLeft - sidebarGapPx - bubbleWidthPx
+        } else {
+            dockRight + sidebarGapPx
+        }
+        val x = rawX.coerceIn(leftSafePx, maxX)
+
+        val row0CenterOffsetY = paddingPx + row0HeightPx / 2
+        val minY = topSafePx
+        val maxY = (screenHeight - bottomSafePx - bubbleHeightPx).coerceAtLeast(minY)
+        val y = (slotCenterY - row0CenterOffsetY).coerceIn(minY, maxY)
+        return x to y
+    }
+
+    fun classifyPointer(
+        rawX: Float,
+        rawY: Float,
+        bubbleRect: RectBounds,
+        triggerRect: RectBounds,
+        capsuleOnLeft: Boolean,
+        bubblePadPx: Int,
+        triggerPadPx: Int
+    ): PointerZone {
+        val bubbleLeft = if (capsuleOnLeft) bubbleRect.left - bubblePadPx else bubbleRect.left
+        val bubbleRight = if (capsuleOnLeft) bubbleRect.right else bubbleRect.right + bubblePadPx
+        val inBubble = rawX >= bubbleLeft && rawX <= bubbleRight &&
+            rawY >= bubbleRect.top - bubblePadPx && rawY <= bubbleRect.bottom + bubblePadPx
+        if (inBubble) return PointerZone.INSIDE_BUBBLE
+
+        val bridgeTop = minOf(triggerRect.top, bubbleRect.top) - triggerPadPx
+        val bridgeBottom = maxOf(triggerRect.bottom, bubbleRect.bottom) + triggerPadPx
+        val inBridge = if (capsuleOnLeft) {
+            rawX > bubbleRect.right && rawX < triggerRect.left &&
+                rawY >= bridgeTop && rawY <= bridgeBottom
+        } else {
+            rawX > triggerRect.right && rawX < bubbleRect.left &&
+                rawY >= bridgeTop && rawY <= bridgeBottom
+        }
+        if (inBridge) return PointerZone.IN_BRIDGE
+
+        val inTrigger = rawX >= triggerRect.left - triggerPadPx &&
+            rawX <= triggerRect.right + triggerPadPx &&
+            rawY >= triggerRect.top - triggerPadPx &&
+            rawY <= triggerRect.bottom + triggerPadPx
+        if (inTrigger) return PointerZone.ON_TRIGGER
+
+        return PointerZone.OUTSIDE
     }
 
     fun findNearestChipIndex(rawX: Float, rawY: Float, rects: List<RectBounds>): Int {
@@ -83,10 +242,208 @@ internal object SecondaryCapsuleLayout {
 }
 
 /**
- * Secondary bubble capsule shown next to a dock slot after hovering it for ~0.5s.
+ * Lightweight 22dp monochrome stroke wireframe icon matching HyperOS native secondary popup glyphs.
+ */
+private class WireframeIconView(
+    context: Context,
+    private val kind: SubActionIconKind,
+    initialColor: Int
+) : View(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 1.75f * density
+        color = initialColor
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = initialColor
+    }
+    private val path = Path()
+    private val rect = RectF()
+
+    var tintColor: Int = initialColor
+        set(value) {
+            if (field != value) {
+                field = value
+                strokePaint.color = value
+                fillPaint.color = value
+                invalidate()
+            }
+        }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val s = minOf(w, h)
+        val ox = (w - s) / 2f
+        val oy = (h - s) / 2f
+        fun px(f: Float): Float = ox + s * f
+        fun py(f: Float): Float = oy + s * f
+
+        path.reset()
+        when (kind) {
+            SubActionIconKind.CHAT -> {
+                // Rounded chat bubble with bottom-left tail
+                path.moveTo(px(0.24f), py(0.20f))
+                path.lineTo(px(0.76f), py(0.20f))
+                path.quadTo(px(0.86f), py(0.20f), px(0.86f), py(0.30f))
+                path.lineTo(px(0.86f), py(0.60f))
+                path.quadTo(px(0.86f), py(0.70f), px(0.76f), py(0.70f))
+                path.lineTo(px(0.42f), py(0.70f))
+                path.lineTo(px(0.22f), py(0.84f))
+                path.lineTo(px(0.24f), py(0.70f))
+                path.quadTo(px(0.14f), py(0.70f), px(0.14f), py(0.60f))
+                path.lineTo(px(0.14f), py(0.30f))
+                path.quadTo(px(0.14f), py(0.20f), px(0.24f), py(0.20f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+                val dotR = s * 0.042f
+                canvas.drawCircle(px(0.36f), py(0.45f), dotR, fillPaint)
+                canvas.drawCircle(px(0.50f), py(0.45f), dotR, fillPaint)
+                canvas.drawCircle(px(0.64f), py(0.45f), dotR, fillPaint)
+            }
+
+            SubActionIconKind.FILE -> {
+                // Clean folder outline
+                path.moveTo(px(0.15f), py(0.32f))
+                path.lineTo(px(0.15f), py(0.72f))
+                path.quadTo(px(0.15f), py(0.80f), px(0.23f), py(0.80f))
+                path.lineTo(px(0.77f), py(0.80f))
+                path.quadTo(px(0.85f), py(0.80f), px(0.85f), py(0.72f))
+                path.lineTo(px(0.85f), py(0.38f))
+                path.quadTo(px(0.85f), py(0.30f), px(0.77f), py(0.30f))
+                path.lineTo(px(0.50f), py(0.30f))
+                path.lineTo(px(0.42f), py(0.22f))
+                path.lineTo(px(0.23f), py(0.22f))
+                path.quadTo(px(0.15f), py(0.22f), px(0.15f), py(0.30f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+                canvas.drawLine(px(0.32f), py(0.56f), px(0.68f), py(0.56f), strokePaint)
+            }
+
+            SubActionIconKind.FAVORITE -> {
+                // Crisp 5-point star outline
+                val cx = px(0.50f)
+                val cy = py(0.52f)
+                val outer = s * 0.36f
+                val inner = s * 0.16f
+                for (i in 0 until 10) {
+                    val angle = Math.toRadians((-90 + i * 36).toDouble())
+                    val r = if (i % 2 == 0) outer else inner
+                    val x = (cx + kotlin.math.cos(angle) * r).toFloat()
+                    val y = (cy + kotlin.math.sin(angle) * r).toFloat()
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                path.close()
+                canvas.drawPath(path, strokePaint)
+            }
+
+            SubActionIconKind.FLASH_TRANSFER -> {
+                // Minimal lightning bolt outline
+                path.moveTo(px(0.56f), py(0.14f))
+                path.lineTo(px(0.23f), py(0.54f))
+                path.lineTo(px(0.48f), py(0.54f))
+                path.lineTo(px(0.42f), py(0.86f))
+                path.lineTo(px(0.77f), py(0.44f))
+                path.lineTo(px(0.52f), py(0.44f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+            }
+
+            SubActionIconKind.MOMENTS -> {
+                // Concentric moments / dynamic orbit ring
+                canvas.drawCircle(px(0.50f), py(0.50f), s * 0.34f, strokePaint)
+                canvas.drawCircle(px(0.50f), py(0.50f), s * 0.14f, strokePaint)
+                canvas.drawLine(px(0.50f), py(0.16f), px(0.50f), py(0.36f), strokePaint)
+                canvas.drawLine(px(0.64f), py(0.50f), px(0.84f), py(0.50f), strokePaint)
+                canvas.drawLine(px(0.26f), py(0.74f), px(0.40f), py(0.60f), strokePaint)
+            }
+
+            SubActionIconKind.ALBUM -> {
+                // Rounded photo frame with sun & mountain line
+                rect.set(px(0.16f), py(0.20f), px(0.84f), py(0.80f))
+                canvas.drawRoundRect(rect, s * 0.12f, s * 0.12f, strokePaint)
+                canvas.drawCircle(px(0.64f), py(0.38f), s * 0.065f, strokePaint)
+                path.moveTo(px(0.20f), py(0.69f))
+                path.lineTo(px(0.42f), py(0.48f))
+                path.lineTo(px(0.60f), py(0.66f))
+                path.lineTo(px(0.70f), py(0.56f))
+                path.lineTo(px(0.81f), py(0.68f))
+                canvas.drawPath(path, strokePaint)
+            }
+
+            SubActionIconKind.PUBLISH_VIDEO -> {
+                // Rounded square with play triangle inside
+                rect.set(px(0.16f), py(0.18f), px(0.84f), py(0.82f))
+                canvas.drawRoundRect(rect, s * 0.16f, s * 0.16f, strokePaint)
+                path.moveTo(px(0.43f), py(0.35f))
+                path.lineTo(px(0.67f), py(0.50f))
+                path.lineTo(px(0.43f), py(0.65f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+            }
+
+            SubActionIconKind.QR_SCAN -> {
+                // Four scan corner brackets + horizontal laser line
+                val l = px(0.18f); val r = px(0.82f)
+                val t = py(0.18f); val b = py(0.82f)
+                val arm = s * 0.18f
+                path.moveTo(l, t + arm); path.lineTo(l, t); path.lineTo(l + arm, t)
+                path.moveTo(r - arm, t); path.lineTo(r, t); path.lineTo(r, t + arm)
+                path.moveTo(l, b - arm); path.lineTo(l, b); path.lineTo(l + arm, b)
+                path.moveTo(r - arm, b); path.lineTo(r, b); path.lineTo(r, b - arm)
+                canvas.drawPath(path, strokePaint)
+                canvas.drawLine(px(0.24f), py(0.50f), px(0.76f), py(0.50f), strokePaint)
+            }
+
+            SubActionIconKind.CONTACT -> {
+                // Person head + shoulder arc
+                canvas.drawCircle(px(0.44f), py(0.34f), s * 0.14f, strokePaint)
+                rect.set(px(0.18f), py(0.56f), px(0.70f), py(0.96f))
+                canvas.drawArc(rect, 195f, 150f, false, strokePaint)
+                canvas.drawLine(px(0.70f), py(0.44f), px(0.88f), py(0.44f), strokePaint)
+                canvas.drawLine(px(0.79f), py(0.35f), px(0.79f), py(0.53f), strokePaint)
+            }
+
+            SubActionIconKind.COPY -> {
+                // Two overlapping rounded sheets
+                rect.set(px(0.34f), py(0.34f), px(0.80f), py(0.82f))
+                canvas.drawRoundRect(rect, s * 0.10f, s * 0.10f, strokePaint)
+                path.moveTo(px(0.66f), py(0.34f))
+                path.lineTo(px(0.66f), py(0.24f))
+                path.quadTo(px(0.66f), py(0.18f), px(0.58f), py(0.18f))
+                path.lineTo(px(0.26f), py(0.18f))
+                path.quadTo(px(0.18f), py(0.18f), px(0.18f), py(0.26f))
+                path.lineTo(px(0.18f), py(0.58f))
+                path.quadTo(px(0.18f), py(0.66f), px(0.26f), py(0.66f))
+                path.lineTo(px(0.34f), py(0.66f))
+                canvas.drawPath(path, strokePaint)
+            }
+
+            SubActionIconKind.SHARE_DEFAULT -> {
+                // Paper plane share outline
+                path.moveTo(px(0.84f), py(0.18f))
+                path.lineTo(px(0.16f), py(0.46f))
+                path.lineTo(px(0.44f), py(0.56f))
+                path.lineTo(px(0.54f), py(0.84f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+                canvas.drawLine(px(0.84f), py(0.18f), px(0.44f), py(0.56f), strokePaint)
+            }
+        }
+    }
+}
+
+/**
+ * Compact HyperOS-native frosted secondary share menu bubble anchored next to a hovered dock slot.
  *
- * The pointer session is already captured by the drag, so the capsule window is not touchable;
- * selection is resolved purely from raw pointer coordinates via [updatePointer].
+ * Uses a pre-slotted non-touchable overlay window strictly ordered:
+ *   Backdrop (1) < Dock (2) < SecondaryCapsule (2.5) < BackStack (3) < Front Dragged Card (4).
  */
 internal class SecondaryCapsule(
     private val context: Context,
@@ -94,290 +451,569 @@ internal class SecondaryCapsule(
     private val isDark: Boolean,
     private val dialogFactory: () -> Dialog
 ) {
-    private class Chip(val action: SubAction, val view: TextView, val parentRow: View, val rect: Rect)
+    private class Chip(
+        val action: SubAction,
+        val container: View,
+        val iconView: WireframeIconView,
+        val labelView: TextView,
+        val rowView: View,
+        val localRect: Rect
+    )
 
     private val density = context.resources.displayMetrics.density
-    private var dialog: Dialog? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var slotDialog: Dialog? = null
+    private var slotHost: FrameLayout? = null
+    private var scrollView: ScrollView? = null
     private var contentContainer: LinearLayout? = null
-    private var closingDialog: Dialog? = null
+    private var activeBubbleShowing: Boolean = false
     private var windowAnimator: ValueAnimator? = null
+    private var showGeneration: Int = 0
+    private var pendingReadyCleanup: (() -> Unit)? = null
+
     private val chips = mutableListOf<Chip>()
-    private val chipColorAnimators = WeakHashMap<TextView, ValueAnimator>()
-    private val bounds = Rect()
+    private val chipColorAnimators = WeakHashMap<View, ValueAnimator>()
+    private val bubbleScreenBounds = Rect()
+    private var activeTriggerBounds: SecondaryCapsuleLayout.RectBounds =
+        SecondaryCapsuleLayout.RectBounds(0, 0, 0, 0)
+    private var activeCapsuleOnLeft: Boolean = true
     private var highlightedChip: Chip? = null
     private var keepDefaultSelected: Boolean = false
     private var lastHapticMs: Long = 0L
+    private var isScrollable: Boolean = false
+    private var currentWindowX: Int = 0
+    private var currentWindowY: Int = 0
+    private var currentWindowW: Int = 0
+    private var currentWindowH: Int = 0
 
-    private val idleTextColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D914171F")
-    private val activeTextColor = if (isDark) Color.WHITE else OverlayDesignTokens.LIGHT_PRIMARY_INK
-    private val activeFill = Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF")
-    private val activeStroke = Color.parseColor(if (isDark) "#80FFFFFF" else "#FFFFFFFF")
-    private val activeShadowColor = if (!isDark) Color.parseColor("#1F000000") else Color.TRANSPARENT
+    private val idleInkColor = Color.parseColor(if (isDark) "#E6FFFFFF" else "#E614171F")
+    private val activeInkColor = if (isDark) Color.WHITE else OverlayDesignTokens.LIGHT_PRIMARY_INK
+    private val activeFill = Color.parseColor(if (isDark) "#40FFFFFF" else "#E0FFFFFF")
+    private val activeStroke = Color.parseColor(if (isDark) "#73FFFFFF" else "#FFFFFFFF")
+    private val scrimFillColor = Color.parseColor(if (isDark) "#661A1D24" else "#6EF5F7FC")
+    private val scrimStrokeColor = Color.parseColor(if (isDark) "#26FFFFFF" else "#73FFFFFF")
 
-    val isShowing: Boolean get() = dialog?.isShowing == true
+    val isShowing: Boolean get() = activeBubbleShowing && slotDialog?.isShowing == true
     val highlighted: SubAction? get() = highlightedChip?.action
 
     private fun dp(v: Int): Int = (v * density).roundToInt()
 
     /**
+     * Anchors the overlay window in SurfaceFlinger Z-order (strictly above Dock, below BackStack
+     * and the dragged thumbnail) while staying 1x1 invisible offscreen.
+     */
+    fun prepareWindowSlot() {
+        val existing = slotDialog
+        if (existing != null && existing.isShowing && slotHost != null) {
+            return
+        }
+        destroy()
+        val host = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
+        }
+        val dlg = dialogFactory()
+        dlg.setContentView(host, ViewGroup.LayoutParams(1, 1))
+        dlg.window?.let { win ->
+            win.setTitle("HyperHaloSecondaryCapsule")
+            win.setLayout(1, 1)
+            win.attributes = win.attributes.apply {
+                title = "HyperHaloSecondaryCapsule"
+                OverlayDesignTokens.configureEdgeToEdgeWindow(this)
+                width = 1
+                height = 1
+                gravity = Gravity.TOP or Gravity.START
+                x = -1000
+                y = -1000
+                alpha = 0f
+            }
+        }
+        slotDialog = dlg
+        slotHost = host
+        activeBubbleShowing = false
+        runCatching { dlg.show() }.onFailure {
+            slotDialog = null
+            slotHost = null
+        }
+    }
+
+    /**
+     * @param triggerRect screen bounds of the hovered dock icon (for bridge hotzone & vertical alignment).
      * @param dockLeft / dockRight screen X edges of the dock card.
-     * @param capsuleOnLeft true when the dock sits on the right edge, so the capsule opens towards the left.
+     * @param capsuleOnLeft true when the dock sits on the right edge, so the capsule opens left.
      */
     fun show(
         actions: List<SubAction>,
         slotCenterY: Int,
+        triggerRect: SecondaryCapsuleLayout.RectBounds,
         dockLeft: Int,
         dockRight: Int,
         capsuleOnLeft: Boolean,
         defaultSelectFirst: Boolean = false,
         onRevealed: (() -> Unit)? = null
     ) {
-        dismiss(animate = false)
-        val displayActions = actions.take(SecondaryCapsuleLayout.MAX_ACTIONS)
-        if (displayActions.isEmpty()) return
+        if (actions.isEmpty()) {
+            dismiss(animate = false)
+            return
+        }
+        if (slotDialog?.isShowing != true || slotHost == null) {
+            prepareWindowSlot()
+        }
+        val dlg = slotDialog ?: return
+        val host = slotHost ?: return
+
+        clearPendingAnimationsAndChips()
+        val gen = ++showGeneration
 
         val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, context.resources)
-        val gap = dp(8)
-        val edgeMargin = dp(10)
-        val availableWidthPx = if (capsuleOnLeft) {
-            dockLeft - gap - maxOf(edgeMargin, metrics.leftInset)
-        } else {
-            metrics.width - maxOf(edgeMargin, metrics.rightInset) - (dockRight + gap)
-        }.coerceAtLeast(dp(120))
+        val sidebarGapPx = dp(SecondaryCapsuleLayout.SIDEBAR_GAP_DP)
+        val screenMarginPx = dp(SecondaryCapsuleLayout.SCREEN_MARGIN_DP)
+        val leftSafePx = maxOf(screenMarginPx, metrics.leftInset)
+        val rightSafePx = maxOf(screenMarginPx, metrics.rightInset)
+        val topSafePx = maxOf(screenMarginPx, metrics.topInset + dp(8))
+        val bottomSafePx = maxOf(screenMarginPx, metrics.bottomInset + dp(8))
+        val paddingPx = dp(SecondaryCapsuleLayout.PADDING_DP)
+        val cellGapPx = dp(SecondaryCapsuleLayout.GAP_DP)
+        val innerRadiusPx = dp(SecondaryCapsuleLayout.INNER_RADIUS_DP).toFloat()
+        val outerRadiusPx = dp(SecondaryCapsuleLayout.OUTER_RADIUS_DP).toFloat()
+        val availableSideSpacePx = if (capsuleOnLeft) dockLeft else (metrics.width - dockRight)
+        val maxSafeHeightPx = (metrics.height - topSafePx - bottomSafePx)
+            .coerceAtLeast(paddingPx * 2 + dp(SecondaryCapsuleLayout.SINGLE_BANNER_HEIGHT_DP))
 
-        val spec = SecondaryCapsuleLayout.resolveSpec(
-            actionCount = displayActions.size,
-            availableWidthPx = availableWidthPx,
-            minTwoColWidthPx = dp(216),
-            maxSingleColWidthPx = dp(188),
-            maxTwoColWidthPx = dp(268)
+        val spec = SecondaryCapsuleLayout.resolveLayoutSpec(
+            actionCount = actions.size,
+            availableSideSpacePx = availableSideSpacePx,
+            maxSafeHeightPx = maxSafeHeightPx,
+            defaultWidthPx = dp(SecondaryCapsuleLayout.DEFAULT_WIDTH_DP),
+            maxWidthPx = dp(SecondaryCapsuleLayout.MAX_WIDTH_DP),
+            minWidthPx = dp(SecondaryCapsuleLayout.MIN_WIDTH_DP),
+            sidebarGapPx = sidebarGapPx,
+            screenMarginPx = screenMarginPx,
+            paddingPx = paddingPx,
+            cellGapPx = cellGapPx,
+            singleBannerHeightPx = dp(SecondaryCapsuleLayout.SINGLE_BANNER_HEIGHT_DP),
+            topBannerHeightPx = dp(SecondaryCapsuleLayout.TOP_BANNER_HEIGHT_DP),
+            gridCellHeightPx = dp(SecondaryCapsuleLayout.GRID_CELL_HEIGHT_DP)
         )
-        val isSinglePill = displayActions.size == 1
-        val isTwoCol = spec.columns == 2
-        val containerPad = if (isSinglePill) dp(4) else dp(6)
-        val rowGap = dp(3)
-        val colGap = dp(4)
+        if (spec.rows.isEmpty()) return
 
-        val container = LinearLayout(context).apply {
+        val (finalX, finalY) = SecondaryCapsuleLayout.computeWindowPosition(
+            bubbleWidthPx = spec.widthPx,
+            bubbleHeightPx = spec.windowHeightPx,
+            row0HeightPx = spec.rows.first().heightPx,
+            paddingPx = paddingPx,
+            slotCenterY = slotCenterY,
+            dockLeft = dockLeft,
+            dockRight = dockRight,
+            capsuleOnLeft = capsuleOnLeft,
+            screenWidth = metrics.width,
+            screenHeight = metrics.height,
+            leftSafePx = leftSafePx,
+            rightSafePx = rightSafePx,
+            topSafePx = topSafePx,
+            bottomSafePx = bottomSafePx,
+            sidebarGapPx = sidebarGapPx
+        )
+
+        val innerList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(containerPad, containerPad, containerPad, containerPad)
+            setPadding(paddingPx, paddingPx, paddingPx, paddingPx)
         }
+        val newChips = ArrayList<Chip>(actions.size)
+        val iconSizePx = dp(22)
 
-        val newChips = ArrayList<Chip>(displayActions.size)
-        val chunked = displayActions.chunked(spec.columns)
-        chunked.forEachIndexed { rowIdx, rowActions ->
+        spec.rows.forEachIndexed { rowIdx, rowSpec ->
             val rowView = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                clipChildren = false
-                clipToPadding = false
             }
             val rowLp = LinearLayout.LayoutParams(
-                if (isSinglePill) ViewGroup.LayoutParams.WRAP_CONTENT else ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                rowSpec.heightPx
             ).apply {
-                if (rowIdx > 0) topMargin = rowGap
+                if (rowIdx > 0) topMargin = cellGapPx
             }
 
-            rowActions.forEachIndexed { colIdx, action ->
-                val cornerRadiusPx = when {
-                    isSinglePill -> dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
-                    isTwoCol -> dp(11).toFloat()
-                    else -> dp(12).toFloat()
-                }
-                val tv = TextView(context).apply {
-                    text = action.label
-                    gravity = when {
-                        isSinglePill || isTwoCol -> Gravity.CENTER
-                        else -> Gravity.START or Gravity.CENTER_VERTICAL
-                    }
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextSize(
-                        TypedValue.COMPLEX_UNIT_SP,
-                        when {
-                            isTwoCol -> 12f
-                            isSinglePill -> 12.5f
-                            else -> 13f
-                        }
-                    )
-                    setTextColor(idleTextColor)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    when {
-                        isSinglePill -> setPadding(dp(12), dp(8), dp(12), dp(8))
-                        isTwoCol -> setPadding(dp(8), dp(8), dp(8), dp(8))
-                        else -> setPadding(dp(12), dp(9), dp(12), dp(9))
-                    }
+            if (rowSpec.isBanner) {
+                val action = actions[rowSpec.startIndex]
+                val displayLabel = SecondaryCapsulePresentation.formatDisplayLabel(
+                    rawLabel = action.label,
+                    packageName = action.match.rule.packageName,
+                    activityName = action.match.rule.activityName,
+                    isBanner = true
+                )
+                val iconKind = SecondaryCapsulePresentation.resolveIconKind(
+                    rawLabel = action.label,
+                    activityName = action.match.rule.activityName,
+                    actionId = action.id
+                )
+                val cell = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setPadding(dp(12), 0, dp(12), 0)
                     background = GradientDrawable().apply {
                         setColor(Color.TRANSPARENT)
-                        cornerRadius = cornerRadiusPx
+                        cornerRadius = innerRadiusPx
                     }
                 }
-                val chipLp = when {
-                    isTwoCol -> LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (colIdx > 0) leftMargin = colGap
-                    }
-                    isSinglePill -> LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
-                    else -> LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
+                val iconView = WireframeIconView(context, iconKind, idleInkColor)
+                val tv = TextView(context).apply {
+                    text = displayLabel
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(idleInkColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                 }
-                rowView.addView(tv, chipLp)
-                newChips += Chip(action, tv, rowView, Rect())
+                cell.addView(iconView, LinearLayout.LayoutParams(iconSizePx, iconSizePx))
+                cell.addView(
+                    tv,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        leftMargin = dp(10)
+                    }
+                )
+                rowView.addView(cell, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowSpec.heightPx))
+                newChips += Chip(action, cell, iconView, tv, rowView, Rect())
+            } else {
+                for (col in 0 until rowSpec.count) {
+                    val action = actions[rowSpec.startIndex + col]
+                    val displayLabel = SecondaryCapsulePresentation.formatDisplayLabel(
+                        rawLabel = action.label,
+                        packageName = action.match.rule.packageName,
+                        activityName = action.match.rule.activityName,
+                        isBanner = false
+                    )
+                    val iconKind = SecondaryCapsulePresentation.resolveIconKind(
+                        rawLabel = action.label,
+                        activityName = action.match.rule.activityName,
+                        actionId = action.id
+                    )
+                    val cell = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        setPadding(dp(4), dp(6), dp(4), dp(6))
+                        background = GradientDrawable().apply {
+                            setColor(Color.TRANSPARENT)
+                            cornerRadius = innerRadiusPx
+                        }
+                    }
+                    val iconView = WireframeIconView(context, iconKind, idleInkColor)
+                    val tv = TextView(context).apply {
+                        text = displayLabel
+                        gravity = Gravity.CENTER
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setTextColor(idleInkColor)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setLineSpacing(0f, 0.96f)
+                    }
+                    cell.addView(iconView, LinearLayout.LayoutParams(iconSizePx, iconSizePx))
+                    cell.addView(
+                        tv,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(5)
+                        }
+                    )
+                    val cellLp = LinearLayout.LayoutParams(0, rowSpec.heightPx, 1f).apply {
+                        if (col > 0) leftMargin = cellGapPx
+                    }
+                    rowView.addView(cell, cellLp)
+                    newChips += Chip(action, cell, iconView, tv, rowView, Rect())
+                }
             }
-
-            if (isTwoCol && rowActions.size < spec.columns) {
-                val spacer = View(context).apply { visibility = View.INVISIBLE }
-                val spacerLp = LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = colGap }
-                rowView.addView(spacer, spacerLp)
-            }
-
-            container.addView(rowView, rowLp)
+            innerList.addView(rowView, rowLp)
         }
 
-        val maxHeightPx = (metrics.height - metrics.topInset - metrics.bottomInset - dp(16))
-            .coerceAtLeast(dp(48))
-        val wSpec = View.MeasureSpec.makeMeasureSpec(spec.maxBubbleWidthPx, View.MeasureSpec.AT_MOST)
-        val hSpec = View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST)
-        container.measure(wSpec, hSpec)
-        val w = container.measuredWidth
-        val h = container.measuredHeight
-        container.layout(0, 0, w, h)
-
-        val rawX = if (capsuleOnLeft) dockLeft - gap - w else dockRight + gap
-        val x = rawX.coerceIn(dp(8), (metrics.width - dp(8) - w).coerceAtLeast(dp(8)))
-        val minY = metrics.topInset + dp(4)
-        val maxY = (metrics.height - metrics.bottomInset - dp(4) - h).coerceAtLeast(minY)
-        val y = (slotCenterY - h / 2).coerceIn(minY, maxY)
-
-        newChips.forEach { chip ->
-            val v = chip.view
-            val rowParent = chip.parentRow
-            chip.rect.set(
-                x + rowParent.left + v.left,
-                y + rowParent.top + v.top,
-                x + rowParent.left + v.right,
-                y + rowParent.top + v.bottom
+        val bubbleFrame = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(scrimFillColor)
+                cornerRadius = outerRadiusPx
+                setStroke((0.75f * density).roundToInt().coerceAtLeast(1), scrimStrokeColor)
+            }
+        }
+        val activeScroll: ScrollView?
+        if (spec.scrollable) {
+            activeScroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(
+                    innerList,
+                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+            }
+            bubbleFrame.addView(
+                activeScroll,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        } else {
+            activeScroll = null
+            bubbleFrame.addView(
+                innerList,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             )
         }
+
+        // Pre-measure synchronously so local chip rects are exact before frame 1.
+        val exactW = View.MeasureSpec.makeMeasureSpec(spec.widthPx, View.MeasureSpec.EXACTLY)
+        val exactH = View.MeasureSpec.makeMeasureSpec(spec.contentHeightPx, View.MeasureSpec.EXACTLY)
+        innerList.measure(exactW, exactH)
+        innerList.layout(0, 0, spec.widthPx, spec.contentHeightPx)
+
+        newChips.forEach { chip ->
+            val rp = chip.rowView
+            val cv = chip.container
+            chip.localRect.set(
+                rp.left + cv.left,
+                rp.top + cv.top,
+                rp.left + cv.right,
+                rp.top + cv.bottom
+            )
+        }
+
         chips += newChips
-        bounds.set(x, y, x + w, y + h)
+        contentContainer = innerList
+        scrollView = activeScroll
+        isScrollable = spec.scrollable
+        bubbleScreenBounds.set(finalX, finalY, finalX + spec.widthPx, finalY + spec.windowHeightPx)
+        activeTriggerBounds = triggerRect
+        activeCapsuleOnLeft = capsuleOnLeft
+        currentWindowX = finalX
+        currentWindowY = finalY
+        currentWindowW = spec.widthPx
+        currentWindowH = spec.windowHeightPx
         keepDefaultSelected = defaultSelectFirst && newChips.size == 1
         if (keepDefaultSelected) {
             setHighlight(newChips[0], playHaptic = false, animateColor = false)
         }
 
-        val dlg = dialogFactory()
-        dlg.setContentView(
-            container,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
+        host.removeAllViews()
+        host.addView(bubbleFrame, FrameLayout.LayoutParams(spec.widthPx, spec.windowHeightPx))
+
+        val startX = finalX + if (capsuleOnLeft) dp(8) else -dp(8)
         dlg.window?.let { win ->
+            win.setLayout(spec.widthPx, spec.windowHeightPx)
+            val lp = win.attributes
+            lp.width = spec.widthPx
+            lp.height = spec.windowHeightPx
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.x = startX
+            lp.y = finalY
+            lp.alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
+            runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                .onFailure { win.attributes = lp }
+            // Apply hardware frosted glass matching HyperHaloDock exactly (DEFAULT style).
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
-                    context,
-                    win,
-                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
-                    isDark,
-                    HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                    context = context,
+                    window = win,
+                    cornerRadiusPx = outerRadiusPx,
+                    isDark = isDark,
+                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
                 )
             }
-            win.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            win.attributes = win.attributes.apply {
-                title = "HyperHaloSecondaryCapsule"
-                OverlayDesignTokens.configureEdgeToEdgeWindow(this)
-                gravity = Gravity.TOP or Gravity.START
-                this.x = x
-                this.y = y
-                alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
-            }
         }
-        dialog = dlg
-        contentContainer = container
-        runCatching { dlg.show() }.onFailure {
-            dialog = null
-            contentContainer = null
-            chips.clear()
-            return
-        }
-        HyperMaterialHelper.runWhenMaterialReady(dlg) {
-            if (dialog !== dlg || !dlg.isShowing) return@runWhenMaterialReady
-            val win = dlg.window ?: return@runWhenMaterialReady
-            val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
-            if (win.decorView !== scaleTarget) {
-                win.decorView.scaleX = 1f
-                win.decorView.scaleY = 1f
+        activeBubbleShowing = true
+
+        waitForMeasuredSizeAndMaterialReady(dlg, spec.widthPx, spec.windowHeightPx) {
+            if (gen != showGeneration || !activeBubbleShowing || slotDialog !== dlg || !dlg.isShowing) {
+                return@waitForMeasuredSizeAndMaterialReady
             }
-            val tw = scaleTarget.width.takeIf { it > 0 } ?: w
-            val th = scaleTarget.height.takeIf { it > 0 } ?: h
-            scaleTarget.pivotX = if (capsuleOnLeft) tw.toFloat() else 0f
-            scaleTarget.pivotY = th / 2f
-            scaleTarget.scaleX = 0.86f
-            scaleTarget.scaleY = 0.86f
+            val win = dlg.window ?: return@waitForMeasuredSizeAndMaterialReady
+            // Re-apply blur once exact window bounds are attached so MiGlass/MiBackgroundBlur latches cleanly.
+            runCatching {
+                HyperMaterialHelper.applyWindowGlassBlur(
+                    context = context,
+                    window = win,
+                    cornerRadiusPx = outerRadiusPx,
+                    isDark = isDark,
+                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+                )
+            }
+            // Refresh rects from actual laid-out views in case font metrics shifted anything.
+            newChips.forEach { chip ->
+                val rp = chip.rowView
+                val cv = chip.container
+                if (cv.width > 0 && cv.height > 0) {
+                    chip.localRect.set(
+                        rp.left + cv.left,
+                        rp.top + cv.top,
+                        rp.left + cv.right,
+                        rp.top + cv.bottom
+                    )
+                }
+            }
             onRevealed?.invoke()
 
+            // Animate ONLY window alpha and x (never scaleX/scaleY on android.R.id.content!)
+            // so hardware PassBlur stays latched without flashing unblurred gray.
             windowAnimator?.cancel()
             val enterInterp = OverlayDesignTokens.enterInterpolator()
-            windowAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
+            windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = OverlayDesignTokens.CAPSULE_ENTER_MS
                 interpolator = enterInterp
                 addUpdateListener { anim ->
                     val f = anim.animatedFraction
-                    val scale = 0.86f + 0.14f * f
-                    scaleTarget.scaleX = scale
-                    scaleTarget.scaleY = scale
-                    updateDialogAlpha(dlg, anim.animatedValue as Float)
+                    val curX = (startX + (finalX - startX) * f).roundToInt()
+                    val curAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA +
+                        (1f - HyperMaterialHelper.WARMUP_HIDDEN_ALPHA) * f
+                    updateWindowFrame(dlg, curX, finalY, curAlpha)
                 }
                 start()
             }
         }
     }
 
-    /** Returns true while the pointer is inside the capsule, highlighting the chip under it. */
-    fun updatePointer(rawX: Float, rawY: Float): Boolean {
-        if (!isShowing) return false
-        val padX = dp(18)
-        val padY = dp(20)
-        val inside = rawX >= bounds.left - padX && rawX <= bounds.right + padX &&
-            rawY >= bounds.top - padY && rawY <= bounds.bottom + padY
-        if (!inside) {
+    private fun waitForMeasuredSizeAndMaterialReady(
+        dlg: Dialog,
+        expectedW: Int,
+        expectedH: Int,
+        onReady: () -> Unit
+    ) {
+        val win = dlg.window ?: return
+        val targetView = win.findViewById<View>(android.R.id.content) ?: win.decorView
+        val dlgRef = WeakReference(dlg)
+        var fired = false
+        var checks = 0
+        var layoutListener: View.OnLayoutChangeListener? = null
+        var watchdog: Runnable? = null
+
+        fun cleanup() {
+            layoutListener?.let { targetView.removeOnLayoutChangeListener(it) }
+            layoutListener = null
+            watchdog?.let { mainHandler.removeCallbacks(it) }
+            watchdog = null
+            pendingReadyCleanup = null
+        }
+
+        fun fireOnce() {
+            if (fired) return
+            fired = true
+            cleanup()
+            targetView.invalidateOutline()
+            targetView.invalidate()
+            targetView.postOnAnimation {
+                val d = dlgRef.get()
+                if (d != null && d.isShowing && win.decorView.isAttachedToWindow) {
+                    onReady()
+                }
+            }
+        }
+
+        pendingReadyCleanup = ::cleanup
+        if (targetView.isAttachedToWindow && targetView.width == expectedW && targetView.height == expectedH) {
+            fireOnce()
+            return
+        }
+
+        layoutListener = View.OnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+            if (v.isAttachedToWindow && (right - left) == expectedW && (bottom - top) == expectedH) {
+                fireOnce()
+            }
+        }
+        targetView.addOnLayoutChangeListener(layoutListener)
+        watchdog = object : Runnable {
+            override fun run() {
+                if (fired) return
+                val d = dlgRef.get()
+                if (d == null || !d.isShowing) {
+                    cleanup()
+                    return
+                }
+                checks++
+                if (targetView.isAttachedToWindow && targetView.width > 0 && targetView.height > 0 && checks >= 2) {
+                    fireOnce()
+                    return
+                }
+                if (checks >= 8) {
+                    fireOnce()
+                    return
+                }
+                mainHandler.postDelayed(this, 16L)
+            }
+        }
+        mainHandler.postDelayed(watchdog!!, 16L)
+    }
+
+    /**
+     * Classifies pointer position against the continuous union hotzone (bubble + bridge + trigger)
+     * and highlights the nearest item when inside the bubble.
+     */
+    fun updatePointer(rawX: Float, rawY: Float): SecondaryCapsuleLayout.PointerZone {
+        if (!isShowing) return SecondaryCapsuleLayout.PointerZone.OUTSIDE
+
+        val bubbleRect = SecondaryCapsuleLayout.RectBounds(
+            bubbleScreenBounds.left,
+            bubbleScreenBounds.top,
+            bubbleScreenBounds.right,
+            bubbleScreenBounds.bottom
+        )
+        val zone = SecondaryCapsuleLayout.classifyPointer(
+            rawX = rawX,
+            rawY = rawY,
+            bubbleRect = bubbleRect,
+            triggerRect = activeTriggerBounds,
+            capsuleOnLeft = activeCapsuleOnLeft,
+            bubblePadPx = dp(14),
+            triggerPadPx = dp(12)
+        )
+
+        if (zone != SecondaryCapsuleLayout.PointerZone.INSIDE_BUBBLE) {
             if (!keepDefaultSelected) {
                 setHighlight(null)
             } else {
                 setHighlight(chips.firstOrNull(), playHaptic = false)
             }
-            return false
+            return zone
         }
-        val nearestIdx = SecondaryCapsuleLayout.findNearestChipIndex(
-            rawX = rawX,
-            rawY = rawY,
-            rects = chips.map { c ->
-                SecondaryCapsuleLayout.RectBounds(c.rect.left, c.rect.top, c.rect.right, c.rect.bottom)
+
+        if (isScrollable) {
+            scrollView?.let { sv ->
+                val edgeBand = dp(24)
+                val step = dp(4)
+                if (rawY < bubbleScreenBounds.top + edgeBand && sv.canScrollVertically(-1)) {
+                    sv.scrollBy(0, -step)
+                } else if (rawY > bubbleScreenBounds.bottom - edgeBand && sv.canScrollVertically(1)) {
+                    sv.scrollBy(0, step)
+                }
             }
-        )
+        }
+
+        val scrollY = scrollView?.scrollY ?: 0
+        val screenRects = chips.map { c ->
+            SecondaryCapsuleLayout.RectBounds(
+                bubbleScreenBounds.left + c.localRect.left,
+                bubbleScreenBounds.top + c.localRect.top - scrollY,
+                bubbleScreenBounds.left + c.localRect.right,
+                bubbleScreenBounds.top + c.localRect.bottom - scrollY
+            )
+        }
+        val nearestIdx = SecondaryCapsuleLayout.findNearestChipIndex(rawX, rawY, screenRects)
         setHighlight(chips.getOrNull(nearestIdx))
-        return true
+        return SecondaryCapsuleLayout.PointerZone.INSIDE_BUBBLE
     }
 
-    private fun animateChipTextColor(tv: TextView, targetColor: Int, animate: Boolean) {
-        chipColorAnimators.remove(tv)?.cancel()
-        if (!animate || tv.currentTextColor == targetColor) {
-            tv.setTextColor(targetColor)
+    private fun animateChipColors(chip: Chip, targetColor: Int, animate: Boolean) {
+        chipColorAnimators.remove(chip.container)?.cancel()
+        if (!animate || chip.labelView.currentTextColor == targetColor) {
+            chip.labelView.setTextColor(targetColor)
+            chip.iconView.tintColor = targetColor
             return
         }
-        val anim = ValueAnimator.ofArgb(tv.currentTextColor, targetColor).apply {
+        val anim = ValueAnimator.ofArgb(chip.labelView.currentTextColor, targetColor).apply {
             duration = 90L
-            addUpdateListener { a -> tv.setTextColor(a.animatedValue as Int) }
+            addUpdateListener { a ->
+                val c = a.animatedValue as Int
+                chip.labelView.setTextColor(c)
+                chip.iconView.tintColor = c
+            }
             start()
         }
-        chipColorAnimators[tv] = anim
+        chipColorAnimators[chip.container] = anim
     }
 
     private fun setHighlight(
@@ -388,18 +1024,13 @@ internal class SecondaryCapsule(
         if (chip === highlightedChip) return
         val hoverInterp = OverlayDesignTokens.hoverInterpolator()
         highlightedChip?.let { prev ->
-            (prev.view.background as? GradientDrawable)?.apply {
+            (prev.container.background as? GradientDrawable)?.apply {
                 setColor(Color.TRANSPARENT)
                 setStroke(0, Color.TRANSPARENT)
             }
-            prev.view.elevation = 0f
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                prev.view.outlineAmbientShadowColor = Color.TRANSPARENT
-                prev.view.outlineSpotShadowColor = Color.TRANSPARENT
-            }
-            animateChipTextColor(prev.view, idleTextColor, animateColor)
-            prev.view.animate().cancel()
-            prev.view.animate()
+            animateChipColors(prev, idleInkColor, animateColor)
+            prev.container.animate().cancel()
+            prev.container.animate()
                 .setStartDelay(0L)
                 .scaleX(1f)
                 .scaleY(1f)
@@ -409,21 +1040,16 @@ internal class SecondaryCapsule(
         }
         highlightedChip = chip
         chip?.let { cur ->
-            (cur.view.background as? GradientDrawable)?.apply {
+            (cur.container.background as? GradientDrawable)?.apply {
                 setColor(activeFill)
-                setStroke(dp(1).coerceAtLeast(1), activeStroke)
+                setStroke((0.75f * density).roundToInt().coerceAtLeast(1), activeStroke)
             }
-            cur.view.elevation = dp(2).toFloat()
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                cur.view.outlineAmbientShadowColor = activeShadowColor
-                cur.view.outlineSpotShadowColor = activeShadowColor
-            }
-            animateChipTextColor(cur.view, activeTextColor, animateColor)
-            cur.view.animate().cancel()
-            cur.view.animate()
+            animateChipColors(cur, activeInkColor, animateColor)
+            cur.container.animate().cancel()
+            cur.container.animate()
                 .setStartDelay(0L)
-                .scaleX(1.06f)
-                .scaleY(1.06f)
+                .scaleX(1.04f)
+                .scaleY(1.04f)
                 .setDuration(90L)
                 .setInterpolator(hoverInterp)
                 .start()
@@ -431,51 +1057,49 @@ internal class SecondaryCapsule(
                 val nowMs = SystemClock.uptimeMillis()
                 if (nowMs - lastHapticMs >= 55L) {
                     lastHapticMs = nowMs
-                    cur.view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    cur.container.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
             }
         }
     }
 
+    /**
+     * Hides the bubble back to its offscreen 1x1 standby window while preserving Z-order slot.
+     */
     fun dismiss(animate: Boolean = false) {
+        if (!activeBubbleShowing && windowAnimator == null) return
+        val gen = ++showGeneration
+        pendingReadyCleanup?.invoke()
         highlightedChip = null
         keepDefaultSelected = false
         chips.forEach {
-            chipColorAnimators.remove(it.view)?.cancel()
-            runCatching { it.view.animate().cancel() }
+            chipColorAnimators.remove(it.container)?.cancel()
+            runCatching { it.container.animate().cancel() }
         }
         chips.clear()
         windowAnimator?.cancel()
         windowAnimator = null
-        closingDialog?.let { runCatching { it.dismiss() } }
-        closingDialog = null
+        activeBubbleShowing = false
 
-        val dlg = dialog ?: return
-        dialog = null
-        contentContainer = null
-
+        val dlg = slotDialog ?: return
         if (!animate || !dlg.isShowing) {
-            runCatching { dlg.dismiss() }
+            parkStandbyOffscreen(dlg)
             return
         }
 
-        closingDialog = dlg
         val win = dlg.window
-        val scaleTarget = win?.let { HyperMaterialHelper.resolveScaleTargetView(it) }
+        val startX = win?.attributes?.x ?: currentWindowX
+        val endX = currentWindowX + if (activeCapsuleOnLeft) dp(6) else -dp(6)
         val startAlpha = win?.attributes?.alpha ?: 1f
-        val startScale = scaleTarget?.scaleX ?: 1f
+        val y = currentWindowY
         windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = OverlayDesignTokens.CAPSULE_EXIT_MS
             interpolator = OverlayDesignTokens.exitInterpolator()
             var cancelled = false
             addUpdateListener { anim ->
                 val f = anim.animatedFraction
-                if (scaleTarget != null) {
-                    val s = startScale + (0.88f - startScale) * f
-                    scaleTarget.scaleX = s
-                    scaleTarget.scaleY = s
-                }
-                updateDialogAlpha(dlg, startAlpha * (1f - f))
+                val curX = (startX + (endX - startX) * f).roundToInt()
+                updateWindowFrame(dlg, curX, y, startAlpha * (1f - f))
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationCancel(animation: Animator) {
@@ -483,11 +1107,8 @@ internal class SecondaryCapsule(
                 }
 
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!cancelled) {
-                        runCatching { dlg.dismiss() }
-                        if (closingDialog === dlg) {
-                            closingDialog = null
-                        }
+                    if (!cancelled && gen == showGeneration && slotDialog === dlg) {
+                        parkStandbyOffscreen(dlg)
                     }
                 }
             })
@@ -495,10 +1116,62 @@ internal class SecondaryCapsule(
         }
     }
 
-    private fun updateDialogAlpha(dlg: Dialog, alpha: Float) {
+    fun destroy() {
+        showGeneration++
+        clearPendingAnimationsAndChips()
+        activeBubbleShowing = false
+        val dlg = slotDialog
+        slotDialog = null
+        slotHost = null
+        if (dlg != null) {
+            dlg.window?.let { win ->
+                val targetView = win.findViewById<View>(android.R.id.content) ?: win.decorView
+                runCatching { HyperLightSoftGlassClient.clearSystemGlass(targetView) }
+            }
+            runCatching { dlg.dismiss() }
+        }
+    }
+
+    private fun clearPendingAnimationsAndChips() {
+        pendingReadyCleanup?.invoke()
+        highlightedChip = null
+        keepDefaultSelected = false
+        chips.forEach {
+            chipColorAnimators.remove(it.container)?.cancel()
+            runCatching { it.container.animate().cancel() }
+        }
+        chips.clear()
+        windowAnimator?.cancel()
+        windowAnimator = null
+        contentContainer = null
+        scrollView = null
+        isScrollable = false
+    }
+
+    private fun parkStandbyOffscreen(dlg: Dialog) {
+        contentContainer = null
+        scrollView = null
+        isScrollable = false
+        slotHost?.removeAllViews()
+        val win = dlg.window ?: return
+        val targetView = win.findViewById<View>(android.R.id.content) ?: win.decorView
+        runCatching { HyperLightSoftGlassClient.clearSystemGlass(targetView) }
+        if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return
+        val lp = win.attributes
+        lp.width = 1
+        lp.height = 1
+        lp.x = -1000
+        lp.y = -1000
+        lp.alpha = 0f
+        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+    }
+
+    private fun updateWindowFrame(dlg: Dialog, x: Int, y: Int, alpha: Float) {
         val win = dlg.window ?: return
         if (!dlg.isShowing || !win.decorView.isAttachedToWindow) return
         val lp = win.attributes
+        lp.x = x
+        lp.y = y
         lp.alpha = alpha.coerceIn(0f, 1f)
         runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
     }

@@ -260,7 +260,7 @@ class SecondaryActionsTest {
 
     @Test
     fun wechatImageWithQrAndShareTargetsPlacesQrFirstAndCapsAtMax() {
-        val manyTargets = (1..10).map { i ->
+        val manyTargets = (1..20).map { i ->
             ShareTargetScanner.ShareActivityTarget(
                 packageName = "com.tencent.mm",
                 activityName = "com.tencent.mm.ui.tools.Target$i",

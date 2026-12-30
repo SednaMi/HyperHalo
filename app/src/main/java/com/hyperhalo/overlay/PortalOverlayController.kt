@@ -4693,7 +4693,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
-        // Strict bottom-to-top Z-order: Backdrop (Slot 1) < Dock (Slot 2) < Back Stack (Slot 3) < Front Card (Slot 4).
+        // Strict bottom-to-top Z-order: Backdrop (Slot 1) < Dock (Slot 2) < SecondaryCapsule (Slot 2.5) < Back Stack (Slot 3) < Front Card (Slot 4).
+        val secondaryCapsule = SecondaryCapsule(appContext, windowManager, isDark) {
+            createOverlayDialog(touchable = false, noLimits = true)
+        }
+        activeCapsule = secondaryCapsule
         if (!smartHoldMode) {
             val entranceViews = dockTargets.map { it.view }
             prepareSlotViewsForEntrance(entranceViews)
@@ -4747,6 +4751,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
 
         if (!directBigBangMode) {
+            secondaryCapsule.prepareWindowSlot()
             transferStationController.prepareMultiCollectBackStackWindow()
         }
 
@@ -5136,6 +5141,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             isDark = isDark,
             hasPinnedZone = hasPinnedZone,
             dockTargets = dockTargets,
+            capsule = secondaryCapsule,
             onSmartSideChanged = expandOrSwitchDock,
             onDropTarget = insertAndExecute,
             supportsDwellFor = { target ->
@@ -5859,6 +5865,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private val isDark: Boolean,
         private val hasPinnedZone: Boolean,
         private val dockTargets: List<DockTarget>,
+        private val capsule: SecondaryCapsule,
         private val onSmartSideChanged: (PortalSide) -> Unit,
         private val onDropTarget: (DockTarget) -> Unit,
         private val supportsDwellFor: (DockTarget) -> Boolean,
@@ -5899,18 +5906,26 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         // Secondary bubble capsule: opens after hovering one dock slot for CAPSULE_DWELL_MS.
         private val CAPSULE_DWELL_MS = 500L
-        private val capsule = SecondaryCapsule(appContext, windowManager, isDark) {
-            createOverlayDialog(touchable = false, noLimits = true)
-        }
+        private val CAPSULE_EXIT_DEBOUNCE_MS = 150L
         private var dwellTarget: DockTarget? = null
         private var dwellElapsed = false
+        private var capsuleOwnedTarget: DockTarget? = null
+        private var exitDebounceScheduled = false
         private var releasedSub: SubAction? = null
         private var copyMorphTarget: DockTarget? = null
         private var copyArmedForStash = false
         private var releasedAsCopyStash = false
+        private val ownedHoverColor = Color.parseColor(if (isDark) "#29FFFFFF" else "#59FFFFFF")
+        private val ownedHoverStrokeColor = Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF")
         private val dwellRunnable = Runnable {
             dwellElapsed = true
             showCapsuleForActive()
+        }
+        private val capsuleExitDebounceRunnable = Runnable {
+            exitDebounceScheduled = false
+            if (dismissing || activeCapsule !== capsule || !capsule.isShowing) return@Runnable
+            cancelCapsuleDwell(animate = true)
+            updateHover(lastHoverRawX, lastHoverRawY, fromAutoScroll = false)
         }
         private val copyMorphRunnable = Runnable {
             val target = copyMorphTarget ?: return@Runnable
@@ -5926,10 +5941,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (!dismissing && dwellElapsed && dwellTarget != null && !capsule.isShowing) {
                 showCapsuleForActive()
             }
-        }
-
-        init {
-            activeCapsule = capsule
         }
 
         private val choreographer = Choreographer.getInstance()
@@ -6090,8 +6101,33 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (!dockExpanded) {
                 return
             }
-            if (capsule.isShowing && capsule.updatePointer(rawX, rawY)) {
-                return
+            if (capsule.isShowing) {
+                val zone = capsule.updatePointer(rawX, rawY)
+                when (zone) {
+                    SecondaryCapsuleLayout.PointerZone.INSIDE_BUBBLE,
+                    SecondaryCapsuleLayout.PointerZone.IN_BRIDGE,
+                    SecondaryCapsuleLayout.PointerZone.ON_TRIGGER -> {
+                        if (exitDebounceScheduled) {
+                            mainHandler.removeCallbacks(capsuleExitDebounceRunnable)
+                            exitDebounceScheduled = false
+                        }
+                        capsuleOwnedTarget?.let { applySlotHoverStyle(it, ownedByCapsule = true) }
+                        return
+                    }
+                    SecondaryCapsuleLayout.PointerZone.OUTSIDE -> {
+                        val farFromDock = !isInDockColumn(rawX) &&
+                            kotlin.math.abs(rawX - (dockLoc[0] + dockCard.width / 2f)) > dp(260)
+                        if (farFromDock) {
+                            cancelCapsuleDwell(animate = true)
+                        } else {
+                            if (!exitDebounceScheduled) {
+                                exitDebounceScheduled = true
+                                mainHandler.postDelayed(capsuleExitDebounceRunnable, CAPSULE_EXIT_DEBOUNCE_MS)
+                            }
+                            return
+                        }
+                    }
+                }
             }
             val inColumn = isInDockColumn(rawX)
             val willAutoScroll = inColumn && computeAutoScrollVelocityPxPerSec(rawY) != 0f
@@ -6172,6 +6208,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private fun cancelCapsuleDwell(animate: Boolean = true, resetCopyMorph: Boolean = true) {
             mainHandler.removeCallbacks(dwellRunnable)
             mainHandler.removeCallbacks(copyMorphRunnable)
+            mainHandler.removeCallbacks(capsuleExitDebounceRunnable)
+            exitDebounceScheduled = false
+            val prevOwned = capsuleOwnedTarget
+            capsuleOwnedTarget = null
+            if (prevOwned != null) {
+                if (prevOwned === activeTarget) {
+                    applySlotHoverStyle(prevOwned, ownedByCapsule = false)
+                } else {
+                    applySlotRestingStyle(prevOwned)
+                }
+            }
             dwellTarget = null
             dwellElapsed = false
             copyMorphTarget = null
@@ -6212,9 +6259,18 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (actions.isEmpty()) return
             dockCard.getLocationOnScreen(dockLoc)
             target.view.getLocationOnScreen(targetLoc)
+            val triggerBounds = SecondaryCapsuleLayout.RectBounds(
+                left = targetLoc[0],
+                top = targetLoc[1],
+                right = targetLoc[0] + target.view.width,
+                bottom = targetLoc[1] + target.view.height
+            )
+            capsuleOwnedTarget = target
+            applySlotHoverStyle(target, ownedByCapsule = true)
             capsule.show(
                 actions = actions,
                 slotCenterY = targetLoc[1] + target.view.height / 2,
+                triggerRect = triggerBounds,
                 dockLeft = dockLoc[0],
                 dockRight = dockLoc[0] + dockCard.width,
                 capsuleOnLeft = side == PortalSide.RIGHT,
@@ -6245,14 +6301,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
             bg.setStroke(0, Color.TRANSPARENT)
         }
 
-        private fun applySlotHoverStyle(slot: DockTarget) {
+        private fun applySlotHoverStyle(slot: DockTarget, ownedByCapsule: Boolean = false) {
             val bg = slot.highlightView.background as? GradientDrawable ?: return
-            if (slot.isPinned) {
-                bg.setColor(pinnedHoverColor)
-                bg.setStroke(slotStrokeWidthPx, pinnedHoverStrokeColor)
-            } else {
-                bg.setColor(Color.TRANSPARENT)
-                bg.setStroke(0, Color.TRANSPARENT)
+            when {
+                slot.isPinned -> {
+                    bg.setColor(pinnedHoverColor)
+                    bg.setStroke(slotStrokeWidthPx, pinnedHoverStrokeColor)
+                }
+                ownedByCapsule -> {
+                    bg.setColor(ownedHoverColor)
+                    bg.setStroke(slotStrokeWidthPx, ownedHoverStrokeColor)
+                }
+                else -> {
+                    bg.setColor(Color.TRANSPARENT)
+                    bg.setStroke(0, Color.TRANSPARENT)
+                }
             }
         }
 
@@ -7446,7 +7509,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeVisibleCardH = 0
         activeDragInsetX = 0
         activeDragInsetY = 0
-        activeCapsule?.dismiss(animate = false)
+        activeCapsule?.destroy()
         activeCapsule = null
         pendingDismissDialogs.toList().forEach { runCatching { it.dismiss() } }
         pendingDismissDialogs.clear()
