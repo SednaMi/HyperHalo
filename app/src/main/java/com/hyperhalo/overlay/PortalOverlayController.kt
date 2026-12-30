@@ -79,6 +79,7 @@ import com.hyperhalo.core.FxRateCache
 import com.hyperhalo.core.GallerySaver
 import com.hyperhalo.core.HyperFreeformLauncher
 import com.hyperhalo.core.HyperMaterialHelper
+import com.hyperhalo.core.ImageDeduplicator
 import com.hyperhalo.core.IntentRouter
 import com.hyperhalo.core.LiveBackdropLumaClient
 import com.hyperhalo.core.NativeSidebarGeometry
@@ -250,6 +251,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var screenRegionCaptureController: ScreenRegionCaptureController? = null
     private var lastOverlayBackInterceptActive: Boolean = false
     private var activePortalPayloadType: PayloadType? = null
+    private var activePortalImagePath: String? = null
     @Volatile
     private var gestureBarChargeView: GestureBarChargeView? = null
     @Volatile
@@ -2212,6 +2214,33 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             return
         }
+        // Capture dedup: ignore redundant re-triggers of the same image while its portal is active.
+        val incomingImgPath = payload.imagePath
+        val existingImgPath = activePortalImagePath
+        if (!openBigBangDirectly &&
+            !dismissing &&
+            dragDialog?.isShowing == true &&
+            activePortalPayloadType != null &&
+            activePortalPayloadType != PayloadType.TEXT &&
+            payload.type != PayloadType.TEXT &&
+            !incomingImgPath.isNullOrBlank() &&
+            !existingImgPath.isNullOrBlank() &&
+            (SystemClock.uptimeMillis() - overlayShownAtUptimeMs) < 2500L
+        ) {
+            val incomingFile = File(incomingImgPath)
+            val existingFile = File(existingImgPath)
+            if (incomingFile.isFile && existingFile.isFile) {
+                val dup = incomingImgPath == existingImgPath ||
+                    ImageDeduplicator.isDuplicate(
+                        ImageDeduplicator.computeForFile(incomingFile),
+                        ImageDeduplicator.computeForFile(existingFile)
+                    )
+                if (dup) {
+                    SystemToastHelper.show(appContext, "已抓取过该图片")
+                    return
+                }
+            }
+        }
         if (!openBigBangDirectly && payload.requireCharge && overrideSide == null && !forceSmartHold) {
             startChargingSequence(payload)
             return
@@ -3067,6 +3096,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         activePortalSourcePkg = payload.sourcePackage
         activePortalPayloadType = payload.type
+        activePortalImagePath = payload.imagePath
         activePortalTouchX = payload.touchX
         activePortalTouchY = payload.touchY
         activePortalUpgradeHandler = { upgradedType, upgradedPath ->
@@ -3624,31 +3654,41 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 dragCard.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 val snapshotItems = collectedItems.toList()
                 var savedCount = 0
+                var duplicateCount = 0
                 if (snapshotItems.size > 1) {
                     for (item in snapshotItems) {
                         val ok = when {
                             item.kind == StashItemKind.TEXT && item.text.isNotBlank() ->
                                 TransferStationStore.addText(item.text, item.sourcePackage) != null
-                            item.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank() ->
-                                TransferStationStore.addFromPayload(
+                            item.kind == StashItemKind.IMAGE && !item.imagePath.isNullOrBlank() -> {
+                                val (stored, isDup) = TransferStationStore.addFromPayloadWithStatus(
                                     appContext,
                                     PortalPayload(
                                         type = item.payloadType,
                                         imagePath = item.imagePath,
                                         sourcePackage = item.sourcePackage
                                     )
-                                ) != null
+                                )
+                                if (isDup) duplicateCount++
+                                stored != null && !isDup
+                            }
                             else -> false
                         }
                         if (ok) savedCount++
                     }
                 } else {
-                    if (TransferStationStore.addFromPayload(appContext, activePayload) != null) {
+                    val (stored, isDup) = TransferStationStore.addFromPayloadWithStatus(appContext, activePayload)
+                    if (isDup) {
+                        duplicateCount = 1
+                    } else if (stored != null) {
                         savedCount = 1
                     }
                 }
                 val totalCount = TransferStationStore.count()
-                if (savedCount == 0) {
+                if (savedCount == 0 && duplicateCount > 0) {
+                    SystemToastHelper.show(appContext, "中转站已存在相同图片")
+                    animateAndDismiss(dragCard, backdrop)
+                } else if (savedCount == 0) {
                     SystemToastHelper.show(appContext, "没有可存入中转站的内容")
                     animateAndDismiss(dragCard, backdrop)
                 } else {
@@ -4436,9 +4476,29 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 val isIncomingImage = SecondaryActions.isImagePayload(incoming) && !incoming.imagePath.isNullOrBlank()
                 val trimmedText = incoming.text.trim()
                 val isDuplicate = if (isIncomingImage) {
-                    collectedItems.any { it.kind == StashItemKind.IMAGE && it.imagePath == incoming.imagePath }
+                    val incomingPath = incoming.imagePath!!
+                    val exactDup = collectedItems.any { it.kind == StashItemKind.IMAGE && it.imagePath == incomingPath }
+                    if (exactDup) {
+                        true
+                    } else {
+                        val incomingFile = File(incomingPath)
+                        val incomingFp = if (incomingFile.isFile) ImageDeduplicator.computeForFile(incomingFile) else null
+                        if (incomingFp != null && (incomingFp.byteHashHex != null || incomingFp.dHash != null)) {
+                            collectedItems.any { existing ->
+                                if (existing.kind != StashItemKind.IMAGE) return@any false
+                                val ef = existing.imagePath?.let { File(it) } ?: return@any false
+                                if (!ef.isFile) return@any false
+                                ImageDeduplicator.isDuplicate(incomingFp, ImageDeduplicator.computeForFile(ef))
+                            }
+                        } else {
+                            false
+                        }
+                    }
                 } else {
                     trimmedText.isBlank() || collectedItems.any { it.kind == StashItemKind.TEXT && it.text.trim() == trimmedText }
+                }
+                if (isDuplicate && isIncomingImage) {
+                    SystemToastHelper.show(appContext, "已抓取过该图片")
                 }
                 if (!isDuplicate) {
                     val hadBackStackBefore = collectedItems.size > 1
@@ -6111,7 +6171,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             mainHandler.removeCallbacks(capsuleExitDebounceRunnable)
                             exitDebounceScheduled = false
                         }
-                        capsuleOwnedTarget?.let { applySlotHoverStyle(it, ownedByCapsule = true) }
                         return
                     }
                     SecondaryCapsuleLayout.PointerZone.OUTSIDE -> {
@@ -7442,6 +7501,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activePortalUpgradeHandler = null
         activePortalSourcePkg = ""
         activePortalPayloadType = null
+        activePortalImagePath = null
         activePortalTouchX = -1f
         activePortalTouchY = -1f
         activeTextUseLight = null

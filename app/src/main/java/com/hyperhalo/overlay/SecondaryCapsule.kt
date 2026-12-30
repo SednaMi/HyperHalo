@@ -473,8 +473,10 @@ internal class SecondaryCapsule(
     private var pendingReadyCleanup: (() -> Unit)? = null
 
     private val chips = mutableListOf<Chip>()
+    private val scratchScreenRects = ArrayList<SecondaryCapsuleLayout.RectBounds>(16)
     private val chipColorAnimators = WeakHashMap<View, ValueAnimator>()
     private val bubbleScreenBounds = Rect()
+    private var activeBubbleFrame: View? = null
     private var activeTriggerBounds: SecondaryCapsuleLayout.RectBounds =
         SecondaryCapsuleLayout.RectBounds(0, 0, 0, 0)
     private var activeCapsuleOnLeft: Boolean = true
@@ -514,7 +516,10 @@ internal class SecondaryCapsule(
             clipToPadding = true
         }
         val dlg = dialogFactory()
-        dlg.setContentView(host, ViewGroup.LayoutParams(1, 1))
+        dlg.setContentView(
+            host,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
         dlg.window?.let { win ->
             win.setTitle("HyperHaloSecondaryCapsule")
             win.setLayout(1, 1)
@@ -792,30 +797,26 @@ internal class SecondaryCapsule(
         }
 
         host.removeAllViews()
+        host.layoutParams = (host.layoutParams ?: ViewGroup.LayoutParams(spec.widthPx, spec.windowHeightPx)).apply {
+            width = spec.widthPx
+            height = spec.windowHeightPx
+        }
+        host.requestLayout()
+        bubbleFrame.alpha = 0f
         host.addView(bubbleFrame, FrameLayout.LayoutParams(spec.widthPx, spec.windowHeightPx))
+        activeBubbleFrame = bubbleFrame
 
-        val startX = finalX + if (capsuleOnLeft) dp(8) else -dp(8)
         dlg.window?.let { win ->
             win.setLayout(spec.widthPx, spec.windowHeightPx)
             val lp = win.attributes
             lp.width = spec.widthPx
             lp.height = spec.windowHeightPx
             lp.gravity = Gravity.TOP or Gravity.START
-            lp.x = startX
+            lp.x = finalX
             lp.y = finalY
             lp.alpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA
             runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
                 .onFailure { win.attributes = lp }
-            // Apply hardware frosted glass matching HyperHaloDock exactly (DEFAULT style).
-            runCatching {
-                HyperMaterialHelper.applyWindowGlassBlur(
-                    context = context,
-                    window = win,
-                    cornerRadiusPx = outerRadiusPx,
-                    isDark = isDark,
-                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
-                )
-            }
         }
         activeBubbleShowing = true
 
@@ -824,7 +825,7 @@ internal class SecondaryCapsule(
                 return@waitForMeasuredSizeAndMaterialReady
             }
             val win = dlg.window ?: return@waitForMeasuredSizeAndMaterialReady
-            // Re-apply blur once exact window bounds are attached so MiGlass/MiBackgroundBlur latches cleanly.
+            // Apply hardware frosted glass ONCE at final attached size (zero double-apply hitch).
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
                     context = context,
@@ -849,21 +850,20 @@ internal class SecondaryCapsule(
             }
             onRevealed?.invoke()
 
-            // Animate ONLY window alpha and x (never scaleX/scaleY on android.R.id.content!)
-            // so hardware PassBlur stays latched without flashing unblurred gray.
-            windowAnimator?.cancel()
-            val enterInterp = OverlayDesignTokens.enterInterpolator()
-            windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = OverlayDesignTokens.CAPSULE_ENTER_MS
-                interpolator = enterInterp
-                addUpdateListener { anim ->
-                    val f = anim.animatedFraction
-                    val curX = (startX + (finalX - startX) * f).roundToInt()
-                    val curAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA +
-                        (1f - HyperMaterialHelper.WARMUP_HIDDEN_ALPHA) * f
-                    updateWindowFrame(dlg, curX, finalY, curAlpha)
-                }
-                start()
+            // Set window alpha=1 ONCE (single IPC) and fade bubbleFrame on GPU view layer
+            // instead of spamming WindowManager.updateViewLayout every frame.
+            updateWindowFrame(dlg, finalX, finalY, 1f)
+            val frame = activeBubbleFrame
+            if (frame != null) {
+                frame.animate().cancel()
+                frame.alpha = 0f
+                frame.translationX = if (capsuleOnLeft) dp(6).toFloat() else -dp(6).toFloat()
+                frame.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(115L)
+                    .setInterpolator(OverlayDesignTokens.enterInterpolator())
+                    .start()
             }
         }
     }
@@ -984,15 +984,19 @@ internal class SecondaryCapsule(
         }
 
         val scrollY = scrollView?.scrollY ?: 0
-        val screenRects = chips.map { c ->
-            SecondaryCapsuleLayout.RectBounds(
-                bubbleScreenBounds.left + c.localRect.left,
-                bubbleScreenBounds.top + c.localRect.top - scrollY,
-                bubbleScreenBounds.left + c.localRect.right,
-                bubbleScreenBounds.top + c.localRect.bottom - scrollY
+        scratchScreenRects.clear()
+        for (i in chips.indices) {
+            val c = chips[i]
+            scratchScreenRects.add(
+                SecondaryCapsuleLayout.RectBounds(
+                    bubbleScreenBounds.left + c.localRect.left,
+                    bubbleScreenBounds.top + c.localRect.top - scrollY,
+                    bubbleScreenBounds.left + c.localRect.right,
+                    bubbleScreenBounds.top + c.localRect.bottom - scrollY
+                )
             )
         }
-        val nearestIdx = SecondaryCapsuleLayout.findNearestChipIndex(rawX, rawY, screenRects)
+        val nearestIdx = SecondaryCapsuleLayout.findNearestChipIndex(rawX, rawY, scratchScreenRects)
         setHighlight(chips.getOrNull(nearestIdx))
         return SecondaryCapsuleLayout.PointerZone.INSIDE_BUBBLE
     }
@@ -1082,38 +1086,26 @@ internal class SecondaryCapsule(
         activeBubbleShowing = false
 
         val dlg = slotDialog ?: return
-        if (!animate || !dlg.isShowing) {
+        val frame = activeBubbleFrame
+        if (!animate || !dlg.isShowing || frame == null) {
             parkStandbyOffscreen(dlg)
             return
         }
 
-        val win = dlg.window
-        val startX = win?.attributes?.x ?: currentWindowX
-        val endX = currentWindowX + if (activeCapsuleOnLeft) dp(6) else -dp(6)
-        val startAlpha = win?.attributes?.alpha ?: 1f
-        val y = currentWindowY
-        windowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = OverlayDesignTokens.CAPSULE_EXIT_MS
-            interpolator = OverlayDesignTokens.exitInterpolator()
-            var cancelled = false
-            addUpdateListener { anim ->
-                val f = anim.animatedFraction
-                val curX = (startX + (endX - startX) * f).roundToInt()
-                updateWindowFrame(dlg, curX, y, startAlpha * (1f - f))
+        // GPU view-layer fade out (zero per-frame updateViewLayout IPC).
+        val slideEndX = if (activeCapsuleOnLeft) dp(5).toFloat() else -dp(5).toFloat()
+        frame.animate().cancel()
+        frame.animate()
+            .alpha(0f)
+            .translationX(slideEndX)
+            .setDuration(90L)
+            .setInterpolator(OverlayDesignTokens.exitInterpolator())
+            .withEndAction {
+                if (gen == showGeneration && slotDialog === dlg) {
+                    parkStandbyOffscreen(dlg)
+                }
             }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationCancel(animation: Animator) {
-                    cancelled = true
-                }
-
-                override fun onAnimationEnd(animation: Animator) {
-                    if (!cancelled && gen == showGeneration && slotDialog === dlg) {
-                        parkStandbyOffscreen(dlg)
-                    }
-                }
-            })
-            start()
-        }
+            .start()
     }
 
     fun destroy() {
@@ -1143,12 +1135,16 @@ internal class SecondaryCapsule(
         chips.clear()
         windowAnimator?.cancel()
         windowAnimator = null
+        activeBubbleFrame?.animate()?.cancel()
+        activeBubbleFrame = null
         contentContainer = null
         scrollView = null
         isScrollable = false
     }
 
     private fun parkStandbyOffscreen(dlg: Dialog) {
+        activeBubbleFrame?.animate()?.cancel()
+        activeBubbleFrame = null
         contentContainer = null
         scrollView = null
         isScrollable = false

@@ -366,7 +366,27 @@ object TransferStationStore {
         }
     }
 
-    fun addFromPayload(context: Context, payload: PortalPayload): StashItem? {
+    fun findDuplicateImage(imagePath: String): StashItem? {
+        val src = File(imagePath)
+        if (!src.isFile || src.length() <= 0L) return null
+        val incomingFp = ImageDeduplicator.computeForFile(src)
+        if (incomingFp.byteHashHex == null && incomingFp.dHash == null) return null
+        val snapshot = synchronized(lock) { backing.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() } }
+        for (existing in snapshot) {
+            val existingFile = File(existing.imagePath ?: continue)
+            if (!existingFile.isFile || existingFile.length() <= 0L) continue
+            val existingFp = ImageDeduplicator.computeForFile(existingFile)
+            if (ImageDeduplicator.isDuplicate(incomingFp, existingFp)) {
+                return existing
+            }
+        }
+        return null
+    }
+
+    fun addFromPayload(context: Context, payload: PortalPayload): StashItem? =
+        addFromPayloadWithStatus(context, payload).first
+
+    fun addFromPayloadWithStatus(context: Context, payload: PortalPayload): Pair<StashItem?, Boolean> {
         init(context)
         val isImage = payload.hasImage && (
             payload.type in setOf(
@@ -379,7 +399,10 @@ object TransferStationStore {
 
         if (isImage) {
             val src = File(payload.imagePath!!)
-            if (!src.exists() || src.length() <= 0L) return null
+            if (!src.exists() || src.length() <= 0L) return null to false
+            findDuplicateImage(src.absolutePath)?.let { existing ->
+                return existing to true
+            }
             val onMainThread = isMainThread()
             val format = if (onMainThread) {
                 inferInitialImageFormat(payload.type, src.name, src.extension)
@@ -483,10 +506,10 @@ object TransferStationStore {
                 }
             }
             notifyListeners(snapshot)
-            return item
+            return item to false
         }
 
-        return addText(payload.text, payload.sourcePackage)
+        return addText(payload.text, payload.sourcePackage) to false
     }
 
     fun addText(

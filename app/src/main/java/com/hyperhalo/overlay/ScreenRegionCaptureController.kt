@@ -23,6 +23,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -621,11 +622,37 @@ internal class ScreenRegionCaptureController(
             return false
         }
         dialog = dlg
-        view.post {
-            triggerStrongHaptic(view)
-            view.startEntranceChoreography()
-        }
+        scheduleEntranceWhenLaidOut(view)
         return true
+    }
+
+    private fun scheduleEntranceWhenLaidOut(view: HaloCropOverlayView) {
+        var started = false
+        var layoutListener: View.OnLayoutChangeListener? = null
+        val startOnce = {
+            if (!started && !dismissing && cropView === view) {
+                started = true
+                layoutListener?.let { view.removeOnLayoutChangeListener(it) }
+                layoutListener = null
+                view.postOnAnimation {
+                    if (!dismissing && cropView === view) {
+                        triggerStrongHaptic(view)
+                        view.startEntranceChoreography()
+                    }
+                }
+            }
+        }
+        if (view.isAttachedToWindow && view.width > 0 && view.height > 0) {
+            startOnce()
+            return
+        }
+        layoutListener = View.OnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+            if (v.isAttachedToWindow && (right - left) > 0 && (bottom - top) > 0) {
+                startOnce()
+            }
+        }
+        view.addOnLayoutChangeListener(layoutListener)
+        view.postDelayed({ startOnce() }, 120L)
     }
 
     internal fun dismissAnimatedFromBack() {
@@ -995,22 +1022,43 @@ internal class ScreenRegionCaptureController(
             rippleActive = true
             rippleProgress = 0f
             entranceRippleAnimator?.cancel()
-            entranceRippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 640L
-                interpolator = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
-                addUpdateListener { a ->
-                    rippleProgress = a.animatedValue as Float
-                    invalidate()
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        rippleActive = false
-                        rippleProgress = 1f
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                entranceRippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 640L
+                    interpolator = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
+                    addUpdateListener { a ->
+                        rippleProgress = a.animatedValue as Float
                         invalidate()
-                        stopAmbientClockIfIdle()
                     }
-                })
-                start()
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            rippleActive = false
+                            rippleProgress = 1f
+                            invalidate()
+                            stopAmbientClockIfIdle()
+                        }
+                    })
+                    start()
+                }
+            } else {
+                // Fallback monotonic ticker when system animator duration scale is 0.
+                val startMs = SystemClock.uptimeMillis()
+                val interp = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
+                val ticker = object : Runnable {
+                    override fun run() {
+                        if (!rippleActive || dismissing) return
+                        val t = ((SystemClock.uptimeMillis() - startMs) / 640f).coerceIn(0f, 1f)
+                        rippleProgress = interp.getInterpolation(t)
+                        invalidate()
+                        if (t < 1f) {
+                            postOnAnimation(this)
+                        } else {
+                            rippleActive = false
+                            stopAmbientClockIfIdle()
+                        }
+                    }
+                }
+                postOnAnimation(ticker)
             }
 
             // 2. Brief full-screen confirmation bezel flare -> soft dissolve
@@ -1450,21 +1498,28 @@ internal class ScreenRegionCaptureController(
 
             if (!bitmap.isRecycled) {
                 var drewWithRippleShader = false
-                if (rippleActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (rippleActive &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    canvas.isHardwareAccelerated &&
+                    w > 1f && h > 1f &&
+                    effectiveCardRect.width() > 1f && effectiveCardRect.height() > 1f
+                ) {
                     val rs = waterRippleShader as? RuntimeShader
                     val bs = bitmapShader
                     if (rs != null && bs != null) {
-                        bitmapMatrix.setRectToRect(bitmapSrcRect, effectiveCardRect, Matrix.ScaleToFit.FILL)
-                        bs.setLocalMatrix(bitmapMatrix)
-                        rs.setInputShader("uContent", bs)
-                        rs.setFloatUniform("uResolution", w, h)
-                        rs.setFloatUniform("uOrigin", effectiveCardRect.centerX(), effectiveCardRect.bottom - dpF(6f))
-                        rs.setFloatUniform("uProgress", rippleProgress)
-                        rs.setFloatUniform("uAmplitude", dpF(26f))
-                        rs.setFloatUniform("uTime", shaderTimeSec)
-                        rippleBitmapPaint.shader = rs
-                        canvas.drawRect(effectiveCardRect, rippleBitmapPaint)
-                        drewWithRippleShader = true
+                        drewWithRippleShader = runCatching {
+                            bitmapMatrix.setRectToRect(bitmapSrcRect, effectiveCardRect, Matrix.ScaleToFit.FILL)
+                            bs.setLocalMatrix(bitmapMatrix)
+                            rs.setInputShader("uContent", bs)
+                            rs.setFloatUniform("uResolution", w, h)
+                            rs.setFloatUniform("uOrigin", effectiveCardRect.centerX(), effectiveCardRect.bottom - dpF(6f))
+                            rs.setFloatUniform("uProgress", rippleProgress)
+                            rs.setFloatUniform("uAmplitude", dpF(26f))
+                            rs.setFloatUniform("uTime", shaderTimeSec)
+                            rippleBitmapPaint.shader = rs
+                            canvas.drawRect(effectiveCardRect, rippleBitmapPaint)
+                            true
+                        }.getOrDefault(false)
                     }
                 }
                 if (!drewWithRippleShader) {
