@@ -469,7 +469,8 @@ object IntentRouter {
             matchRegex = """\b(BV[0-9A-Za-z]{10})\b""",
             extractGroup = 1,
             openInFreeform = true,
-            hideWhenUnmatched = true
+            hideWhenUnmatched = true,
+            description = "自动识别文本中的 B 站 BV 号（如 BV1xx411c7mD），直接跳 B 站打开视频"
         )
     )
 

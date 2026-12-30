@@ -87,6 +87,7 @@ import com.hyperhalo.core.IntentCategory
 import com.hyperhalo.core.IntentRouter
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.ProcessTextScanner
+import com.hyperhalo.core.RegexRuleDescriber
 import com.hyperhalo.core.RouteRule
 import com.hyperhalo.core.ShareTargetScanner
 import com.hyperhalo.core.TargetKind
@@ -141,6 +142,7 @@ private const val HYPERHALO_AI_REGEX_RULE_GUIDE = """你是一个 Android 规则
 - extractGroup (Int, 可选, 默认 0): `{match}` / `{q}` 对应的捕获组序号。
 - hideWhenUnmatched (Boolean, 推荐 true): 为 `true` 时未命中正则在侧边栏隐藏，命中后自动置顶出现。
 - openInFreeform (Boolean, 可选, 默认 true): 是否以 HyperOS 自由小窗拉起。
+- description (String, 推荐填写): 给用户看的一句话中文说明，例如 `"识别 B 站 BV 号并直接打开视频"`。
 - supportsText (Boolean, 可选, 默认 true) / supportsImage (Boolean, 可选, 默认 false) / enabled (Boolean, 可选, 默认 true)。
 
 【UrlCleanRule 字段说明（可选，用于清洗网址中的防和谐字符）】
@@ -148,6 +150,7 @@ private const val HYPERHALO_AI_REGEX_RULE_GUIDE = """你是一个 Android 规则
 - name (String, 必填): 规则名称。
 - pattern (String, 必填): Kotlin/Java 正则表达式。
 - replacement (String, 可选, 默认 `""`): 替换文本。
+- description (String, 推荐填写): 一句话说明这条清洗规则移除/替换什么内容。
 - enabled (Boolean, 可选, 默认 true)。
 
 【批量导入 JSON 示例】
@@ -195,6 +198,7 @@ fun RoutesScreen(
     val listState = rememberLazyListState()
     val settings by PortalPrefs.settings.collectAsState()
     val customRules by PortalPrefs.customRules.collectAsState()
+    val urlCleanRules by PortalPrefs.urlCleanRules.collectAsState()
 
     var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var discoveredShareApps by remember {
@@ -224,12 +228,14 @@ fun RoutesScreen(
     var rulePkg by remember { mutableStateOf("") }
     var ruleScheme by remember { mutableStateOf("") }
     var ruleMatchRegex by remember { mutableStateOf("") }
+    var ruleDescription by remember { mutableStateOf("") }
     var ruleExtractGroup by remember { mutableStateOf("0") }
     var ruleHideWhenUnmatched by remember { mutableStateOf(true) }
     var ruleOpenInFreeform by remember { mutableStateOf(true) }
     var selectedCategory by remember { mutableStateOf(IntentCategory.SEARCH) }
     var supportsImage by remember { mutableStateOf(false) }
 
+    var showSmartCapabilities by remember { mutableStateOf(false) }
     var showProcessTextPanel by remember { mutableStateOf(false) }
     var processTextScanTick by remember { mutableStateOf(0) }
 
@@ -255,9 +261,13 @@ fun RoutesScreen(
             emptyList()
         }
     }
+    val regexRules = remember(allRules, installedPackages) {
+        allRules.filter { it.kind == TargetKind.REGEX }
+            .sortedByDescending { it.packageName.isBlank() || it.packageName in installedPackages }
+    }
     val grouped = remember(allRules, installedPackages) {
         IntentCategory.entries.mapNotNull { cat ->
-            val list = allRules.filter { it.category == cat }
+            val list = allRules.filter { it.category == cat && it.kind != TargetKind.REGEX }
                 .sortedByDescending { it.packageName.isBlank() || it.packageName in installedPackages }
             if (list.isEmpty()) null else cat to list
         }
@@ -852,6 +862,12 @@ fun RoutesScreen(
                                 label = "匹配正则（可选，如 (BV[0-9A-Za-z]{10})；留空为常驻应用）",
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            TextField(
+                                value = ruleDescription,
+                                onValueChange = { ruleDescription = it },
+                                label = "规则说明（可选，用一句话写清它是干什么的）",
+                                modifier = Modifier.fillMaxWidth()
+                            )
                             AnimatedVisibility(
                                 visible = ruleMatchRegex.isNotBlank(),
                                 enter = expandVertically(tween(180)) + fadeIn(tween(160)),
@@ -929,13 +945,15 @@ fun RoutesScreen(
                                                 matchRegex = regexTrimmed.ifEmpty { null },
                                                 extractGroup = ruleExtractGroup.toIntOrNull() ?: 0,
                                                 openInFreeform = ruleOpenInFreeform,
-                                                hideWhenUnmatched = if (isRegexRule) ruleHideWhenUnmatched else false
+                                                hideWhenUnmatched = if (isRegexRule) ruleHideWhenUnmatched else false,
+                                                description = ruleDescription.trim()
                                             )
                                         )
                                         ruleName = ""
                                         rulePkg = ""
                                         ruleScheme = ""
                                         ruleMatchRegex = ""
+                                        ruleDescription = ""
                                         ruleExtractGroup = "0"
                                         ruleHideWhenUnmatched = true
                                         ruleOpenInFreeform = true
@@ -1148,6 +1166,161 @@ fun RoutesScreen(
                                 },
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                             )
+                        }
+                    }
+                }
+            }
+
+            item(key = "smart_regex_header") {
+                Box(
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = tween(180),
+                        placementSpec = tween(220),
+                        fadeOutSpec = tween(140)
+                    )
+                ) {
+                    SmallTitle(text = "智能识别与正则规则")
+                }
+            }
+
+            item(key = "smart_regex_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = tween(220),
+                            fadeOutSpec = tween(140)
+                        )
+                        .animateContentSize(animationSpec = tween(200))
+                ) {
+                    ArrowPreference(
+                        title = if (showSmartCapabilities) "收起内置智能识别说明" else "查看内置智能识别说明（${RegexRuleDescriber.builtInCapabilities.size} 项）",
+                        summary = "按场景分组展示：视频号、口令、快递、电话、日程、小程序、网盘与网址清洗",
+                        onClick = { showSmartCapabilities = !showSmartCapabilities }
+                    )
+                    AnimatedVisibility(
+                        visible = showSmartCapabilities,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            RegexRuleDescriber.capabilityGroups.forEach { (groupName, caps) ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = groupName,
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MiuixTheme.colorScheme.primary
+                                    )
+                                    caps.forEach { cap ->
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "${cap.title}（示例：${cap.example}）",
+                                                style = MiuixTheme.textStyles.body2,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MiuixTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = cap.description,
+                                                style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.35.em),
+                                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (regexRules.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        regexRules.forEach { rule ->
+                            val enabled = rule.id !in settings.disabledRuleIds
+                            val isCustom = rule.id in customIds
+                            val readableDesc = RegexRuleDescriber.describeRouteRule(rule)
+                            Column {
+                                SwitchPreference(
+                                    title = if (isCustom) "${rule.name}（自定义正则）" else rule.name,
+                                    summary = readableDesc,
+                                    checked = enabled,
+                                    onCheckedChange = { checked ->
+                                        PortalPrefs.toggleRule(rule.id, checked)
+                                    }
+                                )
+                                if (isCustom) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        Button(
+                                            onClick = { pendingDeleteRule = rule },
+                                            colors = ButtonDefaults.buttonColors(
+                                                color = MiuixTheme.colorScheme.errorContainer
+                                            )
+                                        ) {
+                                            Text(
+                                                text = "删除此规则",
+                                                color = MiuixTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (urlCleanRules.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        Text(
+                            text = "自定义网址清洗规则（${urlCleanRules.size} 条）",
+                            style = MiuixTheme.textStyles.footnote1,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
+                        )
+                        urlCleanRules.forEach { cleanRule ->
+                            Column {
+                                SwitchPreference(
+                                    title = cleanRule.name,
+                                    summary = RegexRuleDescriber.describeUrlCleanRule(cleanRule),
+                                    checked = cleanRule.enabled,
+                                    onCheckedChange = { checked ->
+                                        val updated = urlCleanRules.map {
+                                            if (it.id == cleanRule.id) it.copy(enabled = checked) else it
+                                        }
+                                        PortalPrefs.saveUrlCleanRules(updated)
+                                    }
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            PortalPrefs.saveUrlCleanRules(
+                                                urlCleanRules.filterNot { it.id == cleanRule.id }
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            color = MiuixTheme.colorScheme.errorContainer
+                                        )
+                                    ) {
+                                        Text(
+                                            text = "删除清洗规则",
+                                            color = MiuixTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

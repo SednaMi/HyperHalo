@@ -75,7 +75,8 @@ data class RouteRule(
     val extractGroup: Int = 0,
     val openInFreeform: Boolean? = null,
     val hideWhenUnmatched: Boolean = false,
-    val activityName: String? = null
+    val activityName: String? = null,
+    val description: String = ""
 )
 
 @Serializable
@@ -94,5 +95,6 @@ data class UrlCleanRule(
     val name: String,
     val pattern: String,
     val replacement: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val description: String = ""
 )
