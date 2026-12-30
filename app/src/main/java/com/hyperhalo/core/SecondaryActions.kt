@@ -11,16 +11,21 @@ data class SubAction(
     val label: String,
     val match: RouteMatch,
     val copyBeforeLaunch: String? = null,
-    val copyToast: String? = null
+    val copyToast: String? = null,
+    val preservePayloadType: Boolean = false
 )
 
 /**
  * Pure resolver that decides which secondary actions a hovered dock target offers.
  *  - Image containing a QR code hovering WeChat -> open/scan the decoded QR content in WeChat.
+ *  - Apps exposing multiple ACTION_SEND targets (or a distinct text share action) -> direct share menu.
  */
 object SecondaryActions {
     const val SCHEME_STASH_TRANSFER = "action://stash_transfer"
+    const val MAX_SUB_ACTIONS = 8
     private const val PKG_WECHAT = "com.tencent.mm"
+
+    private val whitespaceRegex = Regex("""\s+""")
 
     private val noSecondaryRuleIds = setOf("bigbang", "stash", "gallery", "calendar")
     private val noSecondarySchemes = setOf(
@@ -70,14 +75,28 @@ object SecondaryActions {
     fun supportsDwell(rule: RouteRule): Boolean =
         isWeChatRule(rule) || isDialRule(rule)
 
+    fun supportsDwell(
+        rule: RouteRule,
+        payload: PortalPayload,
+        shareAppsByPackage: Map<String, ShareTargetScanner.DiscoveredShareApp>
+    ): Boolean {
+        if (rule.id in noSecondaryRuleIds || rule.schemeTemplate in noSecondarySchemes || isCopyRule(rule)) {
+            return false
+        }
+        if (supportsDwell(rule)) return true
+        val targets = shareTargetsFor(rule, payload, shareAppsByPackage)
+        return filterShareTargetsToExpose(rule, payload, targets, emptySet()).isNotEmpty()
+    }
+
     fun resolve(
         parent: RouteMatch,
         payload: PortalPayload,
         qrText: String?,
-        installedPackages: Set<String> = emptySet()
+        installedPackages: Set<String> = emptySet(),
+        shareTargets: List<ShareTargetScanner.ShareActivityTarget> = emptyList()
     ): List<SubAction> {
         val rule = parent.rule
-        if (rule.id in noSecondaryRuleIds || rule.schemeTemplate in noSecondarySchemes) {
+        if (rule.id in noSecondaryRuleIds || rule.schemeTemplate in noSecondarySchemes || isCopyRule(rule)) {
             return emptyList()
         }
         if (isDialRule(rule)) {
@@ -123,14 +142,84 @@ object SecondaryActions {
                 )
             )
         }
-        if (!isWeChatRule(rule)) {
-            return emptyList()
+
+        val result = mutableListOf<SubAction>()
+        if (isWeChatRule(rule) && payload.hasImage) {
+            result += wechatQrActions(qrText, installedPackages)
         }
-        if (!payload.hasImage) {
-            return emptyList()
+
+        val exposedTargets = filterShareTargetsToExpose(rule, payload, shareTargets, installedPackages)
+        if (exposedTargets.isNotEmpty()) {
+            val remaining = (MAX_SUB_ACTIONS - result.size).coerceAtLeast(0)
+            val fallbackQuery = parent.queryText.ifBlank { payload.text.trim() }
+            exposedTargets.take(remaining).forEachIndexed { idx, target ->
+                val shortAct = target.activityName.substringAfterLast('.').ifBlank { "act" }
+                val label = normalizeSubActionLabel(target.label, target.appName)
+                result += SubAction(
+                    id = "share_act_${idx}_$shortAct",
+                    label = label,
+                    match = RouteMatch(
+                        rule = rule.copy(
+                            schemeTemplate = "action://share",
+                            supportsText = rule.supportsText || target.supportsText,
+                            supportsImage = rule.supportsImage || target.supportsImage,
+                            activityName = target.activityName
+                        ),
+                        queryText = fallbackQuery,
+                        confidence = 1f,
+                        reason = label,
+                        manualSelection = true
+                    ),
+                    preservePayloadType = true
+                )
+            }
         }
-        return wechatQrActions(qrText, installedPackages)
+        return result
     }
+
+    private fun shareTargetsFor(
+        rule: RouteRule,
+        payload: PortalPayload,
+        shareAppsByPackage: Map<String, ShareTargetScanner.DiscoveredShareApp>
+    ): List<ShareTargetScanner.ShareActivityTarget> {
+        val pkg = rule.packageName
+        if (pkg.isBlank()) return emptyList()
+        val app = shareAppsByPackage[pkg] ?: return emptyList()
+        return if (payload.hasImage) app.imageActivities else app.textActivities
+    }
+
+    private fun filterShareTargetsToExpose(
+        rule: RouteRule,
+        payload: PortalPayload,
+        shareTargets: List<ShareTargetScanner.ShareActivityTarget>,
+        installedPackages: Set<String>
+    ): List<ShareTargetScanner.ShareActivityTarget> {
+        if (shareTargets.isEmpty()) return emptyList()
+        val filtered = shareTargets.filter { target ->
+            val supportsPayload = if (payload.hasImage) target.supportsImage else target.supportsText
+            supportsPayload && isAppAvailable(target.packageName, installedPackages)
+        }
+        if (filtered.isEmpty()) return emptyList()
+        if (filtered.size >= 2) return filtered
+        if (!payload.hasImage && rule.schemeTemplate != "action://share") {
+            val single = filtered[0]
+            val cleanLabel = single.label.replace(whitespaceRegex, " ").trim()
+            val cleanAppName = single.appName.replace(whitespaceRegex, " ").trim()
+            val cleanRuleName = rule.name.replace(whitespaceRegex, " ").trim()
+            if (cleanLabel.isNotBlank() &&
+                !cleanLabel.equals(cleanAppName, ignoreCase = true) &&
+                !cleanLabel.equals(cleanRuleName, ignoreCase = true)
+            ) {
+                return filtered
+            }
+        }
+        return emptyList()
+    }
+
+    private fun normalizeSubActionLabel(label: String, appName: String): String =
+        label.replace(whitespaceRegex, " ").trim()
+            .ifBlank { appName.replace(whitespaceRegex, " ").trim() }
+            .ifBlank { "分享" }
 
     private fun isAppAvailable(pkg: String, installedPackages: Set<String>): Boolean =
         installedPackages.isEmpty() || pkg.isBlank() || pkg in installedPackages

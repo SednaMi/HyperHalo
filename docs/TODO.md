@@ -44,8 +44,8 @@
 
 ## Feature（计划中的新功能）
 
-- `[ ]` **侧边栏应用列表补全**：读取应用列表，尽量把常用的应用都塞到侧边栏列表里面。（2026-12-29 Dennis 记录）
-- `[ ]` **转发规则进二级菜单**：读取应用注册的转发规则，然后塞到侧边栏应用二级菜单里面。（2026-12-29 Dennis 记录）
+- `[x]` **侧边栏应用列表补全**：新增 [`ShareTargetScanner.kt`](../app/src/main/java/com/hyperhalo/core/ShareTargetScanner.kt) 自动扫描系统 `ACTION_SEND`（`image/*`、`text/plain`）应用并过滤系统工具包，接入 [`IntentRouter.kt`](../app/src/main/java/com/hyperhalo/core/IntentRouter.kt)、[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 与 [`RoutesScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/RoutesScreen.kt)（可开关、可排序，并同步升级已覆盖应用图片分享能力）。（2026-12-30 已实现）
+- `[x]` **转发规则进二级菜单**：按应用归类并排序去重 `ACTION_SEND` 入口，接入 [`SecondaryActions.kt`](../app/src/main/java/com/hyperhalo/core/SecondaryActions.kt) 与 [`HyperFreeformLauncher.kt`](../app/src/main/java/com/hyperhalo/core/HyperFreeformLauncher.kt) 支持精准拉起指定 `ComponentName`；同时重构 [`SecondaryCapsule.kt`](../app/src/main/java/com/hyperhalo/overlay/SecondaryCapsule.kt) 为竖排（1–4 项）/ 双列网格（5–8 项，上限 8）+ 二维命中判定，避免多入口应用拉成一长条气泡。（2026-12-30 已实现）
 - `[ ]` **抓取去重**：抓过的图片如果再抓就不要重复抓了，避免误触。（2026-12-30 Dennis 记录）
 - `[ ]` **智能识别正则规则可读性整理**：现在的正则规则太乱了，给人看不懂；需整理默认规则的命名、分组与说明，让用户能看懂每条规则是干什么的。（2026-12-30 Dennis 记录）
 

@@ -88,6 +88,7 @@ import com.hyperhalo.core.IntentRouter
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.ProcessTextScanner
 import com.hyperhalo.core.RouteRule
+import com.hyperhalo.core.ShareTargetScanner
 import com.hyperhalo.core.TargetKind
 import com.hyperhalo.ui.BuiltInRuleIcons
 import com.hyperhalo.ui.components.SegmentedOptionRow
@@ -196,12 +197,24 @@ fun RoutesScreen(
     val customRules by PortalPrefs.customRules.collectAsState()
 
     var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var discoveredShareApps by remember {
+        mutableStateOf<List<ShareTargetScanner.DiscoveredShareApp>>(emptyList())
+    }
     LaunchedEffect(context) {
-        installedPackages = withContext(Dispatchers.IO) {
-            runCatching {
+        val (pkgs, shareApps) = withContext(Dispatchers.IO) {
+            val installed = runCatching {
                 context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
             }.getOrDefault(emptySet())
+            val scanned = runCatching {
+                ShareTargetScanner.scanNow(context).apps
+            }.getOrDefault(emptyList())
+            installed to scanned
         }
+        installedPackages = pkgs
+        discoveredShareApps = shareApps
+    }
+    val shareAppsByPkg = remember(discoveredShareApps) {
+        discoveredShareApps.associateBy { it.packageName }
     }
 
     var activeTab by remember { mutableStateOf(RoutesTab.SIDEBAR_ORDER) }
@@ -226,7 +239,9 @@ fun RoutesScreen(
     var statusIsError by remember { mutableStateOf(false) }
     var pendingDeleteRule by remember { mutableStateOf<RouteRule?>(null) }
 
-    val allRules = remember(customRules) { IntentRouter.builtInRules + customRules }
+    val allRules = remember(customRules, discoveredShareApps) {
+        IntentRouter.allRules(discoveredShareApps)
+    }
     val customIds = remember(customRules) { customRules.map { it.id }.toSet() }
     var discoveredProcessTextServices by remember {
         mutableStateOf<List<ProcessTextScanner.ProcessTextServiceInfo>>(emptyList())
@@ -248,8 +263,8 @@ fun RoutesScreen(
         }
     }
 
-    val orderedAllRules = remember(settings.ruleOrderIds, customRules) {
-        IntentRouter.orderedRules(settings.ruleOrderIds)
+    val orderedAllRules = remember(settings.ruleOrderIds, customRules, discoveredShareApps) {
+        IntentRouter.orderedRules(settings.ruleOrderIds, discoveredShareApps)
     }
     val visibleOrderedRules = remember(orderedAllRules, settings.disabledRuleIds, installedPackages) {
         orderedAllRules.filter { rule ->
@@ -548,6 +563,9 @@ fun RoutesScreen(
                         BuiltInRuleIcons.cacheKey(context, rule)
                     }
                     val iconBitmap = iconBitmaps[iconCacheKey]
+                    val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
+                        maxOf(it.imageActivities.size, it.textActivities.size)
+                    } ?: 0
                     val caps = buildList {
                         if (rule.supportsText) add("文本")
                         if (rule.supportsImage) add("图片")
@@ -555,6 +573,8 @@ fun RoutesScreen(
                             add(if (rule.hideWhenUnmatched) "正则静默待命" else "正则直达")
                         }
                         if (rule.kind == TargetKind.PROCESS_TEXT) add("文本服务")
+                        if (rule.id.startsWith("share_")) add("系统分享")
+                        if (shareSubCount >= 2) add("二级转发 · $shareSubCount 项")
                     }.joinToString(" · ")
 
                     val activeTranslationY = when {
@@ -1162,6 +1182,9 @@ fun RoutesScreen(
                             val isCustom = rule.id in customIds
                             val installed = rule.packageName.isBlank() || rule.packageName in installedPackages
                             val statusTag = if (installed) "已安装" else "未安装"
+                            val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
+                                maxOf(it.imageActivities.size, it.textActivities.size)
+                            } ?: 0
                             val caps = buildList {
                                 if (rule.supportsText) add("文本")
                                 if (rule.supportsImage) add("图片")
@@ -1169,6 +1192,8 @@ fun RoutesScreen(
                                     add(if (rule.hideWhenUnmatched) "正则静默待命" else "正则直达")
                                 }
                                 if (rule.kind == TargetKind.PROCESS_TEXT) add("文本服务")
+                                if (rule.id.startsWith("share_")) add("系统分享")
+                                if (shareSubCount >= 2) add("二级转发 · $shareSubCount 项")
                             }.joinToString(" · ")
 
                             Column(

@@ -240,7 +240,8 @@ object IntentRouter {
             name = "抖音",
             packageName = "com.ss.android.ugc.aweme",
             category = IntentCategory.MEDIA,
-            schemeTemplate = "snssdk1128://search/result?keyword={q}"
+            schemeTemplate = "snssdk1128://search/result?keyword={q}",
+            supportsImage = true
         ),
         RouteRule(
             id = "bilibili",
@@ -282,7 +283,8 @@ object IntentRouter {
             name = "TapTap",
             packageName = "com.taptap",
             category = IntentCategory.MEDIA,
-            schemeTemplate = "taptap://taptap.cn/search?kw={q}"
+            schemeTemplate = "taptap://taptap.cn/search?kw={q}",
+            supportsImage = true
         ),
         RouteRule(
             id = "pixiv",
@@ -366,14 +368,16 @@ object IntentRouter {
             name = "GitHub",
             packageName = "com.github.android",
             category = IntentCategory.SEARCH,
-            schemeTemplate = "https://github.com/search?q={q}"
+            schemeTemplate = "https://github.com/search?q={q}",
+            supportsImage = true
         ),
         RouteRule(
             id = "alipay",
             name = "支付宝",
             packageName = "com.eg.android.AlipayGphone",
             category = IntentCategory.SEARCH,
-            schemeTemplate = "alipays://platformapi/startapp?appId=20001003&keyword={q}"
+            schemeTemplate = "alipays://platformapi/startapp?appId=20001003&keyword={q}",
+            supportsImage = true
         ),
         RouteRule(
             id = "browser",
@@ -469,15 +473,45 @@ object IntentRouter {
         )
     )
 
-    fun allRules(): List<RouteRule> {
+    fun allRules(
+        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList()
+    ): List<RouteRule> {
         val disabled = PortalPrefs.settings.value.disabledRuleIds
-        return (builtInRules + PortalPrefs.getCustomRules()).map {
-            it.copy(enabled = it.id !in disabled)
+        val baseRules = builtInRules + PortalPrefs.getCustomRules()
+        if (discoveredShareApps.isEmpty()) {
+            return baseRules.map { it.copy(enabled = it.id !in disabled) }
         }
+        val discoveredByPkg = discoveredShareApps.associateBy { it.packageName }
+        val coveredPackages = HashSet<String>(baseRules.size)
+        val merged = ArrayList<RouteRule>(baseRules.size + discoveredShareApps.size)
+        for (rule in baseRules) {
+            val pkg = rule.packageName
+            if (pkg.isNotBlank()) coveredPackages.add(pkg)
+            val discovered = if (rule.kind == TargetKind.APP && pkg.isNotBlank()) {
+                discoveredByPkg[pkg]
+            } else {
+                null
+            }
+            val upgraded = if (discovered != null && !rule.supportsImage && discovered.supportsImage) {
+                rule.copy(supportsImage = true)
+            } else {
+                rule
+            }
+            merged.add(upgraded.copy(enabled = upgraded.id !in disabled))
+        }
+        for (discovered in discoveredShareApps) {
+            if (discovered.packageName.isBlank() || discovered.packageName in coveredPackages) continue
+            val rule = discovered.toRouteRule()
+            merged.add(rule.copy(enabled = rule.id !in disabled))
+        }
+        return merged
     }
 
-    fun orderedRules(customOrder: List<String> = PortalPrefs.settings.value.ruleOrderIds): List<RouteRule> {
-        val rules = allRules()
+    fun orderedRules(
+        customOrder: List<String> = PortalPrefs.settings.value.ruleOrderIds,
+        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList()
+    ): List<RouteRule> {
+        val rules = allRules(discoveredShareApps)
         val byId = rules.associateBy { it.id }
         val ordered = ArrayList<RouteRule>(rules.size)
         val seen = HashSet<String>(rules.size)
@@ -566,10 +600,11 @@ object IntentRouter {
         payload: PortalPayload,
         installedPackages: Set<String>? = null,
         onlyInstalled: Boolean = false,
-        customOrderOverride: List<String>? = null
+        customOrderOverride: List<String>? = null,
+        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList()
     ): List<RouteMatch> {
         val effectiveOrder = customOrderOverride ?: PortalPrefs.settings.value.ruleOrderIds
-        val activeRules = orderedRules(effectiveOrder).filter { it.enabled }
+        val activeRules = orderedRules(effectiveOrder, discoveredShareApps).filter { it.enabled }
         val customCleanRules = PortalPrefs.getUrlCleanRules()
         val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val isImage = payload.type in setOf(
@@ -878,7 +913,8 @@ object IntentRouter {
         items: List<StashItem>,
         installedPackages: Set<String>? = null,
         onlyInstalled: Boolean = false,
-        customOrderOverride: List<String>? = null
+        customOrderOverride: List<String>? = null,
+        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList()
     ): List<RouteMatch> {
         if (items.isEmpty()) return emptyList()
         val mergedText = TransferStationStore.mergeTexts(items)
@@ -896,7 +932,8 @@ object IntentRouter {
                 ),
                 installedPackages = installedPackages,
                 onlyInstalled = onlyInstalled,
-                customOrderOverride = customOrderOverride
+                customOrderOverride = customOrderOverride,
+                discoveredShareApps = discoveredShareApps
             )
         }
         val firstImg = imageItems.first()
@@ -910,7 +947,8 @@ object IntentRouter {
                 ),
                 installedPackages = installedPackages,
                 onlyInstalled = onlyInstalled,
-                customOrderOverride = customOrderOverride
+                customOrderOverride = customOrderOverride,
+                discoveredShareApps = discoveredShareApps
             )
         }
 
@@ -922,7 +960,8 @@ object IntentRouter {
             ),
             installedPackages = installedPackages,
             onlyInstalled = onlyInstalled,
-            customOrderOverride = customOrderOverride
+            customOrderOverride = customOrderOverride,
+            discoveredShareApps = discoveredShareApps
         )
         val imageMatches = matchLocal(
             payload = PortalPayload(
@@ -933,7 +972,8 @@ object IntentRouter {
             ),
             installedPackages = installedPackages,
             onlyInstalled = onlyInstalled,
-            customOrderOverride = customOrderOverride
+            customOrderOverride = customOrderOverride,
+            discoveredShareApps = discoveredShareApps
         )
 
         val highSignalTextReasons = setOf(
@@ -1025,6 +1065,7 @@ object IntentRouter {
         rule.id == "notes" -> "存为小米笔记"
         rule.id == "doubao" || rule.id == "rikkahub" -> "发送到 ${rule.name}"
         rule.id == "dianping" -> "大众点评搜索"
+        rule.schemeTemplate == "action://share" -> if (isImage) "分享图片到 ${rule.name}" else "分享到 ${rule.name}"
         else -> "直达打开"
     }
 

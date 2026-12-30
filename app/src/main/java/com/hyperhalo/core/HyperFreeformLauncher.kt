@@ -1379,7 +1379,8 @@ object HyperFreeformLauncher {
             context = context,
             imageItems = imageItems,
             targetPkg = resolvedPkg,
-            extraText = mergedText
+            extraText = mergedText,
+            explicitActivityName = match.rule.activityName
         )
         if (shareResult == null) {
             Log.w(TAG, "buildMultiImageShareIntent returned null for pkg=$resolvedPkg (images=${imageItems.size}, textLen=${mergedText.length})")
@@ -1574,6 +1575,25 @@ object HyperFreeformLauncher {
         return resolvable(sendIntent)
     }
 
+    private fun applyExplicitOrPrimaryShareComponent(
+        context: Context,
+        intent: Intent,
+        targetPkg: String,
+        explicitActivityName: String?
+    ): Boolean {
+        if (targetPkg.isBlank() || targetPkg == context.packageName) return false
+        if (!explicitActivityName.isNullOrBlank()) {
+            intent.component = ComponentName(targetPkg, explicitActivityName)
+            if (context.packageManager.resolveActivity(intent, 0) != null) {
+                return true
+            }
+            intent.component = null
+        }
+        intent.setPackage(targetPkg)
+        applyDirectShareComponent(context, intent, targetPkg)
+        return false
+    }
+
     private fun applyDirectShareComponent(context: Context, intent: Intent, targetPkg: String) {
         if (intent.component != null || targetPkg.isBlank() || targetPkg == context.packageName) return
         val resolved = runCatching {
@@ -1744,7 +1764,8 @@ object HyperFreeformLauncher {
         context: Context,
         imageItems: List<StashItem>,
         targetPkg: String,
-        extraText: String
+        extraText: String,
+        explicitActivityName: String? = null
     ): MultiImageShareResult? {
         val needsStaticJpegMulti = imageItems.size > 1 &&
             targetPkg in setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
@@ -1787,7 +1808,17 @@ object HyperFreeformLauncher {
             putExtra(Intent.EXTRA_STREAM, uris.first())
             clipData = buildUriClipData("HyperHaloStash", listOf(uris.first()), listOf(singleMime))
             if (extraText.isNotBlank() && !isQqFamily) putExtra(Intent.EXTRA_TEXT, extraText)
-            if (targetPkg == "com.tencent.mm") {
+            val useExplicit = !explicitActivityName.isNullOrBlank() &&
+                targetPkg.isNotBlank() &&
+                targetPkg != context.packageName
+            if (useExplicit && applyExplicitOrPrimaryShareComponent(context, this, targetPkg, explicitActivityName)) {
+                if (targetPkg == "com.tencent.mm" &&
+                    explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI" &&
+                    extraText.isNotBlank()
+                ) {
+                    putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                }
+            } else if (targetPkg == "com.tencent.mm") {
                 if (extraText.isNotBlank()) {
                     putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
                 }
@@ -1817,7 +1848,20 @@ object HyperFreeformLauncher {
         } else {
             val clip = buildUriClipData("HyperHaloStash", uris, mimeTypes.toList())
             val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                if (targetPkg == "com.tencent.mm") {
+                val useExplicit = !explicitActivityName.isNullOrBlank() &&
+                    targetPkg.isNotBlank() &&
+                    targetPkg != context.packageName
+                if (useExplicit) {
+                    type = if (targetPkg == "com.tencent.mm") "image/*" else mime
+                    if (targetPkg == "com.tencent.mm") {
+                        if (explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI" && extraText.isNotBlank()) {
+                            putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                        }
+                    } else if (extraText.isNotBlank() && !isQqFamily) {
+                        putExtra(Intent.EXTRA_TEXT, extraText)
+                    }
+                    component = ComponentName(targetPkg, explicitActivityName!!)
+                } else if (targetPkg == "com.tencent.mm") {
                     // WeChat ShareImgUI rejects ACTION_SEND_MULTIPLE containing EXTRA_TEXT or non-image/* MIME.
                     // Pass caption via our private extra so WeChatScanHook auto-fills the dialog's message box.
                     type = "image/*"
@@ -2101,6 +2145,7 @@ object HyperFreeformLauncher {
                     val (uri, mimeType) = pair
                     val isQqFamily = targetPkg in setOf("com.tencent.mobileqq", "com.tencent.tim")
                     val captionText = match.queryText.ifBlank { payload.text }.trim()
+                    val explicitAct = match.rule.activityName
                     return Intent(Intent.ACTION_SEND).apply {
                         type = mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
@@ -2108,7 +2153,17 @@ object HyperFreeformLauncher {
                         if (captionText.isNotBlank() && !isQqFamily) {
                             putExtra(Intent.EXTRA_TEXT, captionText)
                         }
-                        if (targetPkg == "com.tencent.mm") {
+                        val useExplicit = !explicitAct.isNullOrBlank() &&
+                            targetPkg.isNotBlank() &&
+                            targetPkg != context.packageName
+                        if (useExplicit && applyExplicitOrPrimaryShareComponent(context, this, targetPkg, explicitAct)) {
+                            if (targetPkg == "com.tencent.mm" &&
+                                explicitAct == "com.tencent.mm.ui.tools.ShareImgUI" &&
+                                captionText.isNotBlank()
+                            ) {
+                                putExtra(EXTRA_WECHAT_SHARE_CAPTION, captionText)
+                            }
+                        } else if (targetPkg == "com.tencent.mm") {
                             if (captionText.isNotBlank()) {
                                 putExtra(EXTRA_WECHAT_SHARE_CAPTION, captionText)
                             }
@@ -2127,7 +2182,10 @@ object HyperFreeformLauncher {
             }
         }
 
-        if (payload.type == PayloadType.TEXT && (match.rule.id == "wechat" || resolvedPackage == "com.tencent.mm")) {
+        if (payload.type == PayloadType.TEXT &&
+            match.rule.activityName.isNullOrBlank() &&
+            (match.rule.id == "wechat" || resolvedPackage == "com.tencent.mm")
+        ) {
             val rawCandidate = match.queryText.ifBlank { payload.text }
             val mpLink = SmartEntityExtractor.extractWeChatMiniProgramLink(rawCandidate)
                 ?: SmartEntityExtractor.extractWeChatMiniProgramLink(payload.text)
@@ -2191,7 +2249,7 @@ object HyperFreeformLauncher {
             return calIntent
         }
 
-        if (match.rule.id == "gemini") {
+        if (match.rule.id == "gemini" && match.rule.activityName.isNullOrBlank()) {
             val ptIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
                 type = "text/plain"
                 component = ComponentName(
@@ -2267,8 +2325,12 @@ object HyperFreeformLauncher {
                 putExtra(Intent.EXTRA_TEXT, match.queryText)
                 clipData = ClipData.newPlainText("HyperHalo", match.queryText)
                 if (match.rule.packageName.isNotBlank()) {
-                    setPackage(match.rule.packageName)
-                    applyDirectShareComponent(context, this, match.rule.packageName)
+                    applyExplicitOrPrimaryShareComponent(
+                        context = context,
+                        intent = this,
+                        targetPkg = match.rule.packageName,
+                        explicitActivityName = match.rule.activityName
+                    )
                 }
             }
         }

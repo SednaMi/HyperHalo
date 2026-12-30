@@ -221,4 +221,128 @@ class SecondaryActionsTest {
             )
         )
     }
+
+    @Test
+    fun douyinImageShareTargetsExposeBothSubActionsWithExplicitComponent() {
+        val douyinRule = rule("douyin", IntentCategory.MEDIA, "com.ss.android.ugc.aweme", scheme = "snssdk1128://search/result?keyword={q}")
+            .copy(supportsImage = true)
+        val targets = listOf(
+            ShareTargetScanner.ShareActivityTarget(
+                packageName = "com.ss.android.ugc.aweme",
+                activityName = "com.ss.android.ugc.aweme.share.OpenPlatformShareRealActivity",
+                label = "发布到抖音",
+                appName = "抖音",
+                supportsText = false,
+                supportsImage = true
+            ),
+            ShareTargetScanner.ShareActivityTarget(
+                packageName = "com.ss.android.ugc.aweme",
+                activityName = "com.ss.android.ugc.aweme.share.ui.SystemShareNewActivity",
+                label = "分享给朋友",
+                appName = "抖音",
+                supportsText = false,
+                supportsImage = true
+            )
+        )
+
+        val actions = SecondaryActions.resolve(match(douyinRule), imagePayload, null, shareTargets = targets)
+        assertEquals(listOf("发布到抖音", "分享给朋友"), actions.map { it.label })
+        assertTrue(actions.all { it.preservePayloadType })
+        assertTrue(actions.all { it.match.rule.schemeTemplate == "action://share" })
+        assertEquals(
+            listOf(
+                "com.ss.android.ugc.aweme.share.OpenPlatformShareRealActivity",
+                "com.ss.android.ugc.aweme.share.ui.SystemShareNewActivity"
+            ),
+            actions.map { it.match.rule.activityName }
+        )
+    }
+
+    @Test
+    fun wechatImageWithQrAndShareTargetsPlacesQrFirstAndCapsAtMax() {
+        val manyTargets = (1..10).map { i ->
+            ShareTargetScanner.ShareActivityTarget(
+                packageName = "com.tencent.mm",
+                activityName = "com.tencent.mm.ui.tools.Target$i",
+                label = "入口$i",
+                appName = "微信",
+                supportsText = false,
+                supportsImage = true
+            )
+        }
+
+        val actions = SecondaryActions.resolve(
+            parent = match(wechatRule),
+            payload = imagePayload,
+            qrText = "https://example.com/qr",
+            installedPackages = setOf("com.tencent.mm"),
+            shareTargets = manyTargets
+        )
+        assertEquals(SecondaryActions.MAX_SUB_ACTIONS, actions.size)
+        assertEquals("qr_wechat", actions.first().id)
+        assertFalse(actions.first().preservePayloadType)
+        assertEquals("入口1", actions[1].label)
+        assertTrue(actions[1].preservePayloadType)
+    }
+
+    @Test
+    fun singleImageTargetIsHiddenWhileDistinctTextShareTargetIsExposed() {
+        val appRule = rule("coolapk", IntentCategory.SEARCH, "com.coolapk.market", scheme = "coolmarket://search?q={q}")
+            .copy(supportsImage = true)
+        val singleImage = listOf(
+            ShareTargetScanner.ShareActivityTarget(
+                "com.coolapk.market",
+                "com.coolapk.market.view.feedv8.ShareFeedV8Activity",
+                "分享到酷安",
+                "酷安",
+                supportsText = true,
+                supportsImage = true
+            )
+        )
+        assertTrue(SecondaryActions.resolve(match(appRule), imagePayload, null, shareTargets = singleImage).isEmpty())
+
+        val textActions = SecondaryActions.resolve(match(appRule, "hello"), textPayload, null, shareTargets = singleImage)
+        assertEquals(listOf("分享到酷安"), textActions.map { it.label })
+        assertTrue(textActions.first().preservePayloadType)
+
+        val sameNameTarget = listOf(
+            ShareTargetScanner.ShareActivityTarget(
+                "com.autonavi.minimap",
+                "com.autonavi.map.activity.NewMapActivity",
+                "高德地图",
+                "高德地图",
+                supportsText = true,
+                supportsImage = false
+            )
+        )
+        val amapRule = rule("amap", IntentCategory.NAVIGATION, "com.autonavi.minimap").copy(name = "高德地图")
+        assertTrue(SecondaryActions.resolve(match(amapRule, "地址"), textPayload, null, shareTargets = sameNameTarget).isEmpty())
+    }
+
+    @Test
+    fun supportsDwellOverloadRespectsShareAppsAndExcludesPinnedSlots() {
+        val douyinRule = rule("douyin", IntentCategory.MEDIA, "com.ss.android.ugc.aweme").copy(supportsImage = true)
+        val galleryRule = rule("gallery", IntentCategory.SOCIAL, "com.miui.gallery", scheme = "action://save_gallery")
+        val copyRule = rule("copy", IntentCategory.SOCIAL, "", scheme = "action://copy_text")
+
+        val douyinApp = ShareTargetScanner.DiscoveredShareApp(
+            packageName = "com.ss.android.ugc.aweme",
+            appName = "抖音",
+            ruleId = "share_com_ss_android_ugc_aweme",
+            supportsText = false,
+            supportsImage = true,
+            textActivities = emptyList(),
+            imageActivities = listOf(
+                ShareTargetScanner.ShareActivityTarget("com.ss.android.ugc.aweme", ".A", "发布到抖音", "抖音", false, true),
+                ShareTargetScanner.ShareActivityTarget("com.ss.android.ugc.aweme", ".B", "分享给朋友", "抖音", false, true)
+            )
+        )
+        val byPkg = mapOf(douyinApp.packageName to douyinApp)
+
+        assertTrue(SecondaryActions.supportsDwell(douyinRule, imagePayload, byPkg))
+        assertFalse(SecondaryActions.supportsDwell(douyinRule, textPayload, byPkg))
+        assertFalse(SecondaryActions.supportsDwell(galleryRule, imagePayload, byPkg))
+        assertFalse(SecondaryActions.supportsDwell(copyRule, imagePayload, byPkg))
+        assertFalse(SecondaryActions.supportsDwell(douyinRule, imagePayload, emptyMap()))
+    }
 }

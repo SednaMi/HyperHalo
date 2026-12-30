@@ -10,6 +10,7 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -24,6 +25,64 @@ import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
 /**
+ * Pure layout geometry and 2D hit-testing for [SecondaryCapsule].
+ */
+internal object SecondaryCapsuleLayout {
+    const val MAX_ACTIONS = 8
+
+    data class RectBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+    data class Spec(val columns: Int, val rows: Int, val maxBubbleWidthPx: Int)
+
+    fun resolveSpec(
+        actionCount: Int,
+        availableWidthPx: Int,
+        minTwoColWidthPx: Int,
+        maxSingleColWidthPx: Int,
+        maxTwoColWidthPx: Int
+    ): Spec {
+        val count = actionCount.coerceIn(1, MAX_ACTIONS)
+        val useTwoCols = count >= 5 && availableWidthPx >= minTwoColWidthPx
+        val columns = if (useTwoCols) 2 else 1
+        val rows = (count + columns - 1) / columns
+        val safeAvail = availableWidthPx.coerceAtLeast(1)
+        val maxBubbleWidthPx = minOf(safeAvail, if (useTwoCols) maxTwoColWidthPx else maxSingleColWidthPx)
+        return Spec(columns = columns, rows = rows, maxBubbleWidthPx = maxBubbleWidthPx)
+    }
+
+    fun findNearestChipIndex(rawX: Float, rawY: Float, rects: List<RectBounds>): Int {
+        if (rects.isEmpty()) return -1
+        var bestIdx = 0
+        var bestDistSq = Float.MAX_VALUE
+        var bestCenterDistSq = Float.MAX_VALUE
+        for (i in rects.indices) {
+            val r = rects[i]
+            val dx = when {
+                rawX < r.left -> r.left - rawX
+                rawX > r.right -> rawX - r.right
+                else -> 0f
+            }
+            val dy = when {
+                rawY < r.top -> r.top - rawY
+                rawY > r.bottom -> rawY - r.bottom
+                else -> 0f
+            }
+            val distSq = dx * dx + dy * dy
+            val cx = (r.left + r.right) / 2f
+            val cy = (r.top + r.bottom) / 2f
+            val cdx = rawX - cx
+            val cdy = rawY - cy
+            val centerDistSq = cdx * cdx + cdy * cdy
+            if (distSq < bestDistSq || (distSq == bestDistSq && centerDistSq < bestCenterDistSq)) {
+                bestDistSq = distSq
+                bestCenterDistSq = centerDistSq
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+}
+
+/**
  * Secondary bubble capsule shown next to a dock slot after hovering it for ~0.5s.
  *
  * The pointer session is already captured by the drag, so the capsule window is not touchable;
@@ -35,11 +94,11 @@ internal class SecondaryCapsule(
     private val isDark: Boolean,
     private val dialogFactory: () -> Dialog
 ) {
-    private class Chip(val action: SubAction, val view: TextView, val rect: Rect)
+    private class Chip(val action: SubAction, val view: TextView, val parentRow: View, val rect: Rect)
 
     private val density = context.resources.displayMetrics.density
     private var dialog: Dialog? = null
-    private var contentRow: LinearLayout? = null
+    private var contentContainer: LinearLayout? = null
     private var closingDialog: Dialog? = null
     private var windowAnimator: ValueAnimator? = null
     private val chips = mutableListOf<Chip>()
@@ -74,47 +133,124 @@ internal class SecondaryCapsule(
         onRevealed: (() -> Unit)? = null
     ) {
         dismiss(animate = false)
-        if (actions.isEmpty()) return
-
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }
-        val newChips = actions.map { action ->
-            val tv = TextView(context).apply {
-                text = action.label
-                gravity = Gravity.CENTER
-                typeface = Typeface.DEFAULT_BOLD
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(idleTextColor)
-                maxLines = 1
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                background = GradientDrawable().apply {
-                    setColor(Color.TRANSPARENT)
-                    cornerRadius = dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
-                }
-            }
-            row.addView(
-                tv,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
-            Chip(action, tv, Rect())
-        }
-
-        val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        row.measure(spec, spec)
-        val w = row.measuredWidth
-        val h = row.measuredHeight
-        row.layout(0, 0, w, h)
+        val displayActions = actions.take(SecondaryCapsuleLayout.MAX_ACTIONS)
+        if (displayActions.isEmpty()) return
 
         val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, context.resources)
         val gap = dp(8)
+        val edgeMargin = dp(10)
+        val availableWidthPx = if (capsuleOnLeft) {
+            dockLeft - gap - maxOf(edgeMargin, metrics.leftInset)
+        } else {
+            metrics.width - maxOf(edgeMargin, metrics.rightInset) - (dockRight + gap)
+        }.coerceAtLeast(dp(120))
+
+        val spec = SecondaryCapsuleLayout.resolveSpec(
+            actionCount = displayActions.size,
+            availableWidthPx = availableWidthPx,
+            minTwoColWidthPx = dp(216),
+            maxSingleColWidthPx = dp(188),
+            maxTwoColWidthPx = dp(268)
+        )
+        val isSinglePill = displayActions.size == 1
+        val isTwoCol = spec.columns == 2
+        val containerPad = if (isSinglePill) dp(4) else dp(6)
+        val rowGap = dp(3)
+        val colGap = dp(4)
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(containerPad, containerPad, containerPad, containerPad)
+        }
+
+        val newChips = ArrayList<Chip>(displayActions.size)
+        val chunked = displayActions.chunked(spec.columns)
+        chunked.forEachIndexed { rowIdx, rowActions ->
+            val rowView = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            val rowLp = LinearLayout.LayoutParams(
+                if (isSinglePill) ViewGroup.LayoutParams.WRAP_CONTENT else ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (rowIdx > 0) topMargin = rowGap
+            }
+
+            rowActions.forEachIndexed { colIdx, action ->
+                val cornerRadiusPx = when {
+                    isSinglePill -> dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
+                    isTwoCol -> dp(11).toFloat()
+                    else -> dp(12).toFloat()
+                }
+                val tv = TextView(context).apply {
+                    text = action.label
+                    gravity = when {
+                        isSinglePill || isTwoCol -> Gravity.CENTER
+                        else -> Gravity.START or Gravity.CENTER_VERTICAL
+                    }
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextSize(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        when {
+                            isTwoCol -> 12f
+                            isSinglePill -> 12.5f
+                            else -> 13f
+                        }
+                    )
+                    setTextColor(idleTextColor)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    when {
+                        isSinglePill -> setPadding(dp(12), dp(8), dp(12), dp(8))
+                        isTwoCol -> setPadding(dp(8), dp(8), dp(8), dp(8))
+                        else -> setPadding(dp(12), dp(9), dp(12), dp(9))
+                    }
+                    background = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        cornerRadius = cornerRadiusPx
+                    }
+                }
+                val chipLp = when {
+                    isTwoCol -> LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx > 0) leftMargin = colGap
+                    }
+                    isSinglePill -> LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    else -> LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                rowView.addView(tv, chipLp)
+                newChips += Chip(action, tv, rowView, Rect())
+            }
+
+            if (isTwoCol && rowActions.size < spec.columns) {
+                val spacer = View(context).apply { visibility = View.INVISIBLE }
+                val spacerLp = LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = colGap }
+                rowView.addView(spacer, spacerLp)
+            }
+
+            container.addView(rowView, rowLp)
+        }
+
+        val maxHeightPx = (metrics.height - metrics.topInset - metrics.bottomInset - dp(16))
+            .coerceAtLeast(dp(48))
+        val wSpec = View.MeasureSpec.makeMeasureSpec(spec.maxBubbleWidthPx, View.MeasureSpec.AT_MOST)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST)
+        container.measure(wSpec, hSpec)
+        val w = container.measuredWidth
+        val h = container.measuredHeight
+        container.layout(0, 0, w, h)
+
         val rawX = if (capsuleOnLeft) dockLeft - gap - w else dockRight + gap
         val x = rawX.coerceIn(dp(8), (metrics.width - dp(8) - w).coerceAtLeast(dp(8)))
         val minY = metrics.topInset + dp(4)
@@ -123,7 +259,13 @@ internal class SecondaryCapsule(
 
         newChips.forEach { chip ->
             val v = chip.view
-            chip.rect.set(x + v.left, y + v.top, x + v.right, y + v.bottom)
+            val rowParent = chip.parentRow
+            chip.rect.set(
+                x + rowParent.left + v.left,
+                y + rowParent.top + v.top,
+                x + rowParent.left + v.right,
+                y + rowParent.top + v.bottom
+            )
         }
         chips += newChips
         bounds.set(x, y, x + w, y + h)
@@ -134,7 +276,7 @@ internal class SecondaryCapsule(
 
         val dlg = dialogFactory()
         dlg.setContentView(
-            row,
+            container,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         dlg.window?.let { win ->
@@ -158,10 +300,10 @@ internal class SecondaryCapsule(
             }
         }
         dialog = dlg
-        contentRow = row
+        contentContainer = container
         runCatching { dlg.show() }.onFailure {
             dialog = null
-            contentRow = null
+            contentContainer = null
             chips.clear()
             return
         }
@@ -202,7 +344,7 @@ internal class SecondaryCapsule(
     fun updatePointer(rawX: Float, rawY: Float): Boolean {
         if (!isShowing) return false
         val padX = dp(18)
-        val padY = dp(28)
+        val padY = dp(20)
         val inside = rawX >= bounds.left - padX && rawX <= bounds.right + padX &&
             rawY >= bounds.top - padY && rawY <= bounds.bottom + padY
         if (!inside) {
@@ -213,11 +355,14 @@ internal class SecondaryCapsule(
             }
             return false
         }
-        val nearest = chips.minByOrNull { chip ->
-            val cx = (chip.rect.left + chip.rect.right) / 2f
-            kotlin.math.abs(rawX - cx)
-        }
-        setHighlight(nearest)
+        val nearestIdx = SecondaryCapsuleLayout.findNearestChipIndex(
+            rawX = rawX,
+            rawY = rawY,
+            rects = chips.map { c ->
+                SecondaryCapsuleLayout.RectBounds(c.rect.left, c.rect.top, c.rect.right, c.rect.bottom)
+            }
+        )
+        setHighlight(chips.getOrNull(nearestIdx))
         return true
     }
 
@@ -307,7 +452,7 @@ internal class SecondaryCapsule(
 
         val dlg = dialog ?: return
         dialog = null
-        contentRow = null
+        contentContainer = null
 
         if (!animate || !dlg.isShowing) {
             runCatching { dlg.dismiss() }

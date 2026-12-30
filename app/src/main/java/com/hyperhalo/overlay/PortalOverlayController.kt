@@ -94,6 +94,7 @@ import com.hyperhalo.core.QrCodeDecoder
 import com.hyperhalo.core.RouteRule
 import com.hyperhalo.core.ScreenBackdropSampler
 import com.hyperhalo.core.SecondaryActions
+import com.hyperhalo.core.ShareTargetScanner
 import com.hyperhalo.core.StashItem
 import com.hyperhalo.core.StashItemKind
 import com.hyperhalo.core.SubAction
@@ -441,6 +442,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     init {
         PortalPrefs.init(appContext)
         TransferStationStore.init(appContext)
+        ShareTargetScanner.warmUpAsync(appContext)
         appContext.registerComponentCallbacks(configObserver)
         TransferStationStore.addListener(stashListener)
         syncStashObserverRegistration(TransferStationStore.count() > 0)
@@ -1140,8 +1142,20 @@ class PortalOverlayController private constructor(private val appContext: Contex
             imagePath = firstImg?.imagePath
         )
         val installedPkgs = getInstalledPackagesCached()
-        val matches = IntentRouter.matchBatch(stashItems, installedPkgs, onlyInstalled = true)
-            .ifEmpty { IntentRouter.matchBatch(stashItems, installedPkgs, onlyInstalled = false) }
+        val shareSnapshot = ShareTargetScanner.getSnapshotCached(appContext)
+        val matches = IntentRouter.matchBatch(
+            stashItems,
+            installedPkgs,
+            onlyInstalled = true,
+            discoveredShareApps = shareSnapshot.apps
+        ).ifEmpty {
+            IntentRouter.matchBatch(
+                stashItems,
+                installedPkgs,
+                onlyInstalled = false,
+                discoveredShareApps = shareSnapshot.apps
+            )
+        }
         val pinnedMatches = IntentRouter.pinnedUtilityMatches(representativePayload)
             .filterNot { SecondaryActions.isStashRule(it.rule) }
             .let { list -> if (hasText) list else list.filterNot { SecondaryActions.isCopyRule(it.rule) } }
@@ -2110,8 +2124,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
             },
             onSelectionChanged = { selectedItems ->
                 if (!dismissing && dockDialog === dDialog && selectedItems.isNotEmpty()) {
-                    val updatedMatches = IntentRouter.matchBatch(selectedItems, installedPkgs, onlyInstalled = true)
-                        .ifEmpty { IntentRouter.matchBatch(selectedItems, installedPkgs, onlyInstalled = false) }
+                    val updatedMatches = IntentRouter.matchBatch(
+                        selectedItems,
+                        installedPkgs,
+                        onlyInstalled = true,
+                        discoveredShareApps = shareSnapshot.apps
+                    ).ifEmpty {
+                        IntentRouter.matchBatch(
+                            selectedItems,
+                            installedPkgs,
+                            onlyInstalled = false,
+                            discoveredShareApps = shareSnapshot.apps
+                        )
+                    }
                     rebuildTransferDockIcons(updatedMatches)
                     dockScroll.scrollTo(0, 0)
                     val selectedHasText = selectedItems.any { it.text.isNotBlank() }
@@ -2880,9 +2905,21 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val isDark = isSystemDarkMode()
 
         val installedPkgs = getInstalledPackagesCached()
+        val shareSnapshot = ShareTargetScanner.getSnapshotCached(appContext)
         var activePayload = payload
-        val matches = IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = true)
-            .ifEmpty { IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = false) }
+        val matches = IntentRouter.matchLocal(
+            activePayload,
+            installedPkgs,
+            onlyInstalled = true,
+            discoveredShareApps = shareSnapshot.apps
+        ).ifEmpty {
+            IntentRouter.matchLocal(
+                activePayload,
+                installedPkgs,
+                onlyInstalled = false,
+                discoveredShareApps = shareSnapshot.apps
+            )
+        }
         val pinnedMatches = IntentRouter.pinnedUtilityMatches(activePayload)
         val hasPinnedZone = pinnedMatches.isNotEmpty()
         var latestMatchesById: Map<String, RouteMatch> = matches.associateBy { it.rule.id }
@@ -3294,8 +3331,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                         type = PayloadType.TEXT,
                                         text = effectiveText
                                     )
-                                    val updatedMatches = IntentRouter.matchLocal(nextPayload, installedPkgs, onlyInstalled = true)
-                                        .ifEmpty { IntentRouter.matchLocal(nextPayload, installedPkgs, onlyInstalled = false) }
+                                    val updatedMatches = IntentRouter.matchLocal(
+                                        nextPayload,
+                                        installedPkgs,
+                                        onlyInstalled = true,
+                                        discoveredShareApps = shareSnapshot.apps
+                                    ).ifEmpty {
+                                        IntentRouter.matchLocal(
+                                            nextPayload,
+                                            installedPkgs,
+                                            onlyInstalled = false,
+                                            discoveredShareApps = shareSnapshot.apps
+                                        )
+                                    }
                                     latestMatchesById = updatedMatches.associateBy { it.rule.id }
                                     val nextIds = updatedMatches.map { it.rule.id }
                                     if (nextIds != currentDockRuleIds) {
@@ -3427,8 +3475,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                     anchorCharOffset = -1,
                                     anchorParagraphRatio = -1f
                                 )
-                                val ocrMatches = IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = true)
-                                    .ifEmpty { IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = false) }
+                                val ocrMatches = IntentRouter.matchLocal(
+                                    activePayload,
+                                    installedPkgs,
+                                    onlyInstalled = true,
+                                    discoveredShareApps = shareSnapshot.apps
+                                ).ifEmpty {
+                                    IntentRouter.matchLocal(
+                                        activePayload,
+                                        installedPkgs,
+                                        onlyInstalled = false,
+                                        discoveredShareApps = shareSnapshot.apps
+                                    )
+                                }
                                 val ocrPinnedMatches = IntentRouter.pinnedTextMatches(activePayload)
                                 latestMatchesById = (ocrMatches + ocrPinnedMatches).associateBy { it.rule.id }
                                 currentDockRuleIds = ocrMatches.map { it.rule.id }
@@ -3484,8 +3543,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                     anchorCharOffset = -1,
                                     anchorParagraphRatio = -1f
                                 )
-                                val ocrMatches = IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = true)
-                                    .ifEmpty { IntentRouter.matchLocal(activePayload, installedPkgs, onlyInstalled = false) }
+                                val ocrMatches = IntentRouter.matchLocal(
+                                    activePayload,
+                                    installedPkgs,
+                                    onlyInstalled = true,
+                                    discoveredShareApps = shareSnapshot.apps
+                                ).ifEmpty {
+                                    IntentRouter.matchLocal(
+                                        activePayload,
+                                        installedPkgs,
+                                        onlyInstalled = false,
+                                        discoveredShareApps = shareSnapshot.apps
+                                    )
+                                }
                                 val ocrPinnedMatches = IntentRouter.pinnedTextMatches(activePayload)
                                 latestMatchesById = (ocrMatches + ocrPinnedMatches).associateBy { it.rule.id }
                                 currentDockRuleIds = ocrMatches.map { it.rule.id }
@@ -4522,8 +4592,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     if (mergedText.isNotBlank() && mergedText != activePayload.text) {
                         activePayload = activePayload.copy(text = mergedText)
                     }
-                    val refreshedMatches = IntentRouter.matchBatch(collectedItems, installedPkgs, onlyInstalled = true)
-                        .ifEmpty { IntentRouter.matchBatch(collectedItems, installedPkgs, onlyInstalled = false) }
+                    val refreshedMatches = IntentRouter.matchBatch(
+                        collectedItems,
+                        installedPkgs,
+                        onlyInstalled = true,
+                        discoveredShareApps = shareSnapshot.apps
+                    ).ifEmpty {
+                        IntentRouter.matchBatch(
+                            collectedItems,
+                            installedPkgs,
+                            onlyInstalled = false,
+                            discoveredShareApps = shareSnapshot.apps
+                        )
+                    }
                     val refreshedPinned = if (!hadTextBefore && !isIncomingImage) {
                         IntentRouter.pinnedTextMatches(activePayload)
                     } else {
@@ -4968,14 +5049,23 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     dismissing = true
                     setPointerSessionActive(false)
                     dragCard.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                    val payloadToRun = activePayload.copy(type = PayloadType.TEXT)
+                    val snapshotCollected = collectedItems.toList()
+                    val payloadToRun = if (sub.preservePayloadType) {
+                        activePayload
+                    } else {
+                        activePayload.copy(type = PayloadType.TEXT)
+                    }
                     sub.copyBeforeLaunch?.let { text ->
                         HyperFreeformLauncher.copyTextReliably(appContext, text)
                         val toast = sub.copyToast?.takeIf { it.isNotBlank() } ?: "内容已复制"
                         SystemToastHelper.show(appContext, toast)
                     }
                     val finishSubLaunch: () -> Unit = {
-                        HyperFreeformLauncher.launchMatch(appContext, sub.match, payloadToRun)
+                        if (sub.preservePayloadType && snapshotCollected.size > 1) {
+                            HyperFreeformLauncher.launchStashItems(appContext, sub.match, snapshotCollected)
+                        } else {
+                            HyperFreeformLauncher.launchMatch(appContext, sub.match, payloadToRun)
+                        }
                         dismissOverlayImmediate()
                     }
                     val dragAlpha = pDialog.window?.attributes?.alpha ?: 1f
@@ -5048,11 +5138,31 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dockTargets = dockTargets,
             onSmartSideChanged = expandOrSwitchDock,
             onDropTarget = insertAndExecute,
+            supportsDwellFor = { target ->
+                !dismissing &&
+                    bigBangController == null &&
+                    SecondaryActions.supportsDwell(
+                        target.match.rule,
+                        activePayload,
+                        shareSnapshot.activitiesByPackage
+                    )
+            },
             subActionsFor = { target ->
                 if (dismissing || bigBangController != null) {
                     emptyList()
                 } else {
-                    SecondaryActions.resolve(target.match, activePayload, qrText, installedPkgs)
+                    val shareTargets = shareSnapshot.activitiesByPackage[target.match.rule.packageName]
+                        ?.let { app ->
+                            if (activePayload.hasImage) app.imageActivities else app.textActivities
+                        }
+                        .orEmpty()
+                    SecondaryActions.resolve(
+                        parent = target.match,
+                        payload = activePayload,
+                        qrText = qrText,
+                        installedPackages = installedPkgs,
+                        shareTargets = shareTargets
+                    )
                 }
             },
             onSubAction = runSubAction,
@@ -5751,6 +5861,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private val dockTargets: List<DockTarget>,
         private val onSmartSideChanged: (PortalSide) -> Unit,
         private val onDropTarget: (DockTarget) -> Unit,
+        private val supportsDwellFor: (DockTarget) -> Boolean,
         private val subActionsFor: (DockTarget) -> List<SubAction>,
         private val onSubAction: (SubAction) -> Unit,
         private val canMorphCopyToStash: (DockTarget) -> Boolean = { false },
@@ -6088,7 +6199,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 return
             }
             if (target.isPinned) return
-            if (!SecondaryActions.supportsDwell(target.match.rule)) return
+            if (!supportsDwellFor(target)) return
             dwellTarget = target
             dwellElapsed = false
             mainHandler.postDelayed(dwellRunnable, CAPSULE_DWELL_MS)

@@ -508,4 +508,69 @@ class IntentRouterTest {
         assertEquals(listOf("bigbang", "copy"), IntentRouter.pinnedTextMatches(mixed).map { it.rule.id })
         assertTrue(SecondaryActions.isImagePayload(mixed))
     }
+
+    @Test
+    fun allRulesAndMatchLocal_integrateDiscoveredShareAppsWithoutDuplicatingBuiltIns() {
+        val discovered = listOf(
+            ShareTargetScanner.DiscoveredShareApp(
+                packageName = "com.discord",
+                appName = "Discord",
+                ruleId = "share_com_discord",
+                supportsText = true,
+                supportsImage = true,
+                textActivities = emptyList(),
+                imageActivities = emptyList()
+            ),
+            ShareTargetScanner.DiscoveredShareApp(
+                packageName = "com.tencent.mm",
+                appName = "微信",
+                ruleId = "share_com_tencent_mm",
+                supportsText = true,
+                supportsImage = true,
+                textActivities = emptyList(),
+                imageActivities = emptyList()
+            ),
+            ShareTargetScanner.DiscoveredShareApp(
+                packageName = "com.zhihu.android",
+                appName = "知乎",
+                ruleId = "share_com_zhihu_android",
+                supportsText = true,
+                supportsImage = true,
+                textActivities = emptyList(),
+                imageActivities = emptyList()
+            )
+        )
+
+        val rules = IntentRouter.allRules(discovered)
+        assertTrue(rules.any { it.id == "share_com_discord" })
+        // Built-in WeChat is not duplicated
+        assertEquals(1, rules.count { it.packageName == "com.tencent.mm" && it.kind == TargetKind.APP })
+        // Built-in Zhihu gets upgraded to supportsImage = true when discovered share target supports images
+        assertTrue(rules.first { it.id == "zhihu" }.supportsImage)
+        // Douyin / Alipay / GitHub / TapTap built-in image support enabled
+        assertTrue(rules.first { it.id == "douyin" }.supportsImage)
+        assertTrue(rules.first { it.id == "alipay" }.supportsImage)
+        assertTrue(rules.first { it.id == "github" }.supportsImage)
+        assertTrue(rules.first { it.id == "taptap" }.supportsImage)
+
+        val imageMatches = IntentRouter.matchLocal(
+            payload = PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.jpg"),
+            installedPackages = setOf("com.discord", "com.zhihu.android"),
+            onlyInstalled = true,
+            customOrderOverride = listOf("share_com_discord", "zhihu"),
+            discoveredShareApps = discovered
+        )
+        assertEquals("share_com_discord", imageMatches.first().rule.id)
+        assertEquals("zhihu", imageMatches[1].rule.id)
+
+        withDisabledRules("share_com_discord") {
+            val filtered = IntentRouter.matchLocal(
+                payload = PortalPayload(type = PayloadType.IMAGE, imagePath = "/tmp/sample.jpg"),
+                installedPackages = setOf("com.discord"),
+                onlyInstalled = true,
+                discoveredShareApps = discovered
+            )
+            assertTrue(filtered.none { it.rule.id == "share_com_discord" })
+        }
+    }
 }
