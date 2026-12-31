@@ -4,10 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -43,8 +46,9 @@ object RegionGifRecorder {
     )
 
     const val MAX_GIF_EDGE = 420
-    private const val MAX_FRAMES = 20
+    private const val MAX_FRAMES = 36
     private const val MIN_FRAMES = 2
+    private const val MAX_MP4_BYTES = 24L * 1024L * 1024L
     private const val PIXEL_FORMAT_RGBA_8888 = 1
     private const val PIXEL_FORMAT_RGBX_8888 = 2
     private const val FRAME_TIMEOUT_SEC = 4L
@@ -52,6 +56,62 @@ object RegionGifRecorder {
     private val watchdogExecutor = ScheduledThreadPoolExecutor(1) { r ->
         Thread(r, "HyperHalo-GifRecWatchdog").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
+
+    internal fun computeScreenrecordSize(
+        screenW: Int,
+        screenH: Int,
+        maxLongEdge: Int = 1280
+    ): Pair<Int, Int> {
+        if (screenW <= 0 || screenH <= 0) return 544 to 960
+        val longest = max(screenW, screenH)
+        var scale = 1f
+        if (longest > 1600) {
+            scale = 0.5f
+        }
+        if (longest * scale > maxLongEdge) {
+            scale = maxLongEdge.toFloat() / longest.toFloat()
+        }
+        val alignedW = (((screenW * scale).roundToInt()) / 16 * 16).coerceAtLeast(160)
+        val alignedH = (((screenH * scale).roundToInt()) / 16 * 16).coerceAtLeast(160)
+        return alignedW to alignedH
+    }
+
+    internal fun mapScreenRectToVideoCrop(
+        screenRectLeft: Int,
+        screenRectTop: Int,
+        screenRectRight: Int,
+        screenRectBottom: Int,
+        screenW: Int,
+        screenH: Int,
+        videoW: Int,
+        videoH: Int
+    ): IntArray {
+        if (screenW <= 0 || screenH <= 0 || videoW <= 0 || videoH <= 0) {
+            return intArrayOf(0, 0, max(1, videoW), max(1, videoH))
+        }
+        val sx = videoW.toFloat() / screenW.toFloat()
+        val sy = videoH.toFloat() / screenH.toFloat()
+        val left = (screenRectLeft * sx).roundToInt().coerceIn(0, max(0, videoW - 2))
+        val top = (screenRectTop * sy).roundToInt().coerceIn(0, max(0, videoH - 2))
+        val right = (screenRectRight * sx).roundToInt().coerceIn(left + 1, videoW)
+        val bottom = (screenRectBottom * sy).roundToInt().coerceIn(top + 1, videoH)
+        return intArrayOf(left, top, right, bottom)
+    }
+
+    internal fun selectFrameIndices(totalFrames: Int, maxFrames: Int = 32): IntArray {
+        if (totalFrames <= 0 || maxFrames <= 0) return IntArray(0)
+        if (totalFrames <= maxFrames) {
+            return IntArray(totalFrames) { it }
+        }
+        if (maxFrames == 1) return intArrayOf(0)
+        val out = IntArray(maxFrames)
+        for (i in 0 until maxFrames) {
+            out[i] = ((i.toLong() * (totalFrames - 1).toLong()) / (maxFrames - 1).toLong())
+                .toInt()
+                .coerceIn(0, totalFrames - 1)
+        }
+        return out
+    }
 
     internal fun parseScreencapHeader(prefix16: ByteArray, totalBytes: Long = -1L): RawFrameHeader? {
         if (prefix16.size < 12) return null
@@ -163,12 +223,32 @@ object RegionGifRecorder {
     suspend fun recordRegionToGif(
         context: Context,
         screenRect: Rect,
-        durationMs: Long = 1800L,
-        targetFps: Int = 10,
+        durationMs: Long = 2000L,
+        targetFps: Int = 15,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
         onProgress: (Float) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val safeDuration = durationMs.coerceIn(800L, 4000L)
+
+            // Primary path: single hardware H.264 `screenrecord` -> sequential frame decode (15-20 FPS).
+            if (screenWidth > 0 && screenHeight > 0) {
+                val hwFile = recordViaScreenrecord(
+                    context = context,
+                    screenRect = screenRect,
+                    screenW = screenWidth,
+                    screenH = screenHeight,
+                    durationMs = safeDuration,
+                    onProgress = onProgress
+                )
+                if (hwFile != null && hwFile.isFile && hwFile.length() > 0L) {
+                    onProgress(1f)
+                    return@runCatching hwFile
+                }
+            }
+
+            // Fallback path: per-frame raw `screencap`
             val intervalMs = (1000L / targetFps.coerceIn(4, 15)).coerceAtLeast(65L)
             val startAt = SystemClock.uptimeMillis()
             val endAt = startAt + safeDuration
@@ -248,6 +328,224 @@ object RegionGifRecorder {
             }
             onProgress(1f)
             outFile
+        }
+    }
+
+    private suspend fun recordViaScreenrecord(
+        context: Context,
+        screenRect: Rect,
+        screenW: Int,
+        screenH: Int,
+        durationMs: Long,
+        onProgress: (Float) -> Unit
+    ): File? {
+        val (recW, recH) = computeScreenrecordSize(screenW, screenH)
+        val sec = max(2, ((durationMs + 500L) / 1000L).toInt()).coerceAtMost(5)
+        val token = "${android.os.Process.myPid()}_${System.nanoTime()}"
+        val remoteMp4 = "/data/local/tmp/hh_gif_$token.mp4"
+        val localMp4 = File(context.cacheDir, "gif_rec_$token.mp4")
+        val script = "f='$remoteMp4'; rm -f \"\$f\"; " +
+            "screenrecord --size ${recW}x${recH} --bit-rate 4000000 --time-limit $sec \"\$f\" >/dev/null 2>&1; " +
+            "[ -s \"\$f\" ] && cat \"\$f\"; rm -f \"\$f\""
+
+        try {
+            val recordOk = coroutineScope {
+                val progressJob = launch {
+                    val startAt = SystemClock.uptimeMillis()
+                    while (true) {
+                        val elapsed = SystemClock.uptimeMillis() - startAt
+                        val frac = ((elapsed.toFloat() / (sec * 1000f)) * 0.72f).coerceIn(0f, 0.72f)
+                        onProgress(frac)
+                        if (frac >= 0.72f) break
+                        delay(60L)
+                    }
+                }
+                val ok = try {
+                    streamCommandOutputToFile(script, localMp4, (sec + 5).toLong(), MAX_MP4_BYTES)
+                } finally {
+                    progressJob.cancel()
+                }
+                ok
+            }
+            if (!recordOk || !localMp4.isFile || localMp4.length() < 4096L) return null
+            onProgress(0.75f)
+
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(localMp4.absolutePath)
+                val videoDurMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()?.takeIf { it > 0L } ?: durationMs
+                val videoW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull()?.takeIf { it > 0 } ?: recW
+                val videoH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull()?.takeIf { it > 0 } ?: recH
+                val totalFrames = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                    ?.toIntOrNull() ?: 0
+
+                val crop = mapScreenRectToVideoCrop(
+                    screenRect.left, screenRect.top, screenRect.right, screenRect.bottom,
+                    screenW, screenH, videoW, videoH
+                )
+                val cropL = crop[0]
+                val cropT = crop[1]
+                val cropW = (crop[2] - crop[0]).coerceAtLeast(1)
+                val cropH = (crop[3] - crop[1]).coerceAtLeast(1)
+                val (outW, outH) = computeScaledDimensions(cropW, cropH, MAX_GIF_EDGE)
+
+                val extracted = ArrayList<Pair<Pair<Int, Int>, IntArray>>(32)
+                if (totalFrames >= 4) {
+                    val selected = selectFrameIndices(totalFrames, maxFrames = 32)
+                    val selectedSet = selected.toHashSet()
+                    val batchSize = 8
+                    var idx = 0
+                    while (idx < totalFrames) {
+                        val end = minOf(totalFrames, idx + batchSize)
+                        val needAny = (idx until end).any { it in selectedSet }
+                        if (needAny) {
+                            val bitmaps = runCatching {
+                                retriever.getFramesAtIndex(idx, end - idx)
+                            }.getOrNull() ?: break
+                            for (offset in bitmaps.indices) {
+                                val bmp = bitmaps[offset] ?: continue
+                                try {
+                                    if ((idx + offset) in selectedSet) {
+                                        cropAndScaleBitmapToArgb(bmp, cropL, cropT, cropW, cropH, outW, outH)?.let { px ->
+                                            extracted += (outW to outH) to px
+                                        }
+                                    }
+                                } finally {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            }
+                            onProgress(0.75f + 0.16f * (end.toFloat() / totalFrames.toFloat()))
+                        }
+                        idx = end
+                    }
+                }
+
+                // Fallback to OPTION_CLOSEST timestamp seeks if getFramesAtIndex was unsupported/sparse
+                if (extracted.size < 4) {
+                    extracted.clear()
+                    val sampleCount = 24
+                    for (i in 0 until sampleCount) {
+                        val timeUs = ((i.toLong() * videoDurMs * 1000L) / sampleCount.toLong())
+                        val bmp = runCatching {
+                            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                        }.getOrNull() ?: continue
+                        try {
+                            cropAndScaleBitmapToArgb(bmp, cropL, cropT, cropW, cropH, outW, outH)?.let { px ->
+                                extracted += (outW to outH) to px
+                            }
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
+                }
+
+                if (extracted.size < MIN_FRAMES) return null
+                val perFrameDelayMs = (videoDurMs.toFloat() / extracted.size.toFloat())
+                    .roundToInt()
+                    .coerceIn(40, 120)
+                val frames = extracted.map { (dims, pixels) ->
+                    CapturedFrame(dims.first, dims.second, pixels, perFrameDelayMs)
+                }
+                val gifFrames = deduplicateAndCheckMotion(frames)
+                    ?: error("选中区域未检测到动态画面")
+
+                onProgress(0.94f)
+                val outDir = PortalBridgeProvider.captureDir(context)
+                PortalBridgeProvider.pruneOldCaptures(outDir)
+                val outFile = File(outDir, "rec_gif_${System.currentTimeMillis()}.gif")
+                val encoded = FileOutputStream(outFile).use { fos ->
+                    SimpleGifEncoder.encode(gifFrames, fos, loopCount = 0)
+                }
+                if (!encoded || !outFile.isFile || outFile.length() <= 0L) {
+                    runCatching { outFile.delete() }
+                    return null
+                }
+                return outFile
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } catch (err: IllegalStateException) {
+            throw err
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { localMp4.delete() }
+        }
+    }
+
+    private fun cropAndScaleBitmapToArgb(
+        src: Bitmap,
+        cropL: Int,
+        cropT: Int,
+        cropW: Int,
+        cropH: Int,
+        outW: Int,
+        outH: Int
+    ): IntArray? {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+        val safeL = cropL.coerceIn(0, src.width - 1)
+        val safeT = cropT.coerceIn(0, src.height - 1)
+        val safeW = cropW.coerceIn(1, src.width - safeL)
+        val safeH = cropH.coerceIn(1, src.height - safeT)
+        val cropped = Bitmap.createBitmap(src, safeL, safeT, safeW, safeH)
+        val scaled = if (cropped.width == outW && cropped.height == outH) {
+            cropped
+        } else {
+            Bitmap.createScaledBitmap(cropped, outW, outH, true)
+        }
+        return try {
+            val pixels = IntArray(outW * outH)
+            scaled.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+            pixels
+        } finally {
+            if (scaled !== cropped && !scaled.isRecycled) scaled.recycle()
+            if (!cropped.isRecycled) cropped.recycle()
+        }
+    }
+
+    private fun streamCommandOutputToFile(
+        cmd: String,
+        dest: File,
+        timeoutSec: Long,
+        maxBytes: Long
+    ): Boolean {
+        var process: Process? = null
+        return try {
+            val proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(false)
+                .start()
+            process = proc
+            val timedOut = AtomicBoolean(false)
+            val killTask = watchdogExecutor.schedule({
+                timedOut.set(true)
+                runCatching { proc.destroyForcibly() }
+            }, timeoutSec, TimeUnit.SECONDS)
+            try {
+                var total = 0L
+                val buf = ByteArray(16 * 1024)
+                FileOutputStream(dest).use { fos ->
+                    proc.inputStream.use { input ->
+                        while (!timedOut.get()) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) return false
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                }
+                val finished = proc.waitFor(1000, TimeUnit.MILLISECONDS)
+                !timedOut.get() && finished && proc.exitValue() == 0 && total > 0L
+            } finally {
+                killTask.cancel(false)
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { process?.destroyForcibly() }
         }
     }
 

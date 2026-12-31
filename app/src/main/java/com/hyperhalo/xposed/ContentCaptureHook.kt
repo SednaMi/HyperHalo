@@ -2486,6 +2486,12 @@ object ContentCaptureHook {
                 // Fast-path: reuse fresh pre-extracted bridge media (0ms) instead of re-extracting!
                 val alreadyReady = findReusablePreExtractedMedia(pkgName, view, eventDownTime, hitX, hitY, density)
                 if (alreadyReady != null) {
+                    val upgradeViewRef = if (alreadyReady.payloadType == PayloadType.IMAGE && !isXPkg) {
+                        WeakReference(view)
+                    } else {
+                        null
+                    }
+                    val preReadyPath = alreadyReady.imagePath
                     mediaSignalExecutor.execute {
                         if (isXPkg) {
                             XposedReflect.logInfo(
@@ -2507,6 +2513,27 @@ object ContentCaptureHook {
                             touchY = touchY,
                             requireCharge = requireCharge
                         )
+                        // Upgrade pre-extracted offline thumbnail in place to full-res original if available.
+                        val uv = upgradeViewRef?.get()
+                        if (uv != null) {
+                            val seq = mediaTokenSeq.incrementAndGet()
+                            val isCancelled: () -> Boolean = { mediaTokenSeq.get() != seq }
+                            val origPath = tryWriteStaticOriginalViaBridge(appCtx, uv, isCancelled)
+                            if (origPath != null && origPath != preReadyPath) {
+                                sendToPortal(
+                                    context = appCtx,
+                                    type = PayloadType.IMAGE,
+                                    text = "",
+                                    imagePath = origPath,
+                                    sourcePkg = pkgName,
+                                    side = side,
+                                    touchX = touchX,
+                                    touchY = touchY,
+                                    requireCharge = requireCharge,
+                                    anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                )
+                            }
+                        }
                     }
                     return true
                 }
@@ -2610,6 +2637,25 @@ object ContentCaptureHook {
                                         touchY = touchY,
                                         requireCharge = requireCharge
                                     )
+                                    if (reused.payloadType == PayloadType.IMAGE && !isXPkg) {
+                                        val seq = mediaTokenSeq.incrementAndGet()
+                                        val isCancelled: () -> Boolean = { mediaTokenSeq.get() != seq }
+                                        val origPath = tryWriteStaticOriginalViaBridge(appCtx, vCheck, isCancelled)
+                                        if (origPath != null && origPath != reused.imagePath) {
+                                            sendToPortal(
+                                                context = appCtx,
+                                                type = PayloadType.IMAGE,
+                                                text = "",
+                                                imagePath = origPath,
+                                                sourcePkg = pkgName,
+                                                side = side,
+                                                touchX = touchX,
+                                                touchY = touchY,
+                                                requireCharge = requireCharge,
+                                                anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                            )
+                                        }
+                                    }
                                     return@execute
                                 }
                                 if (!completed && (isLivePkg || isXPkg)) {
@@ -4422,7 +4468,11 @@ object ContentCaptureHook {
                 }
                 if (!relayed && deferredStaticView != null && !isCancelled()) {
                     val staticMedia = runCatching {
-                        AnimatedMediaExtractor.extractOriginalStaticImageFromView(deferredStaticView, isCancelled)
+                        AnimatedMediaExtractor.extractOriginalStaticImageFromView(
+                            view = deferredStaticView,
+                            isCancelled = isCancelled,
+                            allowNetworkUpgrade = true
+                        )
                     }.getOrNull()
                     if (staticMedia != null && !isCancelled()) {
                         relayed = runCatching {

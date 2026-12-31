@@ -251,7 +251,9 @@ object MiuiContentExtensionHook {
 
                                     if (sentInstantHalo) {
                                         if (recentMedia != null &&
-                                            (recentMedia.first == PayloadType.LIVE_PHOTO || recentMedia.first == PayloadType.GIF)
+                                            (recentMedia.first == PayloadType.LIVE_PHOTO ||
+                                                recentMedia.first == PayloadType.GIF ||
+                                                recentMedia.first == PayloadType.IMAGE)
                                         ) {
                                             ContentCaptureHook.sendToPortal(
                                                 context = appCtx,

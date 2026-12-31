@@ -1,6 +1,7 @@
 package com.hyperhalo.xposed
 
 import com.hyperhalo.core.PortalContentFilter
+import com.hyperhalo.overlay.PortalOverlayController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -44,6 +45,92 @@ class CoolApkAndDouyinCaptureFixTest {
         assertNull(
             AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal(
                 "https://image.coolapk.com/feed/2026/1230/original.jpg"
+            )
+        )
+        // Weibo /orj1080/ & /mw2000/ -> /large/
+        assertEquals(
+            "https://wx1.sinaimg.cn/large/abc123.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://wx1.sinaimg.cn/orj1080/abc123.jpg")
+        )
+        assertEquals(
+            "https://wx1.sinaimg.cn/large/abc123.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://wx1.sinaimg.cn/mw2000/abc123.jpg")
+        )
+        // Xiaohongshu bang suffix
+        assertEquals(
+            "https://sns-webpic-qc.xhscdn.com/2026/1231/photo",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal(
+                "https://sns-webpic-qc.xhscdn.com/2026/1231/photo!nd_dft_wlteh_jpg_3"
+            )
+        )
+        // Bilibili resize suffix
+        assertEquals(
+            "https://i0.hdslb.com/bfs/archive/abc.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal(
+                "https://i0.hdslb.com/bfs/archive/abc.jpg@672w_378h_1c.webp"
+            )
+        )
+        // Zhihu thumbnail suffix -> _r
+        assertEquals(
+            "https://picx.zhimg.com/v2-abc_r.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://picx.zhimg.com/v2-abc_720w.jpg")
+        )
+        assertEquals(
+            "https://picx.zhimg.com/v2-abc_r.png",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal("https://picx.zhimg.com/v2-abc_b.png")
+        )
+        // X / Twitter name=medium -> name=orig
+        assertEquals(
+            "https://pbs.twimg.com/media/AbCdEf?format=jpg&name=orig",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal(
+                "https://pbs.twimg.com/media/AbCdEf?format=jpg&name=medium"
+            )
+        )
+        // Generic OSS process query
+        assertEquals(
+            "https://cdn.example.com/pic/foo.jpg",
+            AnimatedMediaExtractor.upgradeThumbnailUrlToOriginal(
+                "https://cdn.example.com/pic/foo.jpg?x-oss-process=image/resize,w_800"
+            )
+        )
+    }
+
+    @Test
+    fun originalFetchHelpers_resolveRefererFilterCandidatesAndRejectDowngrades() {
+        assertEquals(
+            "https://www.coolapk.com/",
+            AnimatedMediaExtractor.resolveOriginalFetchReferer("https://image.coolapk.com/feed/a.jpg")
+        )
+        assertEquals(
+            "https://weibo.com/",
+            AnimatedMediaExtractor.resolveOriginalFetchReferer("https://wx1.sinaimg.cn/large/a.jpg")
+        )
+        assertEquals(
+            "https://www.bilibili.com/",
+            AnimatedMediaExtractor.resolveOriginalFetchReferer("https://i0.hdslb.com/bfs/a.jpg")
+        )
+        assertTrue(AnimatedMediaExtractor.isLikelyStaticOriginalCandidateUrl("https://image.coolapk.com/feed/a.jpg.s.jpg"))
+        assertFalse(AnimatedMediaExtractor.isLikelyStaticOriginalCandidateUrl("https://image.coolapk.com/avatar/u.jpg"))
+        assertFalse(AnimatedMediaExtractor.isLikelyStaticOriginalCandidateUrl("https://image.coolapk.com/feed/a.gif"))
+
+        // CoolApk 1080x1440 (203KB) -> 2494x3325 (854KB) accepted; reverse rejected
+        assertTrue(
+            PortalOverlayController.shouldAcceptImageResolutionUpgrade(
+                existingW = 1080, existingH = 1440, existingBytes = 203_000L,
+                candidateW = 2494, candidateH = 3325, candidateBytes = 854_000L
+            )
+        )
+        assertFalse(
+            PortalOverlayController.shouldAcceptImageResolutionUpgrade(
+                existingW = 2494, existingH = 3325, existingBytes = 854_000L,
+                candidateW = 1080, candidateH = 1440, candidateBytes = 203_000L
+            )
+        )
+        // Same resolution with significantly higher quality (>15% larger) accepted
+        assertTrue(
+            PortalOverlayController.shouldAcceptImageResolutionUpgrade(
+                existingW = 1080, existingH = 1440, existingBytes = 150_000L,
+                candidateW = 1080, candidateH = 1440, candidateBytes = 320_000L
             )
         )
     }

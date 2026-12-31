@@ -68,6 +68,36 @@ class LightweightGifCaptureTest {
     }
 
     @Test
+    fun regionGifRecorder_computesAlignedScreenrecordSizeCropAndFrameIndices() {
+        val (recW, recH) = RegionGifRecorder.computeScreenrecordSize(1120, 2436)
+        assertEquals(560, recW)
+        assertEquals(1216, recH)
+        assertEquals(0, recW % 16)
+        assertEquals(0, recH % 16)
+
+        val crop = RegionGifRecorder.mapScreenRectToVideoCrop(
+            screenRectLeft = 112,
+            screenRectTop = 244,
+            screenRectRight = 1008,
+            screenRectBottom = 1462,
+            screenW = 1120,
+            screenH = 2436,
+            videoW = 560,
+            videoH = 1216
+        )
+        assertEquals(56, crop[0])
+        assertTrue(crop[2] > crop[0])
+        assertTrue(crop[3] > crop[1])
+        assertTrue(crop[2] <= 560 && crop[3] <= 1216)
+
+        val indices = RegionGifRecorder.selectFrameIndices(120, maxFrames = 32)
+        assertEquals(32, indices.size)
+        assertEquals(0, indices.first())
+        assertEquals(119, indices.last())
+        assertTrue(indices.toList().zipWithNext().all { (a, b) -> b > a })
+    }
+
+    @Test
     fun regionGifRecorder_deduplicateAndCheckMotion_rejectsStaticAndMergesDuplicates() {
         val w = 18
         val h = 16

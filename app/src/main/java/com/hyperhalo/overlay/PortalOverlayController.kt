@@ -2205,7 +2205,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return
         }
         if (payload.anchorCharOffset == PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY &&
-            (payload.type == PayloadType.LIVE_PHOTO || payload.type == PayloadType.GIF)
+            (payload.type == PayloadType.LIVE_PHOTO || payload.type == PayloadType.GIF || payload.type == PayloadType.IMAGE)
         ) {
             val path = payload.imagePath
             if (!path.isNullOrBlank()) {
@@ -2456,6 +2456,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             ) {
                 return false
             }
+            if (payloadType == PayloadType.IMAGE && !isStrictlyBetterImageFile(charging.imagePath, file)) {
+                return false
+            }
             activeChargingPayload = charging.copy(type = payloadType, imagePath = imagePath)
             DiagnosticLogger.i("PortalOverlay", "upgradeActivePayload(charging) pkg=$sourcePkg -> $payloadType")
             return true
@@ -2477,12 +2480,37 @@ class PortalOverlayController private constructor(private val appContext: Contex
             ) {
                 return false
             }
+            if (payloadType == PayloadType.IMAGE && !isStrictlyBetterImageFile(activePortalImagePath, file)) {
+                return false
+            }
             upgradeHandler.invoke(payloadType, imagePath)
             DiagnosticLogger.i("PortalOverlay", "upgradeActivePayload(card) pkg=$sourcePkg -> $payloadType")
             return true
         }
 
         return false
+    }
+
+    private fun isStrictlyBetterImageFile(existingPath: String?, candidateFile: File): Boolean {
+        val candBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(candidateFile.absolutePath, candBounds) }
+        if (existingPath.isNullOrBlank()) {
+            return shouldAcceptImageResolutionUpgrade(0, 0, 0L, candBounds.outWidth, candBounds.outHeight, candidateFile.length())
+        }
+        val existingFile = File(existingPath)
+        if (!existingFile.isFile) {
+            return shouldAcceptImageResolutionUpgrade(0, 0, 0L, candBounds.outWidth, candBounds.outHeight, candidateFile.length())
+        }
+        val exBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(existingFile.absolutePath, exBounds) }
+        return shouldAcceptImageResolutionUpgrade(
+            existingW = exBounds.outWidth,
+            existingH = exBounds.outHeight,
+            existingBytes = existingFile.length(),
+            candidateW = candBounds.outWidth,
+            candidateH = candBounds.outHeight,
+            candidateBytes = candidateFile.length()
+        )
     }
 
     private fun evaluateSyncTopHint(text: String): CardTopHint? {
@@ -3136,6 +3164,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 val prevPath = activePayload.imagePath
                 activePayload = activePayload.copy(type = upgradedType, imagePath = upgradedPath)
                 activePortalPayloadType = upgradedType
+                activePortalImagePath = upgradedPath
                 val matchIdx = collectedItems.indexOfFirst {
                     it.kind == StashItemKind.IMAGE && it.imagePath == prevPath
                 }
@@ -7547,6 +7576,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
             val result = RegionGifRecorder.recordRegionToGif(
                 context = appContext,
                 screenRect = safeRect,
+                screenWidth = screenW,
+                screenHeight = screenH,
                 onProgress = { p ->
                     mainHandler.post {
                         progressFrac = p
@@ -8010,6 +8041,22 @@ class PortalOverlayController private constructor(private val appContext: Contex
         private const val THUMB_MAX_TEXTURE_DIM_PX = 4096
         private const val THUMB_MAX_SAFE_HEIGHT_PX = 3584
         private const val THUMB_MAX_PIXELS = 2_000_000L
+
+        internal fun shouldAcceptImageResolutionUpgrade(
+            existingW: Int,
+            existingH: Int,
+            existingBytes: Long,
+            candidateW: Int,
+            candidateH: Int,
+            candidateBytes: Long
+        ): Boolean {
+            if (candidateW <= 0 || candidateH <= 0) return false
+            if (existingW <= 0 || existingH <= 0) return true
+            val existingArea = existingW.toLong() * existingH.toLong()
+            val candidateArea = candidateW.toLong() * candidateH.toLong()
+            if (candidateArea > existingArea) return true
+            return candidateArea == existingArea && candidateBytes > (existingBytes * 1.15).toLong()
+        }
 
         internal fun shouldUpgradeSessionMatch(
             activeSourcePkg: String,

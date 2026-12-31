@@ -577,15 +577,17 @@ object AnimatedMediaExtractor {
         }
         drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFresco))
 
-        // 0. CoolApk original-image upgrade BEFORE cached thumbnail drawableSourceFiles so
-        // comment thumbnails (e.g. 720x1565 .s.jpg) upgrade cleanly to full-res originals.
+        // 0. Universal original-image upgrade BEFORE cached thumbnail drawableSourceFiles so
+        // feed/comment thumbnails (CoolApk/Weibo/XHS/Bilibili/Zhihu/Douyin/X) upgrade cleanly to full-res originals.
         val hostPkg = view.context?.applicationContext?.packageName?.takeIf { it.isNotBlank() }
             ?: view.context?.packageName.orEmpty()
-        if (hostPkg == PKG_COOLAPK) {
-            extractCoolapkOriginalStaticFromView(
+        if (!isQqFamilyPackage(hostPkg)) {
+            extractUpgradedOriginalStaticFromView(
                 view = view,
+                controllers = controllerPair.controllers,
                 drawables = drawables,
                 ownKeyedTags = ownKeyedTags,
+                hostPkg = hostPkg,
                 isCancelled = isCancelled,
                 allowNetworkUpgrade = allowNetworkUpgrade
             )?.let { return it }
@@ -726,11 +728,25 @@ object AnimatedMediaExtractor {
 
         val candidateUrls = LinkedHashSet<String>(8)
         val candidateResourceIds = LinkedHashSet<String>(4)
+        var directReqHit: ExtractedMedia? = null
+        var directReqArea = 0L
+        fun considerDirectHit(file: File?) {
+            if (file == null || !file.isFile) return
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
+            val area = opts.outWidth.toLong() * opts.outHeight.toLong()
+            if (area > directReqArea) {
+                inspectStaticOriginalFile(file)?.let { media ->
+                    directReqHit = media
+                    directReqArea = area
+                }
+            }
+        }
         for (req in imageRequests) {
             runCatching { XposedReflect.callMethod(req, "getSourceFile") as? File }
-                .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+                .getOrNull()?.let { considerDirectHit(it) }
             runCatching { XposedReflect.getObjectField(req, "LJFF") as? File }
-                .getOrNull()?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+                .getOrNull()?.let { considerDirectHit(it) }
             val uris = ArrayList<Uri>(4)
             runCatching { XposedReflect.callMethod(req, "getSourceUri") as? Uri }
                 .getOrNull()?.let { uris += it }
@@ -747,13 +763,13 @@ object AnimatedMediaExtractor {
                 }
             for (uri in uris) {
                 if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                    inspectStaticOriginalFile(File(uri.path!!))?.let { m -> return m }
+                    considerDirectHit(File(uri.path!!))
                 } else {
                     recordUrlOrResourceId(uri.toString(), candidateUrls, candidateResourceIds)
                 }
             }
             if (cl != null) {
-                queryFrescoDiskCacheForStaticFile(cl, req)?.let { inspectStaticOriginalFile(it)?.let { m -> return m } }
+                queryFrescoDiskCacheForStaticFile(cl, req)?.let { considerDirectHit(it) }
             }
         }
 
@@ -792,8 +808,8 @@ object AnimatedMediaExtractor {
                     runCatching { frescoResourceId(variant) }.getOrNull()?.let { allResIds += it }
                 }
             }
-            var bestStatic: ExtractedMedia? = null
-            var bestArea = 0L
+            var bestStatic: ExtractedMedia? = directReqHit
+            var bestArea = directReqArea
             for (resId in allResIds) {
                 val subdir = abs(resId.hashCode() % 100)
                 val relPath = "v2.ols100.1/$subdir/$resId.cnt"
@@ -813,7 +829,7 @@ object AnimatedMediaExtractor {
             }
             if (bestStatic != null) return bestStatic
         }
-        return null
+        return directReqHit
     }
 
     private fun queryFrescoDiskCacheForStaticFile(cl: ClassLoader, imageRequest: Any): File? {
@@ -2741,14 +2757,16 @@ object AnimatedMediaExtractor {
     }
 
     private val staticThumbSuffixRegex = Regex("""(\.(?:jpe?g|png|webp))\.(?:xs|s|m|n|t|l)\.(?:jpe?g|webp)$""", RegexOption.IGNORE_CASE)
-    private val weiboSizePathRegex = Regex("""/(?:orj360|mw690|bmiddle|thumbnail|thumb150|thumb180)/""", RegexOption.IGNORE_CASE)
-    private val bilibiliResizeSuffixRegex = Regex("""@\d+w(?:_\d+h)?[^/]*\.(?:webp|jpe?g|png)$""", RegexOption.IGNORE_CASE)
-    private val zhihuThumbSuffixRegex = Regex("""_(?:720w|l|m|s|xs)\.(jpe?g|png|webp)$""", RegexOption.IGNORE_CASE)
+    private val weiboSizePathRegex = Regex("""/(?:orj360|orj480|orj1080|mw690|mw1024|mw2000|bmiddle|thumbnail|thumb150|thumb180|wap360|wap720)/""", RegexOption.IGNORE_CASE)
+    private val bilibiliResizeSuffixRegex = Regex("""@\d+w(?:_\d+h)?[^/]*\.(?:webp|jpe?g|png|avif)$""", RegexOption.IGNORE_CASE)
+    private val zhihuThumbSuffixRegex = Regex("""_(?:720w|1080w|b|l|m|s|xs|hd|qhd)\.(jpe?g|png|webp)$""", RegexOption.IGNORE_CASE)
     private val xhsStyleBangRegex = Regex("""![a-z0-9_]+$""", RegexOption.IGNORE_CASE)
+    private val twitterNameParamRegex = Regex("""([?&]name=)(?:small|medium|large|thumb|\d+x\d+)""", RegexOption.IGNORE_CASE)
 
     /**
      * Rewrites known CDN thumbnail URLs to their full-resolution original URL variants so disk
-     * cache probing prefers crisp originals over feed thumbnails. Returns null if unchanged.
+     * cache probing and confirmed network fetch prefer crisp originals over feed thumbnails.
+     * Returns null if unchanged.
      */
     internal fun upgradeThumbnailUrlToOriginal(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
@@ -2757,7 +2775,11 @@ object AnimatedMediaExtractor {
         var candidate = trimmed
 
         // Strip OSS / Qiniu / COS image resizing query params
-        if (lower.contains("?imageview2/") || lower.contains("?imagemogr2/") || lower.contains("?x-oss-process=")) {
+        if (lower.contains("?imageview2/") ||
+            lower.contains("?imagemogr2/") ||
+            lower.contains("?x-oss-process=") ||
+            lower.contains("?image_process=")
+        ) {
             candidate = candidate.substringBefore('?')
         }
 
@@ -2780,17 +2802,63 @@ object AnimatedMediaExtractor {
             candidate = xhsStyleBangRegex.replace(candidate, "")
         }
 
-        // Bilibili hdslb resize suffix (@672w_378h_1c.webp)
+        // Bilibili hdslb resize suffix (@672w_378h_1c.webp / @1192w.avif)
         if ("hdslb.com/" in lower && "@" in candidate) {
             candidate = bilibiliResizeSuffixRegex.replace(candidate, "")
         }
 
-        // Zhihu thumbnail suffix (_720w.jpg / _l.jpg -> _r.jpg)
+        // Zhihu thumbnail suffix (_720w.jpg / _b.jpg / _l.jpg -> _r.jpg)
         if ("zhimg.com/" in lower) {
             candidate = zhihuThumbSuffixRegex.replace(candidate, "_r.$1")
         }
 
+        // X / Twitter media name parameter -> name=orig
+        if ("pbs.twimg.com/media/" in lower) {
+            candidate = twitterNameParamRegex.replace(candidate, "$1orig")
+        }
+
         return if (candidate != trimmed && candidate.isNotBlank()) candidate else null
+    }
+
+    internal fun resolveOriginalFetchReferer(url: String): String? {
+        val lower = url.lowercase()
+        return when {
+            "coolapk.com/" in lower -> "https://www.coolapk.com/"
+            "sinaimg.cn/" in lower -> "https://weibo.com/"
+            "hdslb.com/" in lower -> "https://www.bilibili.com/"
+            "xhscdn.com/" in lower -> "https://www.xiaohongshu.com/"
+            "zhimg.com/" in lower -> "https://www.zhihu.com/"
+            "douyinpic.com/" in lower || "byteimg.com/" in lower -> "https://www.douyin.com/"
+            else -> null
+        }
+    }
+
+    internal fun isLikelyStaticOriginalCandidateUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if (isLikelyLoadingOrPlaceholderSource(lower)) return false
+        if ("/avatar/" in lower || "/head/" in lower || "/face/" in lower ||
+            "/icon/" in lower || "/logo/" in lower
+        ) {
+            return false
+        }
+        val pathOnly = lower.substringBefore('?')
+        if (pathOnly.endsWith(".gif") || ".gif." in pathOnly ||
+            pathOnly.endsWith(".mp4") || pathOnly.endsWith(".webm") ||
+            pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp3") ||
+            pathOnly.endsWith(".json") || pathOnly.endsWith(".js") ||
+            pathOnly.endsWith(".css")
+        ) {
+            return false
+        }
+        if (upgradeThumbnailUrlToOriginal(url) != null) return true
+        return pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg") ||
+            pathOnly.endsWith(".png") || pathOnly.endsWith(".webp") ||
+            pathOnly.endsWith(".heic") || pathOnly.endsWith(".avif") ||
+            "image.coolapk.com/" in lower || "pic.coolapk.com/" in lower ||
+            "sinaimg.cn/" in lower || "xhscdn.com/" in lower ||
+            "hdslb.com/" in lower || "zhimg.com/" in lower ||
+            "pbs.twimg.com/media/" in lower || "douyinpic.com/" in lower
     }
 
     internal fun normalizeCoolapkGifUrlVariants(rawUrl: String): List<String> {
@@ -2837,38 +2905,55 @@ object AnimatedMediaExtractor {
         return null
     }
 
-    private fun isLikelyCoolapkStaticImageUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        if ("coolapk.com/" !in lower) return false
-        if (isLikelyLoadingOrPlaceholderSource(lower)) return false
-        if ("/avatar/" in lower || "/logo/" in lower) return false
-        val pathOnly = lower.substringBefore('?')
-        if (pathOnly.endsWith(".gif") || ".gif." in pathOnly || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".webm")) {
-            return false
+    private fun collectUrlsFromFrescoControllers(
+        controllers: List<Any>,
+        candidateUrls: MutableSet<String>,
+        candidateResIds: MutableSet<String>
+    ) {
+        for (ctrl in controllers) {
+            val visitedCtrl = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            scanObjectForContainerOrUrls(ctrl, 0, visitedCtrl, candidateUrls, candidateResIds, skipDrawables = true)
+            var cur: Class<*>? = ctrl.javaClass
+            var steps = 0
+            while (cur != null && cur != Any::class.java && steps < 4) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    if (field.type.name.contains("CacheKey")) {
+                        val ck = runCatching { field.isAccessible = true; field.get(ctrl) }.getOrNull() ?: continue
+                        runCatching { XposedReflect.callMethod(ck, "getUriString") as? String }
+                            .getOrNull()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResIds) }
+                        runCatching { ck.toString() }
+                            .getOrNull()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResIds) }
+                    }
+                }
+                cur = cur.superclass
+                steps++
+            }
         }
-        return pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg") ||
-            pathOnly.endsWith(".png") || pathOnly.endsWith(".webp") ||
-            "image.coolapk.com/" in lower || "pic.coolapk.com/" in lower
     }
 
-    private fun extractCoolapkOriginalStaticFromView(
+    private fun extractUpgradedOriginalStaticFromView(
         view: View,
+        controllers: List<Any>,
         drawables: Collection<Drawable>,
         ownKeyedTags: List<Any>,
+        hostPkg: String,
         isCancelled: () -> Boolean,
         allowNetworkUpgrade: Boolean
     ): ExtractedMedia? {
-        val candidateUrls = LinkedHashSet<String>(12)
-        val candidateResIds = LinkedHashSet<String>(4)
+        val candidateUrls = LinkedHashSet<String>(16)
+        val candidateResIds = LinkedHashSet<String>(6)
         for (tag in ownKeyedTags) {
             if (isCancelled()) return null
             if (tag is String) {
-                if (isLikelyCoolapkStaticImageUrl(tag)) candidateUrls += tag
+                if (isLikelyStaticOriginalCandidateUrl(tag)) candidateUrls += tag
             } else {
                 val visitedTag = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
                 scanObjectForContainerOrUrls(tag, 0, visitedTag, candidateUrls, candidateResIds, skipDrawables = true)
             }
+        }
+        if (controllers.isNotEmpty()) {
+            collectUrlsFromFrescoControllers(controllers, candidateUrls, candidateResIds)
         }
         val visitedView = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         scanObjectForContainerOrUrls(view, 0, visitedView, candidateUrls, candidateResIds, skipDrawables = true)
@@ -2877,7 +2962,7 @@ object AnimatedMediaExtractor {
             if (isCancelled()) return null
             scanObjectForContainerOrUrls(d, 0, visitedDrawables, candidateUrls, candidateResIds, skipDrawables = false)
         }
-        if (view is android.view.ViewGroup) {
+        if (hostPkg == PKG_COOLAPK && view is android.view.ViewGroup) {
             val previewAct = unwrapHostActivity(view.context)
             val actName = previewAct?.javaClass?.name.orEmpty()
             if (previewAct != null && isCoolApkBigImageActivityName(actName)) {
@@ -2885,30 +2970,55 @@ object AnimatedMediaExtractor {
                 scanObjectForContainerOrUrls(previewAct, 0, visitedAct, candidateUrls, candidateResIds, skipDrawables = false)
             }
         }
-
-        val upgradedUrls = LinkedHashSet<String>(8)
-        for (raw in candidateUrls) {
-            if (!isLikelyCoolapkStaticImageUrl(raw)) continue
-            val upgraded = upgradeThumbnailUrlToOriginal(raw)
-            if (upgraded != null) {
-                upgradedUrls += upgraded
-            } else if (!staticThumbSuffixRegex.containsMatchIn(raw.substringBefore('?'))) {
-                upgradedUrls += raw
+        // Depth-1 immediate parent keyed-tag fallback for CoolApk/Weibo/Bilibili grid cells (skip Douyin/XHS feed leakage).
+        if (candidateUrls.none { isLikelyStaticOriginalCandidateUrl(it) } &&
+            hostPkg != PKG_DOUYIN && hostPkg != PKG_DOUYIN_LITE && hostPkg != PKG_XIAOHONGSHU
+        ) {
+            val parent = view.parent as? View
+            if (parent != null) {
+                for (tag in collectKeyedTags(parent)) {
+                    if (isCancelled()) return null
+                    if (tag is String) {
+                        if (isLikelyStaticOriginalCandidateUrl(tag)) candidateUrls += tag
+                    } else {
+                        val visitedParent = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                        scanObjectForContainerOrUrls(tag, 1, visitedParent, candidateUrls, candidateResIds, skipDrawables = true)
+                    }
+                }
             }
         }
-        if (upgradedUrls.isEmpty()) return null
+
+        val upgradedSet = LinkedHashSet<String>(8)
+        val prioritizedUpgraded = LinkedHashSet<String>(8)
+        val originalUnchanged = LinkedHashSet<String>(8)
+        for (raw in candidateUrls) {
+            if (!isLikelyStaticOriginalCandidateUrl(raw)) continue
+            val upgraded = upgradeThumbnailUrlToOriginal(raw)
+            if (upgraded != null) {
+                prioritizedUpgraded += upgraded
+                upgradedSet += upgraded
+            } else if (!staticThumbSuffixRegex.containsMatchIn(raw.substringBefore('?'))) {
+                originalUnchanged += raw
+            }
+        }
+        val probeUrls = LinkedHashSet<String>(prioritizedUpgraded.size + originalUnchanged.size)
+        probeUrls.addAll(prioritizedUpgraded)
+        probeUrls.addAll(originalUnchanged)
+        if (probeUrls.isEmpty()) return null
 
         val localThumbArea = drawables
             .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
             .maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
 
-        // 1. Check Coil/Glide disk cache first (zero network latency)
+        var bestCached: ExtractedMedia? = null
+        var bestArea = 0L
+
+        // 0a. Check Coil/Glide disk cache first
         val cacheDirs = collectCoilCacheDirs(view.context)
         if (cacheDirs.isNotEmpty()) {
-            var bestCached: ExtractedMedia? = null
-            var bestArea = 0L
-            for (url in upgradedUrls) {
+            for (url in probeUrls) {
                 if (isCancelled()) return null
+                val isUpgraded = url in upgradedSet
                 val variants = when {
                     url.startsWith("https://") -> listOf(url, "http://" + url.removePrefix("https://"))
                     url.startsWith("http://") -> listOf(url, "https://" + url.removePrefix("http://"))
@@ -2922,7 +3032,8 @@ object AnimatedMediaExtractor {
                         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         runCatching { BitmapFactory.decodeFile(body.absolutePath, opts) }
                         val area = opts.outWidth.toLong() * opts.outHeight.toLong()
-                        if (area > bestArea && area >= localThumbArea) {
+                        val qualifies = area > localThumbArea || (isUpgraded && area >= localThumbArea && area > 0L)
+                        if (qualifies && area > bestArea) {
                             inspectStaticOriginalFile(body)?.let { media ->
                                 bestCached = media
                                 bestArea = area
@@ -2931,35 +3042,72 @@ object AnimatedMediaExtractor {
                     }
                 }
             }
-            if (bestCached != null) return bestCached
         }
 
-        // 2. Only during confirmed capture (never passive pre-extract), fetch the upgraded original URL
-        if (!allowNetworkUpgrade || isCancelled()) return null
-        for (url in upgradedUrls) {
-            if (isCancelled()) return null
-            val bytes = downloadCoolapkOriginalBytes(url, isCancelled) ?: continue
+        // 0a (cont.). Check Fresco v2.ols100.1 disk cache for upgraded original URLs
+        val frescoRoots = if (controllers.isNotEmpty()) findFrescoCacheRoots(view.context) else emptyList()
+        if (frescoRoots.isNotEmpty()) {
+            for (url in probeUrls) {
+                if (isCancelled()) return null
+                val isUpgraded = url in upgradedSet
+                val baseVariants = if ('?' in url) listOf(url, url.substringBefore('?')) else listOf(url)
+                for (variant in baseVariants) {
+                    val resId = runCatching { frescoResourceId(variant) }.getOrNull() ?: continue
+                    val subdir = abs(resId.hashCode() % 100)
+                    val relPath = "v2.ols100.1/$subdir/$resId.cnt"
+                    for (root in frescoRoots) {
+                        val candidate = File(root, relPath)
+                        if (!candidate.isFile) continue
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        runCatching { BitmapFactory.decodeFile(candidate.absolutePath, opts) }
+                        val area = opts.outWidth.toLong() * opts.outHeight.toLong()
+                        val qualifies = area > localThumbArea || (isUpgraded && area >= localThumbArea && area > 0L)
+                        if (qualifies && area > bestArea) {
+                            inspectStaticOriginalFile(candidate)?.let { media ->
+                                bestCached = media
+                                bestArea = area
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestCached != null && bestArea > localThumbArea) return bestCached
+
+        // 0b. Confirmed capture network original fetch (up to 3 unique URLs; zero recompression).
+        if (!allowNetworkUpgrade || isCancelled()) return bestCached
+        var attempts = 0
+        for (url in probeUrls) {
+            if (isCancelled() || attempts >= 3) break
+            attempts++
+            val bytes = downloadOriginalStaticBytes(url, isCancelled) ?: continue
             val ext = detectStaticOriginalImageExt(bytes) ?: continue
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }
             val maxSide = max(opts.outWidth, opts.outHeight)
             val minSide = min(opts.outWidth, opts.outHeight)
             val area = opts.outWidth.toLong() * opts.outHeight.toLong()
-            if (maxSide >= MIN_STATIC_LONG_SIDE && minSide >= MIN_STATIC_SHORT_SIDE && area >= localThumbArea) {
+            val isBetter = area > localThumbArea ||
+                localThumbArea == 0L ||
+                (url in upgradedSet && bytes.isNotEmpty() && area >= localThumbArea)
+            if (maxSide >= MIN_STATIC_LONG_SIDE && minSide >= MIN_STATIC_SHORT_SIDE && isBetter) {
                 return ExtractedMedia(ext, bytes)
             }
         }
-        return null
+        return bestCached
     }
 
-    private fun downloadCoolapkOriginalBytes(url: String, isCancelled: () -> Boolean): ByteArray? {
+    private fun downloadOriginalStaticBytes(url: String, isCancelled: () -> Boolean): ByteArray? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as? HttpURLConnection) ?: return null
             conn.connectTimeout = 2500
-            conn.readTimeout = 3500
+            conn.readTimeout = 4000
             conn.instanceFollowRedirects = true
-            conn.setRequestProperty("Referer", "https://www.coolapk.com/")
+            resolveOriginalFetchReferer(url)?.let { ref ->
+                conn.setRequestProperty("Referer", ref)
+            }
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Mobile Safari/537.36")
             if (conn.responseCode !in 200..299) return null
             val declaredLen = conn.contentLengthLong
