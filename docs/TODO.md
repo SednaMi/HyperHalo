@@ -43,6 +43,11 @@
 - **反馈现象**：在抖音长按侧边加速时，会莫名其妙地触发抓图，然后抓了一张空图。
 - **修复内容**：[`PortalContentFilter.kt`](../app/src/main/java/com/hyperhalo/core/PortalContentFilter.kt) 新增 `isDouyinFullscreenEdgeSpeedZone`；[`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 在 `ACTION_DOWN` 和 `ACTION_MOVE` 中检测抖音全屏侧边加速区与相邻/祖先视频 Surface，禁止调度大图长按抢占；同时新增 `isEffectivelyEmptyBitmapPixels` / `isEffectivelyEmptyBitmap` 在 `writeRawBitmapViaBridge` 写入前拦截全透明与纯色空图。
 
+### `[P2]` 修复抖音 GIF 图抓取
+- **状态**：`[ ]` 待处理（2026-12-31 Dennis 记录）
+- **反馈现象**：抖音 GIF 图抓取不正常，需修复（具体场景待真机复现补充：评论区 GIF / 表情等）。
+- **待排查**：与「动图抓取增强（酷安 / 小红书 / 抖音 & 抖音极速版）」一条相关，该项仍为 `[~]` 待真机验证；需确认抖音 GIF 是抓不到、抓成静态图，还是抓到的不是原图，再针对性修复。
+
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
 - `#1`：WhatsApp 图片拖拽适配（已在 `v0.6.0` 回复，等待反馈者实测确认）。
