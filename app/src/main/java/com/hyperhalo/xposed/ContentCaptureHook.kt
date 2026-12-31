@@ -227,6 +227,12 @@ private val CUSTOM_CONTENT_IMAGE_SUFFIXES = arrayOf(
 private val ZOOM_IMAGE_VIEWER_NAMES = arrayOf(
     "SubsamplingScaleImageView",
     "PhotoView",
+    "PhotoDraweeView",
+    "ZoomageView",
+    "CoolapkPhotoView",
+    "PreviewImageView",
+    "DragPhotoView",
+    "BigImageViewer",
     "WxImageView",
     "MultiTouchImageView",
     "ZoomImageView",
@@ -245,6 +251,49 @@ private val IMAGE_ACCESSIBILITY_DESC_REGEX = Regex(
     """^(?:图片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|第\s*\d+\s*张[，,\s]*共\s*\d+\s*张|照片(?:[，,\s]*第\s*\d+\s*张(?:[，,\s]*共\s*\d+\s*张)?)?|image(?:\s+\d+\s+of\s+\d+)?|photo(?:\s+\d+\s+of\s+\d+)?)$""",
     RegexOption.IGNORE_CASE
 )
+
+internal fun isCoolApkBigImageActivityName(activityClassName: String): Boolean {
+    val actName = activityClassName.lowercase(java.util.Locale.ROOT)
+    return actName.contains("photopreview") ||
+        actName.contains("photoview") ||
+        actName.contains("imageviewer") ||
+        actName.contains("imagepreview") ||
+        actName.contains("picpreview") ||
+        actName.contains("pictureview") ||
+        actName.contains("gallery") ||
+        actName.contains("bigimage") ||
+        actName.contains("mediapreview") ||
+        actName.contains("photoactivity")
+}
+
+internal fun isEffectivelyEmptyBitmapPixels(pixels: IntArray): Boolean {
+    if (pixels.isEmpty()) return true
+    var opaqueCount = 0
+    var r0 = 0
+    var g0 = 0
+    var b0 = 0
+    var hasRef = false
+    var uniformCount = 0
+    for (c in pixels) {
+        val a = (c ushr 24) and 0xFF
+        if (a < 12) continue
+        opaqueCount++
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        if (!hasRef) {
+            r0 = r
+            g0 = g
+            b0 = b
+            hasRef = true
+            uniformCount++
+        } else if (abs(r - r0) <= 4 && abs(g - g0) <= 4 && abs(b - b0) <= 4) {
+            uniformCount++
+        }
+    }
+    if (opaqueCount * 100 <= pixels.size * 4) return true
+    return uniformCount * 1000L >= opaqueCount * 985L
+}
 
 internal fun isZoomImageViewerClassName(className: String): Boolean {
     val simple = className.substringAfterLast('.')
@@ -1872,7 +1921,8 @@ object ContentCaptureHook {
                                 val path = relayStaticImageToBridgeReturningPath(appCtx, staticMedia, hostPkg, downX, downY, token)
                                 if (path != null) {
                                     relayed = true
-                                    val isConfirmedStatic = !AnimatedMediaExtractor.isLikelyAnimatedView(view) &&
+                                    val isConfirmedStatic = hostPkg != "com.coolapk.market" &&
+                                        !AnimatedMediaExtractor.isLikelyAnimatedView(view) &&
                                         runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(view) }.getOrDefault(false)
                                     recordPreExtractedMedia(
                                         hostPkg, view, eventDownTime, downX, downY,
@@ -1904,7 +1954,8 @@ object ContentCaptureHook {
                         val path = relayStaticImageToBridgeReturningPath(appCtx, staticMedia, hostPkg, downX, downY, token)
                         if (path != null) {
                             relayed = true
-                            val isConfirmedStatic = !AnimatedMediaExtractor.isLikelyAnimatedView(deferredStaticView) &&
+                            val isConfirmedStatic = hostPkg != "com.coolapk.market" &&
+                                !AnimatedMediaExtractor.isLikelyAnimatedView(deferredStaticView) &&
                                 runCatching { AnimatedMediaExtractor.isLoadedStaticImageView(deferredStaticView) }.getOrDefault(false)
                             recordPreExtractedMedia(
                                 hostPkg, deferredStaticView, eventDownTime, downX, downY,
@@ -2125,6 +2176,7 @@ object ContentCaptureHook {
                         val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
                         val isVideoOrFeedSurface = view is android.view.TextureView ||
                             view is android.view.SurfaceView ||
+                            hasSiblingOrAncestorVideoSurface(view) ||
                             (view !is ImageView && !isCustomContentImageView(view) && view !is TextView &&
                                 !AnimatedMediaExtractor.isLikelyAnimatedView(view))
                         val blockedByEdgeZone = PortalContentFilter.isVideoEdgeSpeedZone(
@@ -2135,7 +2187,14 @@ object ContentCaptureHook {
                             viewHeight = view.height,
                             screenHeight = screenH,
                             isVideoOrFeedSurface = isVideoOrFeedSurface
-                        )
+                        ) || (isVideoOrFeedSurface && PortalContentFilter.isDouyinFullscreenEdgeSpeedZone(
+                            sourcePkg = hostPkg,
+                            touchX = state.downX,
+                            screenWidth = screenW,
+                            viewWidth = view.width,
+                            viewHeight = view.height,
+                            screenHeight = screenH
+                        ))
                         if (!blockedByEdgeZone) {
                             captureBaselineWindowsIfNeeded()
                             val side = resolveLongPressDockSide(cachedDockSide, dx)
@@ -2212,15 +2271,27 @@ object ContentCaptureHook {
                     putTouchState(view, state)
 
                     // Big-image viewer fast stationary takeover: beats host apps' 400-500ms secondary popup menus.
+                    val dmDown = view.resources.displayMetrics
+                    val isCoolApkComposePreview = pkgName == "com.coolapk.market" &&
+                        isCoolApkComposePreviewView(view)
+                    val blockedDouyinEdgeDown = PortalContentFilter.isDouyinFullscreenEdgeSpeedZone(
+                        sourcePkg = pkgName,
+                        touchX = event.rawX,
+                        screenWidth = dmDown.widthPixels,
+                        viewWidth = view.width,
+                        viewHeight = view.height,
+                        screenHeight = dmDown.heightPixels
+                    )
                     val isBigImageCandidate = !isText &&
+                        !blockedDouyinEdgeDown &&
                         !XMediaExtractor.isSupportedPackage(pkgName) &&
-                        (isImage || isAnimatedCustom || isLiveCustom) &&
+                        (isImage || isAnimatedCustom || isLiveCustom || isCoolApkComposePreview) &&
                         isLargeImageViewerBounds(
                             viewW = view.width,
                             viewH = view.height,
-                            screenW = view.resources.displayMetrics.widthPixels,
-                            screenH = view.resources.displayMetrics.heightPixels,
-                            isZoomViewerClass = isZoomImageViewerClassName(view.javaClass.name)
+                            screenW = dmDown.widthPixels,
+                            screenH = dmDown.heightPixels,
+                            isZoomViewerClass = isCoolApkComposePreview || isZoomImageViewerClassName(view.javaClass.name)
                         )
                     if (isBigImageCandidate) {
                         val viewRef = WeakReference(view)
@@ -2238,14 +2309,24 @@ object ContentCaptureHook {
                             val dm = targetView.resources.displayMetrics
                             val appCtx = targetView.context?.applicationContext ?: targetView.context
                             val hostPkg = appCtx?.packageName?.takeIf { it.isNotBlank() } ?: pkgName
-                            val blockedByEdgeZone = PortalContentFilter.isVideoEdgeSpeedZone(
+                            val isVideoOrFeed = targetView is android.view.TextureView ||
+                                targetView is android.view.SurfaceView ||
+                                hasSiblingOrAncestorVideoSurface(targetView)
+                            val blockedByEdgeZone = PortalContentFilter.isDouyinFullscreenEdgeSpeedZone(
+                                sourcePkg = hostPkg,
+                                touchX = state.downX,
+                                screenWidth = dm.widthPixels,
+                                viewWidth = targetView.width,
+                                viewHeight = targetView.height,
+                                screenHeight = dm.heightPixels
+                            ) || PortalContentFilter.isVideoEdgeSpeedZone(
                                 sourcePkg = hostPkg,
                                 touchX = state.downX,
                                 screenWidth = dm.widthPixels,
                                 viewWidth = targetView.width,
                                 viewHeight = targetView.height,
                                 screenHeight = dm.heightPixels,
-                                isVideoOrFeedSurface = false
+                                isVideoOrFeedSurface = isVideoOrFeed
                             )
                             if (blockedByEdgeZone) return@Runnable
                             captureBaselineWindowsIfNeeded()
@@ -2823,6 +2904,13 @@ object ContentCaptureHook {
                             }
 
                             // Deferred UI-thread bitmap fallback (only when all higher-fidelity extractors miss!)
+                            if (v is ViewGroup && pkgName == "com.coolapk.market" && isCoolApkComposePreviewView(v)) {
+                                val composeSnapPath = writeViewSnapshotViaBridge(appCtx, v)
+                                if (composeSnapPath != null) {
+                                    sendToPortal(appCtx, PayloadType.IMAGE, "", composeSnapPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                    return@execute
+                                }
+                            }
                             deferredSnapshot = if (isVideoSurface) {
                                 captureTextureViewBitmapSync(v)
                             } else if (v !is ViewGroup) {
@@ -2880,7 +2968,11 @@ object ContentCaptureHook {
         isCancelled: () -> Boolean = { false }
     ): String? {
         return runCatching {
-            val media = AnimatedMediaExtractor.extractOriginalStaticImageFromView(view, isCancelled) ?: return null
+            val media = AnimatedMediaExtractor.extractOriginalStaticImageFromView(
+                view = view,
+                isCancelled = isCancelled,
+                allowNetworkUpgrade = true
+            ) ?: return null
             writeBytesToBridge(context, media.ext, media.bytes)
         }.getOrNull()
     }
@@ -3186,6 +3278,62 @@ object ContentCaptureHook {
         }.getOrNull()
     }
 
+    private fun hasSiblingOrAncestorVideoSurface(view: View): Boolean {
+        var cur: View? = view
+        var hops = 0
+        while (cur != null && hops < 3) {
+            val parent = cur.parent as? ViewGroup ?: break
+            val pName = parent.javaClass.name
+            if (pName.contains("VideoView", ignoreCase = true) ||
+                pName.contains("TTVideo", ignoreCase = true) ||
+                pName.contains("PlayerView", ignoreCase = true)
+            ) {
+                return true
+            }
+            for (i in 0 until parent.childCount) {
+                val child = parent.getChildAt(i) ?: continue
+                if (child === cur || child.visibility != View.VISIBLE || child.width < 120 || child.height < 120) continue
+                if (child is android.view.TextureView || child is android.view.SurfaceView) return true
+                val cName = child.javaClass.name
+                if (cName.contains("VideoView", ignoreCase = true) ||
+                    cName.contains("TTVideo", ignoreCase = true) ||
+                    cName.contains("PlayerView", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            cur = parent
+            hops++
+        }
+        return false
+    }
+
+    private fun isEffectivelyEmptyBitmap(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return true
+        return runCatching {
+            val sampleW = minOf(16, bitmap.width)
+            val sampleH = minOf(16, bitmap.height)
+            val sw = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching false
+            } else {
+                bitmap
+            }
+            val scaled = if (sw.width == sampleW && sw.height == sampleH) {
+                sw
+            } else {
+                Bitmap.createScaledBitmap(sw, sampleW, sampleH, false)
+            }
+            try {
+                val pixels = IntArray(sampleW * sampleH)
+                scaled.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
+                isEffectivelyEmptyBitmapPixels(pixels)
+            } finally {
+                if (scaled !== sw && scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+                if (sw !== bitmap && !sw.isRecycled) sw.recycle()
+            }
+        }.getOrDefault(false)
+    }
+
     private fun isCoolApkComposePreviewView(view: View): Boolean {
         val cn = view.javaClass.name
         if (!cn.contains("AndroidComposeView") && !cn.contains("ComposeView")) return false
@@ -3193,8 +3341,7 @@ object ContentCaptureHook {
         var hops = 0
         while (ctx is android.content.ContextWrapper && hops < 8) {
             if (ctx is Activity) {
-                val actName = ctx.javaClass.name.lowercase(java.util.Locale.ROOT)
-                return actName.contains("photopreview") || actName.contains("photoview") || actName.contains("imageviewer")
+                return isCoolApkBigImageActivityName(ctx.javaClass.name)
             }
             ctx = ctx.baseContext
             hops++
@@ -3401,6 +3548,10 @@ object ContentCaptureHook {
                 rawBitmap
             }
             try {
+                if (isEffectivelyEmptyBitmap(finalBitmap)) {
+                    XposedReflect.logInfo(xposedRef, TAG, "skip effectively empty bitmap (${finalBitmap.width}x${finalBitmap.height})")
+                    return@runCatching null
+                }
                 val hasAlpha = bitmapHasTransparency(finalBitmap)
                 val ext = if (hasAlpha) "png" else "jpg"
                 val compressFormat = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG

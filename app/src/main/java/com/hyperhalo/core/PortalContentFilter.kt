@@ -144,6 +144,24 @@ object PortalContentFilter {
     }
 
     /**
+     * Strict Douyin 2x speed-up edge guard for near-fullscreen playback surfaces regardless of
+     * whether the topmost hit view is a TextureView/SurfaceView or an overlying cover ImageView.
+     */
+    fun isDouyinFullscreenEdgeSpeedZone(
+        sourcePkg: String,
+        touchX: Float,
+        screenWidth: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        screenHeight: Int
+    ): Boolean {
+        if (sourcePkg !in DOUYIN_PACKAGES) return false
+        if (!isVideoEdgeSpeedZone(sourcePkg, touchX, screenWidth)) return false
+        if (viewWidth <= 0 || viewHeight <= 0 || screenHeight <= 0) return false
+        return viewWidth >= screenWidth * 0.85f && viewHeight >= screenHeight * 0.65f
+    }
+
+    /**
      * View-aware edge speed-up zone filter: prevents Douyin's 2x video edge-speed guard from
      * blocking long-press capture on comments, multi-slide 图文 photo carousels, grids, and
      * non-fullscreen ImageViews.

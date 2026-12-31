@@ -35,6 +35,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.Reference
 import java.lang.reflect.Modifier
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Base64
@@ -560,7 +562,8 @@ object AnimatedMediaExtractor {
 
     fun extractOriginalStaticImageFromView(
         view: View,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        allowNetworkUpgrade: Boolean = false
     ): ExtractedMedia? {
         if (isCancelled()) return null
         val ownKeyedTags = collectKeyedTags(view)
@@ -573,6 +576,20 @@ object AnimatedMediaExtractor {
             }
         }
         drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFresco))
+
+        // 0. CoolApk original-image upgrade BEFORE cached thumbnail drawableSourceFiles so
+        // comment thumbnails (e.g. 720x1565 .s.jpg) upgrade cleanly to full-res originals.
+        val hostPkg = view.context?.applicationContext?.packageName?.takeIf { it.isNotBlank() }
+            ?: view.context?.packageName.orEmpty()
+        if (hostPkg == PKG_COOLAPK) {
+            extractCoolapkOriginalStaticFromView(
+                view = view,
+                drawables = drawables,
+                ownKeyedTags = ownKeyedTags,
+                isCancelled = isCancelled,
+                allowNetworkUpgrade = allowNetworkUpgrade
+            )?.let { return it }
+        }
 
         // 1. Direct ImageDecoder source file on drawables
         for (d in drawables) {
@@ -2723,7 +2740,7 @@ object AnimatedMediaExtractor {
         return list
     }
 
-    private val staticThumbSuffixRegex = Regex("""(\.(?:jpe?g|png|webp))\.(?:xs|s|m|n|t|l)\.jpe?g$""", RegexOption.IGNORE_CASE)
+    private val staticThumbSuffixRegex = Regex("""(\.(?:jpe?g|png|webp))\.(?:xs|s|m|n|t|l)\.(?:jpe?g|webp)$""", RegexOption.IGNORE_CASE)
     private val weiboSizePathRegex = Regex("""/(?:orj360|mw690|bmiddle|thumbnail|thumb150|thumb180)/""", RegexOption.IGNORE_CASE)
     private val bilibiliResizeSuffixRegex = Regex("""@\d+w(?:_\d+h)?[^/]*\.(?:webp|jpe?g|png)$""", RegexOption.IGNORE_CASE)
     private val zhihuThumbSuffixRegex = Regex("""_(?:720w|l|m|s|xs)\.(jpe?g|png|webp)$""", RegexOption.IGNORE_CASE)
@@ -2744,10 +2761,13 @@ object AnimatedMediaExtractor {
             candidate = candidate.substringBefore('?')
         }
 
-        // CoolApk static thumbnail suffix: .jpg.s.jpg / .png.m.jpg -> .jpg / .png
+        // CoolApk static thumbnail suffix: .jpg.s.jpg / .png.m.jpg / .jpg.s.webp -> .jpg / .png
         val coolapkStripped = candidate.replace(staticThumbSuffixRegex, "$1")
         if (coolapkStripped != candidate) {
             candidate = coolapkStripped
+        }
+        if ("coolapk.com/" in lower && '?' in candidate) {
+            candidate = candidate.substringBefore('?')
         }
 
         // Weibo CDN sizes -> /large/
@@ -2815,6 +2835,153 @@ object AnimatedMediaExtractor {
             hops++
         }
         return null
+    }
+
+    private fun isLikelyCoolapkStaticImageUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if ("coolapk.com/" !in lower) return false
+        if (isLikelyLoadingOrPlaceholderSource(lower)) return false
+        if ("/avatar/" in lower || "/logo/" in lower) return false
+        val pathOnly = lower.substringBefore('?')
+        if (pathOnly.endsWith(".gif") || ".gif." in pathOnly || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".webm")) {
+            return false
+        }
+        return pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg") ||
+            pathOnly.endsWith(".png") || pathOnly.endsWith(".webp") ||
+            "image.coolapk.com/" in lower || "pic.coolapk.com/" in lower
+    }
+
+    private fun extractCoolapkOriginalStaticFromView(
+        view: View,
+        drawables: Collection<Drawable>,
+        ownKeyedTags: List<Any>,
+        isCancelled: () -> Boolean,
+        allowNetworkUpgrade: Boolean
+    ): ExtractedMedia? {
+        val candidateUrls = LinkedHashSet<String>(12)
+        val candidateResIds = LinkedHashSet<String>(4)
+        for (tag in ownKeyedTags) {
+            if (isCancelled()) return null
+            if (tag is String) {
+                if (isLikelyCoolapkStaticImageUrl(tag)) candidateUrls += tag
+            } else {
+                val visitedTag = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                scanObjectForContainerOrUrls(tag, 0, visitedTag, candidateUrls, candidateResIds, skipDrawables = true)
+            }
+        }
+        val visitedView = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        scanObjectForContainerOrUrls(view, 0, visitedView, candidateUrls, candidateResIds, skipDrawables = true)
+        val visitedDrawables = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        for (d in drawables) {
+            if (isCancelled()) return null
+            scanObjectForContainerOrUrls(d, 0, visitedDrawables, candidateUrls, candidateResIds, skipDrawables = false)
+        }
+        if (view is android.view.ViewGroup) {
+            val previewAct = unwrapHostActivity(view.context)
+            val actName = previewAct?.javaClass?.name.orEmpty()
+            if (previewAct != null && isCoolApkBigImageActivityName(actName)) {
+                val visitedAct = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                scanObjectForContainerOrUrls(previewAct, 0, visitedAct, candidateUrls, candidateResIds, skipDrawables = false)
+            }
+        }
+
+        val upgradedUrls = LinkedHashSet<String>(8)
+        for (raw in candidateUrls) {
+            if (!isLikelyCoolapkStaticImageUrl(raw)) continue
+            val upgraded = upgradeThumbnailUrlToOriginal(raw)
+            if (upgraded != null) {
+                upgradedUrls += upgraded
+            } else if (!staticThumbSuffixRegex.containsMatchIn(raw.substringBefore('?'))) {
+                upgradedUrls += raw
+            }
+        }
+        if (upgradedUrls.isEmpty()) return null
+
+        val localThumbArea = drawables
+            .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
+            .maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+
+        // 1. Check Coil/Glide disk cache first (zero network latency)
+        val cacheDirs = collectCoilCacheDirs(view.context)
+        if (cacheDirs.isNotEmpty()) {
+            var bestCached: ExtractedMedia? = null
+            var bestArea = 0L
+            for (url in upgradedUrls) {
+                if (isCancelled()) return null
+                val variants = when {
+                    url.startsWith("https://") -> listOf(url, "http://" + url.removePrefix("https://"))
+                    url.startsWith("http://") -> listOf(url, "https://" + url.removePrefix("http://"))
+                    else -> listOf(url)
+                }
+                for (variant in variants) {
+                    val hash = runCatching { sha256Hex(variant) }.getOrNull() ?: continue
+                    for (dir in cacheDirs) {
+                        val body = File(dir, "$hash.1")
+                        if (!body.isFile) continue
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        runCatching { BitmapFactory.decodeFile(body.absolutePath, opts) }
+                        val area = opts.outWidth.toLong() * opts.outHeight.toLong()
+                        if (area > bestArea && area >= localThumbArea) {
+                            inspectStaticOriginalFile(body)?.let { media ->
+                                bestCached = media
+                                bestArea = area
+                            }
+                        }
+                    }
+                }
+            }
+            if (bestCached != null) return bestCached
+        }
+
+        // 2. Only during confirmed capture (never passive pre-extract), fetch the upgraded original URL
+        if (!allowNetworkUpgrade || isCancelled()) return null
+        for (url in upgradedUrls) {
+            if (isCancelled()) return null
+            val bytes = downloadCoolapkOriginalBytes(url, isCancelled) ?: continue
+            val ext = detectStaticOriginalImageExt(bytes) ?: continue
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }
+            val maxSide = max(opts.outWidth, opts.outHeight)
+            val minSide = min(opts.outWidth, opts.outHeight)
+            val area = opts.outWidth.toLong() * opts.outHeight.toLong()
+            if (maxSide >= MIN_STATIC_LONG_SIDE && minSide >= MIN_STATIC_SHORT_SIDE && area >= localThumbArea) {
+                return ExtractedMedia(ext, bytes)
+            }
+        }
+        return null
+    }
+
+    private fun downloadCoolapkOriginalBytes(url: String, isCancelled: () -> Boolean): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as? HttpURLConnection) ?: return null
+            conn.connectTimeout = 2500
+            conn.readTimeout = 3500
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("Referer", "https://www.coolapk.com/")
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Mobile Safari/537.36")
+            if (conn.responseCode !in 200..299) return null
+            val declaredLen = conn.contentLengthLong
+            if (declaredLen > MAX_STATIC_ORIGINAL_BYTES) return null
+            conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (!isCancelled()) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_STATIC_ORIGINAL_BYTES) return null
+                    out.write(buf, 0, n)
+                }
+                if (isCancelled() || total < MIN_STATIC_ORIGINAL_BYTES) null else out.toByteArray()
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
     }
 
     private fun collectCoilCacheDirs(ctx: Context?): List<File> {
