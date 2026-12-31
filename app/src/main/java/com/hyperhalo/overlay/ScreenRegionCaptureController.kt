@@ -85,7 +85,8 @@ internal class ScreenRegionCaptureController(
         touchY: Float
     ) -> Unit,
     private val onDismissed: () -> Unit,
-    private val ambientEdgeHalo: Boolean = true
+    private val ambientEdgeHalo: Boolean = true,
+    private val onRecordRegionGif: ((screenRect: Rect) -> Unit)? = null
 ) {
 
     internal data class IntBounds(
@@ -353,6 +354,36 @@ internal class ScreenRegionCaptureController(
          * Builds a smooth tapered closed ribbon polygon (left edge forward, rounded head arc,
          * right edge backward) as a Pair of `(xs, ys)` arrays for single-pass GPU `drawPath` fill.
          */
+        internal fun computeRecordGifPillRect(
+            selLeft: Float,
+            selTop: Float,
+            selRight: Float,
+            selBottom: Float,
+            boundsTop: Float,
+            boundsBottom: Float,
+            boundsLeft: Float,
+            boundsRight: Float,
+            density: Float
+        ): FloatRect {
+            val d = density.coerceAtLeast(1f)
+            val pillW = 88f * d
+            val pillH = 32f * d
+            val gap = 12f * d
+            val pad = 8f * d
+            val cx = (selLeft + selRight) * 0.5f
+            val left = (cx - pillW * 0.5f).coerceIn(
+                boundsLeft + pad,
+                (boundsRight - pad - pillW).coerceAtLeast(boundsLeft + pad)
+            )
+            val preferTop = selBottom + gap
+            val top = if (preferTop + pillH <= boundsBottom - pad) {
+                preferTop
+            } else {
+                (selTop - gap - pillH).coerceAtLeast(boundsTop + pad)
+            }
+            return FloatRect(left, top, left + pillW, top + pillH)
+        }
+
         internal fun buildSmoothRibbonPolygon(
             points: List<Pair<Float, Float>>,
             tailHalfW: Float,
@@ -852,6 +883,28 @@ internal class ScreenRegionCaptureController(
             style = Paint.Style.STROKE
             strokeWidth = dpF(2.2f)
         }
+        private val gifPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xD11B1D24.toInt()
+        }
+        private val gifPillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(1f)
+            color = 0x55FFFFFF
+        }
+        private val gifPillDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFFFF5252.toInt()
+        }
+        private val gifPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xF5FFFFFF.toInt()
+            textSize = dpF(12.5f)
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        private val recordGifPillRect = RectF()
+        private var recordGifPillVisible = false
+        private var recordGifPillDown = false
 
         // API 31-32 fallback paints
         private val fallbackAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -1575,6 +1628,39 @@ internal class ScreenRegionCaptureController(
                 // Four clean white rounded corner L-brackets
                 drawXiaomiCornerBrackets(canvas, activeSelRect, r, selectionAlpha)
 
+                // Sleek "录为 GIF" action pill anchored outside selection cutout (never covers image interior)
+                if (onRecordRegionGif != null && selectionAlpha > 0.25f) {
+                    val pill = computeRecordGifPillRect(
+                        selLeft = activeSelRect.left,
+                        selTop = activeSelRect.top,
+                        selRight = activeSelRect.right,
+                        selBottom = activeSelRect.bottom,
+                        boundsTop = effectiveCardRect.top,
+                        boundsBottom = effectiveCardRect.bottom,
+                        boundsLeft = effectiveCardRect.left,
+                        boundsRight = effectiveCardRect.right,
+                        density = density
+                    )
+                    recordGifPillRect.set(pill.left, pill.top, pill.right, pill.bottom)
+                    recordGifPillVisible = true
+                    val pAlpha = (selectionAlpha * 255f).roundToInt().coerceIn(0, 255)
+                    val pCorner = recordGifPillRect.height() * 0.5f
+                    gifPillBgPaint.alpha = (pAlpha * 0.84f).roundToInt()
+                    gifPillStrokePaint.alpha = (pAlpha * 0.34f).roundToInt()
+                    gifPillDotPaint.alpha = pAlpha
+                    gifPillTextPaint.alpha = pAlpha
+                    canvas.drawRoundRect(recordGifPillRect, pCorner, pCorner, gifPillBgPaint)
+                    canvas.drawRoundRect(recordGifPillRect, pCorner, pCorner, gifPillStrokePaint)
+                    val dotX = recordGifPillRect.left + dpF(15f)
+                    val dotY = recordGifPillRect.centerY()
+                    canvas.drawCircle(dotX, dotY, dpF(3.6f), gifPillDotPaint)
+                    val fm = gifPillTextPaint.fontMetrics
+                    val textY = recordGifPillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                    canvas.drawText("录为 GIF", recordGifPillRect.centerX() + dpF(6f), textY, gifPillTextPaint)
+                } else {
+                    recordGifPillVisible = false
+                }
+
                 // Subtle converging luminous ring around fingertip while long-pressing to lift card
                 if (holdChargeFrac > 0.02f) {
                     val ringR = lerp(dpF(34f), dpF(13f), holdChargeFrac)
@@ -1963,6 +2049,15 @@ internal class ScreenRegionCaptureController(
                     }
 
                     if (state == CanvasState.ADJUSTING) {
+                        if (onRecordRegionGif != null && recordGifPillVisible &&
+                            recordGifPillRect.contains(event.x, event.y)
+                        ) {
+                            recordGifPillDown = true
+                            activeHandle = SelectionHandle.OUTSIDE
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            return true
+                        }
+                        recordGifPillDown = false
                         val effectiveSlop = min(
                             dpF(HANDLE_SLOP_DP),
                             min(selectionRect.width(), selectionRect.height()) * 0.28f
@@ -2159,6 +2254,45 @@ internal class ScreenRegionCaptureController(
                     trackingFreshDown = false
 
                     if (state == CanvasState.ADJUSTING) {
+                        if (recordGifPillDown) {
+                            recordGifPillDown = false
+                            if (onRecordRegionGif != null && recordGifPillVisible &&
+                                recordGifPillRect.contains(event.x, event.y)
+                            ) {
+                                val crop = computeCropBoundsFromCanvas(
+                                    selLeft = selectionRect.left,
+                                    selTop = selectionRect.top,
+                                    selRight = selectionRect.right,
+                                    selBottom = selectionRect.bottom,
+                                    canvasRect = targetCanvasRect,
+                                    bitmapWidth = bitmap.width,
+                                    bitmapHeight = bitmap.height,
+                                    minCropPx = 24
+                                )
+                                if (crop != null) {
+                                    val screenRect = Rect(crop.left, crop.top, crop.right, crop.bottom)
+                                    val viewRect = if (bitmap.width > 0 && bitmap.height > 0 && width > 0 && height > 0) {
+                                        val sx = width.toFloat() / bitmap.width.toFloat()
+                                        val sy = height.toFloat() / bitmap.height.toFloat()
+                                        Rect(
+                                            (crop.left * sx).roundToInt().coerceIn(0, width - 1),
+                                            (crop.top * sy).roundToInt().coerceIn(0, height - 1),
+                                            (crop.right * sx).roundToInt().coerceIn(1, width),
+                                            (crop.bottom * sy).roundToInt().coerceIn(1, height)
+                                        )
+                                    } else {
+                                        screenRect
+                                    }
+                                    triggerStrongHaptic(this)
+                                    dismissImmediate()
+                                    onDismissed()
+                                    onRecordRegionGif.invoke(viewRect)
+                                    return true
+                                }
+                            }
+                            activeHandle = SelectionHandle.OUTSIDE
+                            return true
+                        }
                         when (activeHandle) {
                             SelectionHandle.CENTER -> {
                                 cancelCenterLongPressTimers()

@@ -88,7 +88,9 @@ import com.hyperhalo.core.PortalBridgeProvider
 import com.hyperhalo.core.PortalPayload
 import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
+import com.hyperhalo.core.QqWeChatCacheGifResolver
 import com.hyperhalo.core.QuickTranslationEngine
+import com.hyperhalo.core.RegionGifRecorder
 import com.hyperhalo.core.RootScreenCapture
 import com.hyperhalo.core.RouteMatch
 import com.hyperhalo.core.QrCodeDecoder
@@ -248,6 +250,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private var captureJob: Job? = null
     private var ocrJob: Job? = null
+    private var qqCacheUpgradeJob: Job? = null
+    private var gifRecordJob: Job? = null
+    private var gifRecordIndicatorView: View? = null
     private var screenRegionCaptureController: ScreenRegionCaptureController? = null
     private var lastOverlayBackInterceptActive: Boolean = false
     private var activePortalPayloadType: PayloadType? = null
@@ -3099,6 +3104,33 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activePortalImagePath = payload.imagePath
         activePortalTouchX = payload.touchX
         activePortalTouchY = payload.touchY
+        qqCacheUpgradeJob?.cancel()
+        qqCacheUpgradeJob = null
+        val staticPathForQq = payload.imagePath
+        if ((payload.type == PayloadType.IMAGE || payload.type == PayloadType.SCREENSHOT) &&
+            QqWeChatCacheGifResolver.isQqFamilyPackage(payload.sourcePackage) &&
+            !staticPathForQq.isNullOrBlank()
+        ) {
+            val matchPkg = payload.sourcePackage
+            val matchX = payload.touchX
+            val matchY = payload.touchY
+            qqCacheUpgradeJob = controllerScope.launch {
+                val matchedGif = QqWeChatCacheGifResolver.findMatchingAnimatedFile(
+                    context = appContext,
+                    capturedStaticFile = File(staticPathForQq),
+                    sourcePkg = matchPkg
+                )
+                if (matchedGif != null && !dismissing) {
+                    upgradeActivePayload(
+                        sourcePkg = matchPkg,
+                        touchX = matchX,
+                        touchY = matchY,
+                        payloadType = PayloadType.GIF,
+                        imagePath = matchedGif.absolutePath
+                    )
+                }
+            }
+        }
         activePortalUpgradeHandler = { upgradedType, upgradedPath ->
             if (!dismissing && activeDragCard != null && bigBangController == null && dragDialog === pDialog) {
                 val prevPath = activePayload.imagePath
@@ -7367,7 +7399,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         screenRegionCaptureController = null
                         syncOverlayBackInterceptState()
                     },
-                    ambientEdgeHalo = true
+                    ambientEdgeHalo = true,
+                    onRecordRegionGif = { screenRect ->
+                        screenRegionCaptureController = null
+                        syncOverlayBackInterceptState()
+                        startRegionGifRecording(screenRect, effectivePkg)
+                    }
                 )
                 screenRegionCaptureController = controller
                 if (!controller.show()) {
@@ -7397,6 +7434,151 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     cancelGestureBarEdgeTransition(animate = true)
                     SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
                 }
+            }
+        }
+    }
+
+    private fun removeGifRecordIndicator() {
+        val view = gifRecordIndicatorView ?: return
+        gifRecordIndicatorView = null
+        runCatching { windowManager?.removeView(view) }
+    }
+
+    private fun startRegionGifRecording(screenRect: Rect, sourcePkg: String) {
+        val wm = windowManager ?: return
+        gifRecordJob?.cancel()
+        removeGifRecordIndicator()
+
+        val metrics = OverlayDesignTokens.getSafeScreenMetrics(wm, appContext.resources)
+        val screenW = metrics.width
+        val screenH = metrics.height
+        val safeRect = Rect(
+            screenRect.left.coerceIn(0, (screenW - 24).coerceAtLeast(0)),
+            screenRect.top.coerceIn(0, (screenH - 24).coerceAtLeast(0)),
+            screenRect.right.coerceIn(24, screenW),
+            screenRect.bottom.coerceIn(24, screenH)
+        )
+        if (safeRect.width() < 24 || safeRect.height() < 24) {
+            SystemToastHelper.show(appContext, "录制区域过小")
+            return
+        }
+
+        // Indicator draws strictly OUTSIDE safeRect so it never pollutes captured GIF pixels.
+        var progressFrac = 0f
+        val indicator = object : View(appContext) {
+            private val framePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                color = 0xEEFF5252.toInt()
+            }
+            private val pillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = 0xD91A1C22.toInt()
+            }
+            private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = 0x44FFFFFF
+            }
+            private val barPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = 0xFFFF5252.toInt()
+            }
+            private val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xF5FFFFFF.toInt()
+                textSize = dp(11).toFloat()
+                textAlign = android.graphics.Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+            private val frameRect = android.graphics.RectF()
+            private val pillRect = android.graphics.RectF()
+            private val barRect = android.graphics.RectF()
+
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                val outset = dp(3).toFloat()
+                frameRect.set(
+                    (safeRect.left - outset).coerceAtLeast(1f),
+                    (safeRect.top - outset).coerceAtLeast(1f),
+                    (safeRect.right + outset).coerceAtMost(width - 1f),
+                    (safeRect.bottom + outset).coerceAtMost(height - 1f)
+                )
+                canvas.drawRoundRect(frameRect, dp(10).toFloat(), dp(10).toFloat(), framePaint)
+
+                val pillW = dp(98).toFloat()
+                val pillH = dp(26).toFloat()
+                val gap = dp(8).toFloat()
+                val px = (frameRect.centerX() - pillW * 0.5f).coerceIn(dp(8).toFloat(), (width - pillW - dp(8)).coerceAtLeast(dp(8).toFloat()))
+                val py = if (frameRect.top - gap - pillH >= dp(24)) {
+                    frameRect.top - gap - pillH
+                } else {
+                    (frameRect.bottom + gap).coerceAtMost(height - pillH - dp(24))
+                }
+                pillRect.set(px, py, px + pillW, py + pillH)
+                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, pillPaint)
+                canvas.drawText("录制动图中…", pillRect.centerX(), pillRect.top + dp(14).toFloat(), textPaint)
+                val barLeft = pillRect.left + dp(12).toFloat()
+                val barRight = pillRect.right - dp(12).toFloat()
+                val barTop = pillRect.bottom - dp(5).toFloat()
+                barRect.set(barLeft, barTop, barRight, barTop + dp(2).toFloat())
+                canvas.drawRoundRect(barRect, dp(2).toFloat(), dp(2).toFloat(), trackPaint)
+                barRect.right = barLeft + (barRight - barLeft) * progressFrac.coerceIn(0f, 1f)
+                canvas.drawRoundRect(barRect, dp(2).toFloat(), dp(2).toFloat(), barPaint)
+            }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            OverlayDesignTokens.configureEdgeToEdgeWindow(this)
+            gravity = Gravity.TOP or Gravity.START
+        }
+
+        gifRecordJob = controllerScope.launch {
+            delay(140)
+            runCatching {
+                wm.addView(indicator, lp)
+                gifRecordIndicatorView = indicator
+            }
+            val result = RegionGifRecorder.recordRegionToGif(
+                context = appContext,
+                screenRect = safeRect,
+                onProgress = { p ->
+                    mainHandler.post {
+                        progressFrac = p
+                        indicator.invalidate()
+                    }
+                }
+            )
+            removeGifRecordIndicator()
+            result.onSuccess { gifFile ->
+                val preferredSide = when (PortalPrefs.settings.value.defaultDockSide) {
+                    "LEFT" -> PortalSide.LEFT
+                    else -> PortalSide.RIGHT
+                }
+                showPortal(
+                    PortalPayload(
+                        type = PayloadType.GIF,
+                        text = "",
+                        imagePath = gifFile.absolutePath,
+                        sourcePackage = sourcePkg,
+                        preferredSide = preferredSide,
+                        contentLeft = safeRect.left,
+                        contentTop = safeRect.top,
+                        contentRight = safeRect.right,
+                        contentBottom = safeRect.bottom,
+                        requireCharge = false
+                    ),
+                    overrideSide = null,
+                    startPointerSession = false,
+                    suppressDismissPopup = true
+                )
+            }.onFailure { err ->
+                SystemToastHelper.show(appContext, "录转动图失败：${err.message ?: "请检查 Root 权限"}")
             }
         }
     }
@@ -7483,6 +7665,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         uninstallOverlaySystemGuards()
         ocrJob?.cancel()
         ocrJob = null
+        qqCacheUpgradeJob?.cancel()
+        qqCacheUpgradeJob = null
         textColorAnimator?.cancel()
         textColorAnimator = null
         pendingCardRevealFallback?.let { mainHandler.removeCallbacks(it) }
