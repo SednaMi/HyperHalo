@@ -277,4 +277,73 @@ class OverlayDragAndBadgeTest {
         assertTrue(above[3] <= 1800 - 24)
         assertEquals(350, above[0])
     }
+
+    @Test
+    fun `shouldFlashBarometerTargetBorder matches active direct capture window only`() {
+        val t0 = 10_000L
+        assertTrue(
+            PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = t0,
+                nowUptimeMs = t0 + 400L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.tencent.mm",
+                requireCharge = false,
+                openBigBangDirectly = false
+            )
+        )
+        // Expired window
+        assertTrue(
+            !PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = t0,
+                nowUptimeMs = t0 + PortalOverlayController.BAROMETER_DIRECT_FLASH_WINDOW_MS + 1L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.tencent.mm",
+                requireCharge = false,
+                openBigBangDirectly = false
+            )
+        )
+        // Charging trigger or direct BigBang should not flash target border
+        assertTrue(
+            !PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = t0,
+                nowUptimeMs = t0 + 200L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.tencent.mm",
+                requireCharge = true,
+                openBigBangDirectly = false
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = t0,
+                nowUptimeMs = t0 + 200L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.tencent.mm",
+                requireCharge = false,
+                openBigBangDirectly = true
+            )
+        )
+        // Mismatched source package
+        assertTrue(
+            !PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = t0,
+                nowUptimeMs = t0 + 200L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.ss.android.ugc.aweme",
+                requireCharge = false,
+                openBigBangDirectly = false
+            )
+        )
+        // Cleared timestamp
+        assertTrue(
+            !PortalOverlayController.shouldFlashBarometerTargetBorder(
+                pendingUptimeMs = 0L,
+                nowUptimeMs = t0 + 200L,
+                pendingPkg = "com.tencent.mm",
+                payloadSourcePkg = "com.tencent.mm",
+                requireCharge = false,
+                openBigBangDirectly = false
+            )
+        )
+    }
 }

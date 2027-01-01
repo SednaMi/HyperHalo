@@ -252,8 +252,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var captureJob: Job? = null
     private var ocrJob: Job? = null
     private var qqCacheUpgradeJob: Job? = null
+    private var qqCacheUpgradePath: String? = null
     private var gifRecordJob: Job? = null
     private var pendingBarometerFallbackRunnable: Runnable? = null
+    private var barometerDirectCapturePendingUptimeMs: Long = 0L
+    private var barometerDirectCapturePendingPkg: String = ""
     private var gifRecordIndicatorView: GifRecordAuroraIndicatorView? = null
     private var gifRecordControlView: GifRecordControlPillView? = null
     private var gifRecordAuroraAnimator: ValueAnimator? = null
@@ -2238,6 +2241,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             return
         }
+        val flashBarometerTarget = shouldFlashBarometerTargetBorder(
+            pendingUptimeMs = barometerDirectCapturePendingUptimeMs,
+            nowUptimeMs = SystemClock.uptimeMillis(),
+            pendingPkg = barometerDirectCapturePendingPkg,
+            payloadSourcePkg = payload.sourcePackage,
+            requireCharge = payload.requireCharge,
+            openBigBangDirectly = openBigBangDirectly
+        )
+        barometerDirectCapturePendingUptimeMs = 0L
+        barometerDirectCapturePendingPkg = ""
         // Capture dedup: ignore redundant re-triggers of the same image while its portal is active.
         val incomingImgPath = payload.imagePath
         val existingImgPath = activePortalImagePath
@@ -2326,7 +2339,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
             openBigBangDirectly = openBigBangDirectly,
             startPointerSession = startPointerSession,
             keepCardOnStationaryRelease = keepCardOnStationaryRelease,
-            suppressDismissPopup = suppressDismissPopup
+            suppressDismissPopup = suppressDismissPopup,
+            flashTargetBorder = flashBarometerTarget
         )
     }
 
@@ -2404,6 +2418,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeChargingHasLockedRect = hasLockedRect
         isCharging = true
         installOverlaySystemGuards(payload.sourcePackage)
+        startQqCacheUpgradeIfNeeded(payload)
 
         var chargeStartX = payload.touchX
         var chargeStartY = payload.touchY
@@ -3019,6 +3034,43 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
+    private fun startQqCacheUpgradeIfNeeded(payload: PortalPayload) {
+        val staticPathForQq = payload.imagePath
+        val eligible = (payload.type == PayloadType.IMAGE || payload.type == PayloadType.SCREENSHOT) &&
+            QqWeChatCacheGifResolver.isQqFamilyPackage(payload.sourcePackage) &&
+            !staticPathForQq.isNullOrBlank()
+        if (!eligible) {
+            qqCacheUpgradeJob?.cancel()
+            qqCacheUpgradeJob = null
+            qqCacheUpgradePath = null
+            return
+        }
+        if (qqCacheUpgradeJob?.isActive == true && qqCacheUpgradePath == staticPathForQq) {
+            return
+        }
+        qqCacheUpgradeJob?.cancel()
+        qqCacheUpgradePath = staticPathForQq
+        val matchPkg = payload.sourcePackage
+        val matchX = payload.touchX
+        val matchY = payload.touchY
+        qqCacheUpgradeJob = controllerScope.launch {
+            val matchedGif = QqWeChatCacheGifResolver.findMatchingAnimatedFile(
+                context = appContext,
+                capturedStaticFile = File(staticPathForQq),
+                sourcePkg = matchPkg
+            )
+            if (matchedGif != null && !dismissing) {
+                upgradeActivePayload(
+                    sourcePkg = matchPkg,
+                    touchX = matchX,
+                    touchY = matchY,
+                    payloadType = PayloadType.GIF,
+                    imagePath = matchedGif.absolutePath
+                )
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun showPortalNow(
         payload: PortalPayload,
@@ -3028,9 +3080,17 @@ class PortalOverlayController private constructor(private val appContext: Contex
         openBigBangDirectly: Boolean = false,
         startPointerSession: Boolean = true,
         keepCardOnStationaryRelease: Boolean = false,
-        suppressDismissPopup: Boolean = false
+        suppressDismissPopup: Boolean = false,
+        flashTargetBorder: Boolean = false
     ) {
-        dismissOverlayImmediate(preservePointerSession = fromLiveCharge)
+        val keepQqJob = fromLiveCharge &&
+            !payload.imagePath.isNullOrBlank() &&
+            payload.imagePath == qqCacheUpgradePath &&
+            qqCacheUpgradeJob?.isActive == true
+        dismissOverlayImmediate(
+            preservePointerSession = fromLiveCharge,
+            preserveQqUpgradeJob = keepQqJob
+        )
         dismissing = false
         overlayShownAtUptimeMs = SystemClock.uptimeMillis()
         installOverlaySystemGuards(payload.sourcePackage)
@@ -3214,33 +3274,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activePortalImagePath = payload.imagePath
         activePortalTouchX = payload.touchX
         activePortalTouchY = payload.touchY
-        qqCacheUpgradeJob?.cancel()
-        qqCacheUpgradeJob = null
-        val staticPathForQq = payload.imagePath
-        if ((payload.type == PayloadType.IMAGE || payload.type == PayloadType.SCREENSHOT) &&
-            QqWeChatCacheGifResolver.isQqFamilyPackage(payload.sourcePackage) &&
-            !staticPathForQq.isNullOrBlank()
-        ) {
-            val matchPkg = payload.sourcePackage
-            val matchX = payload.touchX
-            val matchY = payload.touchY
-            qqCacheUpgradeJob = controllerScope.launch {
-                val matchedGif = QqWeChatCacheGifResolver.findMatchingAnimatedFile(
-                    context = appContext,
-                    capturedStaticFile = File(staticPathForQq),
-                    sourcePkg = matchPkg
-                )
-                if (matchedGif != null && !dismissing) {
-                    upgradeActivePayload(
-                        sourcePkg = matchPkg,
-                        touchX = matchX,
-                        touchY = matchY,
-                        payloadType = PayloadType.GIF,
-                        imagePath = matchedGif.absolutePath
-                    )
-                }
-            }
-        }
+        startQqCacheUpgradeIfNeeded(payload)
         activePortalUpgradeHandler = { upgradedType, upgradedPath ->
             if (!dismissing && activeDragCard != null && bigBangController == null && dragDialog === pDialog) {
                 val prevPath = activePayload.imagePath
@@ -4389,7 +4423,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
 
-        val spawnCollectHaloFlash: (PortalPayload) -> Unit = { incoming ->
+        val spawnTargetHaloFlash: (PortalPayload, Long) -> Unit = { incoming, durationMs ->
             if (!dismissing && dragDialog === pDialog && backdrop.isAttachedToWindow) {
                 val hasRawRect = incoming.contentLeft >= 0 && incoming.contentTop >= 0 &&
                     incoming.contentRight > incoming.contentLeft && incoming.contentBottom > incoming.contentTop
@@ -4438,7 +4472,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 )
                 flyingCollectViews.add(glow)
                 val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 250L
+                    duration = durationMs
                     interpolator = DecelerateInterpolator(1.3f)
                     addUpdateListener { anim ->
                         val f = anim.animatedFraction
@@ -4471,6 +4505,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 activeAnimators.add(haloAnim)
                 haloAnim.start()
             }
+        }
+        val spawnCollectHaloFlash: (PortalPayload) -> Unit = { incoming ->
+            spawnTargetHaloFlash(incoming, 250L)
         }
 
         val spawnCollectFlyInChip: (PortalPayload, Int, Int) -> Unit = { incoming, destCX, destCY ->
@@ -4979,6 +5016,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (!cardShown) {
                 dismissOverlayImmediate()
                 return
+            }
+            if (flashTargetBorder) {
+                spawnTargetHaloFlash(payload, 360L)
             }
         }
 
@@ -7786,6 +7826,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
     fun triggerBarometerDirectCapture(sourcePkg: String, touchX: Float, touchY: Float) {
         pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingBarometerFallbackRunnable = null
+        barometerDirectCapturePendingUptimeMs = 0L
+        barometerDirectCapturePendingPkg = ""
         val targetPkg = sourcePkg.ifBlank { resolveActiveCaptureTargetPackage("") }
         val sent = targetPkg.isNotBlank() &&
             touchX >= 0f &&
@@ -7797,8 +7839,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 touchY.roundToInt()
             )
         if (sent) {
+            barometerDirectCapturePendingUptimeMs = SystemClock.uptimeMillis()
+            barometerDirectCapturePendingPkg = targetPkg
             val fallback = Runnable {
                 pendingBarometerFallbackRunnable = null
+                barometerDirectCapturePendingUptimeMs = 0L
+                barometerDirectCapturePendingPkg = ""
                 if (dragDialog?.isShowing != true && !isCharging && screenRegionCaptureController?.isShowing != true) {
                     openGestureBarScreenCapture(null, targetPkg, captured = false)
                 }
@@ -7812,13 +7858,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     fun dismissOverlayImmediate(
         preservePointerSession: Boolean = false,
-        preserveLingeringHint: Boolean = false
+        preserveLingeringHint: Boolean = false,
+        preserveQqUpgradeJob: Boolean = false
     ) {
         overlaySessionToken++
         pendingDismissFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDismissFallbackRunnable = null
         pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingBarometerFallbackRunnable = null
+        barometerDirectCapturePendingUptimeMs = 0L
+        barometerDirectCapturePendingPkg = ""
         qrDecodeJob?.cancel()
         qrDecodeJob = null
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }
@@ -7840,8 +7889,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
         uninstallOverlaySystemGuards()
         ocrJob?.cancel()
         ocrJob = null
-        qqCacheUpgradeJob?.cancel()
-        qqCacheUpgradeJob = null
+        if (!preserveQqUpgradeJob) {
+            qqCacheUpgradeJob?.cancel()
+            qqCacheUpgradeJob = null
+            qqCacheUpgradePath = null
+        }
         textColorAnimator?.cancel()
         textColorAnimator = null
         pendingCardRevealFallback?.let { mainHandler.removeCallbacks(it) }
@@ -8151,6 +8203,25 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 contentRight = if (keepActiveBounds) active.contentRight else incoming.contentRight,
                 contentBottom = if (keepActiveBounds) active.contentBottom else incoming.contentBottom
             )
+        }
+
+        internal const val BAROMETER_DIRECT_FLASH_WINDOW_MS = 1800L
+
+        internal fun shouldFlashBarometerTargetBorder(
+            pendingUptimeMs: Long,
+            nowUptimeMs: Long,
+            pendingPkg: String,
+            payloadSourcePkg: String,
+            requireCharge: Boolean,
+            openBigBangDirectly: Boolean
+        ): Boolean {
+            if (pendingUptimeMs <= 0L || requireCharge || openBigBangDirectly) return false
+            val elapsed = nowUptimeMs - pendingUptimeMs
+            if (elapsed < 0L || elapsed > BAROMETER_DIRECT_FLASH_WINDOW_MS) return false
+            if (pendingPkg.isNotBlank() && payloadSourcePkg.isNotBlank() && pendingPkg != payloadSourcePkg) {
+                return false
+            }
+            return true
         }
 
         internal fun computeGifRecordControlPillRect(
