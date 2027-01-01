@@ -1,6 +1,10 @@
 package com.hyperhalo.overlay
 
+import android.content.Context
 import android.content.res.Resources
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -64,11 +68,15 @@ object OverlayDesignTokens {
     const val HOVER_MS = 110L
     const val CONTRAST_FADE_MS = 130L
 
-    const val PANEL_RADIUS_DP = 20
+    const val PANEL_RADIUS_DP = 22
+    const val DOCK_SLOT_RADIUS_DP = 13
+    const val PINNED_SLOT_RADIUS_DP = DOCK_SLOT_RADIUS_DP
+    const val ROW_RADIUS_DP = 14
+    const val CHIP_BLOCK_RADIUS_DP = 12
     const val CARD_RADIUS_DP = 18
-    const val ROW_RADIUS_DP = 16
+    const val MINI_CARD_RADIUS_DP = 10
     const val THUMB_RADIUS_DP = 8
-    const val PINNED_SLOT_RADIUS_DP = 11
+    const val FLOATING_STAGE_RADIUS_DP = 28
     const val PILL_RADIUS_DP = 999
 
     const val DARK_PRIMARY_INK = 0xF5FFFFFF.toInt()
@@ -77,6 +85,46 @@ object OverlayDesignTokens {
     const val LIGHT_SECONDARY_INK = 0x9914171F.toInt()
     const val DARK_DIVIDER = 0x33FFFFFF.toInt()
     const val LIGHT_DIVIDER = 0x24000000.toInt()
+
+    /**
+     * Crisp vector close glyph ('X') drawn with anti-aliased rounded caps, avoiding
+     * baseline/optical misalignment from Unicode '×'/'✕' glyphs across system fonts.
+     */
+    class CloseGlyphView(
+        context: Context,
+        initialColor: Int,
+        private val strokeDp: Float = 1.65f,
+        private val insetFraction: Float = 0.28f
+    ) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = strokeDp * density
+            color = initialColor
+        }
+
+        var glyphColor: Int = initialColor
+            set(value) {
+                if (field == value) return
+                field = value
+                paint.color = value
+                invalidate()
+            }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = (width - paddingLeft - paddingRight).toFloat()
+            val h = (height - paddingTop - paddingBottom).toFloat()
+            if (w <= 0f || h <= 0f) return
+            val size = minOf(w, h)
+            val cx = paddingLeft + w * 0.5f
+            val cy = paddingTop + h * 0.5f
+            val half = size * (0.5f - insetFraction.coerceIn(0.15f, 0.42f))
+            canvas.drawLine(cx - half, cy - half, cx + half, cy + half, paint)
+            canvas.drawLine(cx + half, cy - half, cx - half, cy + half, paint)
+        }
+    }
 
     data class SafeScreenMetrics(
         val width: Int,

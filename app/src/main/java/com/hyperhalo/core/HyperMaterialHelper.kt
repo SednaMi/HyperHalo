@@ -273,7 +273,7 @@ object HyperMaterialHelper {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = cornerRadiusPx
                     setColor(Color.parseColor(if (isDark) "#E61D222B" else "#EBFFFFFF"))
-                    setStroke((0.8f * density).roundToInt().coerceAtLeast(1), Color.parseColor(if (isDark) "#38FFFFFF" else "#22000000"))
+                    setStroke((0.75f * density).roundToInt().coerceAtLeast(1), Color.parseColor(if (isDark) "#38FFFFFF" else "#22000000"))
                 },
                 textColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR,
                 shadowColor = Color.TRANSPARENT
@@ -303,29 +303,29 @@ object HyperMaterialHelper {
                     cornerRadiusPx = cornerRadiusPx,
                     isDark = isDark,
                     density = density,
-                    topAlpha = ((if (isDark) 0xA8 else 0xD8) * dirScale).roundToInt().coerceIn(80, 235),
-                    midAlpha = ((if (isDark) 0x3C else 0x5A) * dirScale).roundToInt().coerceIn(28, 128),
-                    bottomAlpha = ((if (isDark) 0x6A else 0x98) * oppScale).roundToInt().coerceIn(48, 180),
-                    strokeDp = 1.5f,
-                    contourAlpha = if (isDark) 0x26 else 0x16
+                    topAlpha = ((if (isDark) 0x88 else 0xB8) * dirScale).roundToInt().coerceIn(68, 210),
+                    midAlpha = ((if (isDark) 0x2E else 0x48) * dirScale).roundToInt().coerceIn(22, 108),
+                    bottomAlpha = ((if (isDark) 0x54 else 0x7A) * oppScale).roundToInt().coerceIn(38, 152),
+                    strokeDp = 0.85f,
+                    contourAlpha = if (isDark) 0x22 else 0x14
                 )
             }
             EffectiveCardMaterial.LIGHT_FROSTED -> OpticalCardRimDrawable(
                 cornerRadiusPx = cornerRadiusPx,
                 isDark = isDark,
                 density = density,
-                topAlpha = if (isDark) 0x96 else 0xE6,
-                midAlpha = if (isDark) 0x36 else 0x6E,
-                bottomAlpha = if (isDark) 0x5E else 0xA4,
-                strokeDp = 1.5f,
-                contourAlpha = if (isDark) 0x2C else 0x18
+                topAlpha = if (isDark) 0x88 else 0xB8,
+                midAlpha = if (isDark) 0x2E else 0x4C,
+                bottomAlpha = if (isDark) 0x52 else 0x7E,
+                strokeDp = 0.85f,
+                contourAlpha = if (isDark) 0x24 else 0x14
             )
             EffectiveCardMaterial.SOLID -> GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
                 cornerRadius = cornerRadiusPx
                 setStroke(
-                    (1.5f * density).roundToInt().coerceAtLeast(1),
-                    Color.parseColor(if (isDark) "#55FFFFFF" else "#26000000")
+                    (0.75f * density).roundToInt().coerceAtLeast(1),
+                    Color.parseColor(if (isDark) "#4DFFFFFF" else "#24000000")
                 )
             }
         }

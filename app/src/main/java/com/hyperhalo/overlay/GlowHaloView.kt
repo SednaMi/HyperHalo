@@ -35,7 +35,7 @@ class GlowHaloView(context: Context) : View(context) {
             invalidate()
         }
 
-    var cornerRadiusPx: Float = dp(22f)
+    var cornerRadiusPx: Float = dp(OverlayDesignTokens.CARD_RADIUS_DP.toFloat())
     var haloInsetPx: Float = dp(20f)
 
     /** Thin variant for halos that sit inside a card (no wide bloom spilling over content). */

@@ -101,6 +101,7 @@ import com.hyperhalo.ui.BuiltInRuleIcons
 import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.SelectablePillChip
 import com.hyperhalo.ui.components.StatusBadgeChip
+import com.hyperhalo.ui.components.applePressScale
 import com.hyperhalo.ui.theme.AppIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1415,18 +1416,40 @@ fun RoutesScreen(
                     val isFirst = index == 0
                     val isLast = index == localOrder.lastIndex
                     val cardRadius = 16.dp
-                    val sliceShape = remember(isFirst, isLast, isDragging) {
-                        RoundedCornerShape(
-                            topStart = if (isFirst || isDragging) cardRadius else 0.dp,
-                            topEnd = if (isFirst || isDragging) cardRadius else 0.dp,
-                            bottomStart = if (isLast || isDragging) cardRadius else 0.dp,
-                            bottomEnd = if (isLast || isDragging) cardRadius else 0.dp
-                        )
-                    }
+                    val topCornerRadius by animateDpAsState(
+                        targetValue = if (isFirst || isDragging) cardRadius else 0.dp,
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        label = "slice_top_r"
+                    )
+                    val bottomCornerRadius by animateDpAsState(
+                        targetValue = if (isLast || isDragging) cardRadius else 0.dp,
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        label = "slice_bottom_r"
+                    )
+                    val sliceShape = RoundedCornerShape(
+                        topStart = topCornerRadius,
+                        topEnd = topCornerRadius,
+                        bottomStart = bottomCornerRadius,
+                        bottomEnd = bottomCornerRadius
+                    )
                     val dragScale by animateFloatAsState(
-                        targetValue = if (isDragging && !dragSettling) 1.015f else 1f,
-                        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                        targetValue = if (isDragging && !dragSettling) 1.025f else 1f,
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
                         label = "drag_scale"
+                    )
+                    val handleTint by animateColorAsState(
+                        targetValue = if (isDragging) {
+                            MiuixTheme.colorScheme.primary
+                        } else {
+                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        },
+                        animationSpec = tween(140),
+                        label = "drag_handle_tint"
+                    )
+                    val handleScale by animateFloatAsState(
+                        targetValue = if (isDragging) 1.12f else 1f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                        label = "drag_handle_scale"
                     )
                     val dragElevation by animateDpAsState(
                         targetValue = if (isDragging && !dragSettling) 8.dp else 0.dp,
@@ -1524,7 +1547,8 @@ fun RoutesScreen(
                             if (index > 0) {
                                 Box(
                                     modifier = Modifier
-                                        .height(34.dp)
+                                        .height(32.dp)
+                                        .applePressScale(0.94f)
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f))
                                         .clickable {
@@ -1568,6 +1592,7 @@ fun RoutesScreen(
                                                     val fromY = dragOffsetY
                                                     dragSettling = true
                                                     dragPointerWindowY = -1f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     PortalPrefs.updateRuleOrder(
                                                         localOrder.map { it.id },
                                                         latestAllRuleIds.value
@@ -1614,19 +1639,18 @@ fun RoutesScreen(
                                 Image(
                                     imageVector = AppIcons.DragHandle,
                                     contentDescription = "拖动排序",
-                                    colorFilter = ColorFilter.tint(
-                                        if (isDragging) {
-                                            MiuixTheme.colorScheme.primary
-                                        } else {
-                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                    colorFilter = ColorFilter.tint(handleTint),
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .graphicsLayer {
+                                            scaleX = handleScale
+                                            scaleY = handleScale
                                         }
-                                    ),
-                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                         if (!isLast && !isDragging) {
-                            HorizontalDivider(modifier = Modifier.padding(start = 60.dp, end = 16.dp))
+                            HorizontalDivider(modifier = Modifier.padding(start = 92.dp, end = 16.dp))
                         }
                     }
                 }
@@ -1638,6 +1662,11 @@ fun RoutesScreen(
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                                fadeOutSpec = tween(130)
+                            )
                             .padding(bottom = 10.dp)
                     ) {
                         Row(
@@ -1658,9 +1687,13 @@ fun RoutesScreen(
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { statusMessage = null }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .applePressScale(0.94f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        statusMessage = null
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -1726,9 +1759,13 @@ fun RoutesScreen(
                                         Box(
                                             modifier = Modifier
                                                 .height(32.dp)
+                                                .applePressScale(0.94f)
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f))
-                                                .clickable { openEditCustomDialog(rule) }
+                                                .clickable {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    openEditCustomDialog(rule)
+                                                }
                                                 .padding(horizontal = 12.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1743,9 +1780,13 @@ fun RoutesScreen(
                                     Box(
                                         modifier = Modifier
                                             .height(32.dp)
+                                            .applePressScale(0.94f)
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(MiuixTheme.colorScheme.errorContainer)
-                                            .clickable { pendingDeleteRule = rule }
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                pendingDeleteRule = rule
+                                            }
                                             .padding(horizontal = 12.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -1785,9 +1826,11 @@ fun RoutesScreen(
                                     Box(
                                         modifier = Modifier
                                             .height(32.dp)
+                                            .applePressScale(0.94f)
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(MiuixTheme.colorScheme.errorContainer)
                                             .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 PortalPrefs.saveUrlCleanRules(
                                                     urlCleanRules.filterNot { it.id == cleanRule.id }
                                                 )
@@ -1901,6 +1944,11 @@ fun RoutesScreen(
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                                fadeOutSpec = tween(130)
+                            )
                             .padding(bottom = 12.dp)
                     ) {
                         Text(
@@ -1949,6 +1997,11 @@ fun RoutesScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                                fadeOutSpec = tween(130)
+                            )
                             .padding(bottom = if (isLast) 12.dp else 0.dp)
                             .clip(sliceShape)
                             .background(MiuixTheme.colorScheme.surfaceContainer)
@@ -2062,13 +2115,18 @@ fun RoutesScreen(
     }
 }
 
-private val RuleIconShape = RoundedCornerShape(9.dp)
+private val RuleIconShape = RoundedCornerShape(8.5.dp)
 
 @Composable
 private fun RoundedRuleIcon(
     bitmap: ImageBitmap?,
     contentDescription: String
 ) {
+    val iconAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 140),
+        label = "rule_icon_alpha"
+    )
     Box(
         modifier = Modifier
             .size(36.dp)
@@ -2084,7 +2142,9 @@ private fun RoundedRuleIcon(
             Image(
                 bitmap = bitmap,
                 contentDescription = contentDescription,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = iconAlpha }
             )
         }
     }

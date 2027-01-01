@@ -131,8 +131,7 @@ class PortalBridgeProvider : ContentProvider() {
                 val settings = PortalPrefs.settings.value
                 val allowed = settings.moduleEnabled &&
                     settings.barometerPressScreenCapture &&
-                    (!PortalOverlayController.isAnyOverlayActiveNonCreating() ||
-                        PortalOverlayController.canAcceptBarometerCollectNonCreating())
+                    !PortalOverlayController.isAnyOverlayActiveNonCreating()
                 if (allowed) {
                     val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                     val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f

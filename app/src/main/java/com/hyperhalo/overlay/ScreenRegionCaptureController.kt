@@ -19,6 +19,7 @@ import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Handler
@@ -125,8 +126,8 @@ internal class ScreenRegionCaptureController(
         private const val CENTER_MOVE_SLOP_DP = 8.5f
         private const val OUTSIDE_REDRAW_SLOP_DP = 12f
         private const val MAX_STROKE_POINTS = 512
-        private const val SELECTION_CORNER_DP = 18f
-        private const val FLOATING_CARD_CORNER_DP = 28f
+        private const val SELECTION_CORNER_DP = OverlayDesignTokens.CARD_RADIUS_DP.toFloat()
+        private const val FLOATING_CARD_CORNER_DP = OverlayDesignTokens.FLOATING_STAGE_RADIUS_DP.toFloat()
         private const val BACKDROP_BLUR_RADIUS_DP = 28f
         private const val BACKDROP_DIM_MAX_ALPHA = 142
         internal const val SELECTION_SCRIM_MAX_ALPHA = 0x52
@@ -938,22 +939,31 @@ internal class ScreenRegionCaptureController(
         }
         private val gifPillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = dpF(1f)
+            strokeWidth = dpF(0.75f)
             color = 0x55FFFFFF
+        }
+        private val gifPillDotHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFFFF453A.toInt()
         }
         private val gifPillDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = 0xFFFF5252.toInt()
+            color = 0xFFFF453A.toInt()
         }
         private val gifPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xF5FFFFFF.toInt()
             textSize = dpF(12.5f)
             textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         private val recordGifPillRect = RectF()
         private var recordGifPillVisible = false
         private var recordGifPillDown = false
+        private var gifPillPressFrac = 0f
+        private var gifPillPressAnimator: ValueAnimator? = null
+        private var grabbedCornerHandle = SelectionHandle.OUTSIDE
+        private var handleGrabFrac = 0f
+        private var handleGrabAnimator: ValueAnimator? = null
 
         // API 31-32 fallback paints
         private val fallbackAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -1049,7 +1059,6 @@ internal class ScreenRegionCaptureController(
         private var tapPulseFrac = 0f           // 0..1 gentle pulse on brief center tap
         private var idleTapPulseFrac = 0f       // 0..1 gentle pulse on brief giant-card tap
 
-        private val morphOvershoot = PathInterpolator(0.20f, 1.07f, 0.30f, 1.0f)
         private var ambientTimeAnimator: ValueAnimator? = null
         private var entranceFloatAnimator: ValueAnimator? = null
         private var entranceRippleAnimator: ValueAnimator? = null
@@ -1294,6 +1303,10 @@ internal class ScreenRegionCaptureController(
             idleHoldChargeAnimator = null
             moveBoostAnimator?.cancel()
             moveBoostAnimator = null
+            gifPillPressAnimator?.cancel()
+            gifPillPressAnimator = null
+            handleGrabAnimator?.cancel()
+            handleGrabAnimator = null
             tapPulseAnimator?.cancel()
             tapPulseAnimator = null
             idleTapPulseAnimator?.cancel()
@@ -1608,11 +1621,39 @@ internal class ScreenRegionCaptureController(
             cornerHandlePaint.strokeWidth = dpF(3.7f)
 
             fun drawCorner(which: SelectionHandle, drawPathFn: (Path) -> Unit) {
-                val highlighted = activeHandle == which
+                val boost = if (grabbedCornerHandle == which) handleGrabFrac else 0f
+                val localArm = min(dpF(18f + 3f * boost), min(rect.width(), rect.height()) * 0.30f)
+                val localCornerR = min(radius, localArm * 0.92f)
                 handlePath.rewind()
-                drawPathFn(handlePath)
-                cornerShadowPaint.strokeWidth = dpF(if (highlighted) 6.6f else 5.2f)
-                cornerHandlePaint.strokeWidth = dpF(if (highlighted) 4.9f else 3.7f)
+                when (which) {
+                    SelectionHandle.TOP_LEFT -> {
+                        handlePath.moveTo(l, t + localArm)
+                        handlePath.lineTo(l, t + localCornerR)
+                        handlePath.quadTo(l, t, l + localCornerR, t)
+                        handlePath.lineTo(l + localArm, t)
+                    }
+                    SelectionHandle.TOP_RIGHT -> {
+                        handlePath.moveTo(r - localArm, t)
+                        handlePath.lineTo(r - localCornerR, t)
+                        handlePath.quadTo(r, t, r, t + localCornerR)
+                        handlePath.lineTo(r, t + localArm)
+                    }
+                    SelectionHandle.BOTTOM_RIGHT -> {
+                        handlePath.moveTo(r, b - localArm)
+                        handlePath.lineTo(r, b - localCornerR)
+                        handlePath.quadTo(r, b, r - localCornerR, b)
+                        handlePath.lineTo(r - localArm, b)
+                    }
+                    SelectionHandle.BOTTOM_LEFT -> {
+                        handlePath.moveTo(l + localArm, b)
+                        handlePath.lineTo(l + localCornerR, b)
+                        handlePath.quadTo(l, b, l, b - localCornerR)
+                        handlePath.lineTo(l, b - localArm)
+                    }
+                    else -> drawPathFn(handlePath)
+                }
+                cornerShadowPaint.strokeWidth = dpF(5.2f + 1.6f * boost)
+                cornerHandlePaint.strokeWidth = dpF(3.7f + 1.4f * boost)
                 canvas.drawPath(handlePath, cornerShadowPaint)
                 canvas.drawPath(handlePath, cornerHandlePaint)
             }
@@ -1788,14 +1829,16 @@ internal class ScreenRegionCaptureController(
 
             // 2a-e. Selection Scrim, Outward-Only Aura, White Corner Brackets & Hold Charge
             if (selectionAlpha > 0.01f && selectionRect.width() > 2f && selectionRect.height() > 2f) {
-                val mf = morphOvershoot.getInterpolation(morphFrac.coerceIn(0f, 1f))
+                val mf = morphFrac
                 val rawL = lerp(morphStartRect.left, selectionRect.left, mf)
                 val rawT = lerp(morphStartRect.top, selectionRect.top, mf)
                 val rawR = lerp(morphStartRect.right, selectionRect.right, mf)
                 val rawB = lerp(morphStartRect.bottom, selectionRect.bottom, mf)
 
-                // Organic breathing scale during center long-press lift anticipation
-                val pressScale = 1f - 0.038f * holdChargeFrac + 0.014f * sin(tapPulseFrac * Math.PI).toFloat()
+                // Organic breathing scale during center long-press lift anticipation + subtle drag lift
+                val pressScale = 1f - 0.038f * holdChargeFrac +
+                    0.014f * sin(tapPulseFrac * Math.PI).toFloat() +
+                    0.015f * moveBoostFrac
                 val cx = (rawL + rawR) * 0.5f
                 val cy = (rawT + rawB) * 0.5f
                 val hw = (rawR - rawL) * 0.5f * pressScale
@@ -1866,18 +1909,27 @@ internal class ScreenRegionCaptureController(
                     recordGifPillVisible = true
                     val pAlpha = (selectionAlpha * 255f).roundToInt().coerceIn(0, 255)
                     val pCorner = recordGifPillRect.height() * 0.5f
+                    val pillScale = 1f - 0.08f * gifPillPressFrac
+                    val dotBreath = 0.55f + 0.45f * (0.5f + 0.5f * sin(shaderTimeSec * 3.8f))
+                    canvas.save()
+                    if (abs(pillScale - 1f) > 0.001f) {
+                        canvas.scale(pillScale, pillScale, recordGifPillRect.centerX(), recordGifPillRect.centerY())
+                    }
                     gifPillBgPaint.alpha = (pAlpha * 0.84f).roundToInt()
                     gifPillStrokePaint.alpha = (pAlpha * 0.34f).roundToInt()
-                    gifPillDotPaint.alpha = pAlpha
+                    gifPillDotHaloPaint.alpha = (pAlpha * 0.28f * dotBreath).roundToInt().coerceIn(0, 255)
+                    gifPillDotPaint.alpha = (pAlpha * (0.65f + 0.35f * dotBreath)).roundToInt().coerceIn(0, 255)
                     gifPillTextPaint.alpha = pAlpha
                     canvas.drawRoundRect(recordGifPillRect, pCorner, pCorner, gifPillBgPaint)
                     canvas.drawRoundRect(recordGifPillRect, pCorner, pCorner, gifPillStrokePaint)
                     val dotX = recordGifPillRect.left + dpF(15f)
                     val dotY = recordGifPillRect.centerY()
-                    canvas.drawCircle(dotX, dotY, dpF(3.6f), gifPillDotPaint)
+                    canvas.drawCircle(dotX, dotY, dpF(5.5f), gifPillDotHaloPaint)
+                    canvas.drawCircle(dotX, dotY, dpF(3.3f), gifPillDotPaint)
                     val fm = gifPillTextPaint.fontMetrics
                     val textY = recordGifPillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
                     canvas.drawText("录为 GIF", recordGifPillRect.centerX() + dpF(6f), textY, gifPillTextPaint)
+                    canvas.restore()
                 } else {
                     recordGifPillVisible = false
                 }
@@ -2127,8 +2179,8 @@ internal class ScreenRegionCaptureController(
         private fun animateMoveBoost(active: Boolean) {
             moveBoostAnimator?.cancel()
             moveBoostAnimator = ValueAnimator.ofFloat(moveBoostFrac, if (active) 1f else 0f).apply {
-                duration = if (active) 130L else 170L
-                interpolator = DecelerateInterpolator(1.3f)
+                duration = if (active) 150L else 190L
+                interpolator = OverlayDesignTokens.appleSpringInterpolator(0.82f, 10.5f)
                 addUpdateListener { a ->
                     moveBoostFrac = a.animatedValue as Float
                     invalidate()
@@ -2137,7 +2189,57 @@ internal class ScreenRegionCaptureController(
             }
         }
 
+        private fun animateGifPillPress(pressed: Boolean) {
+            gifPillPressAnimator?.cancel()
+            gifPillPressAnimator = ValueAnimator.ofFloat(gifPillPressFrac, if (pressed) 1f else 0f).apply {
+                duration = if (pressed) 75L else 200L
+                interpolator = if (pressed) {
+                    OverlayDesignTokens.appleSmoothInterpolator()
+                } else {
+                    OverlayDesignTokens.appleSpringInterpolator(0.72f, 12f)
+                }
+                addUpdateListener { a ->
+                    gifPillPressFrac = a.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun animateCornerHandleGrab(handle: SelectionHandle) {
+            val isCorner = handle == SelectionHandle.TOP_LEFT ||
+                handle == SelectionHandle.TOP_RIGHT ||
+                handle == SelectionHandle.BOTTOM_LEFT ||
+                handle == SelectionHandle.BOTTOM_RIGHT
+            if (isCorner) {
+                grabbedCornerHandle = handle
+            }
+            val target = if (isCorner) 1f else 0f
+            handleGrabAnimator?.cancel()
+            handleGrabAnimator = ValueAnimator.ofFloat(handleGrabFrac, target).apply {
+                duration = if (isCorner) 130L else 165L
+                interpolator = if (isCorner) {
+                    OverlayDesignTokens.appleSpringInterpolator(0.78f, 11.5f)
+                } else {
+                    OverlayDesignTokens.appleSmoothInterpolator()
+                }
+                addUpdateListener { a ->
+                    handleGrabFrac = a.animatedValue as Float
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (target <= 0.01f && handleGrabFrac <= 0.01f) {
+                            grabbedCornerHandle = SelectionHandle.OUTSIDE
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
         private fun triggerTapDiscoveryPulse() {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             tapPulseAnimator?.cancel()
             tapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 260L
@@ -2157,6 +2259,7 @@ internal class ScreenRegionCaptureController(
         }
 
         private fun triggerIdleCardTapPulse() {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             idleTapPulseAnimator?.cancel()
             idleTapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 220L
@@ -2276,6 +2379,7 @@ internal class ScreenRegionCaptureController(
                             recordGifPillDown = true
                             activeHandle = SelectionHandle.OUTSIDE
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            animateGifPillPress(true)
                             return true
                         }
                         recordGifPillDown = false
@@ -2304,6 +2408,7 @@ internal class ScreenRegionCaptureController(
                                 morphFrac = 1f
                                 selectionAlpha = 1f
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                animateCornerHandleGrab(activeHandle)
                                 invalidate()
                             }
                         }
@@ -2332,6 +2437,13 @@ internal class ScreenRegionCaptureController(
                         centerDraggingMove = false
                         animateMoveBoost(false)
                     }
+                    if (recordGifPillDown) {
+                        recordGifPillDown = false
+                        animateGifPillPress(false)
+                    }
+                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE) {
+                        animateCornerHandleGrab(SelectionHandle.OUTSIDE)
+                    }
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE
                         strokePoints.clear()
@@ -2352,6 +2464,7 @@ internal class ScreenRegionCaptureController(
                             idlePendingDraw = false
                             cancelCenterLongPressTimers()
                             cancelIdleCardLongPressTimers()
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             if (state == CanvasState.DRAWING) {
                                 state = CanvasState.IDLE
                                 strokePoints.clear()
@@ -2361,6 +2474,13 @@ internal class ScreenRegionCaptureController(
                         }
                     }
                     if (!trackingFreshDown || event.pointerCount != 1) return true
+                    if (recordGifPillDown) {
+                        if (!recordGifPillRect.contains(event.x, event.y)) {
+                            recordGifPillDown = false
+                            animateGifPillPress(false)
+                        }
+                        return true
+                    }
                     val prevMoveX = lastMoveX
                     val prevMoveY = lastMoveY
                     lastMoveX = event.x
@@ -2477,6 +2597,7 @@ internal class ScreenRegionCaptureController(
                     if (state == CanvasState.ADJUSTING) {
                         if (recordGifPillDown) {
                             recordGifPillDown = false
+                            animateGifPillPress(false)
                             if (onRecordRegionGif != null && recordGifPillVisible &&
                                 recordGifPillRect.contains(event.x, event.y)
                             ) {
@@ -2538,6 +2659,7 @@ internal class ScreenRegionCaptureController(
                             }
                             else -> {
                                 activeHandle = SelectionHandle.OUTSIDE
+                                animateCornerHandleGrab(SelectionHandle.OUTSIDE)
                                 invalidate()
                             }
                         }
@@ -2624,6 +2746,13 @@ internal class ScreenRegionCaptureController(
                     if (centerDraggingMove) {
                         centerDraggingMove = false
                         animateMoveBoost(false)
+                    }
+                    if (recordGifPillDown) {
+                        recordGifPillDown = false
+                        animateGifPillPress(false)
+                    }
+                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE) {
+                        animateCornerHandleGrab(SelectionHandle.OUTSIDE)
                     }
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE

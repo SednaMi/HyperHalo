@@ -41,10 +41,10 @@ internal object SecondaryCapsuleLayout {
     const val DEFAULT_WIDTH_DP = 176
     const val MAX_WIDTH_DP = 184
     const val MIN_WIDTH_DP = 124
-    const val OUTER_RADIUS_DP = 20
+    const val OUTER_RADIUS_DP = OverlayDesignTokens.PANEL_RADIUS_DP
     const val PADDING_DP = 8
     const val GAP_DP = 6
-    const val INNER_RADIUS_DP = 12 // OUTER_RADIUS_DP - PADDING_DP (strict concentric corners)
+    const val INNER_RADIUS_DP = OverlayDesignTokens.ROW_RADIUS_DP // OUTER_RADIUS_DP - PADDING_DP (strict concentric corners: 22 - 8 = 14)
     const val SIDEBAR_GAP_DP = 10
     const val SCREEN_MARGIN_DP = 16
     const val SINGLE_BANNER_HEIGHT_DP = 48
@@ -496,9 +496,7 @@ internal class SecondaryCapsule(
     private val idleInkColor = Color.parseColor(if (isDark) "#E6FFFFFF" else "#E614171F")
     private val activeInkColor = if (isDark) Color.WHITE else OverlayDesignTokens.LIGHT_PRIMARY_INK
     private val activeFill = Color.parseColor(if (isDark) "#40FFFFFF" else "#E0FFFFFF")
-    private val activeStroke = Color.parseColor(if (isDark) "#73FFFFFF" else "#FFFFFFFF")
-    private val scrimFillColor = Color.parseColor(if (isDark) "#661A1D24" else "#6EF5F7FC")
-    private val scrimStrokeColor = Color.parseColor(if (isDark) "#26FFFFFF" else "#73FFFFFF")
+    private val activeStroke = Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF")
 
     val isShowing: Boolean get() = activeBubbleShowing && slotDialog?.isShowing == true
     val highlighted: SubAction? get() = highlightedChip?.action
@@ -747,13 +745,7 @@ internal class SecondaryCapsule(
             innerList.addView(rowView, rowLp)
         }
 
-        val bubbleFrame = FrameLayout(context).apply {
-            background = GradientDrawable().apply {
-                setColor(scrimFillColor)
-                cornerRadius = outerRadiusPx
-                setStroke((0.75f * density).roundToInt().coerceAtLeast(1), scrimStrokeColor)
-            }
-        }
+        val bubbleFrame = FrameLayout(context)
         val pillView = View(context).apply {
             alpha = 0f
             background = GradientDrawable().apply {
@@ -864,7 +856,7 @@ internal class SecondaryCapsule(
                     window = win,
                     cornerRadiusPx = outerRadiusPx,
                     isDark = isDark,
-                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
+                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
                 )
             }
             // Refresh rects from actual laid-out views in case font metrics shifted anything.

@@ -393,44 +393,25 @@ class OverlayDragAndBadgeTest {
     }
 
     @Test
-    fun `shouldKeepPinnedBarometerCardOnRelease re-pins on gentle reposition and dismisses on fast flick or open dock`() {
-        assertTrue(
-            PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
-                barometerMultiCapture = true,
-                dockExpanded = false,
-                hasActiveTarget = false,
-                flickSpeedPxPerSec = 320f,
-                flickDismissThresholdPxPerSec = 3000f
-            )
-        )
-        // Fast flick dismisses
-        assertTrue(
-            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
-                barometerMultiCapture = true,
-                dockExpanded = false,
-                hasActiveTarget = false,
-                flickSpeedPxPerSec = 3500f,
-                flickDismissThresholdPxPerSec = 3000f
-            )
-        )
-        // Open dock or non-barometer mode does not re-pin
-        assertTrue(
-            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
-                barometerMultiCapture = true,
-                dockExpanded = true,
-                hasActiveTarget = false,
-                flickSpeedPxPerSec = 0f,
-                flickDismissThresholdPxPerSec = 3000f
-            )
-        )
-        assertTrue(
-            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
-                barometerMultiCapture = false,
-                dockExpanded = false,
-                hasActiveTarget = false,
-                flickSpeedPxPerSec = 0f,
-                flickDismissThresholdPxPerSec = 3000f
-            )
+    fun `OverlayDesignTokens maintains Apple concentric corner radius hierarchy`() {
+        assertEquals(22, OverlayDesignTokens.PANEL_RADIUS_DP)
+        assertEquals(13, OverlayDesignTokens.DOCK_SLOT_RADIUS_DP)
+        assertEquals(OverlayDesignTokens.DOCK_SLOT_RADIUS_DP, OverlayDesignTokens.PINNED_SLOT_RADIUS_DP)
+        assertEquals(14, OverlayDesignTokens.ROW_RADIUS_DP)
+        assertEquals(12, OverlayDesignTokens.CHIP_BLOCK_RADIUS_DP)
+        assertEquals(18, OverlayDesignTokens.CARD_RADIUS_DP)
+        assertEquals(10, OverlayDesignTokens.MINI_CARD_RADIUS_DP)
+        assertEquals(8, OverlayDesignTokens.THUMB_RADIUS_DP)
+        assertEquals(28, OverlayDesignTokens.FLOATING_STAGE_RADIUS_DP)
+        // Strict concentric relations: R_inner = R_outer - padding
+        assertEquals(OverlayDesignTokens.PANEL_RADIUS_DP - 9, OverlayDesignTokens.DOCK_SLOT_RADIUS_DP)
+        assertEquals(OverlayDesignTokens.PANEL_RADIUS_DP - 8, OverlayDesignTokens.ROW_RADIUS_DP)
+        assertEquals(OverlayDesignTokens.ROW_RADIUS_DP - 6, OverlayDesignTokens.THUMB_RADIUS_DP)
+        assertEquals(OverlayDesignTokens.PANEL_RADIUS_DP - 10, OverlayDesignTokens.CHIP_BLOCK_RADIUS_DP)
+        assertEquals(OverlayDesignTokens.PANEL_RADIUS_DP, SecondaryCapsuleLayout.OUTER_RADIUS_DP)
+        assertEquals(
+            SecondaryCapsuleLayout.OUTER_RADIUS_DP - SecondaryCapsuleLayout.PADDING_DP,
+            SecondaryCapsuleLayout.INNER_RADIUS_DP
         )
     }
 

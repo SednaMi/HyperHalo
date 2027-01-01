@@ -4,11 +4,15 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import com.hyperhalo.ui.screens.OverviewScreen
 import com.hyperhalo.ui.screens.RoutesScreen
 import com.hyperhalo.ui.screens.SettingsScreen
@@ -39,12 +43,21 @@ class MainActivity : ComponentActivity() {
 private fun HyperHaloRoot() {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val titles = remember { listOf("HyperHalo", "路由规则", "设置") }
     val sb0 = MiuixScrollBehavior(rememberTopAppBarState())
     val sb1 = MiuixScrollBehavior(rememberTopAppBarState())
     val sb2 = MiuixScrollBehavior(rememberTopAppBarState())
     val scrollBehaviors = remember(sb0, sb1, sb2) { listOf(sb0, sb1, sb2) }
     val selectedTab = pagerState.currentPage
+    val pageSpring = remember { spring<Float>(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow) }
+
+    fun navigateToTab(index: Int) {
+        if (selectedTab != index) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            scope.launch { pagerState.animateScrollToPage(index, animationSpec = pageSpring) }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -57,19 +70,19 @@ private fun HyperHaloRoot() {
             NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
+                    onClick = { navigateToTab(0) },
                     icon = AppIcons.Portal,
                     label = "总览"
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                    onClick = { navigateToTab(1) },
                     icon = AppIcons.Routes,
                     label = "路由规则"
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(2) } },
+                    onClick = { navigateToTab(2) },
                     icon = AppIcons.Settings,
                     label = "设置"
                 )

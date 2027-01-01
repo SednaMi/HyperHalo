@@ -124,6 +124,8 @@ internal class BigBangPanelController(
 
     private var topRootLayout: LinearLayout? = null
     private var modeHeaderView: LinearLayout? = null
+    private var modeIndicatorPill: View? = null
+    private var modeIndicatorAnimator: ValueAnimator? = null
     private var modeWordTab: TextView? = null
     private var modeSentenceTab: TextView? = null
     private var modeHeaderHeightPx: Int = 0
@@ -198,8 +200,14 @@ internal class BigBangPanelController(
     private var tempDragTextShadowColor: Int = BackdropContrastResolver.DARK_TEXT_SHADOW
     private var tempDragTextColorAnim: ValueAnimator? = null
     private var tempDragHoveringDock: Boolean = false
+    private var lastTempDragX: Int = Int.MIN_VALUE
+    private var currentTempDragTiltDeg: Float = 0f
+    private val tempDragTiltSettleRunnable = Runnable { settleTempDragTilt() }
     private val argbEvaluator = android.animation.ArgbEvaluator()
     private val chipColorAnimators = HashMap<TextView, ValueAnimator>()
+    private val chipBgStyleAnimators = HashMap<TextView, ValueAnimator>()
+    private val chipCurrentBgColors = HashMap<TextView, Int>()
+    private val chipCurrentStrokeColors = HashMap<TextView, Int>()
     private var focusGlowAnimator: ValueAnimator? = null
     private var pendingFocusGlowRunnable: Runnable? = null
     private val focusGlowTargets = mutableListOf<BigBangToken>()
@@ -258,9 +266,7 @@ internal class BigBangPanelController(
             )
         }
         modeHeaderView = headerRow
-        val segmentedGroup = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val segmentedGroup = FrameLayout(appContext).apply {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(if (isDark) "#1FFFFFFF" else "#14000000"))
@@ -271,24 +277,47 @@ internal class BigBangPanelController(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
+        val indicatorPill = View(appContext).apply {
+            val strokePx = (0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF"))
+                setStroke(strokePx, Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF"))
+            }
+            elevation = dp(1).toFloat()
+        }
+        modeIndicatorPill = indicatorPill
+        val tabRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
         val wordTab = createModeTabView("按词") { switchMode(BigBangMode.WORD) }
         val sentenceTab = createModeTabView("按句") { switchMode(BigBangMode.SENTENCE) }
         modeWordTab = wordTab
         modeSentenceTab = sentenceTab
-        segmentedGroup.addView(wordTab)
-        segmentedGroup.addView(sentenceTab)
+        tabRow.addView(wordTab)
+        tabRow.addView(sentenceTab)
+        segmentedGroup.addView(indicatorPill, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        segmentedGroup.addView(tabRow)
         headerRow.addView(segmentedGroup)
-        updateModeHeaderStyle()
+        updateModeHeaderStyle(animate = false)
+        segmentedGroup.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncModeIndicatorPill(animate = false)
+        }
 
         val headerDivider = View(appContext).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
-            setBackgroundColor(Color.parseColor(if (isDark) "#26FFFFFF" else "#1A000000"))
+            setBackgroundColor(if (isDark) OverlayDesignTokens.DARK_DIVIDER else OverlayDesignTokens.LIGHT_DIVIDER)
         }
 
         val wrapLayout = WrapChipLayout(appContext).apply {
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(14), dp(12), dp(14), dp(16))
+            setPadding(dp(10), dp(10), dp(10), dp(12))
         }
         chipLayout = wrapLayout
 
@@ -366,22 +395,24 @@ internal class BigBangPanelController(
         HyperMaterialHelper.runWhenMaterialReady(tDialog) {
             if (dismissed || topDialog !== tDialog || !tDialog.isShowing) return@runWhenMaterialReady
             scrollToFocusedParagraph()
+            val panelSpring = OverlayDesignTokens.appleSpringInterpolator(0.82f, 9.8f)
             tDialog.window?.let { win ->
                 val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
                 if (win.decorView !== scaleTarget) {
                     win.decorView.scaleX = 1f
                     win.decorView.scaleY = 1f
                 }
-                scaleTarget.resetPivot()
-                scaleTarget.scaleX = 0.94f
-                scaleTarget.scaleY = 0.94f
+                scaleTarget.pivotX = if (activeSide == PortalSide.RIGHT) topCardW.toFloat() else 0f
+                scaleTarget.pivotY = topCardH * 0.5f
+                scaleTarget.scaleX = 0.91f
+                scaleTarget.scaleY = 0.91f
                 scaleTarget.animate().cancel()
                 scaleTarget.animate()
                     .setStartDelay(0L)
                     .scaleX(1f)
                     .scaleY(1f)
-                    .setDuration(OverlayDesignTokens.PANEL_ENTER_MS)
-                    .setInterpolator(enterInterpolator)
+                    .setDuration(240L)
+                    .setInterpolator(panelSpring)
                     .start()
             }
             animateDialogWindow(
@@ -392,8 +423,8 @@ internal class BigBangPanelController(
                 toY = null,
                 fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
                 toAlpha = 1f,
-                durationMs = OverlayDesignTokens.PANEL_ENTER_MS,
-                interpolator = enterInterpolator
+                durationMs = 240L,
+                interpolator = panelSpring
             )
         }
     }
@@ -404,6 +435,7 @@ internal class BigBangPanelController(
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = null
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -414,10 +446,10 @@ internal class BigBangPanelController(
                         v.animate().cancel()
                         v.animate()
                             .setStartDelay(0L)
-                            .scaleX(0.94f)
-                            .scaleY(0.94f)
-                            .setDuration(75L)
-                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .scaleX(0.93f)
+                            .scaleY(0.93f)
+                            .setDuration(70L)
+                            .setInterpolator(OverlayDesignTokens.appleSmoothInterpolator())
                             .start()
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -426,8 +458,8 @@ internal class BigBangPanelController(
                             .setStartDelay(0L)
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(110L)
-                            .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                            .setDuration(190L)
+                            .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.72f, 12f))
                             .start()
                     }
                 }
@@ -440,33 +472,69 @@ internal class BigBangPanelController(
         }
     }
 
-    private fun updateModeHeaderStyle() {
+    private fun updateModeHeaderStyle(animate: Boolean = true) {
         val wordSelected = mode == BigBangMode.WORD
-        applyModeTabStyle(modeWordTab, wordSelected)
-        applyModeTabStyle(modeSentenceTab, !wordSelected)
+        applyModeTabStyle(modeWordTab, wordSelected, animate)
+        applyModeTabStyle(modeSentenceTab, !wordSelected, animate)
+        syncModeIndicatorPill(animate)
     }
 
-    private fun applyModeTabStyle(tab: TextView?, selected: Boolean) {
+    private fun syncModeIndicatorPill(animate: Boolean) {
+        val pill = modeIndicatorPill ?: return
+        val targetTab = if (mode == BigBangMode.WORD) modeWordTab else modeSentenceTab
+        targetTab ?: return
+        val tw = targetTab.width
+        val th = targetTab.height
+        if (tw <= 0 || th <= 0) return
+        val targetX = targetTab.left.toFloat()
+        modeIndicatorAnimator?.cancel()
+        modeIndicatorAnimator = null
+        val lp = pill.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (!animate || lp.width <= 1) {
+            lp.width = tw
+            lp.height = th
+            pill.layoutParams = lp
+            pill.translationX = targetX
+            return
+        }
+        val startX = pill.translationX
+        val startW = lp.width
+        lp.height = th
+        modeIndicatorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            interpolator = OverlayDesignTokens.appleSpringInterpolator(0.76f, 11f)
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                pill.translationX = startX + (targetX - startX) * f
+                val curW = (startW + (tw - startW) * f).roundToInt().coerceAtLeast(1)
+                if (lp.width != curW) {
+                    lp.width = curW
+                    pill.layoutParams = lp
+                }
+            }
+            start()
+        }
+    }
+
+    private fun applyModeTabStyle(tab: TextView?, selected: Boolean, animate: Boolean) {
         tab ?: return
         tab.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
-        tab.setTextColor(
-            Color.parseColor(
-                when {
-                    selected && isDark -> "#FFFFFFFF"
-                    selected && !isDark -> "#FF000000"
-                    isDark -> "#B8FFFFFF"
-                    else -> "#B8111827"
-                }
-            )
-        )
-        tab.background = GradientDrawable().apply {
-            cornerRadius = dp(999).toFloat()
-            if (selected) {
-                setColor(Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF"))
-                setStroke(dp(1).coerceAtLeast(1), Color.parseColor(if (isDark) "#73FFFFFF" else "#FFFFFFFF"))
-            } else {
-                setColor(Color.TRANSPARENT)
+        val targetColor = when {
+            selected && isDark -> OverlayDesignTokens.DARK_PRIMARY_INK
+            selected && !isDark -> OverlayDesignTokens.LIGHT_PRIMARY_INK
+            isDark -> OverlayDesignTokens.DARK_SECONDARY_INK
+            else -> OverlayDesignTokens.LIGHT_SECONDARY_INK
+        }
+        if (animate && tab.isAttachedToWindow && tab.currentTextColor != targetColor) {
+            val tabRef = java.lang.ref.WeakReference(tab)
+            ValueAnimator.ofArgb(tab.currentTextColor, targetColor).apply {
+                duration = 130L
+                interpolator = OverlayDesignTokens.appleSmoothInterpolator()
+                addUpdateListener { a -> tabRef.get()?.setTextColor(a.animatedValue as Int) }
+                start()
             }
+        } else {
+            tab.setTextColor(targetColor)
         }
     }
 
@@ -612,6 +680,10 @@ internal class BigBangPanelController(
         cancelFocusGlow(restoreStyle = false)
         chipColorAnimators.values.toList().forEach { it.cancel() }
         chipColorAnimators.clear()
+        chipBgStyleAnimators.values.toList().forEach { it.cancel() }
+        chipBgStyleAnimators.clear()
+        modeIndicatorAnimator?.cancel()
+        modeIndicatorAnimator = null
         topRootLayout?.animate()?.cancel()
         bottomContainerView?.animate()?.cancel()
         dismissTempDragCardImmediate()
@@ -704,6 +776,12 @@ internal class BigBangPanelController(
         cancelFocusGlow(restoreStyle = false)
         chipColorAnimators.values.toList().forEach { it.cancel() }
         chipColorAnimators.clear()
+        chipBgStyleAnimators.values.toList().forEach { it.cancel() }
+        chipBgStyleAnimators.clear()
+        chipCurrentBgColors.clear()
+        chipCurrentStrokeColors.clear()
+        modeIndicatorAnimator?.cancel()
+        modeIndicatorAnimator = null
         dialogAnimators.values.toList().forEach { it.cancel() }
         dialogAnimators.clear()
         runningAnimators.toList().forEach { it.cancel() }
@@ -715,6 +793,7 @@ internal class BigBangPanelController(
         bottomDialog = null
         topRootLayout = null
         modeHeaderView = null
+        modeIndicatorPill = null
         modeWordTab = null
         modeSentenceTab = null
         topScrollView = null
@@ -732,6 +811,10 @@ internal class BigBangPanelController(
         val container = chipLayout ?: return
         chipColorAnimators.values.toList().forEach { it.cancel() }
         chipColorAnimators.clear()
+        chipBgStyleAnimators.values.toList().forEach { it.cancel() }
+        chipBgStyleAnimators.clear()
+        chipCurrentBgColors.clear()
+        chipCurrentStrokeColors.clear()
         container.removeAllViews()
         chipViews.clear()
 
@@ -828,7 +911,11 @@ internal class BigBangPanelController(
         val glowEntries = paraTokens.mapNotNull { token ->
             val chip = chipViews[token.index] ?: return@mapNotNull null
             val drawable = (chip.background as? GradientDrawable) ?: GradientDrawable().also {
-                it.cornerRadius = dp(999).toFloat()
+                it.cornerRadius = if (mode == BigBangMode.SENTENCE) {
+                    dp(OverlayDesignTokens.CHIP_BLOCK_RADIUS_DP).toFloat()
+                } else {
+                    dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
+                }
                 chip.background = it
             }
             val isUrl = token.kind == TokenKind.URL
@@ -1042,14 +1129,14 @@ internal class BigBangPanelController(
         chip.alpha = 1f
         chip.translationY = 0f
         if (selected) {
-            chip.scaleX = 0.92f
-            chip.scaleY = 0.92f
+            chip.scaleX = 0.91f
+            chip.scaleY = 0.91f
             chip.animate()
                 .setStartDelay(0L)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(145L)
-                .setInterpolator(OvershootInterpolator(1.35f))
+                .setDuration(210L)
+                .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.68f, 12f))
                 .start()
         } else {
             chip.scaleX = 1.03f
@@ -1058,15 +1145,15 @@ internal class BigBangPanelController(
                 .setStartDelay(0L)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(110L)
-                .setInterpolator(DecelerateInterpolator(1.5f))
+                .setDuration(175L)
+                .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.84f, 11f))
                 .start()
         }
     }
 
     private fun animateRetokenizedChips() {
-        val offsetPx = dp(5).toFloat()
-        val interp = DecelerateInterpolator(1.6f)
+        val offsetPx = dp(6).toFloat()
+        val interp = OverlayDesignTokens.appleSpringInterpolator(0.82f, 10.5f)
         val maxAnimated = 40
         tokens.forEachIndexed { idx, token ->
             val chip = chipViews[token.index] ?: return@forEachIndexed
@@ -1089,7 +1176,7 @@ internal class BigBangPanelController(
                 .scaleY(1f)
                 .translationY(0f)
                 .setStartDelay(delayMs)
-                .setDuration(165L)
+                .setDuration(210L)
                 .setInterpolator(interp)
                 .start()
         }
@@ -1359,7 +1446,7 @@ internal class BigBangPanelController(
                 HyperMaterialHelper.applyWindowGlassBlur(
                     appContext,
                     win,
-                    dp(20).toFloat(),
+                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
                     isDark,
                     HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
                 )
@@ -1455,19 +1542,23 @@ internal class BigBangPanelController(
                 visibility = View.VISIBLE
                 if (!hintWasVisible) {
                     alpha = 0f
+                    translationY = dp(6).toFloat()
                     animate()
                         .setStartDelay(0L)
                         .alpha(1f)
-                        .setDuration(140L)
-                        .setInterpolator(OverlayDesignTokens.hoverInterpolator())
+                        .translationY(0f)
+                        .setDuration(185L)
+                        .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.84f, 10f))
                         .start()
                 } else {
                     alpha = 1f
+                    translationY = 0f
                 }
             } else {
                 animate().cancel()
                 text = ""
                 alpha = 0f
+                translationY = 0f
                 visibility = View.GONE
             }
         }
@@ -1702,6 +1793,17 @@ internal class BigBangPanelController(
                     dragging = false
                     scrollingPreview = false
                     activeDraggedText = selected
+                    bottomDialog?.window?.let { win ->
+                        val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                        st.resetPivot()
+                        st.animate().cancel()
+                        st.animate()
+                            .scaleX(0.975f)
+                            .scaleY(0.975f)
+                            .setDuration(80L)
+                            .setInterpolator(OverlayDesignTokens.appleSmoothInterpolator())
+                            .start()
+                    }
                     super.dispatchTouchEvent(event)
                     return true
                 }
@@ -1716,6 +1818,16 @@ internal class BigBangPanelController(
                             val canScrollV = canScrollVertically(1) || canScrollVertically(-1)
                             if (canScrollV && abs(dy) > abs(dx) * 1.25f) {
                                 scrollingPreview = true
+                                bottomDialog?.window?.let { win ->
+                                    val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                                    st.animate().cancel()
+                                    st.animate()
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(180L)
+                                        .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.80f, 11f))
+                                        .start()
+                                }
                             } else {
                                 dragging = true
                                 activeDraggedText = selected
@@ -1738,6 +1850,16 @@ internal class BigBangPanelController(
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    bottomDialog?.window?.let { win ->
+                        val st = HyperMaterialHelper.resolveScaleTargetView(win)
+                        st.animate().cancel()
+                        st.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(200L)
+                            .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.76f, 11f))
+                            .start()
+                    }
                     if (dragging) {
                         dragging = false
                         scrollingPreview = false
@@ -1788,6 +1910,8 @@ internal class BigBangPanelController(
     }
 
     private fun applyChipStyle(chip: TextView, token: BigBangToken, selected: Boolean) {
+        val density = appContext.resources.displayMetrics.density
+        val hairlinePx = (0.75f * density).roundToInt().coerceAtLeast(1)
         val bgColor: Int
         val strokeColor: Int
         val strokeWidth: Int
@@ -1797,19 +1921,19 @@ internal class BigBangPanelController(
             if (selected) {
                 bgColor = Color.parseColor(if (isDark) "#5238BDF8" else "#523B82F6")
                 strokeColor = Color.parseColor(if (isDark) "#CC7DD3FC" else "#CC60A5FA")
-                strokeWidth = dp(1).coerceAtLeast(1)
+                strokeWidth = hairlinePx
                 textColor = Color.parseColor(if (isDark) "#FFF0F9FF" else "#FF1E40AF")
             } else {
                 bgColor = Color.parseColor(if (isDark) "#2938BDF8" else "#222563EB")
                 strokeColor = Color.parseColor(if (isDark) "#6638BDF8" else "#592563EB")
-                strokeWidth = dp(1).coerceAtLeast(1)
+                strokeWidth = hairlinePx
                 textColor = Color.parseColor(if (isDark) "#FF7DD3FC" else "#FF1D4ED8")
             }
         } else if (selected) {
             bgColor = Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF")
-            strokeColor = Color.parseColor(if (isDark) "#80FFFFFF" else "#FFFFFFFF")
-            strokeWidth = dp(1).coerceAtLeast(1)
-            textColor = Color.parseColor(if (isDark) "#FFFFFFFF" else "#FF000000")
+            strokeColor = Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF")
+            strokeWidth = hairlinePx
+            textColor = if (isDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK
         } else {
             bgColor = Color.parseColor(if (isDark) "#14FFFFFF" else "#12000000")
             strokeColor = Color.TRANSPARENT
@@ -1832,7 +1956,8 @@ internal class BigBangPanelController(
         if (chip.isAttachedToWindow && chip.currentTextColor != textColor) {
             val chipRef = java.lang.ref.WeakReference(chip)
             val anim = ValueAnimator.ofArgb(chip.currentTextColor, textColor).apply {
-                duration = 100L
+                duration = 115L
+                interpolator = OverlayDesignTokens.appleSmoothInterpolator()
                 addUpdateListener { a -> chipRef.get()?.setTextColor(a.animatedValue as Int) }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -1851,9 +1976,46 @@ internal class BigBangPanelController(
         val bg = (chip.background as? GradientDrawable) ?: GradientDrawable().also {
             chip.background = it
         }
-        bg.setColor(bgColor)
-        bg.cornerRadius = if (mode == BigBangMode.SENTENCE) dp(12).toFloat() else dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
-        bg.setStroke(strokeWidth, strokeColor)
+        bg.cornerRadius = if (mode == BigBangMode.SENTENCE) {
+            dp(OverlayDesignTokens.CHIP_BLOCK_RADIUS_DP).toFloat()
+        } else {
+            dp(OverlayDesignTokens.PILL_RADIUS_DP).toFloat()
+        }
+        val prevBg = chipCurrentBgColors[chip]
+        val prevStroke = chipCurrentStrokeColors[chip]
+        chipBgStyleAnimators.remove(chip)?.cancel()
+        if (chip.isAttachedToWindow && prevBg != null && prevStroke != null && (prevBg != bgColor || prevStroke != strokeColor)) {
+            val chipRef = java.lang.ref.WeakReference(chip)
+            val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 115L
+                interpolator = OverlayDesignTokens.appleSmoothInterpolator()
+                addUpdateListener { a ->
+                    val f = a.animatedFraction
+                    val curBg = argbEvaluator.evaluate(f, prevBg, bgColor) as Int
+                    val curStroke = argbEvaluator.evaluate(f, prevStroke, strokeColor) as Int
+                    val target = chipRef.get() ?: return@addUpdateListener
+                    chipCurrentBgColors[target] = curBg
+                    chipCurrentStrokeColors[target] = curStroke
+                    bg.setColor(curBg)
+                    bg.setStroke(if (Color.alpha(curStroke) > 0) hairlinePx else 0, curStroke)
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        val target = chipRef.get()
+                        if (target != null && chipBgStyleAnimators[target] === animation) {
+                            chipBgStyleAnimators.remove(target)
+                        }
+                    }
+                })
+                start()
+            }
+            chipBgStyleAnimators[chip] = anim
+        } else {
+            chipCurrentBgColors[chip] = bgColor
+            chipCurrentStrokeColors[chip] = strokeColor
+            bg.setColor(bgColor)
+            bg.setStroke(strokeWidth, strokeColor)
+        }
     }
 
     private fun startTempDragLumaWatch(x: Int, y: Int, w: Int, h: Int) {
@@ -2022,14 +2184,15 @@ internal class BigBangPanelController(
                     win.decorView.scaleY = 1f
                 }
                 scaleTarget.resetPivot()
-                scaleTarget.scaleX = 0.90f
-                scaleTarget.scaleY = 0.90f
+                scaleTarget.scaleX = 0.84f
+                scaleTarget.scaleY = 0.84f
+                val liftSpring = OverlayDesignTokens.appleSpringInterpolator(0.78f, 10.5f)
                 scaleTarget.animate()
                     .setStartDelay(0L)
                     .scaleX(if (tempDragHoveringDock) 0.88f else 1f)
                     .scaleY(if (tempDragHoveringDock) 0.88f else 1f)
-                    .setDuration(130L)
-                    .setInterpolator(enterInterpolator)
+                    .setDuration(210L)
+                    .setInterpolator(liftSpring)
                     .start()
                 animateDialogWindow(
                     dialog = dlg,
@@ -2039,13 +2202,27 @@ internal class BigBangPanelController(
                     toY = null,
                     fromAlpha = HyperMaterialHelper.WARMUP_HIDDEN_ALPHA,
                     toAlpha = 0.98f,
-                    durationMs = 130L,
+                    durationMs = 150L,
                     interpolator = enterInterpolator
                 )
                 startTempDragLumaWatch(win.attributes.x, win.attributes.y, w, h)
             }
         }.onFailure { err ->
             DiagnosticLogger.w("BigBangPanel", "Failed to show tempDragDialog", err)
+        }
+    }
+
+    private fun settleTempDragTilt() {
+        tempDragRoot?.removeCallbacks(tempDragTiltSettleRunnable)
+        lastTempDragX = Int.MIN_VALUE
+        currentTempDragTiltDeg = 0f
+        val root = tempDragRoot ?: return
+        if (abs(root.rotation) > 0.05f) {
+            root.animate()
+                .rotation(0f)
+                .setDuration(190L)
+                .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.76f, 10f))
+                .start()
         }
     }
 
@@ -2057,6 +2234,7 @@ internal class BigBangPanelController(
         val w = (root?.width?.takeIf { it > 0 } ?: root?.measuredWidth ?: dp(108)).coerceAtLeast(dp(84))
         val h = (root?.height?.takeIf { it > 0 } ?: root?.measuredHeight ?: dp(48)).coerceAtLeast(dp(44))
         val lp = win.attributes
+        val prevX = lp.x
         val nextX = (rawX - w / 2f).roundToInt()
         val nextY = (rawY - h / 2f).roundToInt()
         if (lp.x == nextX && lp.y == nextY) return
@@ -2067,6 +2245,17 @@ internal class BigBangPanelController(
         }.onFailure {
             win.attributes = lp
         }
+        if (root != null) {
+            val dx = if (lastTempDragX != Int.MIN_VALUE) (nextX - lastTempDragX).toFloat() else (nextX - prevX).toFloat()
+            lastTempDragX = nextX
+            if (abs(dx) > 1.5f) {
+                val targetTilt = (dx * 0.20f).coerceIn(-4.5f, 4.5f)
+                currentTempDragTiltDeg = currentTempDragTiltDeg * 0.62f + targetTilt * 0.38f
+                root.rotation = currentTempDragTiltDeg
+                root.removeCallbacks(tempDragTiltSettleRunnable)
+                root.postDelayed(tempDragTiltSettleRunnable, 55L)
+            }
+        }
         startTempDragLumaWatch(nextX, nextY, w, h)
     }
 
@@ -2075,9 +2264,24 @@ internal class BigBangPanelController(
         tempDragExiting = true
         tempDragGeneration++
         cancelPendingTempDragFrame()
+        settleTempDragTilt()
         LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_DRAG_CARD)
-        val curAlpha = dlg.window?.attributes?.alpha ?: 0.96f
-        animateDialogWindow(dlg, null, null, null, null, curAlpha, 0f, 125L, AccelerateInterpolator()) {
+        val win = dlg.window
+        val curY = win?.attributes?.y ?: 0
+        val curAlpha = win?.attributes?.alpha ?: 0.96f
+        win?.let {
+            val st = HyperMaterialHelper.resolveScaleTargetView(it)
+            st.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            st.resetPivot()
+            st.animate().cancel()
+            st.animate()
+                .scaleX(0.86f)
+                .scaleY(0.86f)
+                .setDuration(140L)
+                .setInterpolator(exitInterpolator)
+                .start()
+        }
+        animateDialogWindow(dlg, null, null, curY, curY + dp(10), curAlpha, 0f, 140L, exitInterpolator) {
             if (tempDragDialog === dlg) {
                 dismissTempDragCardImmediate()
             } else {
@@ -2165,6 +2369,9 @@ internal class BigBangPanelController(
             dialogAnimators.remove(dlg)?.cancel()
             runCatching { dlg.dismiss() }
         }
+        tempDragRoot?.removeCallbacks(tempDragTiltSettleRunnable)
+        lastTempDragX = Int.MIN_VALUE
+        currentTempDragTiltDeg = 0f
         tempDragDialog = null
         tempDragRoot = null
         tempDragTextView = null
@@ -2237,7 +2444,8 @@ internal class BigBangPanelController(
             addUpdateListener { anim ->
                 val win = dialog.window ?: return@addUpdateListener
                 if (!dialog.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
-                val f = anim.animatedFraction
+                val f = anim.animatedValue as Float
+                val rawFrac = anim.animatedFraction
                 val lp = win.attributes
                 if (fromX != null && toX != null) {
                     lp.x = (fromX + (toX - fromX) * f).roundToInt()
@@ -2245,7 +2453,7 @@ internal class BigBangPanelController(
                 if (fromY != null && toY != null) {
                     lp.y = (fromY + (toY - fromY) * f).roundToInt()
                 }
-                lp.alpha = fromAlpha + (toAlpha - fromAlpha) * f
+                lp.alpha = (fromAlpha + (toAlpha - fromAlpha) * rawFrac).coerceIn(0f, 1f)
                 runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -2647,6 +2855,15 @@ internal class BigBangPanelController(
                     preSweepSelected = selectedIndices.toSet()
                     gestureMode = GestureMode.PENDING
                     lastSweptChipIndex = -1
+                    chipViews[hit]?.let { chip ->
+                        chip.animate().cancel()
+                        chip.animate()
+                            .scaleX(0.93f)
+                            .scaleY(0.93f)
+                            .setDuration(70L)
+                            .setInterpolator(OverlayDesignTokens.appleSmoothInterpolator())
+                            .start()
+                    }
                     if (mode == BigBangMode.SENTENCE) {
                         val sv = topScrollView
                         val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
@@ -2747,6 +2964,18 @@ internal class BigBangPanelController(
 
         fun resetGesture() {
             cancelSentenceAssist()
+            if (downChipIndex >= 0) {
+                chipViews[downChipIndex]?.let { chip ->
+                    if (abs(chip.scaleX - 1f) > 0.005f) {
+                        chip.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(180L)
+                            .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.76f, 11f))
+                            .start()
+                    }
+                }
+            }
             gestureMode = GestureMode.NONE
             downChipIndex = -1
             preSweepSelected = emptySet()

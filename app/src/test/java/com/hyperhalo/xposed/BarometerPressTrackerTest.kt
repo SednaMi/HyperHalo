@@ -172,4 +172,72 @@ class BarometerPressTrackerTest {
         )
         assertTrue("Expected StartSampling with multi-collect cooldown, got $second", second is BarometerPressTracker.Action.StartSampling)
     }
+
+    @Test
+    fun repressTrackerCollectsOnPrimaryStationaryFirmRepressAfterCooldown() {
+        val repress = BarometerRepressTracker()
+        val initialDelay = repress.onSessionStarted(x = 540f, y = 1100f, nowMs = 1000L)
+        assertTrue(initialDelay >= repress.cooldownMs)
+
+        // Still inside initial cooldown -> does not arm prematurely on residual Photo #1 pressure
+        assertEquals(BarometerRepressTracker.Action.None, repress.checkStationaryArm(1300L))
+
+        // After cooldown & stillness -> arms primary sampling
+        val armed = repress.checkStationaryArm(1600L)
+        assertTrue("Expected StartSampling, got $armed", armed is BarometerRepressTracker.Action.StartSampling)
+        val gen = (armed as BarometerRepressTracker.Action.StartSampling).generation
+
+        assertEquals(BarometerRepressTracker.Action.None, repress.onPressureSample(gen, 810.50f, 0.45f, 1600L))
+        assertEquals(BarometerRepressTracker.Action.None, repress.onPressureSample(gen, 811.05f, 0.45f, 1630L))
+        val fired = repress.onPressureSample(gen, 811.12f, 0.45f, 1660L)
+        assertTrue("Expected FireCollect, got $fired", fired is BarometerRepressTracker.Action.FireCollect)
+        val collect = fired as BarometerRepressTracker.Action.FireCollect
+        assertFalse(collect.isSecondary)
+        assertEquals(540f, collect.x, 0.01f)
+        assertEquals(1100f, collect.y, 0.01f)
+        assertFalse(repress.isArmed())
+    }
+
+    @Test
+    fun repressTrackerSupportsSecondarySwipeWithoutFalseTriggerAndSecondaryFirmPress() {
+        val repress = BarometerRepressTracker()
+        repress.onSessionStarted(x = 500f, y = 1100f, nowMs = 1000L)
+
+        // Secondary finger touches down after cooldown -> arms immediately
+        val secArm = repress.onSecondaryDown(x = 320f, y = 900f, nowMs = 1700L)
+        assertTrue(secArm is BarometerRepressTracker.Action.StartSampling)
+
+        // Secondary finger scrolls screen (> 20px) -> disarms immediately so scroll never fires capture
+        assertEquals(
+            BarometerRepressTracker.Action.StopSampling,
+            repress.onSecondaryMove(x = 320f, y = 840f, slopPx = 20f)
+        )
+        assertFalse(repress.isArmed())
+
+        // Secondary lifts -> resets primary stillness window so user can re-press Photo #2 right under Finger 1
+        assertEquals(BarometerRepressTracker.Action.None, repress.onSecondaryUp(500f, 1100f, nowMs = 2000L))
+        assertEquals(BarometerRepressTracker.Action.None, repress.checkStationaryArm(2050L))
+        val reArmedPrimary = repress.checkStationaryArm(2150L)
+        assertTrue(reArmedPrimary is BarometerRepressTracker.Action.StartSampling)
+
+        // Moving primary finger past slop disarms cleanly
+        assertEquals(
+            BarometerRepressTracker.Action.StopSampling,
+            repress.onPrimaryTouch(x = 500f, y = 1300f, slopPx = 66f, nowMs = 2200L)
+        )
+        assertFalse(repress.isArmed())
+
+        // Secondary finger firm press without swiping fires FireCollect(isSecondary = true)
+        val secPress = repress.onSecondaryDown(x = 760f, y = 1420f, nowMs = 2400L)
+        assertTrue(secPress is BarometerRepressTracker.Action.StartSampling)
+        val secGen = (secPress as BarometerRepressTracker.Action.StartSampling).generation
+        repress.onPressureSample(secGen, 810.40f, 0.45f, 2400L)
+        repress.onPressureSample(secGen, 810.98f, 0.45f, 2430L)
+        val secFire = repress.onPressureSample(secGen, 811.06f, 0.45f, 2460L)
+        assertTrue(secFire is BarometerRepressTracker.Action.FireCollect)
+        val collect = secFire as BarometerRepressTracker.Action.FireCollect
+        assertTrue(collect.isSecondary)
+        assertEquals(760f, collect.x, 0.01f)
+        assertEquals(1420f, collect.y, 0.01f)
+    }
 }

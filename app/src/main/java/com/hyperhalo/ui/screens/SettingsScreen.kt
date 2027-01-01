@@ -8,6 +8,8 @@ import android.hardware.SensorManager
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -38,10 +40,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import com.hyperhalo.BuildConfig
@@ -52,6 +58,7 @@ import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.QuickConversionEngine
 import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
+import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.SelectablePillChip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,8 +101,12 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val layoutDirection = LocalLayoutDirection.current
+    val haptic = LocalHapticFeedback.current
     val settings by PortalPrefs.settings.collectAsState()
     val scope = rememberCoroutineScope()
+    val sectionSpring = remember {
+        spring<IntSize>(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+    }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateStatusText by remember { mutableStateOf<String?>(null) }
@@ -258,6 +269,7 @@ fun SettingsScreen(
             HorizontalDivider()
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 TextField(
@@ -325,7 +337,7 @@ fun SettingsScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(180))
+                    .animateContentSize(animationSpec = sectionSpring)
             ) {
                 val selectedCurrencySummary = remember(settings.targetCurrencies) {
                     settings.targetCurrencies
@@ -339,12 +351,15 @@ fun SettingsScreen(
                 ArrowPreference(
                     title = "换算目标货币",
                     summary = "$selectedCurrencySummary（最多选 2 种）",
-                    onClick = { currencyPickerExpanded = !currencyPickerExpanded }
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currencyPickerExpanded = !currencyPickerExpanded
+                    }
                 )
                 AnimatedVisibility(
                     visible = currencyPickerExpanded,
-                    enter = expandVertically(tween(200)) + fadeIn(tween(160)),
-                    exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                    enter = expandVertically(sectionSpring) + fadeIn(tween(180)),
+                    exit = shrinkVertically(sectionSpring) + fadeOut(tween(130))
                 ) {
                     Column(
                         modifier = Modifier
@@ -352,6 +367,7 @@ fun SettingsScreen(
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        HorizontalDivider(modifier = Modifier.padding(bottom = 4.dp))
                         Text(
                             text = "拖拽外币金额时在卡片上方显示换算气泡（最多 2 种）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
@@ -420,7 +436,7 @@ fun SettingsScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(180))
+                    .animateContentSize(animationSpec = sectionSpring)
             ) {
                 SwitchPreference(
                     title = "长按底部小白条识屏",
@@ -457,8 +473,8 @@ fun SettingsScreen(
                 )
                 AnimatedVisibility(
                     visible = pressureSensor != null && settings.barometerPressScreenCapture,
-                    enter = expandVertically(tween(180)) + fadeIn(tween(140)),
-                    exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
+                    enter = expandVertically(sectionSpring) + fadeIn(tween(170)),
+                    exit = shrinkVertically(sectionSpring) + fadeOut(tween(130))
                 ) {
                     val thresholdOptions = remember {
                         listOf(
@@ -470,15 +486,19 @@ fun SettingsScreen(
                     val actionModeOptions = remember {
                         listOf(
                             PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
-                            PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（支持单手多抓）"
+                            PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（按住可连抓）"
                         )
                     }
+                    val activeThreshold = thresholdOptions.minByOrNull { (v, _) ->
+                        kotlin.math.abs(settings.barometerPressThresholdHpa - v)
+                    }?.first ?: com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        HorizontalDivider(modifier = Modifier.padding(bottom = 4.dp))
                         Text(
                             text = "触发动作（直抓未命中时自动回退识屏框）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
@@ -510,28 +530,19 @@ fun SettingsScreen(
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            thresholdOptions.forEach { (value, label) ->
-                                val selected = kotlin.math.abs(settings.barometerPressThresholdHpa - value) < 0.02f
-                                SelectablePillChip(
-                                    label = label,
-                                    selected = selected,
-                                    onClick = {
-                                        PortalPrefs.update { it.copy(barometerPressThresholdHpa = value) }
-                                        sendCapturePrefsBroadcast(
-                                            gestureBarEnabled = settings.gestureBarScreenCapture,
-                                            barometerEnabled = settings.barometerPressScreenCapture,
-                                            barometerThreshold = value,
-                                            barometerActionMode = settings.barometerPressActionMode
-                                        )
-                                    }
+                        SegmentedOptionRow(
+                            options = thresholdOptions,
+                            selected = activeThreshold,
+                            onSelect = { value ->
+                                PortalPrefs.update { it.copy(barometerPressThresholdHpa = value) }
+                                sendCapturePrefsBroadcast(
+                                    gestureBarEnabled = settings.gestureBarScreenCapture,
+                                    barometerEnabled = settings.barometerPressScreenCapture,
+                                    barometerThreshold = value,
+                                    barometerActionMode = settings.barometerPressActionMode
                                 )
                             }
-                        }
+                        )
                     }
                 }
             }
@@ -543,7 +554,7 @@ fun SettingsScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(180))
+                    .animateContentSize(animationSpec = sectionSpring)
             ) {
                 BLACKLIST_PRESETS.forEach { (appName, pkg) ->
                     SwitchPreference(
@@ -584,7 +595,7 @@ fun SettingsScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(180))
+                    .animateContentSize(animationSpec = sectionSpring)
             ) {
                 ArrowPreference(
                     title = if (checkingUpdate) "正在检查更新…" else "检查更新",
@@ -624,8 +635,8 @@ fun SettingsScreen(
 
                 AnimatedVisibility(
                     visible = updateStatusText != null,
-                    enter = expandVertically(tween(180)) + fadeIn(tween(160)),
-                    exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
+                    enter = expandVertically(sectionSpring) + fadeIn(tween(160)),
+                    exit = shrinkVertically(sectionSpring) + fadeOut(tween(120))
                 ) {
                     val statusMsg = updateStatusText
                     if (statusMsg != null) {
@@ -633,6 +644,7 @@ fun SettingsScreen(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            HorizontalDivider(modifier = Modifier.padding(bottom = 2.dp))
                             Text(
                                 text = statusMsg,
                                 style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),

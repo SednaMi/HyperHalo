@@ -3,13 +3,28 @@ package com.hyperhalo.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -18,7 +33,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -27,7 +44,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -140,15 +160,73 @@ fun OverviewScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(200))
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = if (activated) "LSPosed 模块已激活" else "LSPosed 模块未激活",
-                        style = MiuixTheme.textStyles.title3,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (activated) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val beaconColor = if (activated) {
+                            MiuixTheme.colorScheme.primary
+                        } else {
+                            MiuixTheme.colorScheme.error
+                        }
+                        Box(
+                            modifier = Modifier.size(14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (activated) {
+                                val pulseTransition = rememberInfiniteTransition(label = "status_beacon")
+                                val pulseScale by pulseTransition.animateFloat(
+                                    initialValue = 1f,
+                                    targetValue = 1.9f,
+                                    animationSpec = infiniteRepeatable(
+                                        animation = tween(durationMillis = 1650),
+                                        repeatMode = RepeatMode.Restart
+                                    ),
+                                    label = "beacon_scale"
+                                )
+                                val pulseAlpha by pulseTransition.animateFloat(
+                                    initialValue = 0.42f,
+                                    targetValue = 0f,
+                                    animationSpec = infiniteRepeatable(
+                                        animation = tween(durationMillis = 1650),
+                                        repeatMode = RepeatMode.Restart
+                                    ),
+                                    label = "beacon_alpha"
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .graphicsLayer {
+                                            scaleX = pulseScale
+                                            scaleY = pulseScale
+                                            alpha = pulseAlpha
+                                        }
+                                        .clip(CircleShape)
+                                        .background(beaconColor)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(beaconColor)
+                            )
+                        }
+                        Text(
+                            text = if (activated) "LSPosed 模块已激活" else "LSPosed 模块未激活",
+                            style = MiuixTheme.textStyles.title3,
+                            fontWeight = FontWeight.SemiBold,
+                            color = beaconColor
+                        )
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (activated) {
@@ -316,7 +394,12 @@ fun OverviewScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(animationSpec = tween(180))
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
             ) {
                 SwitchPreference(
                     title = "启用 HyperHalo 任意门",
@@ -369,15 +452,24 @@ fun OverviewScreen(
                             PortalPrefs.update { it.copy(defaultDockSide = mode) }
                         }
                     )
-                    Text(
-                        text = when (activeDockMode) {
-                            "SMART" -> "卡片浮起后，往左拖就展开左侧栏、往右拖就展开右侧栏，拖到一半跨过中线还能平滑换边。"
-                            "LEFT" -> "始终在屏幕左侧展开图标栏，适合左手单手握持操作。"
-                            else -> "始终在屏幕右侧展开图标栏，适合右手单手大拇指直接拖入。"
+                    AnimatedContent(
+                        targetState = activeDockMode,
+                        transitionSpec = {
+                            (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 6 })
+                                .togetherWith(fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 6 })
                         },
-                        style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    )
+                        label = "dock_mode_desc"
+                    ) { mode ->
+                        Text(
+                            text = when (mode) {
+                                "SMART" -> "卡片浮起后，往左拖就展开左侧栏、往右拖就展开右侧栏，拖到一半跨过中线还能平滑换边。"
+                                "LEFT" -> "始终在屏幕左侧展开图标栏，适合左手单手握持操作。"
+                                else -> "始终在屏幕右侧展开图标栏，适合右手单手大拇指直接拖入。"
+                            },
+                            style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                    }
                 }
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 Column(

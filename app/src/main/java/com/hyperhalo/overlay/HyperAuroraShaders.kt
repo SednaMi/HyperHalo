@@ -275,6 +275,50 @@ half4 main(float2 fragCoord) {
 }
 """
 
+    private const val GIF_RECORD_AURORA_AGSL = """
+uniform float4 uRect;
+uniform float uSpread;
+uniform float uTime;
+uniform float uIntensity;
+uniform float uProgress;
+""" + PALETTE_GLSL + """
+half4 main(float2 fragCoord) {
+    if (uIntensity <= 0.002) return half4(0.0);
+    float2 center = (uRect.xy + uRect.zw) * 0.5;
+    float2 halfSz = max((uRect.zw - uRect.xy) * 0.5, float2(1.0));
+    float2 p = fragCoord - center;
+    float2 q = max(abs(p) - halfSz, float2(0.0));
+    float d = length(q);
+
+    // Zero pixels inside the recorded GIF rect; Euclidean distance outside naturally
+    // forms perfectly smooth circular corners at every falloff contour with zero corner notches.
+    if (d <= 0.001) return half4(0.0);
+
+    float spread = max(uSpread, 8.0);
+    float normY = clamp((fragCoord.y - uRect.y) / max(uRect.w - uRect.y, 1.0), 0.0, 1.0);
+    float bottomLift = 1.0 + 0.24 * smoothstep(0.65, 1.0, normY);
+    float localSpread = spread * bottomLift;
+
+    // Continuous single-field Gaussian falloff (zero stepped stroke borders)
+    float softCloud = exp(-(d * d) / (localSpread * localSpread * 0.34));
+    float innerSheen = exp(-(d * d) / (spread * spread * 0.032));
+    float aaEdge = smoothstep(0.0, 1.25, d);
+    float breathe = 0.90 + 0.10 * sin(uTime * 2.6);
+    float alpha = clamp((softCloud * 0.58 + innerSheen * 0.34) * aaEdge * breathe * uIntensity, 0.0, 0.88);
+    if (alpha < 0.003) return half4(0.0);
+
+    float angle = atan(p.y, p.x + 0.0001);
+    float drift = 0.05 * sin(angle * 2.0 - uTime * 1.4) + 0.025 * cos(angle * 3.0 + uTime * 0.95);
+    float phase = angle / 6.2831853 + 0.08 + uTime * 0.12 + drift;
+    half3 col = xiaomiAurora(phase);
+
+    // Subtle specular pearl lift right along the perimeter + gentle warm progress bloom
+    float pearl = clamp(innerSheen * 0.30 + smoothstep(0.75, 1.0, normY) * softCloud * 0.10 * uProgress, 0.0, 0.42);
+    col = mix(col, half3(1.0, 0.985, 0.97), half(pearl));
+    return half4(col * half(alpha), half(alpha));
+}
+"""
+
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun createBezelAuroraShader(): RuntimeShader? = runCatching {
         RuntimeShader(BEZEL_AURORA_AGSL)
@@ -288,6 +332,11 @@ half4 main(float2 fragCoord) {
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun createSelectionOuterAuraShader(): RuntimeShader? = runCatching {
         RuntimeShader(SELECTION_OUTER_AURA_AGSL)
+    }.getOrNull()
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    fun createGifRecordAuroraShader(): RuntimeShader? = runCatching {
+        RuntimeShader(GIF_RECORD_AURORA_AGSL)
     }.getOrNull()
 }
 
