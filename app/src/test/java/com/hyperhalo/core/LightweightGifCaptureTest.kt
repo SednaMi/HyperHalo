@@ -455,4 +455,91 @@ class LightweightGifCaptureTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun qqCacheGifResolver_boxAveragePreservesThinLinesAndCompositesAlpha() {
+        fun renderThinLineSticker(size: Int, transparentCorners: Boolean): IntArray {
+            val px = IntArray(size * size) { 0x00000000 }
+            for (y in 0 until size) {
+                val fy = (y + 0.5f) / size.toFloat()
+                for (x in 0 until size) {
+                    val fx = (x + 0.5f) / size.toFloat()
+                    val inside = fx in 0.125f..0.875f && fy in 0.125f..0.875f
+                    if (inside) {
+                        val onBorder = fx < 0.1875f || fx > 0.8125f || fy < 0.1875f || fy > 0.8125f
+                        px[y * size + x] = when {
+                            onBorder -> 0xFF222222.toInt()
+                            fx in 0.375f..0.625f && fy in 0.375f..0.625f -> 0x80E03030.toInt() // semi-transparent alpha
+                            else -> 0xFFFFE066.toInt()
+                        }
+                    } else if (!transparentCorners) {
+                        px[y * size + x] = 0xFFFFFFFF.toInt()
+                    }
+                }
+            }
+            return px
+        }
+
+        val gif64 = renderThinLineSticker(64, transparentCorners = true)
+        val captured96 = renderThinLineSticker(96, transparentCorners = false)
+        val sigA = QqWeChatCacheGifResolver.boxAveragePixelsToSignature16x16(gif64, 64, 64)!!
+        val sigB = QqWeChatCacheGifResolver.boxAveragePixelsToSignature16x16(captured96, 96, 96)!!
+        val score = QqWeChatCacheGifResolver.compareVisualFrames(sigB, sigA)
+        assertTrue("Expected near-exact BOX match, got $score", QqWeChatCacheGifResolver.isRamInstantMatch(score))
+    }
+
+    @Test
+    fun qqCacheGifResolver_multiKeyframeIndexRoundTripsAndMatchesMidFrame() {
+        val tmp = java.io.File.createTempFile("qq_vis_idx_v3_test", ".bin")
+        try {
+            val frame0Px = IntArray(256) { i ->
+                val x = i % 16
+                if (x < 8) 0xFF2050E0.toInt() else 0xFFFFFFFF.toInt()
+            }
+            val frameMidPx = IntArray(256) { i ->
+                val y = i / 16
+                if (y in 4..11) 0xFFE04020.toInt() else 0xFFFFFFFF.toInt()
+            }
+            val sig0 = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(frame0Px)
+            val sigMid = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(frameMidPx)
+            val entries = linkedMapOf(
+                "/data/media/0/Android/data/com.tencent.mobileqq/a.gif" to QqWeChatCacheGifResolver.CachedVisualEntry(
+                    resolvedExt = "gif",
+                    width = 220,
+                    height = 220,
+                    frame0Sig = sig0,
+                    extraKeyframes = listOf(sigMid),
+                    mtimeSec = 1798783265L,
+                    sizeBytes = 205558L,
+                    keyframesIndexed = true
+                ),
+                "/data/media/0/Android/data/com.tencent.mobileqq/bad.apng" to QqWeChatCacheGifResolver.CachedVisualEntry(
+                    resolvedExt = QqWeChatCacheGifResolver.EXT_SKIP,
+                    width = 0,
+                    height = 0,
+                    frame0Sig = sig0,
+                    mtimeSec = 1798783200L,
+                    sizeBytes = 4096L,
+                    keyframesIndexed = true
+                )
+            )
+            QqWeChatCacheGifResolver.saveVisualIndexToFile(tmp, entries)
+            val loaded = QqWeChatCacheGifResolver.loadVisualIndexFromFile(tmp)
+            assertEquals(2, loaded.size)
+            val gifEntry = loaded["/data/media/0/Android/data/com.tencent.mobileqq/a.gif"]!!
+            assertEquals(1798783265L, gifEntry.mtimeSec)
+            assertEquals(205558L, gifEntry.sizeBytes)
+            assertTrue(gifEntry.keyframesIndexed)
+            assertEquals(1, gifEntry.extraKeyframes.size)
+
+            val midScore = QqWeChatCacheGifResolver.compareAgainstEntry(sigMid, gifEntry)!!
+            assertTrue("Expected instant mid-frame match, got $midScore", QqWeChatCacheGifResolver.isRamInstantMatch(midScore))
+
+            val skipEntry = loaded["/data/media/0/Android/data/com.tencent.mobileqq/bad.apng"]!!
+            assertTrue(skipEntry.isSkipped())
+            assertNull(QqWeChatCacheGifResolver.compareAgainstEntry(sigMid, skipEntry))
+        } finally {
+            tmp.delete()
+        }
+    }
 }

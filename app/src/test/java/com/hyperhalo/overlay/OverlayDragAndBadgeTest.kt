@@ -368,4 +368,27 @@ class OverlayDragAndBadgeTest {
             PortalOverlayController.resolveScreenCaptureFailureToast(null)
         )
     }
+
+    @Test
+    fun `shouldPreResolveQqBeforeReveal gates non-charging QQ image payloads only`() {
+        val qqImg = com.hyperhalo.core.PortalPayload(
+            type = PayloadType.IMAGE,
+            text = "",
+            imagePath = "/cache/cap_1.png",
+            sourcePackage = "com.tencent.mobileqq",
+            requireCharge = false
+        )
+        assertTrue(PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg, openBigBangDirectly = false))
+        assertTrue(
+            PortalOverlayController.shouldPreResolveQqBeforeReveal(
+                qqImg.copy(sourcePackage = "com.tencent.tim", type = PayloadType.SCREENSHOT),
+                openBigBangDirectly = false
+            )
+        )
+        assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(requireCharge = true), openBigBangDirectly = false))
+        assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg, openBigBangDirectly = true))
+        assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(type = PayloadType.GIF), openBigBangDirectly = false))
+        assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(sourcePackage = "com.tencent.mm"), openBigBangDirectly = false))
+        assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(imagePath = null), openBigBangDirectly = false))
+    }
 }

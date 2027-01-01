@@ -109,12 +109,15 @@ import com.hyperhalo.xposed.ContentCaptureHook
 import com.hyperhalo.xposed.SystemServerHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -252,7 +255,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var captureJob: Job? = null
     private var ocrJob: Job? = null
     private var qqCacheUpgradeJob: Job? = null
+    private var qqCacheUpgradeDeferred: Deferred<File?>? = null
     private var qqCacheUpgradePath: String? = null
+    private var qqPreRevealJob: Job? = null
     private var gifRecordJob: Job? = null
     private var pendingBarometerFallbackRunnable: Runnable? = null
     private var barometerDirectCapturePendingUptimeMs: Long = 0L
@@ -2333,6 +2338,34 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return
         }
         cancelChargingSequence(fadeOut = false)
+        qqPreRevealJob?.cancel()
+        qqPreRevealJob = null
+        if (shouldPreResolveQqBeforeReveal(payload, openBigBangDirectly)) {
+            val deferred = startQqCacheUpgradeIfNeeded(payload)
+            if (deferred != null) {
+                qqPreRevealJob = controllerScope.launch {
+                    val matched = withTimeoutOrNull(QQ_PRE_REVEAL_BUDGET_MS) { deferred.await() }
+                    qqPreRevealJob = null
+                    val resolvedPayload = if (matched != null && matched.isFile && matched.length() > 0L) {
+                        payload.copy(type = PayloadType.GIF, imagePath = matched.absolutePath)
+                    } else {
+                        payload
+                    }
+                    showPortalNow(
+                        payload = resolvedPayload,
+                        overrideSide = overrideSide,
+                        forceSmartHold = forceSmartHold,
+                        openBigBangDirectly = openBigBangDirectly,
+                        startPointerSession = startPointerSession,
+                        keepCardOnStationaryRelease = keepCardOnStationaryRelease,
+                        suppressDismissPopup = suppressDismissPopup,
+                        flashTargetBorder = flashBarometerTarget,
+                        preserveExistingQqJob = matched == null && qqCacheUpgradeJob?.isActive == true
+                    )
+                }
+                return
+            }
+        }
         showPortalNow(
             payload = payload,
             overrideSide = overrideSide,
@@ -3009,7 +3042,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
-    private fun cancelChargingSequence(fadeOut: Boolean) {
+    private fun cancelChargingSequence(fadeOut: Boolean, preserveQqUpgradeJob: Boolean = false) {
         activeChargingPayload = null
         activeChargingHasLockedRect = false
         if (!isCharging && chargingView == null && chargingAnimator == null) return
@@ -3018,9 +3051,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         setPointerSessionActive(false)
         chargingAnimator?.cancel()
         chargingAnimator = null
-        qqCacheUpgradeJob?.cancel()
-        qqCacheUpgradeJob = null
-        qqCacheUpgradePath = null
+        if (!preserveQqUpgradeJob) {
+            qqCacheUpgradeJob?.cancel()
+            qqCacheUpgradeJob = null
+            qqCacheUpgradeDeferred = null
+            qqCacheUpgradePath = null
+        }
         val view = chargingView
         chargingView = null
         if (dockDialog?.isShowing != true && !transferStationController.isPanelOpen) {
@@ -3038,7 +3074,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
     }
 
-    private fun startQqCacheUpgradeIfNeeded(payload: PortalPayload) {
+    private fun startQqCacheUpgradeIfNeeded(payload: PortalPayload): Deferred<File?>? {
         val staticPathForQq = payload.imagePath
         val eligible = (payload.type == PayloadType.IMAGE || payload.type == PayloadType.SCREENSHOT) &&
             QqWeChatCacheGifResolver.isQqFamilyPackage(payload.sourcePackage) &&
@@ -3046,24 +3082,34 @@ class PortalOverlayController private constructor(private val appContext: Contex
         if (!eligible) {
             qqCacheUpgradeJob?.cancel()
             qqCacheUpgradeJob = null
+            qqCacheUpgradeDeferred = null
             qqCacheUpgradePath = null
-            return
+            return null
         }
-        if (qqCacheUpgradeJob?.isActive == true && qqCacheUpgradePath == staticPathForQq) {
-            return
+        val existingDeferred = qqCacheUpgradeDeferred
+        if (qqCacheUpgradeJob?.isActive == true && qqCacheUpgradePath == staticPathForQq && existingDeferred != null) {
+            return existingDeferred
         }
         qqCacheUpgradeJob?.cancel()
         qqCacheUpgradePath = staticPathForQq
         val matchPkg = payload.sourcePackage
         val matchX = payload.touchX
         val matchY = payload.touchY
-        qqCacheUpgradeJob = controllerScope.launch {
-            val matchedGif = QqWeChatCacheGifResolver.findMatchingAnimatedFile(
+        val deferred = controllerScope.async {
+            QqWeChatCacheGifResolver.findMatchingAnimatedFile(
                 context = appContext,
                 capturedStaticFile = File(staticPathForQq),
                 sourcePkg = matchPkg
             )
-            if (matchedGif != null && !dismissing) {
+        }
+        qqCacheUpgradeDeferred = deferred
+        qqCacheUpgradeJob = controllerScope.launch {
+            val matchedGif = deferred.await()
+            if (matchedGif != null &&
+                !dismissing &&
+                activePortalImagePath != matchedGif.absolutePath &&
+                activeChargingPayload?.imagePath != matchedGif.absolutePath
+            ) {
                 val applied = upgradeActivePayload(
                     sourcePkg = matchPkg,
                     touchX = matchX,
@@ -3077,6 +3123,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 )
             }
         }
+        return deferred
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -3089,9 +3136,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         startPointerSession: Boolean = true,
         keepCardOnStationaryRelease: Boolean = false,
         suppressDismissPopup: Boolean = false,
-        flashTargetBorder: Boolean = false
+        flashTargetBorder: Boolean = false,
+        preserveExistingQqJob: Boolean = false
     ) {
-        val keepQqJob = fromLiveCharge &&
+        val keepQqJob = (fromLiveCharge || preserveExistingQqJob) &&
             !payload.imagePath.isNullOrBlank() &&
             payload.imagePath == qqCacheUpgradePath &&
             qqCacheUpgradeJob?.isActive == true
@@ -8020,9 +8068,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         uninstallOverlaySystemGuards()
         ocrJob?.cancel()
         ocrJob = null
+        qqPreRevealJob?.cancel()
+        qqPreRevealJob = null
         if (!preserveQqUpgradeJob) {
             qqCacheUpgradeJob?.cancel()
             qqCacheUpgradeJob = null
+            qqCacheUpgradeDeferred = null
             qqCacheUpgradePath = null
         }
         textColorAnimator?.cancel()
@@ -8068,7 +8119,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             cachedBackdropLuma = null
             cachedBackdropUptimeMs = 0L
         }
-        cancelChargingSequence(fadeOut = false)
+        cancelChargingSequence(fadeOut = false, preserveQqUpgradeJob = preserveQqUpgradeJob)
         cancelRegionGifRecording(userInitiated = false)
         activeAutoScrollStop?.invoke()
         activeAutoScrollStop = null
@@ -8356,6 +8407,18 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 "当前画面无法截取（可能受隐私保护限制）"
             }
         }
+
+        internal const val QQ_PRE_REVEAL_BUDGET_MS = 240L
+
+        internal fun shouldPreResolveQqBeforeReveal(
+            payload: PortalPayload,
+            openBigBangDirectly: Boolean
+        ): Boolean =
+            !openBigBangDirectly &&
+                !payload.requireCharge &&
+                (payload.type == PayloadType.IMAGE || payload.type == PayloadType.SCREENSHOT) &&
+                QqWeChatCacheGifResolver.isQqFamilyPackage(payload.sourcePackage) &&
+                !payload.imagePath.isNullOrBlank()
 
         internal fun shouldFlashBarometerTargetBorder(
             pendingUptimeMs: Long,
