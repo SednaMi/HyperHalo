@@ -520,12 +520,14 @@ object SystemServerHook {
                     val curCtx = wmsContext ?: resolveSystemContext() ?: return
                     val curKm = curCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                     val curTopPkg = resolveTopFocusedPackage()
+                    val collectReady = overlayAllowBarometerCollect
+                    val minGapMs = if (collectReady) BarometerPressTracker.MULTI_COLLECT_COOLDOWN_MS else 900L
                     if (curKm?.isKeyguardLocked == true ||
                         curTopPkg == HYPER_HALO_PKG ||
-                        overlayBackInterceptActive ||
+                        (overlayBackInterceptActive && !collectReady) ||
                         activePointerSessionRef.get() != null ||
                         isInputMethodVisible() ||
-                        nowMs - gestureBarLastTriggerUptimeMs < 900L
+                        nowMs - gestureBarLastTriggerUptimeMs < minGapMs
                     ) {
                         return
                     }
@@ -535,12 +537,12 @@ object SystemServerHook {
                         XposedReflect.logInfo(
                             it,
                             TAG,
-                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa mode=$actionMode top=$curTopPkg"
+                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa mode=$actionMode collect=$collectReady top=$curTopPkg"
                         )
                         pilferActiveGesture(it)
                     }
-                    if (actionMode == BarometerPressTracker.MODE_DIRECT_CAPTURE) {
-                        triggerBarometerDirectCaptureFromHook(curTopPkg, action.anchorX, action.anchorY)
+                    if (actionMode == BarometerPressTracker.MODE_DIRECT_CAPTURE || collectReady) {
+                        triggerBarometerDirectCaptureFromHook(curTopPkg, action.anchorX, action.anchorY, allowRegionFallback = !collectReady)
                     } else {
                         triggerGestureBarScreenCaptureFromHook()
                     }
@@ -552,6 +554,16 @@ object SystemServerHook {
     }
     @Volatile
     private var overlayBackInterceptActive: Boolean = false
+    @Volatile
+    private var overlayAllowBarometerCollect: Boolean = false
+    @Volatile
+    private var pinnedCardExcludeLeft: Int = 0
+    @Volatile
+    private var pinnedCardExcludeTop: Int = 0
+    @Volatile
+    private var pinnedCardExcludeRight: Int = 0
+    @Volatile
+    private var pinnedCardExcludeBottom: Int = 0
     @Volatile
     private var overlayBackInterceptUpdatedAtMs: Long = 0L
     @Volatile
@@ -880,6 +892,14 @@ object SystemServerHook {
         stopBarometerSampling()
     }
 
+    private fun isPointInPinnedCardExcludeRect(x: Float, y: Float): Boolean {
+        val l = pinnedCardExcludeLeft
+        val t = pinnedCardExcludeTop
+        val r = pinnedCardExcludeRight
+        val b = pinnedCardExcludeBottom
+        return r > l && b > t && x >= l && x <= r && y >= t && y <= b
+    }
+
     private fun handleBarometerPressEvent(
         ctx: Context,
         event: MotionEvent,
@@ -887,8 +907,9 @@ object SystemServerHook {
         screenH: Int,
         density: Float
     ) {
+        val collectReady = overlayAllowBarometerCollect
         if (!barometerPressCaptureEnabled ||
-            overlayBackInterceptActive ||
+            (overlayBackInterceptActive && !collectReady) ||
             activePointerSessionRef.get() != null
         ) {
             if (barometerSensorRegistered || barometerTracker.isTracking()) {
@@ -897,6 +918,15 @@ object SystemServerHook {
             return
         }
         if (screenW <= 0 || screenH <= 0) return
+        val x = rawXAt(event, 0)
+        val y = rawYAt(event, 0)
+        // Never arm barometer sampling when the user grabs the floating pinned card itself.
+        if (collectReady && event.actionMasked == MotionEvent.ACTION_DOWN && isPointInPinnedCardExcludeRect(x, y)) {
+            if (barometerSensorRegistered || barometerTracker.isTracking()) {
+                cancelBarometerPressTracking()
+            }
+            return
+        }
         val bottomExcludePx = if (gestureBarCaptureEnabled) {
             (if (screenH >= screenW) 38f else 26f) * density
         } else {
@@ -907,13 +937,14 @@ object SystemServerHook {
             barometerTracker.onTouch(
                 actionMasked = event.actionMasked,
                 pointerCount = event.pointerCount,
-                x = rawXAt(event, 0),
-                y = rawYAt(event, 0),
+                x = x,
+                y = y,
                 screenW = screenW,
                 screenH = screenH,
                 bottomExcludePx = bottomExcludePx,
                 slopPx = slopPx,
-                nowMs = SystemClock.uptimeMillis()
+                nowMs = SystemClock.uptimeMillis(),
+                cooldownOverrideMs = if (collectReady) BarometerPressTracker.MULTI_COLLECT_COOLDOWN_MS else null
             )
         }
         when (action) {
@@ -1086,7 +1117,12 @@ object SystemServerHook {
         toPost?.let { (r, delayMs) -> mainHandler.postDelayed(r, delayMs) }
     }
 
-    private fun triggerBarometerDirectCaptureFromHook(topPkg: String, touchX: Float, touchY: Float) {
+    private fun triggerBarometerDirectCaptureFromHook(
+        topPkg: String,
+        touchX: Float,
+        touchY: Float,
+        allowRegionFallback: Boolean = true
+    ) {
         executeSafe(bridgeIpcExecutor, "barometerDirectCapture") {
             val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
             val extras = Bundle().apply {
@@ -1107,7 +1143,7 @@ object SystemServerHook {
             } finally {
                 Binder.restoreCallingIdentity(identity)
             }
-            if (res?.getBoolean("ok", false) != true) {
+            if (allowRegionFallback && res?.getBoolean("ok", false) != true) {
                 triggerGestureBarScreenCaptureFromHook()
             }
         }
@@ -1280,6 +1316,11 @@ object SystemServerHook {
                 }.getOrNull()
                 if (res != null && !res.getBoolean("handled", false)) {
                     overlayBackInterceptActive = false
+                    overlayAllowBarometerCollect = false
+                    pinnedCardExcludeLeft = 0
+                    pinnedCardExcludeTop = 0
+                    pinnedCardExcludeRight = 0
+                    pinnedCardExcludeBottom = 0
                 }
             } finally {
                 Binder.restoreCallingIdentity(identity)
@@ -2074,6 +2115,13 @@ object SystemServerHook {
                             overlayBackInterceptActive = runCatching {
                                 intent.getBooleanExtra("active", false)
                             }.getOrDefault(false)
+                            overlayAllowBarometerCollect = runCatching {
+                                intent.getBooleanExtra("allow_barometer_collect", false)
+                            }.getOrDefault(false)
+                            pinnedCardExcludeLeft = runCatching { intent.getIntExtra("card_left", 0) }.getOrDefault(0)
+                            pinnedCardExcludeTop = runCatching { intent.getIntExtra("card_top", 0) }.getOrDefault(0)
+                            pinnedCardExcludeRight = runCatching { intent.getIntExtra("card_right", 0) }.getOrDefault(0)
+                            pinnedCardExcludeBottom = runCatching { intent.getIntExtra("card_bottom", 0) }.getOrDefault(0)
                             overlayBackInterceptUpdatedAtMs = SystemClock.uptimeMillis()
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
