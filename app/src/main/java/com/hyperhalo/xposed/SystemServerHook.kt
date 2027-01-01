@@ -260,6 +260,26 @@ object SystemServerHook {
 
     @Volatile
     private var pendingGeminiFreeformUntilMs: Long = 0L
+    @Volatile
+    private var cachedActReqClass: Class<*>? = null
+    @Volatile
+    private var cachedActReqCallingPkgField: java.lang.reflect.Field? = null
+    @Volatile
+    private var cachedActReqIntentField: java.lang.reflect.Field? = null
+    @Volatile
+    private var cachedDisplayW: Int = 0
+    @Volatile
+    private var cachedDisplayH: Int = 0
+    @Volatile
+    private var cachedDisplayDensity: Float = 0f
+    @Volatile
+    private var cachedDisplayBoundsAtMs: Long = 0L
+    @Volatile
+    private var cachedBarometerSm: SensorManager? = null
+    @Volatile
+    private var cachedBarometerSensor: Sensor? = null
+    @Volatile
+    private var cachedBarometerSensorResolved: Boolean = false
 
     private val pointerSessionSeq = AtomicLong(0L)
     private val activePointerSessionRef = AtomicReference<PointerSession?>(null)
@@ -555,15 +575,18 @@ object SystemServerHook {
         return inwardDx >= triggerPx && inwardDx > absDy * 1.3f
     }
 
-    private fun handleOverlayEdgeBackGesture(xposed: XposedInterface, event: MotionEvent) {
+    private fun handleOverlayEdgeBackGesture(
+        xposed: XposedInterface,
+        event: MotionEvent,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ) {
         if (!overlayBackInterceptActive || activePointerSessionRef.get() != null) {
             edgeBackActive = false
             return
         }
-        val ctx = wmsContext ?: resolveSystemContext() ?: return
-        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
         if (screenW <= 0 || screenH <= 0) return
-        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
         val edgeZonePx = 28f * density
         val triggerPx = 28f * density
         when (event.actionMasked) {
@@ -682,8 +705,16 @@ object SystemServerHook {
         } ?: false
     }
 
-    private fun resolveDisplayBoundsPx(ctx: Context): Pair<Int, Int> {
+    private fun resolveDisplayMetricsCached(ctx: Context): Triple<Int, Int, Float> {
+        val now = SystemClock.uptimeMillis()
+        val prevW = cachedDisplayW
+        val prevH = cachedDisplayH
+        val prevD = cachedDisplayDensity
+        if (prevW > 0 && prevH > 0 && prevD > 0f && (now - cachedDisplayBoundsAtMs) in 0L..500L) {
+            return Triple(prevW, prevH, prevD)
+        }
         val dm = ctx.resources.displayMetrics
+        val density = dm.density.coerceAtLeast(1f)
         val maxBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
                 (ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
@@ -697,7 +728,16 @@ object SystemServerHook {
             ?: dm.widthPixels
         val rawH = maxBounds?.height()?.takeIf { it > 0 }
             ?: dm.heightPixels
-        return rawW to rawH
+        cachedDisplayW = rawW
+        cachedDisplayH = rawH
+        cachedDisplayDensity = density
+        cachedDisplayBoundsAtMs = now
+        return Triple(rawW, rawH, density)
+    }
+
+    private fun resolveDisplayBoundsPx(ctx: Context): Pair<Int, Int> {
+        val (w, h, _) = resolveDisplayMetricsCached(ctx)
+        return w to h
     }
 
     private fun sendGestureBarChargeCancelAsync() {
@@ -760,13 +800,31 @@ object SystemServerHook {
     private fun isTrackingBarometerPress(): Boolean = barometerTracker.isTracking()
 
     private fun startBarometerSampling(ctx: Context, generation: Int, maxHoldMs: Long) {
-        val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: run {
-            cancelBarometerPressTracking()
-            return
-        }
-        val sensor = runCatching { sm.getDefaultSensor(Sensor.TYPE_PRESSURE) }.getOrNull() ?: run {
-            cancelBarometerPressTracking()
-            return
+        val sm: SensorManager
+        val sensor: Sensor
+        if (cachedBarometerSensorResolved) {
+            sm = cachedBarometerSm ?: run {
+                cancelBarometerPressTracking()
+                return
+            }
+            sensor = cachedBarometerSensor ?: run {
+                cancelBarometerPressTracking()
+                return
+            }
+        } else {
+            val resolvedSm = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            val resolvedSensor = resolvedSm?.let {
+                runCatching { it.getDefaultSensor(Sensor.TYPE_PRESSURE) }.getOrNull()
+            }
+            cachedBarometerSm = resolvedSm
+            cachedBarometerSensor = resolvedSensor
+            cachedBarometerSensorResolved = true
+            if (resolvedSm == null || resolvedSensor == null) {
+                cancelBarometerPressTracking()
+                return
+            }
+            sm = resolvedSm
+            sensor = resolvedSensor
         }
         stopBarometerSampling()
         barometerSamplingGeneration = generation
@@ -822,7 +880,13 @@ object SystemServerHook {
         stopBarometerSampling()
     }
 
-    private fun handleBarometerPressEvent(event: MotionEvent) {
+    private fun handleBarometerPressEvent(
+        ctx: Context,
+        event: MotionEvent,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ) {
         if (!barometerPressCaptureEnabled ||
             overlayBackInterceptActive ||
             activePointerSessionRef.get() != null
@@ -832,10 +896,7 @@ object SystemServerHook {
             }
             return
         }
-        val ctx = wmsContext ?: resolveSystemContext() ?: return
-        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
         if (screenW <= 0 || screenH <= 0) return
-        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
         val bottomExcludePx = if (gestureBarCaptureEnabled) {
             (if (screenH >= screenW) 38f else 26f) * density
         } else {
@@ -865,15 +926,17 @@ object SystemServerHook {
         }
     }
 
-    private fun handleGestureBarHoldEvent(event: MotionEvent) {
+    private fun handleGestureBarHoldEvent(
+        event: MotionEvent,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ) {
         if (!gestureBarCaptureEnabled) {
             cancelGestureBarHold()
             return
         }
-        val ctx = wmsContext ?: resolveSystemContext() ?: return
-        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
         if (screenW <= 0 || screenH <= 0) return
-        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
         val x = rawXAt(event, 0)
         val y = rawYAt(event, 0)
         // Portrait uses a forgiving 38dp bottom edge strip so hidden gesture lines and
@@ -1355,20 +1418,25 @@ object SystemServerHook {
             XposedReflect.hookAllMethods(xposed, starterClass, "executeRequest") { chain ->
                 try {
                     val request = chain.args.firstOrNull() ?: return@hookAllMethods chain.proceed()
-                    val callingPkg = runCatching {
-                        XposedReflect.getObjectField(request, "callingPackage") as? String
-                    }.getOrNull()
+                    val reqClass = request.javaClass
+                    if (cachedActReqClass !== reqClass) {
+                        cachedActReqCallingPkgField = XposedReflect.findFieldOrNull(reqClass, "callingPackage")
+                        cachedActReqIntentField = XposedReflect.findFieldOrNull(reqClass, "intent")
+                            ?: XposedReflect.findFieldOrNull(reqClass, "mIntent")
+                        cachedActReqClass = reqClass
+                    }
+                    val callingPkg = cachedActReqCallingPkgField?.let { f ->
+                        runCatching { f.get(request) as? String }.getOrNull()
+                    }
                     val nowUptime = SystemClock.uptimeMillis()
                     val relayWindowActive = nowUptime <= pendingGeminiFreeformUntilMs
                     if (!relayWindowActive && callingPkg != null && callingPkg != HYPER_HALO_PKG) {
                         return@hookAllMethods chain.proceed()
                     }
 
-                    val intent = runCatching {
-                        XposedReflect.getObjectField(request, "intent") as? Intent
-                    }.getOrNull() ?: runCatching {
-                        XposedReflect.getObjectField(request, "mIntent") as? Intent
-                    }.getOrNull() ?: return@hookAllMethods chain.proceed()
+                    val intent = cachedActReqIntentField?.let { f ->
+                        runCatching { f.get(request) as? Intent }.getOrNull()
+                    } ?: return@hookAllMethods chain.proceed()
 
                     val targetPkg = intent.`package` ?: intent.component?.packageName
 
@@ -2304,9 +2372,31 @@ object SystemServerHook {
             cancelBarometerPressTracking()
             dispatchGlobalPointerEvent(event)
         } else {
-            xposedInstance?.let { handleOverlayEdgeBackGesture(it, event) }
-            handleGestureBarHoldEvent(event)
-            handleBarometerPressEvent(event)
+            val needEdgeBack = xposedInstance != null && overlayBackInterceptActive
+            val needGestureBar = gestureBarCaptureEnabled
+            val needBarometer = barometerPressCaptureEnabled
+            if (!needEdgeBack && !needGestureBar && !needBarometer) {
+                edgeBackActive = false
+                if (barometerSensorRegistered || barometerTracker.isTracking()) {
+                    cancelBarometerPressTracking()
+                }
+                return
+            }
+            val ctx = wmsContext ?: resolveSystemContext()
+            if (ctx == null) {
+                if (!needGestureBar) cancelGestureBarHold()
+                return
+            }
+            val (screenW, screenH, density) = resolveDisplayMetricsCached(ctx)
+            xposedInstance?.let { xp ->
+                if (needEdgeBack) {
+                    handleOverlayEdgeBackGesture(xp, event, screenW, screenH, density)
+                } else {
+                    edgeBackActive = false
+                }
+            }
+            handleGestureBarHoldEvent(event, screenW, screenH, density)
+            handleBarometerPressEvent(ctx, event, screenW, screenH, density)
         }
     }
 
