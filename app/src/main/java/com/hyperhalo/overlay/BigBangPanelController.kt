@@ -946,6 +946,23 @@ internal class BigBangPanelController(
                     scroll.smoothScrollTo(0, targetY)
                     didScroll = true
                 }
+            } else if (anchorCharOffset >= 0) {
+                val anchorToken = tokens.firstOrNull { anchorCharOffset in it.startOffset..it.endOffset }
+                    ?: tokens.minByOrNull { token ->
+                        when {
+                            anchorCharOffset < token.startOffset -> token.startOffset - anchorCharOffset
+                            anchorCharOffset > token.endOffset -> anchorCharOffset - token.endOffset
+                            else -> 0
+                        }
+                    }
+                val anchorChip = anchorToken?.let { chipViews[it.index] }
+                if (anchorChip != null && anchorChip.top > dp(64)) {
+                    val targetY = (anchorChip.top - dp(32)).coerceAtLeast(0)
+                    if (targetY > 0) {
+                        scroll.smoothScrollTo(0, targetY)
+                        didScroll = true
+                    }
+                }
             }
             // Wait until the panel entrance animation (~320ms) and optional scroll settle
             // before playing the breathing glow so the user clearly perceives it.
@@ -996,12 +1013,12 @@ internal class BigBangPanelController(
             }
             val isUrl = token.kind == TokenKind.URL
             val baseBg = if (isUrl) {
-                Color.parseColor(if (isDark) "#2938BDF8" else "#222563EB")
+                Color.parseColor(if (topUseLightInk) "#2938BDF8" else "#222563EB")
             } else {
-                Color.parseColor(if (isDark) "#14FFFFFF" else "#12000000")
+                Color.parseColor(if (topUseLightInk) "#14FFFFFF" else "#12000000")
             }
             val baseStroke = if (isUrl) {
-                Color.parseColor(if (isDark) "#6638BDF8" else "#592563EB")
+                Color.parseColor(if (topUseLightInk) "#6638BDF8" else "#592563EB")
             } else {
                 Color.TRANSPARENT
             }
@@ -1054,7 +1071,7 @@ internal class BigBangPanelController(
                     val phase = ((t * 1.4f) + (idx.toFloat() / entryCount) * 0.35f) % 1f
                     val glowRgb = sampleHaloColor(haloPalette, phase)
 
-                    val maxBgAlpha = if (isDark) 0.22f else 0.16f
+                    val maxBgAlpha = if (topUseLightInk) 0.22f else 0.16f
                     val bgOverlay = Color.argb(
                         (255f * maxBgAlpha * strength).roundToInt().coerceIn(0, 255),
                         Color.red(glowRgb),

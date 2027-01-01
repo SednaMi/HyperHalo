@@ -429,28 +429,96 @@ class OverlayDragAndBadgeTest {
     }
 
     @Test
-    fun `classifyCaptureMorphMode shrinks in place over target and arcs when distant`() {
+    fun `classifyCaptureMorphMode distinguishes absorb shrink and fly modes`() {
+        // Card-sized target under finger -> absorb in place (no ghost shrink!)
         assertEquals(
-            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_IN_PLACE,
+            PortalOverlayController.Companion.CaptureMorphMode.ABSORB_IN_PLACE,
+            PortalOverlayController.classifyCaptureMorphMode(
+                srcLeft = 200, srcTop = 550, srcRight = 400, srcBottom = 750,
+                destCX = 300, destCY = 650,
+                destW = 190, destH = 190
+            )
+        )
+        // Larger target under finger -> shrink inward into finger/card
+        assertEquals(
+            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_INTO_FINGER,
             PortalOverlayController.classifyCaptureMorphMode(
                 srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
-                destCX = 300, destCY = 650
+                destCX = 300, destCY = 650,
+                destW = 200, destH = 200
             )
         )
         assertEquals(
-            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_IN_PLACE,
+            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_INTO_FINGER,
             PortalOverlayController.classifyCaptureMorphMode(
                 srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
-                destCX = 530, destCY = 650
+                destCX = 530, destCY = 650,
+                destW = 200, destH = 200
             )
         )
+        // Distant target -> HyperOS Launcher decoupled-spring flight
         assertEquals(
-            PortalOverlayController.Companion.CaptureMorphMode.CURVED_FLIGHT,
+            PortalOverlayController.Companion.CaptureMorphMode.FLY_TO_STACK,
             PortalOverlayController.classifyCaptureMorphMode(
                 srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
-                destCX = 900, destCY = 1500
+                destCX = 900, destCY = 1500,
+                destW = 200, destH = 200
             )
         )
+    }
+
+    @Test
+    fun `evaluateHyperLauncherMorphFrame and decoupled spring curves match icon-zoom physics`() {
+        val start = PortalOverlayController.evaluateHyperLauncherMorphFrame(
+            srcLeft = 100f, srcTop = 200f, srcRight = 500f, srcBottom = 800f,
+            destCX = 800f, destCY = 1200f, destW = 200f, destH = 200f,
+            srcRadius = 24f, destRadius = 54f,
+            tx = 0f, ty = 0f, ts = 0f
+        )
+        assertEquals(100f, start.left, 0.01f)
+        assertEquals(200f, start.top, 0.01f)
+        assertEquals(500f, start.right, 0.01f)
+        assertEquals(800f, start.bottom, 0.01f)
+        assertEquals(24f, start.cornerRadius, 0.01f)
+
+        val end = PortalOverlayController.evaluateHyperLauncherMorphFrame(
+            srcLeft = 100f, srcTop = 200f, srcRight = 500f, srcBottom = 800f,
+            destCX = 800f, destCY = 1200f, destW = 200f, destH = 200f,
+            srcRadius = 24f, destRadius = 54f,
+            tx = 1f, ty = 1f, ts = 1f
+        )
+        assertEquals(700f, end.left, 0.01f)
+        assertEquals(1100f, end.top, 0.01f)
+        assertEquals(900f, end.right, 0.01f)
+        assertEquals(1300f, end.bottom, 0.01f)
+        assertEquals(54f, end.cornerRadius, 0.01f)
+
+        // Decoupled X/Y produces an organic curve (x progresses faster than y)
+        val springX = OverlayDesignTokens.AppleSpringInterpolator(dampingRatio = 0.89f, angularFreq = 13.5f)
+        val springY = OverlayDesignTokens.AppleSpringInterpolator(dampingRatio = 0.89f, angularFreq = 10.8f)
+        val springS = OverlayDesignTokens.AppleSpringInterpolator(dampingRatio = 0.90f, angularFreq = 12.2f)
+        assertEquals(0f, springX.getInterpolation(0f), 0.001f)
+        assertEquals(1f, springX.getInterpolation(1f), 0.001f)
+        assertEquals(0f, springY.getInterpolation(0f), 0.001f)
+        assertEquals(1f, springY.getInterpolation(1f), 0.001f)
+        assertEquals(0f, springS.getInterpolation(0f), 0.001f)
+        assertEquals(1f, springS.getInterpolation(1f), 0.001f)
+        assertTrue(springX.getInterpolation(0.35f) > springY.getInterpolation(0.35f))
+        val peakX = (1..40).maxOf { springX.getInterpolation(it / 40f) }
+        val peakY = (1..40).maxOf { springY.getInterpolation(it / 40f) }
+        val peakS = (1..40).maxOf { springS.getInterpolation(it / 40f) }
+        assertTrue("Expected near-critically-damped spring X < 1.03, got $peakX", peakX < 1.03f)
+        assertTrue("Expected near-critically-damped spring Y < 1.03, got $peakY", peakY < 1.03f)
+        assertTrue("Expected near-critically-damped spring S < 1.03, got $peakS", peakS < 1.03f)
+
+        // Corner radius must clamp to min(w, h) / 2
+        val clamped = PortalOverlayController.evaluateHyperLauncherMorphFrame(
+            srcLeft = 0f, srcTop = 0f, srcRight = 40f, srcBottom = 40f,
+            destCX = 20f, destCY = 20f, destW = 20f, destH = 10f,
+            srcRadius = 30f, destRadius = 40f,
+            tx = 1f, ty = 1f, ts = 1f
+        )
+        assertEquals(5f, clamped.cornerRadius, 0.01f)
     }
 
     @Test

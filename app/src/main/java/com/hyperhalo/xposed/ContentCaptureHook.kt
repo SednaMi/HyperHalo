@@ -85,6 +85,25 @@ internal fun computeCaptureTargetSize(srcW: Int, srcH: Int): Pair<Int, Int> {
     return outW to outH
 }
 
+internal fun computeTextAnchorRatio(
+    tapY: Float,
+    viewTopOnScreen: Int,
+    viewHeight: Int,
+    contentScrollY: Int = 0,
+    paddingTop: Int = 0,
+    layoutHeight: Int = 0
+): Float {
+    if (tapY < 0f) return -1f
+    if (layoutHeight > 0) {
+        val contentY = (tapY - viewTopOnScreen) + contentScrollY - paddingTop
+        return (contentY / layoutHeight.toFloat()).coerceIn(0f, 1f)
+    }
+    if (viewHeight > 0) {
+        return ((tapY - viewTopOnScreen) / viewHeight.toFloat()).coerceIn(0f, 1f)
+    }
+    return -1f
+}
+
 /**
  * Hooks View long-press + edge drag inside third-party apps (e.g. WeChat, Xiaohongshu, NetEase Music).
  * Uses per-View TouchState with configurable hold threshold, scroll cancellation guard,
@@ -2471,11 +2490,14 @@ object ContentCaptureHook {
                     } else {
                         -1
                     }
-                    val anchorRatio = if (view.height > 0 && touchY >= 0f) {
-                        ((touchY - loc[1]) / view.height.toFloat()).coerceIn(0f, 1f)
-                    } else {
-                        -1f
-                    }
+                    val anchorRatio = computeTextAnchorRatio(
+                        tapY = touchY,
+                        viewTopOnScreen = loc[1],
+                        viewHeight = view.height,
+                        contentScrollY = if ((view.layout?.height ?: 0) > 0) view.scrollY else 0,
+                        paddingTop = if ((view.layout?.height ?: 0) > 0) view.totalPaddingTop else 0,
+                        layoutHeight = view.layout?.height ?: 0
+                    )
                     mediaSignalExecutor.execute {
                         sendToPortal(
                             context = appCtx,
@@ -4813,7 +4835,54 @@ object ContentCaptureHook {
             return null
         }
 
-        fun emitHit(type: PayloadType, text: String, imagePath: String?, rect: Rect?) {
+        fun resolveTextAnchorForView(
+            view: View,
+            capturedText: String,
+            tapX: Float,
+            tapY: Float
+        ): Pair<Int, Float> {
+            val tv: TextView? = (view as? TextView) ?: runCatching {
+                view.javaClass.getMethod("getWrappedTextView").invoke(view) as? TextView
+            }.getOrNull()
+            val viewLoc = IntArray(2)
+            view.getLocationOnScreen(viewLoc)
+            val anchorOffset = if (tv != null && tapX >= 0f && tapY >= 0f) {
+                val tvLoc = IntArray(2)
+                tv.getLocationOnScreen(tvLoc)
+                val useTvBounds = tv.width > 0 && tv.height > 0
+                val refX = if (useTvBounds) tvLoc[0] else viewLoc[0]
+                val refY = if (useTvBounds) tvLoc[1] else viewLoc[1]
+                val refW = if (useTvBounds) tv.width else view.width
+                val refH = if (useTvBounds) tv.height else view.height
+                val raw = tv.text?.toString().orEmpty()
+                val leadingTrim = raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                val localX = (tapX - refX).coerceIn(0f, refW.toFloat().coerceAtLeast(1f))
+                val localY = (tapY - refY).coerceIn(0f, refH.toFloat().coerceAtLeast(1f))
+                val rawOffset = runCatching { tv.getOffsetForPosition(localX, localY) }.getOrDefault(-1)
+                if (rawOffset >= 0) (rawOffset - leadingTrim).coerceIn(0, capturedText.length) else -1
+            } else {
+                -1
+            }
+            val tvLayoutH = tv?.layout?.height ?: 0
+            val anchorRatio = computeTextAnchorRatio(
+                tapY = tapY,
+                viewTopOnScreen = viewLoc[1],
+                viewHeight = view.height,
+                contentScrollY = if (tvLayoutH > 0) tv!!.scrollY else 0,
+                paddingTop = if (tvLayoutH > 0) tv!!.totalPaddingTop else 0,
+                layoutHeight = tvLayoutH
+            )
+            return anchorOffset to anchorRatio
+        }
+
+        fun emitHit(
+            type: PayloadType,
+            text: String,
+            imagePath: String?,
+            rect: Rect?,
+            anchorCharOffset: Int = -1,
+            anchorParagraphRatio: Float = -1f
+        ) {
             if (openPortalDirectly) {
                 val side = resolveLongPressDockSide(cachedDockSide, if (tapX < screenW * 0.42f) -1f else 1f)
                 sendToPortal(
@@ -4826,7 +4895,9 @@ object ContentCaptureHook {
                     touchX = tapX,
                     touchY = tapY,
                     contentRect = rect,
-                    requireCharge = false
+                    requireCharge = false,
+                    anchorCharOffset = anchorCharOffset,
+                    anchorParagraphRatio = anchorParagraphRatio
                 )
             } else {
                 sendCollectedItemToBridge(
@@ -4848,8 +4919,16 @@ object ContentCaptureHook {
         if (!hit.isImage && !hit.text.isNullOrBlank()) {
             val capturedText = hit.text
             val capturedRect = hit.rect
+            val (anchorOffset, anchorRatio) = resolveTextAnchorForView(hit.view, capturedText, tapX, tapY)
             mediaSignalExecutor.execute {
-                emitHit(PayloadType.TEXT, capturedText, null, capturedRect)
+                emitHit(
+                    PayloadType.TEXT,
+                    capturedText,
+                    null,
+                    capturedRect,
+                    anchorCharOffset = anchorOffset,
+                    anchorParagraphRatio = anchorRatio
+                )
             }
             return TapCaptureOutcome.CAPTURED
         }

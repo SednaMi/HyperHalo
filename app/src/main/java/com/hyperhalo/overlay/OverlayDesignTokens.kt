@@ -58,6 +58,12 @@ object OverlayDesignTokens {
     fun appleBouncySpringInterpolator(): Interpolator =
         AppleSpringInterpolator(dampingRatio = 0.66f, angularFreq = 10.5f)
     fun appleSmoothInterpolator(): Interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+    fun hyperLauncherRectSpringX(): Interpolator =
+        AppleSpringInterpolator(dampingRatio = 0.89f, angularFreq = 13.5f)
+    fun hyperLauncherRectSpringY(): Interpolator =
+        AppleSpringInterpolator(dampingRatio = 0.89f, angularFreq = 10.8f)
+    fun hyperLauncherScaleSpring(): Interpolator =
+        AppleSpringInterpolator(dampingRatio = 0.90f, angularFreq = 12.2f)
 
     const val PANEL_ENTER_MS = 220L
     const val PANEL_EXIT_MS = 160L
@@ -65,6 +71,9 @@ object OverlayDesignTokens {
     const val CARD_EXIT_MS = 120L
     const val CAPSULE_ENTER_MS = 140L
     const val CAPSULE_EXIT_MS = 115L
+    const val CAPTURE_MORPH_SHRINK_MS = 225L
+    const val CAPTURE_MORPH_FLY_MS = 250L
+    const val CAPTURE_HALO_FLASH_MS = 210L
     const val HOVER_MS = 110L
     const val CONTRAST_FADE_MS = 130L
 

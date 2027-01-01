@@ -1,5 +1,6 @@
 package com.hyperhalo.core
 
+import com.hyperhalo.xposed.computeTextAnchorRatio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -316,5 +317,51 @@ class BigBangTokenizerTest {
 
         val sentences = BigBangTokenizer.tokenizeBySentence(raw, listOf(rule))
         assertEquals(2, sentences.size)
+    }
+
+    @Test
+    fun computeTextAnchorRatioHandlesNormalScrolledAndOutOfBoundsViews() {
+        assertEquals(-1f, computeTextAnchorRatio(tapY = -1f, viewTopOnScreen = 100, viewHeight = 500), 0.001f)
+        assertEquals(-1f, computeTextAnchorRatio(tapY = 200f, viewTopOnScreen = 100, viewHeight = 0, layoutHeight = 0), 0.001f)
+
+        // Normal TextView
+        assertEquals(0.5f, computeTextAnchorRatio(tapY = 350f, viewTopOnScreen = 100, viewHeight = 500), 0.001f)
+
+        // Scrolled long TextView extending above screen top (viewTopOnScreen < 0)
+        assertEquals(
+            1700f / 3000f,
+            computeTextAnchorRatio(tapY = 500f, viewTopOnScreen = -1200, viewHeight = 3000),
+            0.001f
+        )
+
+        // Internally scrollable TextView (layoutHeight > viewHeight, contentScrollY > 0)
+        assertEquals(
+            (400f + 1200f - 20f) / 2400f,
+            computeTextAnchorRatio(
+                tapY = 500f,
+                viewTopOnScreen = 100,
+                viewHeight = 800,
+                contentScrollY = 1200,
+                paddingTop = 20,
+                layoutHeight = 2400
+            ),
+            0.001f
+        )
+
+        // Clamp out-of-bounds taps
+        assertEquals(0f, computeTextAnchorRatio(tapY = 10f, viewTopOnScreen = 100, viewHeight = 500), 0.001f)
+        assertEquals(1f, computeTextAnchorRatio(tapY = 999f, viewTopOnScreen = 100, viewHeight = 500), 0.001f)
+
+        // End-to-end: computed ratio resolves to the expected paragraph
+        val raw = """
+            第一段很长的介绍文字用来占位，模拟真实信息流里的长文内容第一段第一段。
+            第二段继续补充细节说明，确保段落比例落在中间区域第二段第二段第二段。
+            第三段是收尾总结，位置在最底部区域第三段第三段第三段第三段第三段。
+        """.trimIndent()
+        val tokens = BigBangTokenizer.tokenize(raw)
+        val midRatio = computeTextAnchorRatio(tapY = 300f, viewTopOnScreen = 150, viewHeight = 300)
+        assertEquals(1, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = midRatio, rawText = raw))
+        val endRatio = computeTextAnchorRatio(tapY = 440f, viewTopOnScreen = 150, viewHeight = 300)
+        assertEquals(2, BigBangTokenizer.resolveAnchorParagraph(tokens, anchorParagraphRatio = endRatio, rawText = raw))
     }
 }

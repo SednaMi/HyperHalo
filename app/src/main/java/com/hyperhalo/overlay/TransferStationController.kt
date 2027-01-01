@@ -3430,7 +3430,8 @@ internal class TransferStationController(
         frontY: Int,
         isDark: Boolean,
         initialScale: Float? = null,
-        enableCenterCutout: Boolean = true
+        enableCenterCutout: Boolean = true,
+        animateFanIn: Boolean = false
     ) {
         multiCollectFannedStack.show(
             backItems = backItems,
@@ -3441,7 +3442,7 @@ internal class TransferStationController(
             frontY = frontY,
             isDark = isDark,
             initialScale = initialScale,
-            animateFanIn = false,
+            animateFanIn = animateFanIn,
             startHiddenForWarmup = false,
             enableCenterCutout = enableCenterCutout
         )
