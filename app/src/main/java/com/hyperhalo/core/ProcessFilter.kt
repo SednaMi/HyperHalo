@@ -15,7 +15,7 @@ object ProcessFilter {
     private const val MIUI_CONTENT_EXT_PKG = "com.miui.contentextension"
     private const val MIUI_SECURITY_CENTER_PKG = "com.miui.securitycenter"
     private const val MIUI_SECURITY_CENTER_UI_PROC = "com.miui.securitycenter:ui"
-    private val STRICT_MAIN_PROCESS_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+    private val ZERO_HOOK_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
 
     private val IRRELEVANT_PACKAGE_PREFIXES = listOf(
         "com.android.providers.",
@@ -65,11 +65,12 @@ object ProcessFilter {
         if (pkg == "android" && processName?.trim() == "system_server") return true
 
         if (isIrrelevantPackage(pkg)) return false
+        // QQ/TIM run 100% zero-hook (Taplus + external cache matching + region GIF + system share)
+        // to eliminate risk-control login kicks even if still checked in LSPosed scope.
+        if (pkg in ZERO_HOOK_PKGS) return false
 
         val proc = processName?.trim().orEmpty()
-        // For strict packages (QQ/TIM), fail closed if processName cannot be resolved so child
-        // processes such as :msf / :qsec / :tool are never hooked during early startup.
-        if (proc.isEmpty()) return pkg !in STRICT_MAIN_PROCESS_PKGS
+        if (proc.isEmpty()) return true
 
         // Strictly skip child processes (:push, :miniapp, :sandboxed_process, :wxa_container, etc.)
         // except com.miui.securitycenter:ui which hosts HyperOS 4's native sidebar windows.

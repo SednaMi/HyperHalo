@@ -450,7 +450,7 @@ object ContentCaptureHook {
     const val MSG_HOST_EXTRACT_ANIMATED_AT_POINT = 2007
     const val MSG_HOST_BACK_PRESS = 2008
 
-    private val MINIMAL_FOOTPRINT_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+    private val ZERO_HOOK_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
 
     private enum class TapCaptureOutcome {
         CAPTURED,
@@ -521,8 +521,6 @@ object ContentCaptureHook {
         var holdRunnable: Runnable? = null
     )
     private var xDecorTouchState: XDecorTouchState? = null
-    private var minimalLifecycleRegistered = AtomicBoolean(false)
-    private var qqBootstrapDone = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingPreExtractRunnable: Runnable? = null
     private var pendingDownX: Float = 0f
@@ -672,14 +670,6 @@ object ContentCaptureHook {
                     arg,
                     extras
                 )
-                if (method == PortalBridgeProvider.METHOD_REGISTER_HOST_MESSENGER &&
-                    res?.getBoolean("ok", false) == true
-                ) {
-                    val hostPkg = extras?.getString(PortalBridgeProvider.KEY_HOST_PKG).orEmpty()
-                    if (hostPkg in MINIMAL_FOOTPRINT_PKGS) {
-                        relayHostBridgeCall(context, method, arg, extras, awaitReply = false)
-                    }
-                }
                 return res
             } catch (err: Throwable) {
                 if (!isAuthorityBlockedError(err)) {
@@ -855,8 +845,8 @@ object ContentCaptureHook {
         }
 
         refreshPrefsIfStale(prefs, force = true)
-        if (pkgName in MINIMAL_FOOTPRINT_PKGS) {
-            installMinimalFootprintHooks(xposed, pkgName, prefs)
+        if (pkgName in ZERO_HOOK_PKGS) {
+            XposedReflect.logInfo(xposed, TAG, "zero-hook mode: skipped all in-process hooks for $pkgName")
             return
         }
         val enableLongPressDrag = runCatching {
@@ -885,65 +875,6 @@ object ContentCaptureHook {
         }.onFailure {
             installedInProcess.set(false)
             XposedReflect.logWarn(xposed, TAG, "failed in $pkgName: ${it.message}")
-        }
-    }
-
-    /**
-     * Minimal-footprint integration for QQ/TIM:
-     * - Avoids hooking View.dispatchTouchEvent, DecorView.dispatchTouchEvent, or Activity.onResume.
-     * - Avoids registering RECEIVER_EXPORTED BroadcastReceivers inside the host process.
-     * - Waits for Application.onCreate() to finish once, then switches to standard
-     *   ActivityLifecycleCallbacks + in-memory Binder Messenger + on-demand GIF extraction.
-     */
-    private fun installMinimalFootprintHooks(
-        xposed: XposedInterface,
-        pkgName: String,
-        prefs: SharedPreferences?
-    ) {
-        val hookContentExt = runCatching {
-            prefs?.getBoolean("hook_content_extension", true) != false
-        }.getOrDefault(true)
-        if (!hookContentExt) {
-            XposedReflect.logInfo(xposed, TAG, "minimal-footprint skipped for $pkgName (Taplus disabled)")
-            return
-        }
-        runCatching {
-            var handle: XposedInterface.HookHandle? = null
-            handle = XposedReflect.hookMethod(xposed, Application::class.java, "onCreate") { chain ->
-                val res = chain.proceed()
-                if (qqBootstrapDone.compareAndSet(false, true)) {
-                    runCatching { handle?.unhook() }
-                    val app = chain.thisObject as? Application
-                    if (app != null && minimalLifecycleRegistered.compareAndSet(false, true)) {
-                        runCatching {
-                            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-                                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-                                override fun onActivityStarted(activity: Activity) = Unit
-                                override fun onActivityResumed(activity: Activity) {
-                                    latestResumedActivityRef = WeakReference(activity)
-                                    activity.window?.decorView?.let { decor ->
-                                        trackDecorView(
-                                            decor = decor,
-                                            pkgName = pkgName,
-                                            isResumed = true,
-                                            registerReceiver = false
-                                        )
-                                    }
-                                }
-                                override fun onActivityPaused(activity: Activity) = Unit
-                                override fun onActivityStopped(activity: Activity) = Unit
-                                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-                                override fun onActivityDestroyed(activity: Activity) = Unit
-                            })
-                        }
-                    }
-                }
-                res
-            }
-            XposedReflect.logInfo(xposed, TAG, "installed minimal-footprint hook in $pkgName")
-        }.onFailure {
-            installedInProcess.set(false)
-            XposedReflect.logWarn(xposed, TAG, "minimal-footprint failed in $pkgName: ${it.message}")
         }
     }
 
@@ -3860,7 +3791,7 @@ object ContentCaptureHook {
         decor: View,
         pkgName: String,
         isResumed: Boolean = false,
-        registerReceiver: Boolean = pkgName !in MINIMAL_FOOTPRINT_PKGS
+        registerReceiver: Boolean = true
     ) {
         val appCtx = decor.context?.applicationContext ?: decor.context
         if (appCtx != null) {

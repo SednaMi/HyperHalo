@@ -75,7 +75,6 @@ HyperHalo 是一个面向 Root 设备的 HyperOS 4 跨应用任意门模块，�
 | 必选 | 传送门 | `com.miui.contentextension` | 长按图文内容与组件边界回传 |
 | 推荐 | 手机管家 | `com.miui.securitycenter` | 系统侧边栏位置识别与中转站贴边联动 |
 | 按需 | 微信 | `com.tencent.mm` | 多卡片抓取、动图/表情提取、扫码联动 |
-| 按需 | QQ / TIM | `com.tencent.mobileqq`、`com.tencent.tim` | 轻量安全模式多卡片抓取与动图提取 |
 | 按需 | 小红书 | `com.xingin.xhs` | 多卡片抓取与长按增强 |
 | 按需 | 抖音 | `com.ss.android.ugc.aweme` | 动图原图抓取（自动过滤加载动画与占位层） |
 | 按需 | 酷安 | `com.coolapk.market` | 动态/大图页实况图与 GIF 动图提取 |
@@ -84,6 +83,9 @@ HyperHalo 是一个面向 Root 设备的 HyperOS 4 跨应用任意门模块，�
 | 按需 | 网易云音乐 | `com.netease.cloudmusic` | 多卡片抓取与长按增强 |
 | 按需 | 知乎 | `com.zhihu.android` | 多卡片抓取与长按增强 |
 | 按需 | 微博 | `com.sina.weibo` | 多卡片抓取与长按增强 |
+
+> [!TIP]
+> **QQ / TIM 无需勾选作用域**：已完全移除对 `com.tencent.mobileqq` / `com.tencent.tim` 的进程内 Hook（避免风控掉登录），改为纯外部方案（传送门 + Root 缓存原图匹配 + 局部录 GIF + 系统分享），在 LSPosed 中取消勾选即可。
 
 ## 常见问题
 

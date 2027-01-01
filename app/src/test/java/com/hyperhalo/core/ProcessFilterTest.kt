@@ -29,9 +29,9 @@ class ProcessFilterTest {
     }
 
     @Test
-    fun strictMainProcessPackages_failClosedForQqAndTim() {
-        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq"))
-        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim"))
+    fun zeroHookPackages_blockAllQqAndTimProcesses() {
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq"))
+        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:msf"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:qsec"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:tool"))

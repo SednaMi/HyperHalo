@@ -767,8 +767,6 @@ class PortalBridgeProvider : ContentProvider() {
         private data class CaptureOwner(val uid: Int, val allocatedAtMs: Long)
 
         internal val ON_DEMAND_ANIMATED_PKGS = setOf(
-            "com.tencent.mobileqq",
-            "com.tencent.tim",
             "com.xingin.xhs",
             "com.ss.android.ugc.aweme",
             "com.ss.android.ugc.aweme.lite",
