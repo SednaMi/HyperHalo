@@ -131,8 +131,7 @@ object HyperMaterialHelper {
     enum class EffectiveCardMaterial {
         SOFT_GLASS,
         LIGHT_FROSTED,
-        SOLID,
-        DARK_PILL
+        SOLID
     }
 
     data class MediaBadgeStyle(
@@ -142,21 +141,15 @@ object HyperMaterialHelper {
     )
 
     internal fun resolveEffectiveCardMaterial(
-        cardMaterialPref: String,
         useHyperLightSfg: Boolean,
         systemMode: SystemMaterialMode
-    ): EffectiveCardMaterial = when (PortalPrefs.normalizeCardBadgeMaterialMode(cardMaterialPref)) {
-        PortalPrefs.CARD_MATERIAL_SOFT_GLASS -> EffectiveCardMaterial.SOFT_GLASS
-        PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED -> EffectiveCardMaterial.LIGHT_FROSTED
-        PortalPrefs.CARD_MATERIAL_DARK_PILL -> EffectiveCardMaterial.DARK_PILL
-        else -> if (useHyperLightSfg) {
-            EffectiveCardMaterial.SOFT_GLASS
-        } else {
-            when (systemMode) {
-                SystemMaterialMode.SOFT_GLASS -> EffectiveCardMaterial.SOFT_GLASS
-                SystemMaterialMode.LIGHT_FROSTED -> EffectiveCardMaterial.LIGHT_FROSTED
-                SystemMaterialMode.BLUR_DISABLED -> EffectiveCardMaterial.SOLID
-            }
+    ): EffectiveCardMaterial = if (useHyperLightSfg) {
+        EffectiveCardMaterial.SOFT_GLASS
+    } else {
+        when (systemMode) {
+            SystemMaterialMode.SOFT_GLASS -> EffectiveCardMaterial.SOFT_GLASS
+            SystemMaterialMode.LIGHT_FROSTED -> EffectiveCardMaterial.LIGHT_FROSTED
+            SystemMaterialMode.BLUR_DISABLED -> EffectiveCardMaterial.SOLID
         }
     }
 
@@ -241,7 +234,6 @@ object HyperMaterialHelper {
         val settings = PortalPrefs.settings.value
         val sysMode = resolveSystemMaterialMode(context)
         val effective = resolveEffectiveCardMaterial(
-            cardMaterialPref = settings.cardBadgeMaterialMode,
             useHyperLightSfg = settings.useHyperLightSfg,
             systemMode = sysMode
         )
@@ -286,16 +278,6 @@ object HyperMaterialHelper {
                 textColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR,
                 shadowColor = Color.TRANSPARENT
             )
-            EffectiveCardMaterial.DARK_PILL -> MediaBadgeStyle(
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = cornerRadiusPx
-                    setColor(Color.parseColor("#88000000"))
-                    setStroke((1f * density).roundToInt().coerceAtLeast(1), Color.parseColor("#44FFFFFF"))
-                },
-                textColor = Color.WHITE,
-                shadowColor = Color.parseColor("#66000000")
-            )
         }
     }
 
@@ -307,7 +289,6 @@ object HyperMaterialHelper {
         val settings = PortalPrefs.settings.value
         val sysMode = resolveSystemMaterialMode(context)
         val effective = resolveEffectiveCardMaterial(
-            cardMaterialPref = settings.cardBadgeMaterialMode,
             useHyperLightSfg = settings.useHyperLightSfg,
             systemMode = sysMode
         )
@@ -345,14 +326,6 @@ object HyperMaterialHelper {
                 setStroke(
                     (1.5f * density).roundToInt().coerceAtLeast(1),
                     Color.parseColor(if (isDark) "#55FFFFFF" else "#26000000")
-                )
-            }
-            EffectiveCardMaterial.DARK_PILL -> GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                cornerRadius = cornerRadiusPx
-                setStroke(
-                    (2f * density).roundToInt().coerceAtLeast(1),
-                    Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF")
                 )
             }
         }

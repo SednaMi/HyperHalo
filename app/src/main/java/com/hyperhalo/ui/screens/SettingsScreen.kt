@@ -154,45 +154,6 @@ fun SettingsScreen(
                         HyperMaterialHelper.reapplyForSettingsChange(context)
                     }
                 )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "卡片边框与角标材质",
-                        style = MiuixTheme.textStyles.body1,
-                        color = MiuixTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "控制抓图卡片边框与左上角「GIF / 实况」角标使用的视觉材质，默认跟随全局外观",
-                        style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    )
-                    val modeOptions = listOf(
-                        com.hyperhalo.core.PortalPrefs.CARD_MATERIAL_FOLLOW to "跟随全局",
-                        com.hyperhalo.core.PortalPrefs.CARD_MATERIAL_SOFT_GLASS to "柔光玻璃",
-                        com.hyperhalo.core.PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED to "轻透磨砂",
-                        com.hyperhalo.core.PortalPrefs.CARD_MATERIAL_DARK_PILL to "经典深色"
-                    )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        modeOptions.forEach { (modeKey, label) ->
-                            SelectablePillChip(
-                                label = label,
-                                selected = settings.cardBadgeMaterialMode == modeKey,
-                                onClick = {
-                                    PortalPrefs.update { it.copy(cardBadgeMaterialMode = modeKey) }
-                                }
-                            )
-                        }
-                    }
-                }
             }
         }
 
