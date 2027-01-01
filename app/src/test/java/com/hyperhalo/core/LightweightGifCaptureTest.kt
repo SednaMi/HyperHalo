@@ -306,4 +306,55 @@ class LightweightGifCaptureTest {
             interleaved.map { it.path }
         )
     }
+
+    @Test
+    fun qqCacheGifResolver_visualSignatureDistinguishesSimilarBackgroundStickers() {
+        fun makeSticker(blockColor: Int, x0: Int, y0: Int, x1: Int, y1: Int, noise: Int = 0): IntArray {
+            val px = IntArray(256) { 0xFFFFFFFF.toInt() }
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    val r = (((blockColor ushr 16) and 0xFF) + if ((x + y) % 2 == 0) noise else -noise).coerceIn(0, 255)
+                    val g = (((blockColor ushr 8) and 0xFF) + if ((x + y) % 2 == 0) -noise else noise).coerceIn(0, 255)
+                    val b = ((blockColor and 0xFF) + noise).coerceIn(0, 255)
+                    px[y * 16 + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            return px
+        }
+
+        val targetPx = makeSticker(0xFFE03030.toInt(), 4, 4, 11, 11)
+        val sameNoisyPx = makeSticker(0xFFE03030.toInt(), 4, 4, 11, 11, noise = 6).apply {
+            // Slight 1px border tint on outer edge
+            this[0] = 0xFFF8F8F8.toInt()
+            this[15] = 0xFFF6F6F6.toInt()
+        }
+        val diffColorPx = makeSticker(0xFF2060F0.toInt(), 4, 4, 11, 11)
+        val diffShapePx = makeSticker(0xFF20C040.toInt(), 0, 0, 6, 6)
+
+        val targetSig = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(targetPx)
+        val sameScore = QqWeChatCacheGifResolver.compareVisualFrames(
+            targetSig,
+            QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(sameNoisyPx)
+        )
+        val diffColorScore = QqWeChatCacheGifResolver.compareVisualFrames(
+            targetSig,
+            QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(diffColorPx)
+        )
+        val diffShapeScore = QqWeChatCacheGifResolver.compareVisualFrames(
+            targetSig,
+            QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(diffShapePx)
+        )
+
+        assertTrue("Expected strong match for sameNoisy, got $sameScore", QqWeChatCacheGifResolver.isStrongVisualMatch(sameScore))
+        assertTrue(sameScore.ncc >= 0.90f && sameScore.meanRgbDiff <= 15f)
+        assertEquals(false, QqWeChatCacheGifResolver.isStrongVisualMatch(diffColorScore))
+        assertEquals(false, QqWeChatCacheGifResolver.isStrongVisualMatch(diffShapeScore))
+
+        // Corner background color inference
+        val lightBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(targetPx, 16, 16)
+        assertTrue(((lightBg ushr 16) and 0xFF) >= 240)
+        val darkPx = IntArray(256) { 0xFF121212.toInt() }
+        val darkBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(darkPx, 16, 16)
+        assertTrue(((darkBg ushr 16) and 0xFF) <= 24)
+    }
 }
