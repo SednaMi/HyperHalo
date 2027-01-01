@@ -144,6 +144,12 @@ internal fun isDouyinCommentContainerClassOrResName(name: String?): Boolean {
         lower.contains("emoji") ||
         lower.contains("sticker") ||
         lower.contains("emoticon") ||
+        lower.contains("chat") ||
+        lower.contains("im_msg") ||
+        lower.contains("msg_item") ||
+        lower.contains("message") ||
+        lower.contains("conversation") ||
+        lower.contains("im_content") ||
         lower.contains("bottom_sheet") ||
         lower.contains("bottomsheet") ||
         lower.contains("sheetdialog")
@@ -389,7 +395,13 @@ internal fun isDedicatedEmojiViewClassName(clsName: String): Boolean {
     return clsName.contains("MMAnimateView") ||
         clsName.contains("ChattingEmojiView") ||
         clsName.contains("EmojiStatusView") ||
-        clsName.contains("BaseEmojiView")
+        clsName.contains("BaseEmojiView") ||
+        clsName.contains("EmojiView") ||
+        clsName.contains("StickerView") ||
+        clsName.contains("GifImageView") ||
+        clsName.contains("ImEmoji") ||
+        clsName.contains("BigEmoji") ||
+        clsName.contains("AnimatedEmoji")
 }
 
 internal fun <T> mergeHitCandidates(
@@ -1945,6 +1957,50 @@ object ContentCaptureHook {
                         }
                     }
                 }
+                // Stationary-hold fallback for live animated stickers (e.g. Douyin chat/sent GIFs)
+                // when Tier 1 cache/controller lookup missed. Wait until 240ms after ACTION_DOWN so
+                // quick taps/scrolls never pay UI-thread frame sampling cost.
+                if (!relayed && !isCancelled() && eventDownTime > 0L) {
+                    val liveAnimCandidate = candidateRefs.asSequence()
+                        .mapNotNull { it.get() }
+                        .take(2)
+                        .firstOrNull { v ->
+                            !isCancelled() && (
+                                AnimatedMediaExtractor.isConfirmedAnimatedDrawable(v) ||
+                                    runCatching { AnimatedMediaExtractor.hasLiveAnimatedDrawable(v) }.getOrDefault(false)
+                                )
+                        }
+                    if (liveAnimCandidate != null) {
+                        val readyAtMs = eventDownTime + 240L
+                        while (!isCancelled() && SystemClock.uptimeMillis() < readyAtMs) {
+                            val rem = readyAtMs - SystemClock.uptimeMillis()
+                            if (rem <= 0L) break
+                            runCatching { Thread.sleep(minOf(rem, 25L)) }
+                        }
+                        if (!isCancelled()) {
+                            val res = runCatching {
+                                AnimatedMediaExtractor.extractFromViewWithDiagnostics(
+                                    view = liveAnimCandidate,
+                                    allowUiFrameSampling = true,
+                                    isCancelled = isCancelled
+                                )
+                            }.getOrNull()
+                            val media = res?.media
+                            if (media != null && !isCancelled()) {
+                                val path = relayAnimatedMediaToBridgeReturningPath(
+                                    appCtx, media, hostPkg, downX, downY, token
+                                )
+                                if (path != null) {
+                                    relayed = true
+                                    recordPreExtractedMedia(
+                                        hostPkg, liveAnimCandidate, eventDownTime, downX, downY,
+                                        PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 // Fall back to original full-resolution static image after live-photo candidates miss.
                 if (!relayed && isLivePkg && deferredStaticView != null && !isCancelled()) {
                     val staticMedia = runCatching {
@@ -2408,6 +2464,18 @@ object ContentCaptureHook {
         }
     }
 
+    private fun captureViewScreenRect(view: View): android.graphics.Rect? {
+        if (view.width <= 0 || view.height <= 0) return null
+        val dm = view.resources?.displayMetrics ?: return null
+        if (view is ViewGroup && isLargeContainerBounds(view.width, view.height, dm.widthPixels, dm.heightPixels)) {
+            return null
+        }
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        val rect = android.graphics.Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        return rect.takeIf { !it.isEmpty }
+    }
+
     private fun dispatchCapturedView(
         view: View,
         pkgName: String,
@@ -2483,6 +2551,7 @@ object ContentCaptureHook {
                 (isXPkg && XMediaExtractor.isXCaptureTargetView(view)) ||
                 isAllowedLongPressViewGroup(view, pkgName) -> {
                 val density = view.resources.displayMetrics.density
+                val viewContentRect = captureViewScreenRect(view)
                 // Fast-path: reuse fresh pre-extracted bridge media (0ms) instead of re-extracting!
                 val alreadyReady = findReusablePreExtractedMedia(pkgName, view, eventDownTime, hitX, hitY, density)
                 if (alreadyReady != null) {
@@ -2511,6 +2580,7 @@ object ContentCaptureHook {
                             side = side,
                             touchX = touchX,
                             touchY = touchY,
+                            contentRect = viewContentRect,
                             requireCharge = requireCharge
                         )
                         // Upgrade pre-extracted offline thumbnail in place to full-res original if available.
@@ -2529,6 +2599,7 @@ object ContentCaptureHook {
                                     side = side,
                                     touchX = touchX,
                                     touchY = touchY,
+                                    contentRect = viewContentRect,
                                     requireCharge = requireCharge,
                                     anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                 )
@@ -2598,6 +2669,7 @@ object ContentCaptureHook {
                                     side = side,
                                     touchX = touchX,
                                     touchY = touchY,
+                                    contentRect = viewContentRect,
                                     requireCharge = requireCharge
                                 )
                                 sentInstantXPreview = true
@@ -2635,6 +2707,7 @@ object ContentCaptureHook {
                                         side = side,
                                         touchX = touchX,
                                         touchY = touchY,
+                                        contentRect = viewContentRect,
                                         requireCharge = requireCharge
                                     )
                                     if (reused.payloadType == PayloadType.IMAGE && !isXPkg) {
@@ -2651,6 +2724,7 @@ object ContentCaptureHook {
                                                 side = side,
                                                 touchX = touchX,
                                                 touchY = touchY,
+                                                contentRect = viewContentRect,
                                                 requireCharge = requireCharge,
                                                 anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                             )
@@ -2687,6 +2761,7 @@ object ContentCaptureHook {
                                             side = side,
                                             touchX = touchX,
                                             touchY = touchY,
+                                            contentRect = viewContentRect,
                                             requireCharge = requireCharge
                                         )
                                         // Keep waiting on pre-extract without cancelling it; upgrade in place on hit.
@@ -2709,6 +2784,7 @@ object ContentCaptureHook {
                                                     side = side,
                                                     touchX = touchX,
                                                     touchY = touchY,
+                                                    contentRect = viewContentRect,
                                                     requireCharge = requireCharge,
                                                     anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                 )
@@ -2724,6 +2800,7 @@ object ContentCaptureHook {
                                                         side = side,
                                                         touchX = touchX,
                                                         touchY = touchY,
+                                                        contentRect = viewContentRect,
                                                         requireCharge = requireCharge,
                                                         anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                     )
@@ -2741,6 +2818,7 @@ object ContentCaptureHook {
                                                             side = side,
                                                             touchX = touchX,
                                                             touchY = touchY,
+                                                            contentRect = viewContentRect,
                                                             requireCharge = requireCharge,
                                                             anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                         )
@@ -2758,6 +2836,7 @@ object ContentCaptureHook {
                                                                 side = side,
                                                                 touchX = touchX,
                                                                 touchY = touchY,
+                                                                contentRect = viewContentRect,
                                                                 requireCharge = requireCharge,
                                                                 anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                                             )
@@ -2792,6 +2871,7 @@ object ContentCaptureHook {
                                             side = side,
                                             touchX = touchX,
                                             touchY = touchY,
+                                            contentRect = viewContentRect,
                                             requireCharge = requireCharge,
                                             anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
                                         )
@@ -2839,6 +2919,7 @@ object ContentCaptureHook {
                                                     side = side,
                                                     touchX = touchX,
                                                     touchY = touchY,
+                                                    contentRect = viewContentRect,
                                                     requireCharge = requireCharge,
                                                     anchorCharOffset = if (sentInstantXPreview) {
                                                         PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
@@ -2870,6 +2951,7 @@ object ContentCaptureHook {
                                                         side = side,
                                                         touchX = touchX,
                                                         touchY = touchY,
+                                                        contentRect = viewContentRect,
                                                         requireCharge = requireCharge
                                                     )
                                                     return@execute
@@ -2904,24 +2986,24 @@ object ContentCaptureHook {
                                 // LivePhoto BEFORE AnimatedMedia for live-photo apps (unless confirmed GIF/emoji)
                                 val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
                                 if (livePath != null) {
-                                    sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                    sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                     return@execute
                                 }
                                 if (!isVideoSurface) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
                                     if (gifPath != null) {
-                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                     findPreExtractedStaticFallback(pkgName, v, eventDownTime, hitX, hitY, density)?.let { cachedStatic ->
                                         if (java.io.File(cachedStatic.imagePath).isFile) {
-                                            sendToPortal(appCtx, PayloadType.IMAGE, "", cachedStatic.imagePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                            sendToPortal(appCtx, PayloadType.IMAGE, "", cachedStatic.imagePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                             return@execute
                                         }
                                     }
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
                                     if (staticPath != null) {
-                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
@@ -2929,21 +3011,21 @@ object ContentCaptureHook {
                                 if (!isVideoSurface) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
                                     if (gifPath != null) {
-                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                        sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                                 if (isLivePkg) {
                                     val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
                                     if (livePath != null) {
-                                        sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                        sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                                 if (!isVideoSurface) {
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
                                     if (staticPath != null) {
-                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
@@ -2953,7 +3035,7 @@ object ContentCaptureHook {
                             if (v is ViewGroup && pkgName == "com.coolapk.market" && isCoolApkComposePreviewView(v)) {
                                 val composeSnapPath = writeViewSnapshotViaBridge(appCtx, v)
                                 if (composeSnapPath != null) {
-                                    sendToPortal(appCtx, PayloadType.IMAGE, "", composeSnapPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                    sendToPortal(appCtx, PayloadType.IMAGE, "", composeSnapPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                     return@execute
                                 }
                             }
@@ -2977,7 +3059,7 @@ object ContentCaptureHook {
                                                 "url=${XMediaExtractor.lastResolvedMediaUrl()}"
                                         )
                                     }
-                                    sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY, requireCharge = requireCharge)
+                                    sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                 }
                             }
                         }

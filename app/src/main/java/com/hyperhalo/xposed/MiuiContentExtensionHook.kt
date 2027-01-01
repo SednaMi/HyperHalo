@@ -78,9 +78,18 @@ object MiuiContentExtensionHook {
 
                     val (touchX, touchY) = readTouchCoordinates(svcClass, svc)
                     val screenW = svc.resources.displayMetrics.widthPixels
+                    val screenH = svc.resources.displayMetrics.heightPixels
+                    val contentRect = readContentRect(svcClass, svc)
 
                     if (PortalContentFilter.isNoisePlayerText(text) ||
-                        PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)
+                        PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                            sourcePkg = sourcePkg,
+                            touchX = touchX,
+                            screenWidth = screenW,
+                            contentWidth = contentRect?.width() ?: 0,
+                            contentHeight = contentRect?.height() ?: 0,
+                            screenHeight = screenH
+                        )
                     ) {
                         if (shouldTakeoverPopup(prefs)) {
                             suppressLegacyTaplus(svc, svcClass)
@@ -98,7 +107,6 @@ object MiuiContentExtensionHook {
                     }
 
                     val side = resolvePreferredSide(svc, touchX, prefs)
-                    val contentRect = readContentRect(svcClass, svc)
                     val anchorRatio = if (contentRect != null && contentRect.height() > 0 && touchY >= 0f) {
                         ((touchY - contentRect.top) / contentRect.height().toFloat()).coerceIn(0f, 1f)
                     } else {
@@ -162,15 +170,27 @@ object MiuiContentExtensionHook {
 
                     val (touchX, touchY) = readTouchCoordinates(svcClass, svc)
                     val screenW = svc.resources.displayMetrics.widthPixels
-                    if (PortalContentFilter.isVideoEdgeSpeedZone(sourcePkg, touchX, screenW)) {
+                    val screenH = svc.resources.displayMetrics.heightPixels
+                    val contentRect = readContentRect(svcClass, svc)
+                    val bmp = readCapturedBitmap(svcClass, svc)
+                    val validBmp = bmp?.takeIf { !it.isRecycled }
+                    if (PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                            sourcePkg = sourcePkg,
+                            touchX = touchX,
+                            screenWidth = screenW,
+                            contentWidth = contentRect?.width() ?: 0,
+                            contentHeight = contentRect?.height() ?: 0,
+                            screenHeight = screenH,
+                            bitmapWidth = validBmp?.width ?: 0,
+                            bitmapHeight = validBmp?.height ?: 0
+                        )
+                    ) {
                         if (shouldTakeoverPopup(prefs)) {
                             suppressLegacyTaplus(svc, svcClass)
                             return@hookAllMethods defaultInterceptResult(chain.executable as? Method)
                         }
                         return@hookAllMethods chain.proceed()
                     }
-
-                    val bmp = readCapturedBitmap(svcClass, svc)
 
                     if (isWithinDebounceWindow()) {
                         if (shouldTakeoverPopup(prefs)) {
@@ -180,10 +200,8 @@ object MiuiContentExtensionHook {
                         return@hookAllMethods chain.proceed()
                     }
 
-                    val validBmp = bmp?.takeIf { !it.isRecycled }
                     val takeover = shouldTakeoverPopup(prefs)
                     val side = resolvePreferredSide(svc, touchX, prefs)
-                    val contentRect = readContentRect(svcClass, svc)
 
                     if (shouldDispatchTaplusImageAsync(takeover, validBmp != null, sourcePkg)) {
                         // Detach from MIUI ContentExtension's UI/service thread immediately so

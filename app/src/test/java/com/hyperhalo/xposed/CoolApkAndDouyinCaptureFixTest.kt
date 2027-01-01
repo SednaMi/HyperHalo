@@ -208,4 +208,111 @@ class CoolApkAndDouyinCaptureFixTest {
         }
         assertFalse(isEffectivelyEmptyBitmapPixels(realImage))
     }
+
+    @Test
+    fun shouldBlockTaplusEdgeSpeedZone_allowsDouyinChatStickersAndBlocksFullscreenEdge() {
+        val screenW = 1120
+        val screenH = 2436
+
+        // Small Douyin chat sticker on left/right edges -> allowed
+        assertFalse(
+            PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                sourcePkg = "com.ss.android.ugc.aweme",
+                touchX = 110f,
+                screenWidth = screenW,
+                contentWidth = 280,
+                contentHeight = 280,
+                screenHeight = screenH
+            )
+        )
+        assertFalse(
+            PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                sourcePkg = "com.ss.android.ugc.aweme",
+                touchX = 1010f,
+                screenWidth = screenW,
+                contentWidth = 0,
+                contentHeight = 0,
+                screenHeight = screenH,
+                bitmapWidth = 240,
+                bitmapHeight = 240
+            )
+        )
+        // Fullscreen Douyin video edge -> blocked
+        assertTrue(
+            PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                sourcePkg = "com.ss.android.ugc.aweme",
+                touchX = 110f,
+                screenWidth = screenW,
+                contentWidth = screenW,
+                contentHeight = screenH,
+                screenHeight = screenH
+            )
+        )
+        // Unknown bounds in Douyin edge -> preserve 2x speed protection
+        assertTrue(
+            PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                sourcePkg = "com.ss.android.ugc.aweme",
+                touchX = 110f,
+                screenWidth = screenW,
+                contentWidth = 0,
+                contentHeight = 0,
+                screenHeight = screenH
+            )
+        )
+        // Non-Douyin small thumbnail near edge -> allowed
+        assertFalse(
+            PortalContentFilter.shouldBlockTaplusEdgeSpeedZone(
+                sourcePkg = "tv.danmaku.bili",
+                touchX = 90f,
+                screenWidth = screenW,
+                contentWidth = 300,
+                contentHeight = 300,
+                screenHeight = screenH
+            )
+        )
+    }
+
+    @Test
+    fun shouldSkipParentScan_allowsDouyinSmallChatViewAndBlocksFullscreenFeed() {
+        assertFalse(
+            AnimatedMediaExtractor.shouldSkipParentScan(
+                hostPkg = "com.ss.android.ugc.aweme",
+                hasAnimatedDrawable = false,
+                viewW = 280,
+                viewH = 280,
+                screenW = 1120,
+                screenH = 2436
+            )
+        )
+        assertTrue(
+            AnimatedMediaExtractor.shouldSkipParentScan(
+                hostPkg = "com.ss.android.ugc.aweme",
+                hasAnimatedDrawable = false,
+                viewW = 1120,
+                viewH = 2000,
+                screenW = 1120,
+                screenH = 2436
+            )
+        )
+        assertFalse(
+            AnimatedMediaExtractor.shouldSkipParentScan(
+                hostPkg = "com.ss.android.ugc.aweme",
+                hasAnimatedDrawable = true,
+                viewW = 1120,
+                viewH = 2000,
+                screenW = 1120,
+                screenH = 2436
+            )
+        )
+    }
+
+    @Test
+    fun douyinChatContainersAndEmojiViewNames_areRecognized() {
+        assertTrue(isDouyinCommentContainerClassOrResName("com.ss.android.ugc.aweme.im.ChatMessageItemView"))
+        assertTrue(isDouyinCommentContainerClassOrResName("im_msg_content_layout"))
+        assertTrue(isDouyinCommentContainerClassOrResName("conversation_msg_item"))
+        assertTrue(isDedicatedEmojiViewClassName("com.ss.android.ugc.aweme.im.widget.ImEmojiView"))
+        assertTrue(isDedicatedEmojiViewClassName("com.example.StickerView"))
+        assertTrue(isDedicatedEmojiViewClassName("com.example.GifImageView"))
+    }
 }

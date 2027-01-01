@@ -174,7 +174,7 @@ object AnimatedMediaConverter {
         }
 
         val needsGifTranscode = format.isAnimated &&
-            format.ext == "webp" &&
+            (format.ext == "webp" || format.ext == "apng" || format.ext == "png") &&
             (targetPkg in GIF_STRICT_PACKAGES || payloadType == PayloadType.GIF)
 
         if (needsGifTranscode) {

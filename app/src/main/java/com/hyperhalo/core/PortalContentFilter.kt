@@ -193,4 +193,37 @@ object PortalContentFilter {
         }
         return true
     }
+
+    /**
+     * Bounds-aware edge speed-up guard for MIUI ContentExtension (Taplus) triggers.
+     * Allows small chat stickers / messages / comment cards sitting near the left/right edges
+     * while preserving fullscreen 2x speed-up protection on video playback surfaces.
+     */
+    fun shouldBlockTaplusEdgeSpeedZone(
+        sourcePkg: String,
+        touchX: Float,
+        screenWidth: Int,
+        contentWidth: Int,
+        contentHeight: Int,
+        screenHeight: Int,
+        bitmapWidth: Int = 0,
+        bitmapHeight: Int = 0
+    ): Boolean {
+        if (!isVideoEdgeSpeedZone(sourcePkg, touchX, screenWidth)) return false
+        val effW = if (contentWidth > 0 && contentHeight > 0) contentWidth else bitmapWidth
+        val effH = if (contentWidth > 0 && contentHeight > 0) contentHeight else bitmapHeight
+        if (sourcePkg in DOUYIN_PACKAGES) {
+            return if (effW > 0 && effH > 0 && screenHeight > 0) {
+                isDouyinFullscreenEdgeSpeedZone(sourcePkg, touchX, screenWidth, effW, effH, screenHeight)
+            } else {
+                true
+            }
+        }
+        if (effW > 0 && effH > 0 && screenHeight > 0 &&
+            (effW < screenWidth * 0.75f || effH < screenHeight * 0.35f)
+        ) {
+            return false
+        }
+        return true
+    }
 }
