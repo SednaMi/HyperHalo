@@ -126,6 +126,7 @@ object SystemServerHook {
     const val MSG_SECONDARY_SWIPE_END = 1004
     const val MSG_SECONDARY_SWIPE_CANCEL = 1005
     const val MSG_TRANSFER_RESULT = 1006
+    const val MSG_BAROMETER_COLLECT = 1007
     const val MSG_LOGCAT_RESULT = 5101
     const val MSG_BRIDGE_CALL_REPLY = 5201
 
@@ -395,7 +396,16 @@ object SystemServerHook {
     private var primaryDragPointerId: Int = -1
 
     @Volatile
+    private var primaryLastX: Float = -1f
+
+    @Volatile
+    private var primaryLastY: Float = -1f
+
+    @Volatile
     private var secondaryTapPointerId: Int = -1
+
+    @Volatile
+    private var secondaryBarometerConsumed: Boolean = false
 
     @Volatile
     private var secondaryDownX: Float = 0f
@@ -484,6 +494,7 @@ object SystemServerHook {
     private var gestureBarCaptureEnabled: Boolean = true
     private val barometerLock = Any()
     private val barometerTracker = BarometerPressTracker()
+    private val barometerRepressTracker = BarometerRepressTracker()
     @Volatile
     private var barometerPressCaptureEnabled: Boolean = false
     @Volatile
@@ -493,9 +504,13 @@ object SystemServerHook {
     @Volatile
     private var barometerSensorRegistered: Boolean = false
     @Volatile
+    private var barometerSamplingForRepress: Boolean = false
+    @Volatile
     private var barometerSamplingGeneration: Int = 0
     @Volatile
     private var barometerTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var barometerRepressArmRunnable: Runnable? = null
     @Volatile
     private var barometerSensorManagerRef: WeakReference<SensorManager>? = null
     private val barometerSensorListener = object : SensorEventListener {
@@ -505,6 +520,54 @@ object SystemServerHook {
             if (!barometerPressCaptureEnabled || event.values.isEmpty()) return
             val hPa = event.values[0]
             val nowMs = SystemClock.uptimeMillis()
+            if (barometerSamplingForRepress) {
+                val repressAction = synchronized(barometerLock) {
+                    barometerRepressTracker.onPressureSample(
+                        generation = barometerSamplingGeneration,
+                        hPa = hPa,
+                        thresholdHpa = barometerThresholdHpa,
+                        nowMs = nowMs
+                    )
+                }
+                when (repressAction) {
+                    is BarometerRepressTracker.Action.StopSampling -> stopBarometerSampling()
+                    is BarometerRepressTracker.Action.FireCollect -> {
+                        stopBarometerSampling()
+                        val session = activePointerSessionRef.get()
+                        if (session != null && session.messenger.binder?.isBinderAlive == true) {
+                            val msgWhat = if (repressAction.isSecondary) {
+                                secondaryBarometerConsumed = true
+                                MSG_SECONDARY_TAP
+                            } else {
+                                MSG_BAROMETER_COLLECT
+                            }
+                            xposedInstance?.let {
+                                XposedReflect.logInfo(
+                                    it,
+                                    TAG,
+                                    "barometer repress collect fired delta=${"%.2f".format(repressAction.deltaHpa)}hPa secondary=${repressAction.isSecondary}"
+                                )
+                            }
+                            val msg = Message.obtain(
+                                null,
+                                msgWhat,
+                                repressAction.x.roundToInt(),
+                                repressAction.y.roundToInt()
+                            )
+                            runCatching { session.messenger.send(msg) }.onFailure {
+                                activePointerSessionRef.compareAndSet(session, null)
+                                cancelBarometerRepressTracking()
+                            }
+                            scheduleBarometerRepressArmCheck()
+                        } else {
+                            cancelBarometerRepressTracking()
+                        }
+                    }
+                    is BarometerRepressTracker.Action.StartSampling,
+                    is BarometerRepressTracker.Action.None -> Unit
+                }
+                return
+            }
             val action = synchronized(barometerLock) {
                 barometerTracker.onPressureSample(
                     generation = barometerSamplingGeneration,
@@ -520,14 +583,12 @@ object SystemServerHook {
                     val curCtx = wmsContext ?: resolveSystemContext() ?: return
                     val curKm = curCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                     val curTopPkg = resolveTopFocusedPackage()
-                    val collectReady = overlayAllowBarometerCollect
-                    val minGapMs = if (collectReady) BarometerPressTracker.MULTI_COLLECT_COOLDOWN_MS else 900L
                     if (curKm?.isKeyguardLocked == true ||
                         curTopPkg == HYPER_HALO_PKG ||
-                        (overlayBackInterceptActive && !collectReady) ||
+                        overlayBackInterceptActive ||
                         activePointerSessionRef.get() != null ||
                         isInputMethodVisible() ||
-                        nowMs - gestureBarLastTriggerUptimeMs < minGapMs
+                        nowMs - gestureBarLastTriggerUptimeMs < 900L
                     ) {
                         return
                     }
@@ -537,12 +598,12 @@ object SystemServerHook {
                         XposedReflect.logInfo(
                             it,
                             TAG,
-                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa mode=$actionMode collect=$collectReady top=$curTopPkg"
+                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa mode=$actionMode top=$curTopPkg"
                         )
                         pilferActiveGesture(it)
                     }
-                    if (actionMode == BarometerPressTracker.MODE_DIRECT_CAPTURE || collectReady) {
-                        triggerBarometerDirectCaptureFromHook(curTopPkg, action.anchorX, action.anchorY, allowRegionFallback = !collectReady)
+                    if (actionMode == BarometerPressTracker.MODE_DIRECT_CAPTURE) {
+                        triggerBarometerDirectCaptureFromHook(curTopPkg, action.anchorX, action.anchorY, allowRegionFallback = true)
                     } else {
                         triggerGestureBarScreenCaptureFromHook()
                     }
@@ -554,16 +615,6 @@ object SystemServerHook {
     }
     @Volatile
     private var overlayBackInterceptActive: Boolean = false
-    @Volatile
-    private var overlayAllowBarometerCollect: Boolean = false
-    @Volatile
-    private var pinnedCardExcludeLeft: Int = 0
-    @Volatile
-    private var pinnedCardExcludeTop: Int = 0
-    @Volatile
-    private var pinnedCardExcludeRight: Int = 0
-    @Volatile
-    private var pinnedCardExcludeBottom: Int = 0
     @Volatile
     private var overlayBackInterceptUpdatedAtMs: Long = 0L
     @Volatile
@@ -811,16 +862,21 @@ object SystemServerHook {
 
     private fun isTrackingBarometerPress(): Boolean = barometerTracker.isTracking()
 
-    private fun startBarometerSampling(ctx: Context, generation: Int, maxHoldMs: Long) {
+    private fun startBarometerSampling(
+        ctx: Context,
+        generation: Int,
+        maxHoldMs: Long,
+        forRepress: Boolean = false
+    ) {
         val sm: SensorManager
         val sensor: Sensor
         if (cachedBarometerSensorResolved) {
             sm = cachedBarometerSm ?: run {
-                cancelBarometerPressTracking()
+                if (forRepress) cancelBarometerRepressTracking() else cancelBarometerPressTracking()
                 return
             }
             sensor = cachedBarometerSensor ?: run {
-                cancelBarometerPressTracking()
+                if (forRepress) cancelBarometerRepressTracking() else cancelBarometerPressTracking()
                 return
             }
         } else {
@@ -832,13 +888,14 @@ object SystemServerHook {
             cachedBarometerSensor = resolvedSensor
             cachedBarometerSensorResolved = true
             if (resolvedSm == null || resolvedSensor == null) {
-                cancelBarometerPressTracking()
+                if (forRepress) cancelBarometerRepressTracking() else cancelBarometerPressTracking()
                 return
             }
             sm = resolvedSm
             sensor = resolvedSensor
         }
         stopBarometerSampling()
+        barometerSamplingForRepress = forRepress
         barometerSamplingGeneration = generation
         barometerSensorManagerRef = WeakReference(sm)
         val identity = Binder.clearCallingIdentity()
@@ -855,15 +912,22 @@ object SystemServerHook {
             Binder.restoreCallingIdentity(identity)
         }
         if (!registered) {
-            synchronized(barometerLock) { barometerTracker.reset() }
+            synchronized(barometerLock) {
+                if (forRepress) barometerRepressTracker.onTimeout(generation) else barometerTracker.reset()
+            }
+            barometerSamplingForRepress = false
             return
         }
         barometerSensorRegistered = true
         val timeout = Runnable {
-            val act = synchronized(barometerLock) {
-                barometerTracker.onTimeout(generation)
+            val stop = synchronized(barometerLock) {
+                if (forRepress) {
+                    barometerRepressTracker.onTimeout(generation) is BarometerRepressTracker.Action.StopSampling
+                } else {
+                    barometerTracker.onTimeout(generation) is BarometerPressTracker.Action.StopSampling
+                }
             }
-            if (act is BarometerPressTracker.Action.StopSampling) {
+            if (stop) {
                 stopBarometerSampling()
             }
         }
@@ -874,6 +938,7 @@ object SystemServerHook {
     private fun stopBarometerSampling() {
         barometerTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         barometerTimeoutRunnable = null
+        barometerSamplingForRepress = false
         if (!barometerSensorRegistered) return
         barometerSensorRegistered = false
         val sm = barometerSensorManagerRef?.get() ?: return
@@ -889,15 +954,61 @@ object SystemServerHook {
         synchronized(barometerLock) {
             barometerTracker.reset()
         }
-        stopBarometerSampling()
+        if (!barometerSamplingForRepress) {
+            stopBarometerSampling()
+        }
     }
 
-    private fun isPointInPinnedCardExcludeRect(x: Float, y: Float): Boolean {
-        val l = pinnedCardExcludeLeft
-        val t = pinnedCardExcludeTop
-        val r = pinnedCardExcludeRight
-        val b = pinnedCardExcludeBottom
-        return r > l && b > t && x >= l && x <= r && y >= t && y <= b
+    private fun cancelBarometerRepressTracking() {
+        barometerRepressArmRunnable?.let { mainHandler.removeCallbacks(it) }
+        barometerRepressArmRunnable = null
+        secondaryBarometerConsumed = false
+        synchronized(barometerLock) {
+            barometerRepressTracker.reset()
+        }
+        if (barometerSamplingForRepress) {
+            stopBarometerSampling()
+        }
+    }
+
+    private fun handleBarometerRepressAction(action: BarometerRepressTracker.Action) {
+        when (action) {
+            is BarometerRepressTracker.Action.StartSampling -> {
+                val ctx = wmsContext ?: resolveSystemContext()
+                if (ctx != null) {
+                    startBarometerSampling(ctx, action.generation, action.maxHoldMs, forRepress = true)
+                } else {
+                    synchronized(barometerLock) { barometerRepressTracker.onTimeout(action.generation) }
+                }
+            }
+            is BarometerRepressTracker.Action.StopSampling -> {
+                if (barometerSamplingForRepress) {
+                    stopBarometerSampling()
+                }
+            }
+            is BarometerRepressTracker.Action.FireCollect,
+            is BarometerRepressTracker.Action.None -> Unit
+        }
+    }
+
+    private fun scheduleBarometerRepressArmCheck() {
+        barometerRepressArmRunnable?.let { mainHandler.removeCallbacks(it) }
+        barometerRepressArmRunnable = null
+        if (!barometerPressCaptureEnabled || activePointerSessionRef.get() == null) return
+        val delayMs = synchronized(barometerLock) {
+            barometerRepressTracker.nextArmDelayMs(SystemClock.uptimeMillis())
+        }
+        if (delayMs < 0L) return
+        val runnable = Runnable {
+            barometerRepressArmRunnable = null
+            if (!barometerPressCaptureEnabled || activePointerSessionRef.get() == null) return@Runnable
+            val act = synchronized(barometerLock) {
+                barometerRepressTracker.checkStationaryArm(SystemClock.uptimeMillis())
+            }
+            handleBarometerRepressAction(act)
+        }
+        barometerRepressArmRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun handleBarometerPressEvent(
@@ -907,9 +1018,11 @@ object SystemServerHook {
         screenH: Int,
         density: Float
     ) {
-        val collectReady = overlayAllowBarometerCollect
+        if (barometerSamplingForRepress || barometerRepressTracker.isSessionActive()) {
+            cancelBarometerRepressTracking()
+        }
         if (!barometerPressCaptureEnabled ||
-            (overlayBackInterceptActive && !collectReady) ||
+            overlayBackInterceptActive ||
             activePointerSessionRef.get() != null
         ) {
             if (barometerSensorRegistered || barometerTracker.isTracking()) {
@@ -920,13 +1033,6 @@ object SystemServerHook {
         if (screenW <= 0 || screenH <= 0) return
         val x = rawXAt(event, 0)
         val y = rawYAt(event, 0)
-        // Never arm barometer sampling when the user grabs the floating pinned card itself.
-        if (collectReady && event.actionMasked == MotionEvent.ACTION_DOWN && isPointInPinnedCardExcludeRect(x, y)) {
-            if (barometerSensorRegistered || barometerTracker.isTracking()) {
-                cancelBarometerPressTracking()
-            }
-            return
-        }
         val bottomExcludePx = if (gestureBarCaptureEnabled) {
             (if (screenH >= screenW) 38f else 26f) * density
         } else {
@@ -943,15 +1049,16 @@ object SystemServerHook {
                 screenH = screenH,
                 bottomExcludePx = bottomExcludePx,
                 slopPx = slopPx,
-                nowMs = SystemClock.uptimeMillis(),
-                cooldownOverrideMs = if (collectReady) BarometerPressTracker.MULTI_COLLECT_COOLDOWN_MS else null
+                nowMs = SystemClock.uptimeMillis()
             )
         }
         when (action) {
             is BarometerPressTracker.Action.StartSampling -> {
-                startBarometerSampling(ctx, action.generation, action.maxHoldMs)
+                startBarometerSampling(ctx, action.generation, action.maxHoldMs, forRepress = false)
             }
-            is BarometerPressTracker.Action.StopSampling -> stopBarometerSampling()
+            is BarometerPressTracker.Action.StopSampling -> {
+                if (!barometerSamplingForRepress) stopBarometerSampling()
+            }
             is BarometerPressTracker.Action.FireTrigger,
             is BarometerPressTracker.Action.None -> Unit
         }
@@ -1316,11 +1423,6 @@ object SystemServerHook {
                 }.getOrNull()
                 if (res != null && !res.getBoolean("handled", false)) {
                     overlayBackInterceptActive = false
-                    overlayAllowBarometerCollect = false
-                    pinnedCardExcludeLeft = 0
-                    pinnedCardExcludeTop = 0
-                    pinnedCardExcludeRight = 0
-                    pinnedCardExcludeBottom = 0
                 }
             } finally {
                 Binder.restoreCallingIdentity(identity)
@@ -2115,13 +2217,6 @@ object SystemServerHook {
                             overlayBackInterceptActive = runCatching {
                                 intent.getBooleanExtra("active", false)
                             }.getOrDefault(false)
-                            overlayAllowBarometerCollect = runCatching {
-                                intent.getBooleanExtra("allow_barometer_collect", false)
-                            }.getOrDefault(false)
-                            pinnedCardExcludeLeft = runCatching { intent.getIntExtra("card_left", 0) }.getOrDefault(0)
-                            pinnedCardExcludeTop = runCatching { intent.getIntExtra("card_top", 0) }.getOrDefault(0)
-                            pinnedCardExcludeRight = runCatching { intent.getIntExtra("card_right", 0) }.getOrDefault(0)
-                            pinnedCardExcludeBottom = runCatching { intent.getIntExtra("card_bottom", 0) }.getOrDefault(0)
                             overlayBackInterceptUpdatedAtMs = SystemClock.uptimeMillis()
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
@@ -2225,13 +2320,17 @@ object SystemServerHook {
 
                         if (active) {
                             primaryDragPointerId = -1
+                            primaryLastX = touchX
+                            primaryLastY = touchY
                             secondaryTapPointerId = -1
+                            secondaryBarometerConsumed = false
                             secondaryMovedTooFar = false
                             secondarySwiping = false
                             lastSecondaryMoveDispatchMs = 0L
                             val messenger = extractMessenger(intent)?.takeIf { it.binder?.isBinderAlive == true }
                             if (requireFingerDown && hasObservedInputEvent && !isFingerDown) {
                                 activePointerSessionRef.set(null)
+                                cancelBarometerRepressTracking()
                                 if (messenger != null) {
                                     runCatching {
                                         messenger.send(Message.obtain(null, MotionEvent.ACTION_UP, 0, 0))
@@ -2242,6 +2341,19 @@ object SystemServerHook {
                                     PointerSession(pointerSessionSeq.incrementAndGet(), it)
                                 }
                                 activePointerSessionRef.set(newSession)
+                                cancelBarometerPressTracking()
+                                if (newSession != null && barometerPressCaptureEnabled) {
+                                    synchronized(barometerLock) {
+                                        barometerRepressTracker.onSessionStarted(
+                                            x = primaryLastX,
+                                            y = primaryLastY,
+                                            nowMs = SystemClock.uptimeMillis()
+                                        )
+                                    }
+                                    scheduleBarometerRepressArmCheck()
+                                } else {
+                                    cancelBarometerRepressTracking()
+                                }
                                 if (BuildConfig.DEBUG) {
                                     XposedReflect.logInfo(
                                         xposed,
@@ -2258,11 +2370,15 @@ object SystemServerHook {
                             }
                         } else {
                             primaryDragPointerId = -1
+                            primaryLastX = -1f
+                            primaryLastY = -1f
                             secondaryTapPointerId = -1
+                            secondaryBarometerConsumed = false
                             secondaryMovedTooFar = false
                             secondarySwiping = false
                             lastSecondaryMoveDispatchMs = 0L
                             activePointerSessionRef.set(null)
+                            cancelBarometerRepressTracking()
                         }
                         return@intercept defaultBroadcastReturn(chain.executable as? Method)
                     } catch (t: Throwable) {
@@ -5083,6 +5199,7 @@ object SystemServerHook {
             val pid = event.getPointerId(idx)
             if (pid != primaryDragPointerId && secondaryTapPointerId == -1 && active.binder?.isBinderAlive == true) {
                 secondaryTapPointerId = pid
+                secondaryBarometerConsumed = false
                 secondaryDownX = rawXAt(event, idx)
                 secondaryDownY = rawYAt(event, idx)
                 secondaryLastX = secondaryDownX
@@ -5091,6 +5208,14 @@ object SystemServerHook {
                 secondaryMovedTooFar = false
                 secondarySwiping = false
                 lastSecondaryMoveDispatchMs = 0L
+                if (barometerPressCaptureEnabled) {
+                    barometerRepressArmRunnable?.let { mainHandler.removeCallbacks(it) }
+                    barometerRepressArmRunnable = null
+                    val act = synchronized(barometerLock) {
+                        barometerRepressTracker.onSecondaryDown(secondaryDownX, secondaryDownY, secondaryDownMs)
+                    }
+                    handleBarometerRepressAction(act)
+                }
             }
             return
         }
@@ -5101,26 +5226,43 @@ object SystemServerHook {
             val ux = rawXAt(event, idx)
             val uy = rawYAt(event, idx)
             if (pid == secondaryTapPointerId) {
-                val dt = SystemClock.uptimeMillis() - secondaryDownMs
+                val now = SystemClock.uptimeMillis()
+                val dt = now - secondaryDownMs
                 val dist = kotlin.math.hypot(
                     (ux - secondaryDownX).toDouble(),
                     (uy - secondaryDownY).toDouble()
                 )
                 val wasSwiping = secondarySwiping
+                val consumedByBarometer = secondaryBarometerConsumed
                 secondaryTapPointerId = -1
+                secondaryBarometerConsumed = false
                 secondarySwiping = false
                 secondaryMovedTooFar = false
                 lastSecondaryMoveDispatchMs = 0L
+                if (barometerPressCaptureEnabled) {
+                    val pIdx = event.findPointerIndex(primaryDragPointerId).takeIf { it >= 0 }
+                    if (pIdx != null) {
+                        primaryLastX = rawXAt(event, pIdx)
+                        primaryLastY = rawYAt(event, pIdx)
+                    }
+                    val act = synchronized(barometerLock) {
+                        barometerRepressTracker.onSecondaryUp(primaryLastX, primaryLastY, now)
+                    }
+                    handleBarometerRepressAction(act)
+                    scheduleBarometerRepressArmCheck()
+                }
                 val messenger = session.messenger
                 if (wasSwiping) {
                     val msg = Message.obtain(null, MSG_SECONDARY_SWIPE_END, ux.roundToInt(), uy.roundToInt())
                     runCatching { messenger.send(msg) }.onFailure {
                         activePointerSessionRef.compareAndSet(session, null)
+                        cancelBarometerRepressTracking()
                     }
-                } else if (dt <= 380L && dist <= 64.0) {
+                } else if (!consumedByBarometer && dt <= 650L && dist <= 64.0) {
                     val msg = Message.obtain(null, MSG_SECONDARY_TAP, ux.roundToInt(), uy.roundToInt())
                     runCatching { messenger.send(msg) }.onFailure {
                         activePointerSessionRef.compareAndSet(session, null)
+                        cancelBarometerRepressTracking()
                     }
                 }
                 return
@@ -5130,11 +5272,15 @@ object SystemServerHook {
                 val cancelX = secondaryLastX.roundToInt()
                 val cancelY = secondaryLastY.roundToInt()
                 primaryDragPointerId = -1
+                primaryLastX = -1f
+                primaryLastY = -1f
                 secondaryTapPointerId = -1
+                secondaryBarometerConsumed = false
                 secondaryMovedTooFar = false
                 secondarySwiping = false
                 lastSecondaryMoveDispatchMs = 0L
                 lastMoveEventTime = -1L
+                cancelBarometerRepressTracking()
                 if (!activePointerSessionRef.compareAndSet(session, null)) return
                 val messenger = session.messenger
                 if (wasSwiping) {
@@ -5152,6 +5298,11 @@ object SystemServerHook {
         if (action == MotionEvent.ACTION_MOVE) {
             val active = session.messenger
             val now = SystemClock.uptimeMillis()
+            val pIdxNow = event.findPointerIndex(primaryDragPointerId).takeIf { it >= 0 } ?: 0
+            val pRawX = rawXAt(event, pIdxNow)
+            val pRawY = rawYAt(event, pIdxNow)
+            primaryLastX = pRawX
+            primaryLastY = pRawY
             if (secondaryTapPointerId != -1) {
                 val sIdx = event.findPointerIndex(secondaryTapPointerId)
                 if (sIdx >= 0) {
@@ -5163,6 +5314,12 @@ object SystemServerHook {
                         (sx - secondaryDownX).toDouble(),
                         (sy - secondaryDownY).toDouble()
                     )
+                    if (barometerPressCaptureEnabled && dist > 20.0) {
+                        val act = synchronized(barometerLock) {
+                            barometerRepressTracker.onSecondaryMove(sx, sy, 20f)
+                        }
+                        handleBarometerRepressAction(act)
+                    }
                     if (!secondarySwiping && dist > 20.0) {
                         secondarySwiping = true
                         secondaryMovedTooFar = true
@@ -5186,6 +5343,7 @@ object SystemServerHook {
                             )
                         }.onFailure {
                             activePointerSessionRef.compareAndSet(session, null)
+                            cancelBarometerRepressTracking()
                             return
                         }
                     } else if (secondarySwiping && now - lastSecondaryMoveDispatchMs >= 6L) {
@@ -5201,23 +5359,33 @@ object SystemServerHook {
                             )
                         }.onFailure {
                             activePointerSessionRef.compareAndSet(session, null)
+                            cancelBarometerRepressTracking()
                             return
                         }
                     } else if (dist > 76.0) {
                         secondaryMovedTooFar = true
                     }
                 }
+            } else if (barometerPressCaptureEnabled) {
+                val density = (wmsContext ?: resolveSystemContext())?.let { resolveDisplayMetricsCached(it).third } ?: 3f
+                val act = synchronized(barometerLock) {
+                    barometerRepressTracker.onPrimaryTouch(pRawX, pRawY, 22f * density, now)
+                }
+                handleBarometerRepressAction(act)
+                if (act !is BarometerRepressTracker.Action.StartSampling && !barometerRepressTracker.isArmed()) {
+                    scheduleBarometerRepressArmCheck()
+                }
             }
             if (event.eventTime == lastMoveEventTime) return
             if (now - lastMoveDispatchMs < 6L) return
             lastMoveEventTime = event.eventTime
             lastMoveDispatchMs = now
-            val pIdx = event.findPointerIndex(primaryDragPointerId).takeIf { it >= 0 } ?: 0
-            val msg = Message.obtain(null, action, rawXAt(event, pIdx).roundToInt(), rawYAt(event, pIdx).roundToInt())
+            val msg = Message.obtain(null, action, pRawX.roundToInt(), pRawY.roundToInt())
             runCatching {
                 active.send(msg)
             }.onFailure {
                 activePointerSessionRef.compareAndSet(session, null)
+                cancelBarometerRepressTracking()
             }
             return
         }
@@ -5226,11 +5394,15 @@ object SystemServerHook {
         val cancelX = secondaryLastX.roundToInt()
         val cancelY = secondaryLastY.roundToInt()
         primaryDragPointerId = -1
+        primaryLastX = -1f
+        primaryLastY = -1f
         secondaryTapPointerId = -1
+        secondaryBarometerConsumed = false
         secondaryMovedTooFar = false
         secondarySwiping = false
         lastSecondaryMoveDispatchMs = 0L
         lastMoveEventTime = -1L
+        cancelBarometerRepressTracking()
         if (!activePointerSessionRef.compareAndSet(session, null)) return
         val messenger = session.messenger
         if (wasSwiping) {
