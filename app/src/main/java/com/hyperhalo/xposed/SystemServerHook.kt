@@ -14,6 +14,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.graphics.Region
 import android.hardware.HardwareBuffer
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
@@ -90,6 +94,8 @@ object SystemServerHook {
     const val ACTION_STASH_OBSERVER = "com.hyperhalo.INTERNAL_STASH_OBSERVER"
     const val ACTION_CAPTURE_PREFS = "com.hyperhalo.INTERNAL_CAPTURE_PREFS"
     const val KEY_GESTURE_BAR_CAPTURE = "gesture_bar_capture"
+    const val KEY_BAROMETER_PRESS_CAPTURE = "barometer_press_capture"
+    const val KEY_BAROMETER_THRESHOLD_HPA = "barometer_threshold_hpa"
     const val ACTION_STASH_TRIGGER_BOUNDS = "com.hyperhalo.INTERNAL_STASH_TRIGGER_BOUNDS"
     const val ACTION_DISMISS_NATIVE_SIDEBAR = "com.hyperhalo.INTERNAL_DISMISS_NATIVE_SIDEBAR"
     const val ACTION_LUMA_WATCH = "com.hyperhalo.INTERNAL_LUMA_WATCH"
@@ -455,6 +461,67 @@ object SystemServerHook {
 
     @Volatile
     private var gestureBarCaptureEnabled: Boolean = true
+    private val barometerLock = Any()
+    private val barometerTracker = BarometerPressTracker()
+    @Volatile
+    private var barometerPressCaptureEnabled: Boolean = false
+    @Volatile
+    private var barometerThresholdHpa: Float = BarometerPressTracker.DEFAULT_THRESHOLD_HPA
+    @Volatile
+    private var barometerSensorRegistered: Boolean = false
+    @Volatile
+    private var barometerSamplingGeneration: Int = 0
+    @Volatile
+    private var barometerTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var barometerSensorManagerRef: WeakReference<SensorManager>? = null
+    private val barometerSensorListener = object : SensorEventListener {
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!barometerPressCaptureEnabled || event.values.isEmpty()) return
+            val hPa = event.values[0]
+            val nowMs = SystemClock.uptimeMillis()
+            val action = synchronized(barometerLock) {
+                barometerTracker.onPressureSample(
+                    generation = barometerSamplingGeneration,
+                    hPa = hPa,
+                    thresholdHpa = barometerThresholdHpa,
+                    nowMs = nowMs
+                )
+            }
+            when (action) {
+                is BarometerPressTracker.Action.StopSampling -> stopBarometerSampling()
+                is BarometerPressTracker.Action.FireTrigger -> {
+                    stopBarometerSampling()
+                    val curCtx = wmsContext ?: resolveSystemContext() ?: return
+                    val curKm = curCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    val curTopPkg = resolveTopFocusedPackage()
+                    if (curKm?.isKeyguardLocked == true ||
+                        curTopPkg == HYPER_HALO_PKG ||
+                        overlayBackInterceptActive ||
+                        activePointerSessionRef.get() != null ||
+                        isInputMethodVisible() ||
+                        nowMs - gestureBarLastTriggerUptimeMs < 900L
+                    ) {
+                        return
+                    }
+                    gestureBarLastTriggerUptimeMs = nowMs
+                    xposedInstance?.let {
+                        XposedReflect.logInfo(
+                            it,
+                            TAG,
+                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa top=$curTopPkg"
+                        )
+                        pilferActiveGesture(it)
+                    }
+                    triggerGestureBarScreenCaptureFromHook()
+                }
+                is BarometerPressTracker.Action.StartSampling,
+                is BarometerPressTracker.Action.None -> Unit
+            }
+        }
+    }
     @Volatile
     private var overlayBackInterceptActive: Boolean = false
     @Volatile
@@ -681,6 +748,114 @@ object SystemServerHook {
     }
 
     private fun isTrackingGestureBarHold(): Boolean = gestureBarTracker.isTracking()
+
+    private fun isTrackingBarometerPress(): Boolean = barometerTracker.isTracking()
+
+    private fun startBarometerSampling(ctx: Context, generation: Int, maxHoldMs: Long) {
+        val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: run {
+            cancelBarometerPressTracking()
+            return
+        }
+        val sensor = runCatching { sm.getDefaultSensor(Sensor.TYPE_PRESSURE) }.getOrNull() ?: run {
+            cancelBarometerPressTracking()
+            return
+        }
+        stopBarometerSampling()
+        barometerSamplingGeneration = generation
+        barometerSensorManagerRef = WeakReference(sm)
+        val identity = Binder.clearCallingIdentity()
+        val registered = try {
+            runCatching {
+                sm.registerListener(
+                    barometerSensorListener,
+                    sensor,
+                    SensorManager.SENSOR_DELAY_GAME,
+                    mainHandler
+                )
+            }.getOrDefault(false)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+        if (!registered) {
+            synchronized(barometerLock) { barometerTracker.reset() }
+            return
+        }
+        barometerSensorRegistered = true
+        val timeout = Runnable {
+            val act = synchronized(barometerLock) {
+                barometerTracker.onTimeout(generation)
+            }
+            if (act is BarometerPressTracker.Action.StopSampling) {
+                stopBarometerSampling()
+            }
+        }
+        barometerTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, maxHoldMs + 80L)
+    }
+
+    private fun stopBarometerSampling() {
+        barometerTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        barometerTimeoutRunnable = null
+        if (!barometerSensorRegistered) return
+        barometerSensorRegistered = false
+        val sm = barometerSensorManagerRef?.get() ?: return
+        val identity = Binder.clearCallingIdentity()
+        try {
+            runCatching { sm.unregisterListener(barometerSensorListener) }
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun cancelBarometerPressTracking() {
+        synchronized(barometerLock) {
+            barometerTracker.reset()
+        }
+        stopBarometerSampling()
+    }
+
+    private fun handleBarometerPressEvent(event: MotionEvent) {
+        if (!barometerPressCaptureEnabled ||
+            overlayBackInterceptActive ||
+            activePointerSessionRef.get() != null
+        ) {
+            if (barometerSensorRegistered || barometerTracker.isTracking()) {
+                cancelBarometerPressTracking()
+            }
+            return
+        }
+        val ctx = wmsContext ?: resolveSystemContext() ?: return
+        val (screenW, screenH) = resolveDisplayBoundsPx(ctx)
+        if (screenW <= 0 || screenH <= 0) return
+        val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
+        val bottomExcludePx = if (gestureBarCaptureEnabled) {
+            (if (screenH >= screenW) 38f else 26f) * density
+        } else {
+            0f
+        }
+        val slopPx = 22f * density
+        val action = synchronized(barometerLock) {
+            barometerTracker.onTouch(
+                actionMasked = event.actionMasked,
+                pointerCount = event.pointerCount,
+                x = rawXAt(event, 0),
+                y = rawYAt(event, 0),
+                screenW = screenW,
+                screenH = screenH,
+                bottomExcludePx = bottomExcludePx,
+                slopPx = slopPx,
+                nowMs = SystemClock.uptimeMillis()
+            )
+        }
+        when (action) {
+            is BarometerPressTracker.Action.StartSampling -> {
+                startBarometerSampling(ctx, action.generation, action.maxHoldMs)
+            }
+            is BarometerPressTracker.Action.StopSampling -> stopBarometerSampling()
+            is BarometerPressTracker.Action.FireTrigger,
+            is BarometerPressTracker.Action.None -> Unit
+        }
+    }
 
     private fun handleGestureBarHoldEvent(event: MotionEvent) {
         if (!gestureBarCaptureEnabled) {
@@ -1661,9 +1836,31 @@ object SystemServerHook {
                         }
 
                         if (action == ACTION_CAPTURE_PREFS) {
-                            gestureBarCaptureEnabled = runCatching {
-                                intent.getBooleanExtra(KEY_GESTURE_BAR_CAPTURE, true)
-                            }.getOrDefault(true)
+                            if (intent.hasExtra(KEY_GESTURE_BAR_CAPTURE)) {
+                                gestureBarCaptureEnabled = runCatching {
+                                    intent.getBooleanExtra(KEY_GESTURE_BAR_CAPTURE, true)
+                                }.getOrDefault(true)
+                            }
+                            if (intent.hasExtra(KEY_BAROMETER_PRESS_CAPTURE)) {
+                                val nextEnabled = runCatching {
+                                    intent.getBooleanExtra(KEY_BAROMETER_PRESS_CAPTURE, false)
+                                }.getOrDefault(false)
+                                barometerPressCaptureEnabled = nextEnabled
+                                if (!nextEnabled) {
+                                    cancelBarometerPressTracking()
+                                }
+                            }
+                            if (intent.hasExtra(KEY_BAROMETER_THRESHOLD_HPA)) {
+                                val nextThreshold = runCatching {
+                                    intent.getFloatExtra(
+                                        KEY_BAROMETER_THRESHOLD_HPA,
+                                        BarometerPressTracker.DEFAULT_THRESHOLD_HPA
+                                    )
+                                }.getOrDefault(BarometerPressTracker.DEFAULT_THRESHOLD_HPA)
+                                if (nextThreshold.isFinite()) {
+                                    barometerThresholdHpa = nextThreshold.coerceIn(0.20f, 1.50f)
+                                }
+                            }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)
                         }
 
@@ -2057,10 +2254,12 @@ object SystemServerHook {
         if (activePointerSessionRef.get() != null) {
             edgeBackActive = false
             cancelGestureBarHold()
+            cancelBarometerPressTracking()
             dispatchGlobalPointerEvent(event)
         } else {
             xposedInstance?.let { handleOverlayEdgeBackGesture(it, event) }
             handleGestureBarHoldEvent(event)
+            handleBarometerPressEvent(event)
         }
     }
 
@@ -2094,7 +2293,8 @@ object SystemServerHook {
                     if (activePointerSessionRef.get() == null &&
                         event.actionMasked == MotionEvent.ACTION_MOVE &&
                         !isTrackingEdgeMoveForSidebar() &&
-                        !isTrackingGestureBarHold()
+                        !isTrackingGestureBarHold() &&
+                        !isTrackingBarometerPress()
                     ) {
                         if (event.eventTime - lastMiuiMoveEventTimeMs >= 800L) {
                             lastMiuiMoveEventTimeMs = event.eventTime
@@ -2129,7 +2329,8 @@ object SystemServerHook {
                     if (activePointerSessionRef.get() == null &&
                         event.actionMasked == MotionEvent.ACTION_MOVE &&
                         !isTrackingEdgeMoveForSidebar() &&
-                        !isTrackingGestureBarHold()
+                        !isTrackingGestureBarHold() &&
+                        !isTrackingBarometerPress()
                     ) {
                         return@hookAllMethods chain.proceed()
                     }

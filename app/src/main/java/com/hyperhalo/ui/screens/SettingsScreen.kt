@@ -1,6 +1,9 @@
 package com.hyperhalo.ui.screens
 
+import android.content.Context
 import android.content.Intent
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -95,6 +98,36 @@ fun SettingsScreen(
     var refreshingFx by remember { mutableStateOf(false) }
     var fxStatusText by remember { mutableStateOf<String?>(null) }
     var currencyPickerExpanded by remember { mutableStateOf(false) }
+    val pressureSensor = remember(context) {
+        (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)
+            ?.getDefaultSensor(Sensor.TYPE_PRESSURE)
+    }
+
+    fun sendCapturePrefsBroadcast(
+        gestureBarEnabled: Boolean,
+        barometerEnabled: Boolean,
+        barometerThreshold: Float
+    ) {
+        runCatching {
+            context.sendBroadcast(
+                Intent(com.hyperhalo.xposed.SystemServerHook.ACTION_CAPTURE_PREFS).apply {
+                    setPackage(context.packageName)
+                    putExtra(
+                        com.hyperhalo.xposed.SystemServerHook.KEY_GESTURE_BAR_CAPTURE,
+                        gestureBarEnabled
+                    )
+                    putExtra(
+                        com.hyperhalo.xposed.SystemServerHook.KEY_BAROMETER_PRESS_CAPTURE,
+                        barometerEnabled
+                    )
+                    putExtra(
+                        com.hyperhalo.xposed.SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
+                        barometerThreshold
+                    )
+                }
+            )
+        }
+    }
 
     val customBlacklisted = remember(settings.blacklistedPackages) {
         settings.blacklistedPackages
@@ -284,16 +317,75 @@ fun SettingsScreen(
                     checked = settings.gestureBarScreenCapture,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(gestureBarScreenCapture = checked) }
-                        runCatching {
-                            context.sendBroadcast(
-                                Intent(com.hyperhalo.xposed.SystemServerHook.ACTION_CAPTURE_PREFS).apply {
-                                    setPackage(context.packageName)
-                                    putExtra(com.hyperhalo.xposed.SystemServerHook.KEY_GESTURE_BAR_CAPTURE, checked)
-                                }
-                            )
-                        }
+                        sendCapturePrefsBroadcast(
+                            gestureBarEnabled = checked,
+                            barometerEnabled = settings.barometerPressScreenCapture,
+                            barometerThreshold = settings.barometerPressThresholdHpa
+                        )
                     }
                 )
+                SwitchPreference(
+                    title = "重按屏幕呼出识屏框（实验性·气压计）",
+                    summary = if (pressureSensor != null) {
+                        "重按屏幕通过气压峰值触发识屏（已检测：${pressureSensor.name}；仅按住时短暂采样、不常驻耗电，仅支持 IP68 密封机型，首次启用需重启系统框架生效）"
+                    } else {
+                        "当前设备未检测到气压传感器，无法启用"
+                    },
+                    enabled = pressureSensor != null,
+                    checked = pressureSensor != null && settings.barometerPressScreenCapture,
+                    onCheckedChange = { checked ->
+                        PortalPrefs.update { it.copy(barometerPressScreenCapture = checked) }
+                        sendCapturePrefsBroadcast(
+                            gestureBarEnabled = settings.gestureBarScreenCapture,
+                            barometerEnabled = checked,
+                            barometerThreshold = settings.barometerPressThresholdHpa
+                        )
+                    }
+                )
+                AnimatedVisibility(
+                    visible = pressureSensor != null && settings.barometerPressScreenCapture,
+                    enter = expandVertically(tween(180)) + fadeIn(tween(140)),
+                    exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
+                ) {
+                    val thresholdOptions = listOf(
+                        com.hyperhalo.xposed.BarometerPressTracker.LIGHT_THRESHOLD_HPA to "轻按 (0.30 hPa)",
+                        com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准 (0.45 hPa)",
+                        com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按 (0.70 hPa)"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "按压触发灵敏度（越低越容易触发，若易误触可调高）",
+                            style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            thresholdOptions.forEach { (value, label) ->
+                                val selected = kotlin.math.abs(settings.barometerPressThresholdHpa - value) < 0.02f
+                                SelectablePillChip(
+                                    label = label,
+                                    selected = selected,
+                                    onClick = {
+                                        PortalPrefs.update { it.copy(barometerPressThresholdHpa = value) }
+                                        sendCapturePrefsBroadcast(
+                                            gestureBarEnabled = settings.gestureBarScreenCapture,
+                                            barometerEnabled = settings.barometerPressScreenCapture,
+                                            barometerThreshold = value
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
                 SwitchPreference(
                     title = "应用内动图与图片抓取（GIF）",
                     summary = "在抖音、微信等已勾选作用域的应用中自动提取原版 GIF 动图，并支持长按横滑抓取",

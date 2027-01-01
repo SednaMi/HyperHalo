@@ -198,4 +198,21 @@ class PortalPrefsTest {
         assertEquals(2, res.getOrNull())
         assertEquals(setOf("ok_https", "ok_action"), PortalPrefs.getCustomRules().map { it.id }.toSet())
     }
+
+    @Test
+    fun barometerPressPrefs_defaultOffAndClampThreshold() {
+        assertEquals(false, PortalPrefs.settings.value.barometerPressScreenCapture)
+        assertEquals(PortalPrefs.DEFAULT_BAROMETER_THRESHOLD_HPA, PortalPrefs.settings.value.barometerPressThresholdHpa, 0.0001f)
+        assertEquals(0.20f, PortalPrefs.normalizeBarometerThresholdHpa(0.05f), 0.0001f)
+        assertEquals(1.50f, PortalPrefs.normalizeBarometerThresholdHpa(5.0f), 0.0001f)
+        assertEquals(PortalPrefs.DEFAULT_BAROMETER_THRESHOLD_HPA, PortalPrefs.normalizeBarometerThresholdHpa(Float.NaN), 0.0001f)
+
+        PortalPrefs.update {
+            it.copy(barometerPressScreenCapture = true, barometerPressThresholdHpa = 0.70f)
+        }
+        assertEquals(true, PortalPrefs.settings.value.barometerPressScreenCapture)
+        assertEquals(0.70f, PortalPrefs.settings.value.barometerPressThresholdHpa, 0.0001f)
+        assertEquals(true, fake.data["barometer_press_screen_capture"])
+        assertEquals(0.70f, fake.data["barometer_press_threshold_hpa"])
+    }
 }

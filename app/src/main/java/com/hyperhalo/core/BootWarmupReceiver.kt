@@ -33,6 +33,14 @@ class BootWarmupReceiver : BroadcastReceiver() {
                                 SystemServerHook.KEY_GESTURE_BAR_CAPTURE,
                                 PortalPrefs.settings.value.gestureBarScreenCapture
                             )
+                            putExtra(
+                                SystemServerHook.KEY_BAROMETER_PRESS_CAPTURE,
+                                PortalPrefs.settings.value.barometerPressScreenCapture
+                            )
+                            putExtra(
+                                SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
+                                PortalPrefs.settings.value.barometerPressThresholdHpa
+                            )
                         }
                     )
                 }

@@ -464,6 +464,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     SystemServerHook.KEY_GESTURE_BAR_CAPTURE,
                     PortalPrefs.settings.value.gestureBarScreenCapture
                 )
+                putExtra(
+                    SystemServerHook.KEY_BAROMETER_PRESS_CAPTURE,
+                    PortalPrefs.settings.value.barometerPressScreenCapture
+                )
+                putExtra(
+                    SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
+                    PortalPrefs.settings.value.barometerPressThresholdHpa
+                )
             }
             appContext.sendBroadcast(prefsIntent)
         }
