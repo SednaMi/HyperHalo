@@ -272,10 +272,11 @@ object PortalPrefs {
             },
             hoverToPin = source.getBoolean(KEY_HOVER_PIN, true),
             openInFreeform = source.getBoolean(KEY_FREEFORM, true),
-            bypassAppLongPressBlock = source.getBoolean(KEY_BYPASS_LONG_PRESS, true),
-            hookMiuiContentExtension = source.getBoolean(KEY_HOOK_CONTENT_EXT, true),
+            // Core capture hooks are always enabled so turning off an obscure toggle never breaks base UX.
+            bypassAppLongPressBlock = true,
+            hookMiuiContentExtension = true,
             takeoverTaplusPopup = source.getBoolean(KEY_TAKEOVER_TAPLUS, true),
-            autoDismissNativePopup = source.getBoolean(KEY_AUTO_DISMISS_NATIVE_POPUP, true),
+            autoDismissNativePopup = true,
             gestureBarScreenCapture = source.getBoolean(KEY_GESTURE_BAR_CAPTURE, true),
             barometerPressScreenCapture = source.getBoolean(KEY_BAROMETER_PRESS_CAPTURE, false),
             barometerPressThresholdHpa = normalizeBarometerThresholdHpa(
@@ -284,7 +285,7 @@ object PortalPrefs {
             barometerPressActionMode = normalizeBarometerActionMode(
                 source.getString(KEY_BAROMETER_ACTION_MODE, BAROMETER_MODE_REGION_CAPTURE)
             ),
-            bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
+            bypassTaplusCloudBlacklist = true,
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
             targetCurrencies = readTargetCurrenciesFrom(source),
@@ -329,10 +330,10 @@ object PortalPrefs {
                 .putString(KEY_DEFAULT_DOCK_SIDE, next.defaultDockSide)
                 .putBoolean(KEY_HOVER_PIN, next.hoverToPin)
                 .putBoolean(KEY_FREEFORM, next.openInFreeform)
-                .putBoolean(KEY_BYPASS_LONG_PRESS, next.bypassAppLongPressBlock)
-                .putBoolean(KEY_HOOK_CONTENT_EXT, next.hookMiuiContentExtension)
+                .putBoolean(KEY_BYPASS_LONG_PRESS, true)
+                .putBoolean(KEY_HOOK_CONTENT_EXT, true)
                 .putBoolean(KEY_TAKEOVER_TAPLUS, next.takeoverTaplusPopup)
-                .putBoolean(KEY_AUTO_DISMISS_NATIVE_POPUP, next.autoDismissNativePopup)
+                .putBoolean(KEY_AUTO_DISMISS_NATIVE_POPUP, true)
                 .putBoolean(KEY_GESTURE_BAR_CAPTURE, next.gestureBarScreenCapture)
                 .putBoolean(KEY_BAROMETER_PRESS_CAPTURE, next.barometerPressScreenCapture)
                 .putFloat(
@@ -343,7 +344,7 @@ object PortalPrefs {
                     KEY_BAROMETER_ACTION_MODE,
                     normalizeBarometerActionMode(next.barometerPressActionMode)
                 )
-                .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
+                .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
                 .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)
                 .putString(KEY_TARGET_CURRENCIES_JSON, json.encodeToString(next.targetCurrencies.take(2)))
@@ -519,9 +520,10 @@ object PortalPrefs {
         }
     }
 
-    fun importCustomRulesJson(rawJson: String): Result<Int> = runCatching {
+    fun parseCustomRulesJson(rawJson: String): Result<RulesExportBundle> = runCatching {
         require(rawJson.length <= MAX_IMPORT_JSON_CHARS) { "导入内容过大（上限 512 KB）" }
         val trimmed = stripMarkdownJsonFence(rawJson.trim())
+        require(trimmed.isNotEmpty()) { "导入内容为空" }
         val (parsedRules, parsedCleanRules) = if (trimmed.startsWith("{")) {
             val bundle = json.decodeFromString<RulesExportBundle>(trimmed)
             bundle.rules to bundle.urlCleanRules
@@ -555,26 +557,34 @@ object PortalPrefs {
         require(valid.isNotEmpty() || validClean.isNotEmpty()) {
             "未解析到有效的自定义规则（需包含 id、name、schemeTemplate）"
         }
+        RulesExportBundle(rules = valid, urlCleanRules = validClean)
+    }
+
+    fun applyImportedBundle(bundle: RulesExportBundle): Int {
         synchronized(prefsLock) {
-            if (valid.isNotEmpty()) {
+            if (bundle.rules.isNotEmpty()) {
                 val byId = _customRules.value.associateBy { it.id }.toMutableMap()
-                valid.forEach { byId[it.id] = it }
+                bundle.rules.forEach { byId[it.id] = it }
                 saveCustomRules(byId.values.toList())
             }
-            if (validClean.isNotEmpty()) {
+            if (bundle.urlCleanRules.isNotEmpty()) {
                 val cleanById = _urlCleanRules.value.associateBy { it.id }.toMutableMap()
-                validClean.forEach { cleanById[it.id] = it }
+                bundle.urlCleanRules.forEach { cleanById[it.id] = it }
                 saveUrlCleanRules(cleanById.values.toList())
             }
         }
-        valid.size + validClean.size
+        return bundle.rules.size + bundle.urlCleanRules.size
     }
+
+    fun importCustomRulesJson(rawJson: String): Result<Int> =
+        parseCustomRulesJson(rawJson).map { applyImportedBundle(it) }
 
     internal fun isSafeImportedSchemeTemplate(template: String): Boolean {
         val trimmed = template.trim()
         if (trimmed.isEmpty()) return false
         if (trimmed.equals("action://process_text", ignoreCase = true) ||
-            trimmed.equals("action://share_text", ignoreCase = true)
+            trimmed.equals("action://share_text", ignoreCase = true) ||
+            trimmed.equals("action://share", ignoreCase = true)
         ) {
             return true
         }

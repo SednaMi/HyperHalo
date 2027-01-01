@@ -224,4 +224,48 @@ class PortalPrefsTest {
         assertEquals(0.70f, fake.data["barometer_press_threshold_hpa"])
         assertEquals(PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE, fake.data["barometer_press_action_mode"])
     }
+
+    @Test
+    fun parseCustomRulesJson_previewsWithoutMutatingAndAllowsActionShare() {
+        val raw = """
+            ```json
+            {
+              "rules": [
+                {"id":"app_share","name":"测试分享","packageName":"com.example.app","category":"SOCIAL","schemeTemplate":"action://share","supportsText":true,"supportsImage":true},
+                {"id":"web_douban","name":"豆瓣搜索","packageName":"","category":"MEDIA","schemeTemplate":"https://www.douban.com/search?q={q}"}
+              ],
+              "urlCleanRules": [
+                {"id":"clean_demo","name":"去除参数","pattern":"\\?utm=\\w+","replacement":""}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val parsed = PortalPrefs.parseCustomRulesJson(raw)
+        assertTrue(parsed.isSuccess)
+        val bundle = parsed.getOrThrow()
+        assertEquals(listOf("app_share", "web_douban"), bundle.rules.map { it.id })
+        assertEquals(listOf("clean_demo"), bundle.urlCleanRules.map { it.id })
+        // Preview must not mutate stored rules until explicitly applied.
+        assertEquals(emptyList<RouteRule>(), PortalPrefs.getCustomRules())
+        assertEquals(emptyList<UrlCleanRule>(), PortalPrefs.getUrlCleanRules())
+
+        val applied = PortalPrefs.applyImportedBundle(bundle)
+        assertEquals(3, applied)
+        assertEquals(setOf("app_share", "web_douban"), PortalPrefs.getCustomRules().map { it.id }.toSet())
+        assertEquals(listOf("clean_demo"), PortalPrefs.getUrlCleanRules().map { it.id })
+    }
+
+    @Test
+    fun coreCaptureHooks_stayEnabledEvenIfLegacyPrefsStoredFalse() {
+        fake.data["hook_content_extension"] = false
+        fake.data["bypass_taplus_cloud_blacklist"] = false
+        fake.data["auto_dismiss_native_popup"] = false
+        fake.data["bypass_long_press"] = false
+        PortalPrefs.reload()
+        val s = PortalPrefs.settings.value
+        assertTrue(s.hookMiuiContentExtension)
+        assertTrue(s.bypassTaplusCloudBlacklist)
+        assertTrue(s.autoDismissNativePopup)
+        assertTrue(s.bypassAppLongPressBlock)
+    }
 }

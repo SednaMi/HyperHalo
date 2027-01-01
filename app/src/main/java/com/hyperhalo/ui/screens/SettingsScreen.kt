@@ -2,6 +2,7 @@ package com.hyperhalo.ui.screens
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.net.Uri
@@ -17,14 +18,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -65,6 +70,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+import top.yukonga.miuix.kmp.window.WindowDialog
 
 private val BLACKLIST_PRESETS = listOf(
     "MT 管理器" to "bin.mt.plus",
@@ -73,6 +79,11 @@ private val BLACKLIST_PRESETS = listOf(
     "原神" to "com.miHoYo.Yuanshen",
     "和平精英" to "com.tencent.tmgp.pubgmhd",
     "崩坏：星穹铁道" to "com.miHoYo.hkrpg"
+)
+
+private data class InstalledAppEntry(
+    val label: String,
+    val packageName: String
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -94,10 +105,14 @@ fun SettingsScreen(
     var logExportError by remember { mutableStateOf(false) }
     var exportingLog by remember { mutableStateOf(false) }
 
-    var newBlacklistPkg by remember { mutableStateOf("") }
+    var showBlacklistPicker by remember { mutableStateOf(false) }
+    var blacklistQuery by remember { mutableStateOf("") }
+    var manualBlacklistPkg by remember { mutableStateOf("") }
+    var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var refreshingFx by remember { mutableStateOf(false) }
     var fxStatusText by remember { mutableStateOf<String?>(null) }
     var currencyPickerExpanded by remember { mutableStateOf(false) }
+
     val pressureSensor = remember(context) {
         (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)
             ?.getDefaultSensor(Sensor.TYPE_PRESSURE)
@@ -156,12 +171,121 @@ fun SettingsScreen(
         }
     }
 
+    LaunchedEffect(showBlacklistPicker) {
+        if (showBlacklistPicker && installedApps.isEmpty()) {
+            installedApps = withContext(Dispatchers.IO) {
+                val pm = context.packageManager
+                runCatching {
+                    pm.getInstalledApplications(0)
+                        .filter { app ->
+                            app.packageName != context.packageName &&
+                                ((app.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                                    pm.getLaunchIntentForPackage(app.packageName) != null)
+                        }
+                        .map { app ->
+                            InstalledAppEntry(
+                                label = runCatching { pm.getApplicationLabel(app).toString() }
+                                    .getOrDefault(app.packageName),
+                                packageName = app.packageName
+                            )
+                        }
+                        .sortedBy { it.label.lowercase() }
+                }.getOrDefault(emptyList())
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         FxRateCache.refreshIfNeeded(context, force = false)
             .onSuccess { ts ->
                 val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
                 fxStatusText = "汇率缓存已更新（${fmt.format(java.util.Date(ts))}）"
             }
+    }
+
+    val dialogMargin = remember { PaddingValues(horizontal = 0.dp, vertical = 10.dp) }
+    WindowDialog(
+        show = showBlacklistPicker,
+        title = "添加防误触应用",
+        summary = "选中的应用内将暂停长按抓取",
+        onDismissRequest = { showBlacklistPicker = false }
+    ) {
+        val trimmedQuery = blacklistQuery.trim()
+        val filteredApps = remember(installedApps, trimmedQuery) {
+            if (trimmedQuery.isEmpty()) {
+                installedApps.take(40)
+            } else {
+                installedApps.filter {
+                    it.label.contains(trimmedQuery, ignoreCase = true) ||
+                        it.packageName.contains(trimmedQuery, ignoreCase = true)
+                }.take(40)
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextField(
+                value = blacklistQuery,
+                onValueChange = { blacklistQuery = it },
+                label = "搜索应用名称",
+                modifier = Modifier.fillMaxWidth()
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                if (filteredApps.isEmpty()) {
+                    Text(
+                        text = "未找到匹配的已安装应用",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    filteredApps.forEach { app ->
+                        SwitchPreference(
+                            title = app.label,
+                            summary = app.packageName,
+                            checked = app.packageName in settings.blacklistedPackages,
+                            insideMargin = dialogMargin,
+                            onCheckedChange = { checked ->
+                                PortalPrefs.setPackageBlacklisted(app.packageName, checked)
+                            }
+                        )
+                    }
+                }
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextField(
+                    value = manualBlacklistPkg,
+                    onValueChange = { manualBlacklistPkg = it },
+                    label = "或手动输入包名",
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        if (manualBlacklistPkg.isNotBlank()) {
+                            PortalPrefs.setPackageBlacklisted(manualBlacklistPkg, true)
+                            manualBlacklistPkg = ""
+                        }
+                    },
+                    enabled = manualBlacklistPkg.isNotBlank()
+                ) {
+                    Text(text = "添加")
+                }
+            }
+            Button(
+                onClick = { showBlacklistPicker = false },
+                colors = ButtonDefaults.buttonColorsPrimary(),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "完成", color = MiuixTheme.colorScheme.onPrimary)
+            }
+        }
     }
 
     LazyColumn(
@@ -185,7 +309,7 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 SwitchPreference(
                     title = "HyperLight 柔光玻璃（SFG）",
-                    summary = "开启后联动 HyperLight SFG 自定义参数；关闭则跟随系统「材质风格」（柔光玻璃 / 轻透磨砂）",
+                    summary = "开启后联动 HyperLight 材质参数；关闭则跟随系统默认材质风格",
                     checked = settings.useHyperLightSfg,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(useHyperLightSfg = checked) }
@@ -227,7 +351,7 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "点击切换顺手换算的目标货币（拖拽卡片上方气泡展示，最多 2 种）",
+                            text = "拖拽外币金额时在卡片上方显示换算气泡（最多 2 种）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
@@ -258,8 +382,8 @@ fun SettingsScreen(
                     }
                 }
                 ArrowPreference(
-                    title = if (refreshingFx) "正在刷新汇率缓存…" else "静默更新离线汇率缓存",
-                    summary = fxStatusText ?: "抓取时零网络请求；仅在此处或空闲时静默刷新基准汇率",
+                    title = if (refreshingFx) "正在刷新汇率缓存…" else "更新离线汇率",
+                    summary = fxStatusText ?: "抓取时不联网，仅在此处或空闲时静默刷新",
                     endActions = {
                         if (refreshingFx) {
                             InfiniteProgressIndicator(modifier = Modifier.size(18.dp))
@@ -288,37 +412,17 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "hooks_header") { SmallTitle(text = "底层 Hook 与抓取能力") }
+        item(key = "triggers_header") { SmallTitle(text = "快捷识屏与触发") }
 
-        item(key = "hooks_card") {
-            Card(modifier = Modifier.fillMaxWidth()) {
+        item(key = "triggers_card") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(animationSpec = tween(180))
+            ) {
                 SwitchPreference(
-                    title = "联动小米原生传送门",
-                    summary = "直接接收系统传送门 (com.miui.contentextension) 提取的文本与图片",
-                    checked = settings.hookMiuiContentExtension,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(hookMiuiContentExtension = checked) }
-                    }
-                )
-                SwitchPreference(
-                    title = "解除系统传送门云控黑名单",
-                    summary = "放开小米云控对部分应用的传送门屏蔽（仍遵守下方自定义防误触黑名单，重启传送门生效）",
-                    checked = settings.bypassTaplusCloudBlacklist,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(bypassTaplusCloudBlacklist = checked) }
-                    }
-                )
-                SwitchPreference(
-                    title = "接管时自动关闭原生长按菜单",
-                    summary = "关闭后不会发送返回键收起宿主应用的长按分享/操作菜单（适合短视频应用）",
-                    checked = settings.autoDismissNativePopup,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(autoDismissNativePopup = checked) }
-                    }
-                )
-                SwitchPreference(
-                    title = "长按手势提示线识屏（接管小爱）",
-                    summary = "长按底部小白条触发流光过渡并震动定格画面，划一道线即可自动框选卡片（保留双击与电源键呼出小爱）",
+                    title = "长按底部小白条识屏",
+                    summary = "长按手势提示线触发流光框选，保留双击与电源键呼出小爱",
                     checked = settings.gestureBarScreenCapture,
                     onCheckedChange = { checked ->
                         PortalPrefs.update { it.copy(gestureBarScreenCapture = checked) }
@@ -331,9 +435,9 @@ fun SettingsScreen(
                     }
                 )
                 SwitchPreference(
-                    title = "重按屏幕快捷触发（实验性·气压计）",
+                    title = "重按屏幕快捷触发（实验性）",
                     summary = if (pressureSensor != null) {
-                        "重按屏幕通过气压峰值触发识屏或直抓当前图文（已检测：${pressureSensor.name}；仅按住时短暂采样、不常驻耗电，仅支持 IP68 密封机型，首次启用需重启系统框架生效）"
+                        "通过气压计检测重按触发，仅按住时短暂采样（需 IP68 密封机型，首次开启需重启系统框架）"
                     } else {
                         "当前设备未检测到气压传感器，无法启用"
                     },
@@ -355,13 +459,13 @@ fun SettingsScreen(
                     exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
                 ) {
                     val thresholdOptions = listOf(
-                        com.hyperhalo.xposed.BarometerPressTracker.LIGHT_THRESHOLD_HPA to "轻按 (0.30 hPa)",
-                        com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准 (0.45 hPa)",
-                        com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按 (0.70 hPa)"
+                        com.hyperhalo.xposed.BarometerPressTracker.LIGHT_THRESHOLD_HPA to "轻按",
+                        com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准",
+                        com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按"
                     )
                     val actionModeOptions = listOf(
-                        com.hyperhalo.core.PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
-                        com.hyperhalo.core.PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
+                        PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
+                        PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
                     )
                     Column(
                         modifier = Modifier
@@ -370,7 +474,7 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "触发动作（直抓模式免长按，未命中或未勾选作用域时自动回退识屏框）",
+                            text = "触发动作（直抓未命中时自动回退识屏框）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
@@ -396,7 +500,7 @@ fun SettingsScreen(
                             }
                         }
                         Text(
-                            text = "按压触发灵敏度（越低越容易触发，若易误触可调高）",
+                            text = "按压灵敏度（易误触可调为重按）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
@@ -424,18 +528,10 @@ fun SettingsScreen(
                         }
                     }
                 }
-                SwitchPreference(
-                    title = "应用内动图与图片抓取（GIF）",
-                    summary = "在抖音、微信等已勾选作用域的应用中自动提取原版 GIF 动图，并支持长按横滑抓取",
-                    checked = settings.bypassAppLongPressBlock,
-                    onCheckedChange = { checked ->
-                        PortalPrefs.update { it.copy(bypassAppLongPressBlock = checked) }
-                    }
-                )
             }
         }
 
-        item(key = "blacklist_header") { SmallTitle(text = "防误触黑名单应用") }
+        item(key = "blacklist_header") { SmallTitle(text = "防误触黑名单") }
 
         item(key = "blacklist_card") {
             Card(
@@ -446,7 +542,6 @@ fun SettingsScreen(
                 BLACKLIST_PRESETS.forEach { (appName, pkg) ->
                     SwitchPreference(
                         title = appName,
-                        summary = pkg,
                         checked = pkg in settings.blacklistedPackages,
                         onCheckedChange = { checked ->
                             PortalPrefs.setPackageBlacklisted(pkg, checked)
@@ -456,8 +551,8 @@ fun SettingsScreen(
 
                 customBlacklisted.forEach { pkg ->
                     SwitchPreference(
-                        title = customAppLabels[pkg] ?: "已屏蔽应用",
-                        summary = pkg,
+                        title = customAppLabels[pkg] ?: pkg,
+                        summary = if (customAppLabels[pkg] != null) pkg else null,
                         checked = true,
                         onCheckedChange = { checked ->
                             PortalPrefs.setPackageBlacklisted(pkg, checked)
@@ -466,37 +561,14 @@ fun SettingsScreen(
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    TextField(
-                        value = newBlacklistPkg,
-                        onValueChange = { newBlacklistPkg = it },
-                        label = "添加屏蔽包名（如 com.netease.cloudmusic）",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            if (newBlacklistPkg.isNotBlank()) {
-                                PortalPrefs.setPackageBlacklisted(newBlacklistPkg, true)
-                                newBlacklistPkg = ""
-                            }
-                        },
-                        enabled = newBlacklistPkg.isNotBlank(),
-                        colors = ButtonDefaults.buttonColorsPrimary(),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "加入防误触黑名单",
-                            color = if (newBlacklistPkg.isNotBlank()) {
-                                MiuixTheme.colorScheme.onPrimary
-                            } else {
-                                MiuixTheme.colorScheme.disabledOnPrimaryButton
-                            }
-                        )
+                ArrowPreference(
+                    title = "添加其他屏蔽应用",
+                    summary = "从已安装应用中直接勾选，无需手输包名",
+                    onClick = {
+                        blacklistQuery = ""
+                        showBlacklistPicker = true
                     }
-                }
+                )
             }
         }
 
@@ -590,7 +662,7 @@ fun SettingsScreen(
 
                 ArrowPreference(
                     title = "导出运行日志",
-                    summary = "一键打包设备信息、规则状态与最近运行日志，便于排查问题与反馈",
+                    summary = "一键打包设备信息与最近日志，方便反馈排查",
                     endActions = {
                         if (exportingLog) {
                             InfiniteProgressIndicator(modifier = Modifier.size(18.dp))
@@ -600,7 +672,7 @@ fun SettingsScreen(
                         if (exportingLog) return@ArrowPreference
                         exportingLog = true
                         logExportError = false
-                        logExportStatus = "正在打包运行日志..."
+                        logExportStatus = "正在打包运行日志…"
                         scope.launch {
                             val appCtx = context.applicationContext ?: context
                             try {

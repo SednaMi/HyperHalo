@@ -2319,7 +2319,7 @@ object HyperFreeformLauncher {
             }
         }
 
-        if (match.rule.schemeTemplate == "action://share") {
+        if (match.rule.schemeTemplate == "action://share" || match.rule.schemeTemplate == "action://share_text") {
             return Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, match.queryText)
