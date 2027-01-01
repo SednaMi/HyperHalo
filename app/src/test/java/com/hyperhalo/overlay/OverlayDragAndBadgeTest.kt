@@ -346,4 +346,26 @@ class OverlayDragAndBadgeTest {
             )
         )
     }
+
+    @Test
+    fun `resolveScreenCaptureFailureToast distinguishes missing root from protected screen`() {
+        val rootToast = "未获取 Root 权限，请在 Root 管理器中授权 HyperHalo"
+        val protectedToast = "当前画面无法截取（可能受隐私保护限制）"
+        assertEquals(
+            rootToast,
+            PortalOverlayController.resolveScreenCaptureFailureToast("Cannot run program \"su\": error=13, Permission denied")
+        )
+        assertEquals(
+            rootToast,
+            PortalOverlayController.resolveScreenCaptureFailureToast("未获取到 Root 截屏数据（exit=127）")
+        )
+        assertEquals(
+            protectedToast,
+            PortalOverlayController.resolveScreenCaptureFailureToast("截屏图像解码失败")
+        )
+        assertEquals(
+            protectedToast,
+            PortalOverlayController.resolveScreenCaptureFailureToast(null)
+        )
+    }
 }

@@ -7587,9 +7587,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         cancelGestureBarEdgeTransition(animate = true)
                         SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
                     }
-                }.onFailure {
+                }.onFailure { err ->
                     cancelGestureBarEdgeTransition(animate = true)
-                    SystemToastHelper.show(appContext, "当前画面无法截取（可能受隐私保护限制）")
+                    SystemToastHelper.show(appContext, resolveScreenCaptureFailureToast(err.message))
                 }
             }
         }
@@ -7890,26 +7890,37 @@ class PortalOverlayController private constructor(private val appContext: Contex
         )
         standaloneHaloFlashViews.add(glow)
         val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 280L
+            duration = 520L
             interpolator = DecelerateInterpolator(1.3f)
             addUpdateListener { anim ->
                 val f = anim.animatedFraction
-                if (f <= 0.42f) {
-                    val t = f / 0.42f
-                    glow.progress = 0.25f + 0.75f * t
-                    glow.sweepAngle = 155f * t
-                    val s = 0.94f + 0.06f * t
-                    glow.scaleX = s
-                    glow.scaleY = s
-                    glow.alpha = 1f
-                } else {
-                    val t = (f - 0.42f) / 0.58f
-                    glow.progress = 1f - 0.35f * t
-                    glow.sweepAngle = 155f + 95f * t
-                    val s = 1f + 0.08f * t
-                    glow.scaleX = s
-                    glow.scaleY = s
-                    glow.alpha = 1f - t
+                when {
+                    f <= 0.32f -> {
+                        val t = f / 0.32f
+                        glow.progress = 0.25f + 0.75f * t
+                        glow.sweepAngle = 150f * t
+                        val s = 0.95f + 0.05f * t
+                        glow.scaleX = s
+                        glow.scaleY = s
+                        glow.alpha = 1f
+                    }
+                    f <= 0.58f -> {
+                        val t = (f - 0.32f) / 0.26f
+                        glow.progress = 1f
+                        glow.sweepAngle = 150f + 90f * t
+                        glow.scaleX = 1f
+                        glow.scaleY = 1f
+                        glow.alpha = 1f
+                    }
+                    else -> {
+                        val t = (f - 0.58f) / 0.42f
+                        glow.progress = 1f - 0.45f * t
+                        glow.sweepAngle = 240f + 100f * t
+                        val s = 1f + 0.05f * t
+                        glow.scaleX = s
+                        glow.scaleY = s
+                        glow.alpha = 1f - t
+                    }
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -7921,7 +7932,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
             })
         }
         activeAnimators.add(haloAnim)
-        haloAnim.start()
+        glow.post {
+            if (standaloneHaloFlashViews.contains(glow)) {
+                haloAnim.start()
+            } else {
+                activeAnimators.remove(haloAnim)
+            }
+        }
     }
 
     fun triggerBarometerDirectCapture(sourcePkg: String, touchX: Float, touchY: Float) {
@@ -8309,6 +8326,23 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
 
         internal const val BAROMETER_DIRECT_FLASH_WINDOW_MS = 1800L
+
+        internal fun resolveScreenCaptureFailureToast(errorMessage: String?): String {
+            val msg = errorMessage?.lowercase().orEmpty()
+            val isRootDenied = msg.contains("cannot run program \"su\"") ||
+                msg.contains("inaccessible") ||
+                msg.contains("not found") ||
+                msg.contains("permission denied") ||
+                msg.contains("root") ||
+                msg.contains("exit=13") ||
+                msg.contains("exit=126") ||
+                msg.contains("exit=127")
+            return if (isRootDenied) {
+                "未获取 Root 权限，请在 Root 管理器中授权 HyperHalo"
+            } else {
+                "当前画面无法截取（可能受隐私保护限制）"
+            }
+        }
 
         internal fun shouldFlashBarometerTargetBorder(
             pendingUptimeMs: Long,
