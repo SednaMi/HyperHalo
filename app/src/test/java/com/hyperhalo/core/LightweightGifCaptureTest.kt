@@ -198,4 +198,112 @@ class LightweightGifCaptureTest {
         flag.set(true)
         assertEquals(true, RegionGifRecorder.isRecordingCancelled(flag))
     }
+
+    @Test
+    fun qqCacheGifResolver_parsesHead64OutputAndExtractsHeaderDimensions() {
+        val base = "/data/media/0/Android/data/com.tencent.mobileqq/Tencent"
+        val allowed = listOf(
+            "/data/media/0/Android/data/com.tencent.mobileqq/",
+            "/data/user/0/com.tencent.mobileqq/"
+        )
+        fun makeRecord(path: String, header64: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write("==> $path <==\n".toByteArray(Charsets.UTF_8))
+            out.write(header64)
+            out.write('\n'.code)
+            return out.toByteArray()
+        }
+
+        val gif = ByteArray(64)
+        "GIF89a".toByteArray().copyInto(gif, 0)
+        gif[6] = 240.toByte(); gif[7] = 0
+        gif[8] = 180.toByte(); gif[9] = 0
+
+        val mask = byteArrayOf(0, 1, 0, 1)
+        val xorGif = ByteArray(64)
+        "GIF89a".toByteArray().copyInto(xorGif, 0)
+        xorGif[6] = 128.toByte(); xorGif[7] = 0
+        xorGif[8] = 128.toByte(); xorGif[9] = 0
+        for (i in 0 until 10) xorGif[i] = (xorGif[i].toInt() xor mask[i and 3].toInt()).toByte()
+
+        val animWebp = ByteArray(64)
+        "RIFF".toByteArray().copyInto(animWebp, 0)
+        "WEBPVP8X".toByteArray().copyInto(animWebp, 8)
+        animWebp[20] = 0x02
+        // width - 1 = 299 (0x2B, 0x01, 0x00), height - 1 = 199 (0xC7, 0x00, 0x00)
+        animWebp[24] = 0x2B; animWebp[25] = 0x01; animWebp[26] = 0x00
+        animWebp[27] = 0xC7.toByte(); animWebp[28] = 0x00; animWebp[29] = 0x00
+
+        val staticWebp = animWebp.copyOf().apply { this[20] = 0x00 }
+
+        val apng = ByteArray(64)
+        byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A).copyInto(apng, 0)
+        // IHDR length = 13
+        apng[11] = 13
+        "IHDR".toByteArray().copyInto(apng, 12)
+        apng[19] = 64 // width = 64
+        apng[23] = 48 // height = 48
+        // acTL chunk at offset 33 (8 + 12 + 13)
+        apng[36] = 8
+        "acTL".toByteArray().copyInto(apng, 37)
+
+        val staticPng = ByteArray(64)
+        byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A).copyInto(staticPng, 0)
+        staticPng[11] = 13
+        "IHDR".toByteArray().copyInto(staticPng, 12)
+        staticPng[36] = 4
+        "IDAT".toByteArray().copyInto(staticPng, 37)
+
+        val stream = ByteArrayOutputStream().apply {
+            write(makeRecord("$base/QQ_Favorite/fav.bin", gif))
+            write(makeRecord("$base/MobileQQ/.emotionsm/123/mf", xorGif))
+            write(makeRecord("$base/MobileQQ/chatpic/chatraw/a/w.webp", animWebp))
+            write(makeRecord("$base/MobileQQ/chatpic/chatraw/b/static.webp", staticWebp))
+            write(makeRecord("$base/MobileQQ/.sticker_recommended_pics/a.png", apng))
+            write(makeRecord("$base/MobileQQ/.sticker_recommended_pics/static.png", staticPng))
+            write(makeRecord("/data/media/0/Android/data/com.other.app/bad.gif", gif))
+        }.toByteArray()
+
+        val parsed = QqWeChatCacheGifResolver.parseHeadOutput(stream, allowed, headerLen = 64)
+        assertEquals(4, parsed.size)
+        assertEquals("gif", parsed[0].ext)
+        assertEquals(240, parsed[0].headerWidth)
+        assertEquals(180, parsed[0].headerHeight)
+        assertEquals("xor_gif", parsed[1].ext)
+        assertEquals(128, parsed[1].headerWidth)
+        assertEquals(128, parsed[1].headerHeight)
+        assertEquals("webp", parsed[2].ext)
+        assertEquals(300, parsed[2].headerWidth)
+        assertEquals(200, parsed[2].headerHeight)
+        assertEquals("apng", parsed[3].ext)
+        assertEquals(64, parsed[3].headerWidth)
+        assertEquals(48, parsed[3].headerHeight)
+    }
+
+    @Test
+    fun qqCacheGifResolver_interleavesCandidatesAcrossDirectoryBuckets() {
+        val base = "/data/media/0/Android/data/com.tencent.mobileqq/Tencent"
+        val input = listOf(
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/chatpic/1", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/chatpic/2", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/QQ_Favorite/1", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/.sticker_recommended_pics/1", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/.emotionsm/1", "xor_gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/QQfile_recv/nt_data/nt_qq_x/Emoji/1", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/diskcache/1", "gif", 100, 100)
+        )
+        val interleaved = QqWeChatCacheGifResolver.interleaveByDirectoryBucket(input, maxOut = 10)
+        assertEquals(
+            listOf(
+                "$base/QQ_Favorite/1",
+                "$base/MobileQQ/.sticker_recommended_pics/1",
+                "$base/MobileQQ/.emotionsm/1",
+                "$base/QQfile_recv/nt_data/nt_qq_x/Emoji/1",
+                "$base/MobileQQ/chatpic/1",
+                "$base/MobileQQ/diskcache/1",
+                "$base/MobileQQ/chatpic/2"
+            ),
+            interleaved.map { it.path }
+        )
+    }
 }

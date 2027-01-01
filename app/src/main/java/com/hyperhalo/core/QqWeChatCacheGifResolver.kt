@@ -5,9 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Movie
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -20,8 +23,9 @@ import kotlin.math.max
 
 /**
  * Zero-hook, out-of-process animated media matcher for QQ/TIM external caches.
- * Matches a captured static frame against recently written unencrypted GIF/WebP/APNG files
- * using perceptual 64-bit dHash fingerprints from [ImageDeduplicator].
+ * Scans animated candidates in one single `find -exec head -v -c 64 {} +` pass,
+ * filters by header aspect ratio, interleaves directory buckets, caches dHashes in memory,
+ * and batch-streams uncached candidates in one `su` call.
  */
 object QqWeChatCacheGifResolver {
 
@@ -34,15 +38,55 @@ object QqWeChatCacheGifResolver {
         val dHashes: List<Long> = listOf(dHash)
     )
 
-    const val MAX_CACHE_MATCH_HAMMING = 12
-    private const val MAX_CANDIDATES = 20
-    private const val MIN_FILE_BYTES = 1024L
+    internal data class HeaderCandidate(
+        val path: String,
+        val ext: String,
+        val headerWidth: Int,
+        val headerHeight: Int
+    )
+
+    private data class CachedSignature(
+        val resolvedExt: String,
+        val width: Int,
+        val height: Int,
+        val dHashes: List<Long>
+    )
+
+    const val MAX_CACHE_MATCH_HAMMING = 15
+    private const val EARLY_STOP_HAMMING = 5
+    private const val MAX_BATCH_DECODE_CANDIDATES = 80
+    private const val HEADER_PROBE_BYTES = 64
+    private const val MIN_FILE_BYTES = 512L
     private const val MAX_FILE_BYTES = 12 * 1024 * 1024L
-    private const val SCAN_TIMEOUT_SEC = 4L
+    private const val SCAN_TIMEOUT_SEC = 6L
+    private const val BATCH_STREAM_TIMEOUT_SEC = 8L
     private const val READ_TIMEOUT_SEC = 4L
+    private const val DHASH_CACHE_MAX_ENTRIES = 512
+    private const val MAX_HEAD_OUTPUT_BYTES = 2 * 1024 * 1024
 
     private val GIF_MASK = byteArrayOf(0, 1, 0, 1)
     private val SAFE_PKG_REGEX = Regex("""^[A-Za-z0-9._]+$""")
+    private val HEAD_PREFIX = "==> ".toByteArray(Charsets.US_ASCII)
+    private val HEAD_SUFFIX = " <==\n".toByteArray(Charsets.US_ASCII)
+    private val BUCKET_PRIORITY = listOf(
+        "qq_favorite",
+        "sticker_rec",
+        "emotionsm",
+        "nt_emoji",
+        "chatpic",
+        "diskcache",
+        "other"
+    )
+
+    private val dHashCacheLock = Any()
+    private val dHashCache = object : LinkedHashMap<String, CachedSignature>(
+        DHASH_CACHE_MAX_ENTRIES,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedSignature>?): Boolean =
+            size > DHASH_CACHE_MAX_ENTRIES
+    }
 
     private val watchdogExecutor = ScheduledThreadPoolExecutor(1) { r ->
         Thread(r, "HyperHalo-QqCacheWatchdog").apply { isDaemon = true }
@@ -50,6 +94,114 @@ object QqWeChatCacheGifResolver {
 
     internal fun isQqFamilyPackage(pkg: String): Boolean =
         pkg == "com.tencent.mobileqq" || pkg == "com.tencent.tim"
+
+    internal fun directoryBucket(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.contains("qq_favorite") -> "qq_favorite"
+            lower.contains(".sticker_recommended_pics") -> "sticker_rec"
+            lower.contains(".emotionsm") || lower.contains("marketface") -> "emotionsm"
+            lower.contains("/emoji") || lower.contains("hotpic") || lower.contains("keyword_emotion") || lower.contains("qqemoticon") -> "nt_emoji"
+            lower.contains("/chatpic") || lower.contains("/pic/") -> "chatpic"
+            lower.contains("/diskcache") || lower.contains("image_manager_disk_cache") -> "diskcache"
+            else -> "other"
+        }
+    }
+
+    internal fun interleaveByDirectoryBucket(
+        candidates: List<HeaderCandidate>,
+        maxOut: Int
+    ): List<HeaderCandidate> {
+        if (maxOut <= 0 || candidates.isEmpty()) return emptyList()
+        val buckets = LinkedHashMap<String, ArrayDeque<HeaderCandidate>>()
+        for (key in BUCKET_PRIORITY) {
+            buckets[key] = ArrayDeque()
+        }
+        for (cand in candidates) {
+            buckets.getOrPut(directoryBucket(cand.path)) { ArrayDeque() }.addLast(cand)
+        }
+        val active = buckets.values.filter { it.isNotEmpty() }.toMutableList()
+        val out = ArrayList<HeaderCandidate>(minOf(maxOut, candidates.size))
+        while (out.size < maxOut && active.isNotEmpty()) {
+            val it = active.iterator()
+            while (it.hasNext() && out.size < maxOut) {
+                val q = it.next()
+                out += q.removeFirst()
+                if (q.isEmpty()) it.remove()
+            }
+        }
+        return out
+    }
+
+    internal fun extractHeaderDimensions(header: ByteArray, ext: String): Pair<Int, Int> {
+        return when (ext) {
+            "gif" -> {
+                if (header.size >= 10) u16le(header, 6) to u16le(header, 8) else 0 to 0
+            }
+            "xor_gif" -> {
+                val decoded = decodeQqMarketFaceHeader(header) ?: return 0 to 0
+                if (decoded.size >= 10) u16le(decoded, 6) to u16le(decoded, 8) else 0 to 0
+            }
+            "webp" -> {
+                if (header.size >= 30 && matchesAscii4(header, 12, 'V', 'P', '8', 'X')) {
+                    (u24le(header, 24) + 1) to (u24le(header, 27) + 1)
+                } else {
+                    0 to 0
+                }
+            }
+            "apng" -> {
+                if (header.size >= 24 && matchesAscii4(header, 12, 'I', 'H', 'D', 'R')) {
+                    u32be(header, 16) to u32be(header, 20)
+                } else {
+                    0 to 0
+                }
+            }
+            else -> 0 to 0
+        }
+    }
+
+    internal fun parseHeadOutput(
+        raw: ByteArray,
+        allowedPrefixes: List<String>,
+        headerLen: Int = HEADER_PROBE_BYTES
+    ): List<HeaderCandidate> {
+        if (raw.isEmpty() || headerLen <= 0) return emptyList()
+        val seen = HashSet<String>()
+        val out = ArrayList<HeaderCandidate>()
+        var pos = 0
+        val total = raw.size
+        while (pos < total) {
+            while (pos < total && raw[pos] == 0x0A.toByte()) pos++
+            if (pos >= total) break
+            val pIdx = indexOfBytes(raw, HEAD_PREFIX, pos, total)
+            if (pIdx < 0) break
+            val pathStart = pIdx + HEAD_PREFIX.size
+            val sIdx = indexOfBytes(raw, HEAD_SUFFIX, pathStart, total)
+            if (sIdx < 0) break
+            val path = String(raw, pathStart, sIdx - pathStart, Charsets.UTF_8)
+            var dataStart = sIdx + HEAD_SUFFIX.size
+            if (path == "/dev/null") {
+                pos = dataStart
+                continue
+            }
+            val avail = total - dataStart
+            if (avail <= 0) break
+            val take = minOf(headerLen, avail)
+            val hdr = raw.copyOfRange(dataStart, dataStart + take)
+            pos = dataStart + take
+            if (allowedPrefixes.none { path.startsWith(it) }) continue
+            if (!seen.add(path)) continue
+            val animExt = detectAnimatedHeaderExt(hdr)
+            val ext = when {
+                animExt != null -> animExt
+                decodeQqMarketFaceHeader(hdr) != null -> "xor_gif"
+                else -> continue
+            }
+            val (w, h) = extractHeaderDimensions(hdr, ext)
+            out += HeaderCandidate(path = path, ext = ext, headerWidth = w, headerHeight = h)
+        }
+        return out
+    }
 
     internal fun detectAnimatedHeaderExt(header: ByteArray): String? {
         if (header.size >= 6 &&
@@ -107,11 +259,11 @@ object QqWeChatCacheGifResolver {
     }
 
     /**
-     * Unmasks QQ market-face `.emotionsm` files whose leading bytes are XOR-masked with `{0,1,0,1}`.
+     * Unmasks QQ market-face files whose leading bytes are XOR-masked with `{0,1,0,1}`.
      * Returns a decoded copy only when unmasking reveals a valid `GIF87a`/`GIF89a` header.
      */
     internal fun decodeQqMarketFaceHeader(bytes: ByteArray): ByteArray? {
-        if (bytes.size < 16) return null
+        if (bytes.size < 10) return null
         if (detectAnimatedHeaderExt(bytes) != null) return null
         val testHeader = ByteArray(10) { i ->
             (bytes[i].toInt() xor GIF_MASK[i and 3].toInt()).toByte()
@@ -160,11 +312,382 @@ object QqWeChatCacheGifResolver {
         return if (bestDist <= maxHamming) best else null
     }
 
+    suspend fun findMatchingAnimatedFile(
+        context: Context,
+        capturedStaticFile: File,
+        sourcePkg: String
+    ): File? = withContext(Dispatchers.IO) {
+        if (!isQqFamilyPackage(sourcePkg) || !SAFE_PKG_REGEX.matches(sourcePkg)) return@withContext null
+        if (!capturedStaticFile.isFile || capturedStaticFile.length() <= 0L) return@withContext null
+
+        val targetBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(capturedStaticFile.absolutePath, targetBounds) }
+        val targetW = targetBounds.outWidth
+        val targetH = targetBounds.outHeight
+        if (targetW <= 0 || targetH <= 0) return@withContext null
+
+        val targetDHash = ImageDeduplicator.computeDHash(capturedStaticFile) ?: return@withContext null
+
+        val scanned = scanAnimatedHeadersViaSu(sourcePkg)
+        if (scanned.isEmpty()) {
+            DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=0")
+            return@withContext null
+        }
+
+        val compatibleHeaders = scanned.filter { cand ->
+            cand.headerWidth <= 0 ||
+                cand.headerHeight <= 0 ||
+                isAspectRatioCompatible(targetW, targetH, cand.headerWidth, cand.headerHeight)
+        }
+        if (compatibleHeaders.isEmpty()) {
+            DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=${scanned.size} ratioOk=0")
+            return@withContext null
+        }
+
+        val ordered = interleaveByDirectoryBucket(compatibleHeaders, MAX_BATCH_DECODE_CANDIDATES * 2)
+        val probeDir = File(context.cacheDir, "qq_gif_probe").apply { mkdirs() }
+        val scratchToDelete = ArrayList<File>()
+        try {
+            var bestWinner: CandidateInfo? = null
+            var bestDist = Int.MAX_VALUE
+            var bestExt: String? = null
+            var bestLocalFile: File? = null
+            var scoredCount = 0
+
+            val uncached = ArrayList<HeaderCandidate>(MAX_BATCH_DECODE_CANDIDATES)
+            for (cand in ordered) {
+                val cached = synchronized(dHashCacheLock) { dHashCache[cand.path] }
+                if (cached != null) {
+                    if (!isAspectRatioCompatible(targetW, targetH, cached.width, cached.height)) continue
+                    scoredCount++
+                    val dist = cached.dHashes.minOf { ImageDeduplicator.hammingDistance(targetDHash, it) }
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        bestWinner = CandidateInfo(cand.path, cached.width, cached.height, cached.dHashes.first(), 0L, cached.dHashes)
+                        bestExt = cached.resolvedExt
+                        bestLocalFile = null
+                    }
+                } else if (uncached.size < MAX_BATCH_DECODE_CANDIDATES) {
+                    uncached += cand
+                }
+            }
+
+            // Stream uncached candidates in one single su call unless LRU cache already hit strongly.
+            if (bestDist > EARLY_STOP_HAMMING && uncached.isNotEmpty()) {
+                val streamResult = batchStreamAndScore(
+                    candidates = uncached,
+                    probeDir = probeDir,
+                    targetDHash = targetDHash,
+                    targetW = targetW,
+                    targetH = targetH,
+                    currentBestDist = bestDist,
+                    scratchToDelete = scratchToDelete
+                )
+                scoredCount += streamResult.scoredCount
+                if (streamResult.bestDist < bestDist && streamResult.bestCandidate != null) {
+                    bestDist = streamResult.bestDist
+                    bestWinner = streamResult.bestCandidate
+                    bestExt = streamResult.bestExt
+                    bestLocalFile = streamResult.bestFile
+                } else {
+                    streamResult.bestFile?.let { scratchToDelete += it }
+                }
+            }
+
+            if (bestWinner == null || bestDist > MAX_CACHE_MATCH_HAMMING || bestExt == null) {
+                DiagnosticLogger.i(
+                    "QqCacheGif",
+                    "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestDist=${if (bestDist == Int.MAX_VALUE) -1 else bestDist} match=none"
+                )
+                return@withContext null
+            }
+
+            val winnerFile = bestLocalFile ?: run {
+                val fetched = File(probeDir, "win_${System.nanoTime()}.bin")
+                scratchToDelete += fetched
+                if (!streamFileViaSu(bestWinner.path, fetched, MAX_FILE_BYTES)) return@withContext null
+                val head = readHeaderBytes(fetched, 512)
+                if (detectAnimatedHeaderExt(head) == null && isXorMaskedGifHeader(head)) {
+                    val decoded = runCatching { decodeQqMarketFaceHeader(fetched.readBytes()) }.getOrNull()
+                        ?: return@withContext null
+                    val decFile = File(probeDir, "win_dec_${System.nanoTime()}.gif")
+                    scratchToDelete += decFile
+                    FileOutputStream(decFile).use { it.write(decoded) }
+                    decFile
+                } else {
+                    fetched
+                }
+            }
+
+            if (!winnerFile.isFile || winnerFile.length() <= 0L) return@withContext null
+            val outDir = PortalBridgeProvider.captureDir(context)
+            PortalBridgeProvider.pruneOldCaptures(outDir)
+            val outFile = File(outDir, "qq_gif_${System.currentTimeMillis()}.$bestExt")
+            winnerFile.copyTo(outFile, overwrite = true)
+            DiagnosticLogger.i(
+                "QqCacheGif",
+                "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestDist=$bestDist match=$bestExt bytes=${outFile.length()}"
+            )
+            if (outFile.isFile && outFile.length() > 0L) outFile else null
+        } catch (t: Throwable) {
+            DiagnosticLogger.w("QqCacheGif", "pkg=$sourcePkg match error: ${t.message}")
+            null
+        } finally {
+            for (f in scratchToDelete) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private data class BatchScoreResult(
+        val scoredCount: Int,
+        val bestDist: Int,
+        val bestCandidate: CandidateInfo?,
+        val bestExt: String?,
+        val bestFile: File?
+    )
+
+    private fun batchStreamAndScore(
+        candidates: List<HeaderCandidate>,
+        probeDir: File,
+        targetDHash: Long,
+        targetW: Int,
+        targetH: Int,
+        currentBestDist: Int,
+        scratchToDelete: MutableList<File>
+    ): BatchScoreResult {
+        val streamScript = buildString {
+            append("i=0; ")
+            append("while IFS= read -r p; do ")
+            append("if [ -f \"\$p\" ] && [ -r \"\$p\" ]; then ")
+            append("sz=\$(stat -c '%s' \"\$p\" 2>/dev/null); ")
+            append("if [ -n \"\$sz\" ] && [ \"\$sz\" -ge $MIN_FILE_BYTES ] && [ \"\$sz\" -le $MAX_FILE_BYTES ]; then ")
+            append("printf '===%d %s\\n' \"\$i\" \"\$sz\"; ")
+            append("cat \"\$p\" 2>/dev/null; ")
+            append("fi; ")
+            append("fi; ")
+            append("i=\$((i+1)); ")
+            append("done")
+        }
+        val stdinText = candidates.joinToString("\n", postfix = "\n") { it.path }
+        var process: Process? = null
+        var bestDist = currentBestDist
+        var bestCandidate: CandidateInfo? = null
+        var bestExt: String? = null
+        var bestFile: File? = null
+        var scored = 0
+        try {
+            val proc = ProcessBuilder("su", "-c", streamScript)
+                .redirectErrorStream(false)
+                .start()
+            process = proc
+            val timedOut = AtomicBoolean(false)
+            val killTask = watchdogExecutor.schedule({
+                timedOut.set(true)
+                runCatching { proc.destroyForcibly() }
+            }, BATCH_STREAM_TIMEOUT_SEC, TimeUnit.SECONDS)
+            try {
+                // Feed paths on stdin in a daemon writer or synchronously (80 paths < 16KB pipe buffer).
+                val writerThread = Thread {
+                    runCatching {
+                        proc.outputStream.use { os ->
+                            os.write(stdinText.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val bis = BufferedInputStream(proc.inputStream, 16 * 1024)
+                val copyBuf = ByteArray(16 * 1024)
+                while (!timedOut.get()) {
+                    val headerLine = readAsciiLine(bis) ?: break
+                    if (!headerLine.startsWith("===")) continue
+                    val spaceIdx = headerLine.indexOf(' ', 3)
+                    if (spaceIdx <= 3) continue
+                    val idx = headerLine.substring(3, spaceIdx).toIntOrNull() ?: continue
+                    val expectedSize = headerLine.substring(spaceIdx + 1).trim().toLongOrNull() ?: continue
+                    if (expectedSize < MIN_FILE_BYTES || expectedSize > MAX_FILE_BYTES) break
+
+                    val rawScratch = File(probeDir, "batch_${idx}_${System.nanoTime()}.bin")
+                    val copiedOk = copyExactBytes(bis, rawScratch, expectedSize, copyBuf, timedOut)
+                    if (!copiedOk) {
+                        runCatching { rawScratch.delete() }
+                        break
+                    }
+                    val cand = candidates.getOrNull(idx)
+                    if (cand == null) {
+                        runCatching { rawScratch.delete() }
+                        continue
+                    }
+
+                    val head = readHeaderBytes(rawScratch, 512)
+                    var ext = detectAnimatedHeaderExt(head)
+                    var activeFile = rawScratch
+                    if (ext == null && isXorMaskedGifHeader(head)) {
+                        val decodedBytes = runCatching { decodeQqMarketFaceHeader(rawScratch.readBytes()) }.getOrNull()
+                        if (decodedBytes != null) {
+                            val decodedFile = File(probeDir, "batch_dec_${idx}_${System.nanoTime()}.gif")
+                            FileOutputStream(decodedFile).use { it.write(decodedBytes) }
+                            runCatching { rawScratch.delete() }
+                            activeFile = decodedFile
+                            ext = "gif"
+                        }
+                    }
+                    if (ext == null) {
+                        runCatching { activeFile.delete() }
+                        continue
+                    }
+
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeFile(activeFile.absolutePath, bounds) }
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        runCatching { activeFile.delete() }
+                        continue
+                    }
+                    val dHashes = computeCandidateDHashes(activeFile, ext)
+                    if (dHashes.isEmpty()) {
+                        runCatching { activeFile.delete() }
+                        continue
+                    }
+                    synchronized(dHashCacheLock) {
+                        dHashCache[cand.path] = CachedSignature(ext, bounds.outWidth, bounds.outHeight, dHashes)
+                    }
+                    if (!isAspectRatioCompatible(targetW, targetH, bounds.outWidth, bounds.outHeight)) {
+                        runCatching { activeFile.delete() }
+                        continue
+                    }
+                    scored++
+                    val dist = dHashes.minOf { ImageDeduplicator.hammingDistance(targetDHash, it) }
+                    if (dist < bestDist) {
+                        bestFile?.let { scratchToDelete += it }
+                        bestDist = dist
+                        bestCandidate = CandidateInfo(cand.path, bounds.outWidth, bounds.outHeight, dHashes.first(), 0L, dHashes)
+                        bestExt = ext
+                        bestFile = activeFile
+                        if (dist <= EARLY_STOP_HAMMING) {
+                            runCatching { proc.destroyForcibly() }
+                            break
+                        }
+                    } else {
+                        runCatching { activeFile.delete() }
+                    }
+                }
+                runCatching { writerThread.join(150) }
+            } finally {
+                killTask.cancel(false)
+            }
+        } catch (_: Throwable) {
+            // Return best candidate found so far.
+        } finally {
+            runCatching { process?.destroyForcibly() }
+        }
+        return BatchScoreResult(scored, bestDist, bestCandidate, bestExt, bestFile)
+    }
+
+    private fun scanAnimatedHeadersViaSu(pkg: String): List<HeaderCandidate> {
+        val allowedPrefixes = listOf(
+            "/data/media/0/Android/data/$pkg/",
+            "/sdcard/Android/data/$pkg/",
+            "/data/user/0/$pkg/"
+        )
+        val scanScript = buildString {
+            append("ext=/data/media/0/Android/data/$pkg/Tencent; ")
+            append("[ -d \"\$ext\" ] || ext=/sdcard/Android/data/$pkg/Tencent; ")
+            append("extf=/data/media/0/Android/data/$pkg/files; ")
+            append("[ -d \"\$extf\" ] || extf=/sdcard/Android/data/$pkg/files; ")
+            append("intl=/data/user/0/$pkg; ")
+            append("scan_dirs() { ")
+            append("set -- \"\$@\" __END__; ")
+            append("while [ \"\$1\" != \"__END__\" ]; do ")
+            append("d=\$1; shift; ")
+            append("[ -d \"\$d\" ] && set -- \"\$@\" \"\$d\"; ")
+            append("done; ")
+            append("shift; ")
+            append("[ \"\$#\" -gt 0 ] || return 0; ")
+            append("find \"\$@\" -maxdepth 6 -type f -size +511c -size -12M ")
+            append("! -name '*.h264' ! -name '*.mp4' ! -name '*.m4a' ! -name '*.amr' ! -name '*.silk' ")
+            append("! -name '*.log' ! -name '*.crc' ! -name '*_thu.png' ! -name '*_aio.png' ")
+            append("! -path '*/pngframe/*' ! -path '*/sbig/*' ! -path '*/mmkv/*' ")
+            append("-exec head -v -c $HEADER_PROBE_BYTES {} + 2>/dev/null; ")
+            append("}; ")
+            append("scan_dirs ")
+            append("\$ext/QQ_Favorite ")
+            append("\$ext/MobileQQ/QQ_Favorite ")
+            append("\$ext/MobileQQ/.sticker_recommended_pics ")
+            append("\$ext/MobileQQ/.emotionsm ")
+            append("\$ext/MobileQQ/hotpic ")
+            append("\$ext/MobileQQ/keyword_emotion ")
+            append("\$ext/MobileQQ/emoji ")
+            append("\$ext/MobileQQ/chatpic ")
+            append("\$ext/MobileQQ/diskcache ")
+            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Emoji ")
+            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Pic ")
+            append("\$ext/QQfile_recv/nt_qq_*/Emoji ")
+            append("\$ext/QQfile_recv/nt_qq_*/Pic ")
+            append("\$ext/MobileQQ/*/nt_qq/nt_data/Emoji ")
+            append("\$ext/MobileQQ/*/nt_qq/nt_data/Pic ")
+            append("\$ext/MobileQQ/nt_qq/nt_data/Emoji ")
+            append("\$ext/MobileQQ/nt_qq/nt_data/Pic ")
+            append("\$intl/files/QQEmoticon ")
+            append("\$intl/files/nt_qq ")
+            append("\$intl/cache/image_manager_disk_cache")
+        }
+        val raw = runSuReadBytes(scanScript, SCAN_TIMEOUT_SEC, MAX_HEAD_OUTPUT_BYTES) ?: return emptyList()
+        return parseHeadOutput(raw, allowedPrefixes, HEADER_PROBE_BYTES)
+    }
+
+    private fun isXorMaskedGifHeader(bytes: ByteArray): Boolean =
+        bytes.size >= 4 &&
+            bytes[0] == 0x47.toByte() &&
+            bytes[1] == 0x48.toByte() &&
+            bytes[2] == 0x46.toByte() &&
+            bytes[3] == 0x39.toByte()
+
+    private fun addCompositedDHashes(src: Bitmap, out: MutableList<Long>) {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return
+        val scale = minOf(1f, 96f / max(src.width, src.height).toFloat())
+        val bw = (src.width * scale).toInt().coerceIn(9, 96)
+        val bh = (src.height * scale).toInt().coerceIn(8, 96)
+        val scratch = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(scratch)
+        val dstRect = android.graphics.Rect(0, 0, bw, bh)
+        try {
+            for (bg in intArrayOf(Color.WHITE, Color.BLACK)) {
+                scratch.eraseColor(bg)
+                canvas.drawBitmap(src, null, dstRect, null)
+                ImageDeduplicator.computeDHash(scratch)?.let { out += it }
+            }
+        } finally {
+            if (!scratch.isRecycled) scratch.recycle()
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun computeCandidateDHashes(file: File, ext: String): List<Long> {
-        val out = ArrayList<Long>(5)
+        val out = ArrayList<Long>(10)
         ImageDeduplicator.computeDHash(file)?.let { out += it }
-        if (ext == "gif" || ext == "webp") {
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxDim = max(bounds.outWidth, bounds.outHeight)
+            if (maxDim > 0) {
+                var sample = 1
+                while (maxDim / sample > 144) sample *= 2
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+                if (bmp != null) {
+                    try {
+                        addCompositedDHashes(bmp, out)
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+            }
+        }
+        if (ext == "gif") {
             runCatching {
                 val movie = Movie.decodeFile(file.absolutePath) ?: return@runCatching
                 val durMs = movie.duration()
@@ -182,11 +705,34 @@ object QqWeChatCacheGifResolver {
                     for (pct in intArrayOf(0, 25, 50, 75)) {
                         val tMs = ((durMs.toLong() * pct) / 100L).toInt().coerceIn(0, max(0, durMs - 1))
                         movie.setTime(tMs)
-                        scratch.eraseColor(Color.WHITE)
-                        canvas.save()
-                        canvas.scale(sx, sy)
-                        movie.draw(canvas, 0f, 0f)
-                        canvas.restore()
+                        for (bg in intArrayOf(Color.WHITE, Color.BLACK)) {
+                            scratch.eraseColor(bg)
+                            canvas.save()
+                            canvas.scale(sx, sy)
+                            movie.draw(canvas, 0f, 0f)
+                            canvas.restore()
+                            ImageDeduplicator.computeDHash(scratch)?.let { out += it }
+                        }
+                    }
+                } finally {
+                    if (!scratch.isRecycled) scratch.recycle()
+                }
+            }
+        } else if ((ext == "webp" || ext == "apng") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val drawable = ImageDecoder.decodeDrawable(ImageDecoder.createSource(file))
+                val iw = drawable.intrinsicWidth.takeIf { it > 0 } ?: 96
+                val ih = drawable.intrinsicHeight.takeIf { it > 0 } ?: 96
+                val scale = minOf(1f, 96f / max(iw, ih).toFloat())
+                val bw = (iw * scale).toInt().coerceIn(9, 96)
+                val bh = (ih * scale).toInt().coerceIn(8, 96)
+                val scratch = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(scratch)
+                try {
+                    drawable.setBounds(0, 0, bw, bh)
+                    for (bg in intArrayOf(Color.WHITE, Color.BLACK)) {
+                        scratch.eraseColor(bg)
+                        drawable.draw(canvas)
                         ImageDeduplicator.computeDHash(scratch)?.let { out += it }
                     }
                 } finally {
@@ -197,169 +743,36 @@ object QqWeChatCacheGifResolver {
         return out.distinct()
     }
 
-    suspend fun findMatchingAnimatedFile(
-        context: Context,
-        capturedStaticFile: File,
-        sourcePkg: String
-    ): File? = withContext(Dispatchers.IO) {
-        if (!isQqFamilyPackage(sourcePkg) || !SAFE_PKG_REGEX.matches(sourcePkg)) return@withContext null
-        if (!capturedStaticFile.isFile || capturedStaticFile.length() <= 0L) return@withContext null
-
-        val targetBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        runCatching { BitmapFactory.decodeFile(capturedStaticFile.absolutePath, targetBounds) }
-        val targetW = targetBounds.outWidth
-        val targetH = targetBounds.outHeight
-        if (targetW <= 0 || targetH <= 0) return@withContext null
-
-        val targetDHash = ImageDeduplicator.computeDHash(capturedStaticFile) ?: return@withContext null
-
-        val listed = listRecentAnimatedCacheFiles(sourcePkg)
-        if (listed.isEmpty()) {
-            DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg listed=0 (no animated cache files found)")
-            return@withContext null
-        }
-
-        val probeDir = File(context.cacheDir, "qq_gif_probe").apply { mkdirs() }
-        val tempFiles = ArrayList<File>(listed.size)
-        try {
-            val matchedCandidates = ArrayList<CandidateInfo>(listed.size)
-            val resolvedMap = HashMap<String, Pair<File, String>>()
-
-            for ((idx, entry) in listed.withIndex()) {
-                val rawScratch = File(probeDir, "cand_${idx}_${System.nanoTime()}.bin")
-                tempFiles += rawScratch
-                val ok = streamFileViaSu(entry.path, rawScratch, MAX_FILE_BYTES)
-                if (!ok || !rawScratch.isFile || rawScratch.length() < MIN_FILE_BYTES) continue
-
-                val head = readHeaderBytes(rawScratch, 512)
-                var ext = detectAnimatedHeaderExt(head)
-                var activeFile = rawScratch
-                if (ext == null && entry.path.contains("/.emotionsm/")) {
-                    val decodedBytes = runCatching { decodeQqMarketFaceHeader(rawScratch.readBytes()) }.getOrNull()
-                    if (decodedBytes != null) {
-                        val decodedFile = File(probeDir, "dec_${idx}_${System.nanoTime()}.gif")
-                        tempFiles += decodedFile
-                        FileOutputStream(decodedFile).use { it.write(decodedBytes) }
-                        activeFile = decodedFile
-                        ext = "gif"
-                    }
-                }
-                if (ext == null) continue
-
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                runCatching { BitmapFactory.decodeFile(activeFile.absolutePath, bounds) }
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
-                if (!isAspectRatioCompatible(targetW, targetH, bounds.outWidth, bounds.outHeight)) continue
-
-                val dHashes = computeCandidateDHashes(activeFile, ext)
-                if (dHashes.isEmpty()) continue
-                matchedCandidates += CandidateInfo(
-                    path = entry.path,
-                    width = bounds.outWidth,
-                    height = bounds.outHeight,
-                    dHash = dHashes.first(),
-                    mtimeSec = entry.mtimeSec,
-                    dHashes = dHashes
-                )
-                resolvedMap[entry.path] = activeFile to ext
+    private fun readAsciiLine(input: InputStream): String? {
+        val sb = StringBuilder(64)
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                return if (sb.isEmpty()) null else sb.toString()
             }
-
-            val winner = selectBestDHashCandidate(targetDHash, targetW, targetH, matchedCandidates)
-            if (winner == null) {
-                DiagnosticLogger.i(
-                    "QqCacheGif",
-                    "pkg=$sourcePkg listed=${listed.size} compatible=${matchedCandidates.size} match=none"
-                )
-                return@withContext null
-            }
-            val (winnerFile, winnerExt) = resolvedMap[winner.path] ?: return@withContext null
-            if (!winnerFile.isFile || winnerFile.length() <= 0L) return@withContext null
-
-            val outDir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(outDir)
-            val outFile = File(outDir, "qq_gif_${System.currentTimeMillis()}.$winnerExt")
-            winnerFile.copyTo(outFile, overwrite = true)
-            DiagnosticLogger.i(
-                "QqCacheGif",
-                "pkg=$sourcePkg listed=${listed.size} compatible=${matchedCandidates.size} match=$winnerExt bytes=${outFile.length()}"
-            )
-            if (outFile.isFile && outFile.length() > 0L) outFile else null
-        } catch (t: Throwable) {
-            DiagnosticLogger.w("QqCacheGif", "pkg=$sourcePkg match error: ${t.message}")
-            null
-        } finally {
-            for (f in tempFiles) {
-                runCatching { f.delete() }
-            }
+            if (b == '\n'.code) return sb.toString()
+            if (sb.length < 128) sb.append(b.toChar())
         }
     }
 
-    private data class ListedEntry(val mtimeSec: Long, val sizeBytes: Long, val path: String)
-
-    private fun listRecentAnimatedCacheFiles(pkg: String): List<ListedEntry> {
-        val allowedPrefixes = listOf(
-            "/data/media/0/Android/data/$pkg/",
-            "/sdcard/Android/data/$pkg/",
-            "/data/user/0/$pkg/"
-        )
-        val script = buildString {
-            append("ext=/data/media/0/Android/data/$pkg/Tencent; ")
-            append("[ -d \"\$ext\" ] || ext=/sdcard/Android/data/$pkg/Tencent; ")
-            append("intl=/data/user/0/$pkg; ")
-            append("count=0; ")
-            append("scan_group() { ")
-            append("depth=\$1; shift; ")
-            append("find \"\$@\" -maxdepth \"\$depth\" -type f -size +1023c -size -12M ")
-            append("-exec stat -c '%X %Y %s %n' {} + 2>/dev/null ")
-            append("| awk '{t=(\$1>\$2)?\$1:\$2; \$1=\"\"; \$2=\"\"; sz=\$3; \$3=\"\"; sub(/^ +/,\"\"); print t, sz, \$0}' ")
-            append("| sort -rn | head -n 120 ")
-            append("| while read -r mt sz p; do ")
-            append("[ -n \"\$p\" ] || continue; ")
-            append("hdr=\$(head -c 64 \"\$p\" 2>/dev/null | od -An -tx1 | tr -d ' \\n'); ")
-            append("case \"\$hdr\" in ")
-            append("47494638*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
-            append("52494646*57454250*414e494d*|52494646*5745425056503858*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
-            append("89504e47*6163544c*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
-            append("*) case \"\$p\" in */.emotionsm/*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; esac;; ")
-            append("esac; ")
-            append("[ \"\$count\" -ge $MAX_CANDIDATES ] && break; ")
-            append("done; ")
-            append("}; ")
-            append("scan_group 5 ")
-            append("\$ext/MobileQQ/*/nt_qq/nt_data/Emoji ")
-            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Emoji ")
-            append("\$ext/MobileQQ/QQ_Favorite ")
-            append("\$ext/QQ_Favorite ")
-            append("\$ext/MobileQQ/.emotionsm ")
-            append("\$intl/files/nt_qq; ")
-            append("scan_group 4 ")
-            append("\$ext/MobileQQ/*/nt_qq/nt_data/Pic ")
-            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Pic ")
-            append("\$ext/nt_qq_*/Pic ")
-            append("\$ext/MobileQQ/diskcache ")
-            append("\$ext/MobileQQ/chatpic/chatimg ")
-            append("\$intl/cache/image_manager_disk_cache")
+    private fun copyExactBytes(
+        input: InputStream,
+        dest: File,
+        expectedSize: Long,
+        buf: ByteArray,
+        timedOut: AtomicBoolean
+    ): Boolean {
+        var remaining = expectedSize
+        FileOutputStream(dest).use { fos ->
+            while (remaining > 0L && !timedOut.get()) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) return false
+                fos.write(buf, 0, n)
+                remaining -= n
+            }
         }
-        val stdout = runSuReadText(script, SCAN_TIMEOUT_SEC, 32 * 1024) ?: return emptyList()
-        val seen = HashSet<String>(MAX_CANDIDATES)
-        val entries = ArrayList<ListedEntry>(MAX_CANDIDATES)
-        for (line in stdout.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-            val firstSpace = trimmed.indexOf(' ')
-            if (firstSpace <= 0) continue
-            val secondSpace = trimmed.indexOf(' ', firstSpace + 1)
-            if (secondSpace <= firstSpace + 1) continue
-            val mt = trimmed.substring(0, firstSpace).toLongOrNull() ?: continue
-            val sz = trimmed.substring(firstSpace + 1, secondSpace).toLongOrNull() ?: continue
-            val path = trimmed.substring(secondSpace + 1).trim()
-            if (sz !in MIN_FILE_BYTES..MAX_FILE_BYTES) continue
-            if (allowedPrefixes.none { path.startsWith(it) }) continue
-            if (!seen.add(path)) continue
-            entries += ListedEntry(mt, sz, path)
-            if (entries.size >= MAX_CANDIDATES) break
-        }
-        return entries
+        return remaining == 0L && !timedOut.get()
     }
 
     private fun streamFileViaSu(remotePath: String, dest: File, maxBytes: Long): Boolean {
@@ -401,7 +814,7 @@ object QqWeChatCacheGifResolver {
         }
     }
 
-    private fun runSuReadText(cmd: String, timeoutSec: Long, maxBytes: Int): String? {
+    private fun runSuReadBytes(cmd: String, timeoutSec: Long, maxBytes: Int): ByteArray? {
         var process: Process? = null
         return try {
             val proc = ProcessBuilder("su", "-c", cmd)
@@ -414,10 +827,11 @@ object QqWeChatCacheGifResolver {
                 runCatching { proc.destroyForcibly() }
             }, timeoutSec, TimeUnit.SECONDS)
             try {
+                runCatching { proc.outputStream.close() }
                 val out = readBounded(proc.inputStream, maxBytes)
                 val finished = proc.waitFor(500, TimeUnit.MILLISECONDS)
                 if (timedOut.get() || !finished) return null
-                String(out, Charsets.UTF_8)
+                out
             } finally {
                 killTask.cancel(false)
             }
@@ -430,7 +844,7 @@ object QqWeChatCacheGifResolver {
 
     private fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
-        val buf = ByteArray(4096)
+        val buf = ByteArray(8192)
         var total = 0
         while (true) {
             val n = input.read(buf)
@@ -452,6 +866,33 @@ object QqWeChatCacheGifResolver {
                 if (n <= 0) ByteArray(0) else buf.copyOf(n)
             }
         }.getOrDefault(ByteArray(0))
+    }
+
+    private fun u16le(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun u24le(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or
+            ((b[off + 1].toInt() and 0xFF) shl 8) or
+            ((b[off + 2].toInt() and 0xFF) shl 16)
+
+    private fun u32be(b: ByteArray, off: Int): Int =
+        ((b[off].toInt() and 0xFF) shl 24) or
+            ((b[off + 1].toInt() and 0xFF) shl 16) or
+            ((b[off + 2].toInt() and 0xFF) shl 8) or
+            (b[off + 3].toInt() and 0xFF)
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray, from: Int, limit: Int): Int {
+        if (needle.isEmpty()) return from
+        val last = limit - needle.size
+        if (from > last) return -1
+        outer@ for (i in from..last) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     private fun isPngSignature(bytes: ByteArray): Boolean =
