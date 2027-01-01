@@ -122,6 +122,28 @@ class PortalBridgeProvider : ContentProvider() {
                 Bundle().apply { putBoolean("ok", true) }
             }
 
+            METHOD_BAROMETER_DIRECT_CAPTURE -> {
+                if (!isTrustedBridgeCaller(ctx)) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalPrefs.init(appCtx)
+                val settings = PortalPrefs.settings.value
+                val allowed = settings.moduleEnabled &&
+                    settings.barometerPressScreenCapture &&
+                    !PortalOverlayController.isAnyOverlayActiveNonCreating()
+                if (allowed) {
+                    val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
+                    val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
+                    val touchY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
+                    PortalOverlayService.triggerBarometerDirectCaptureFromBridge(appCtx, sourcePkg, touchX, touchY)
+                }
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_ALLOWED, allowed)
+                }
+            }
+
             METHOD_ALLOC_SCREEN_CAPTURE -> {
                 if (!isPrivilegedUid()) {
                     return Bundle().apply { putBoolean("ok", false) }
@@ -719,6 +741,7 @@ class PortalBridgeProvider : ContentProvider() {
 
         const val METHOD_ALLOC_CAPTURE = "alloc_capture"
         const val METHOD_GESTURE_BAR_CHARGE_START = "gesture_bar_charge_start"
+        const val METHOD_BAROMETER_DIRECT_CAPTURE = "barometer_direct_capture"
         const val METHOD_GESTURE_BAR_CHARGE_CANCEL = "gesture_bar_charge_cancel"
         const val METHOD_ALLOC_SCREEN_CAPTURE = "alloc_screen_capture"
         const val METHOD_OPEN_SCREEN_CAPTURE = "open_screen_capture"

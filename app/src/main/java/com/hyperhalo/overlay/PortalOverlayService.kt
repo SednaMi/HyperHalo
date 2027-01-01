@@ -208,6 +208,19 @@ class PortalOverlayService : Service() {
             }
         }
 
+        fun triggerBarometerDirectCaptureFromBridge(
+            context: Context,
+            sourcePkg: String,
+            touchX: Float,
+            touchY: Float
+        ) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx)
+                    .triggerBarometerDirectCapture(sourcePkg, touchX, touchY)
+            }
+        }
+
         fun openDemo(
             context: Context,
             sampleText: String,

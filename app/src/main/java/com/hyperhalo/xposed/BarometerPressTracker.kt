@@ -16,7 +16,12 @@ class BarometerPressTracker(
         object None : Action()
         data class StartSampling(val generation: Int, val maxHoldMs: Long) : Action()
         object StopSampling : Action()
-        data class FireTrigger(val generation: Int, val deltaHpa: Float) : Action()
+        data class FireTrigger(
+            val generation: Int,
+            val deltaHpa: Float,
+            val anchorX: Float = -1f,
+            val anchorY: Float = -1f
+        ) : Action()
     }
 
     private var tracking: Boolean = false
@@ -121,9 +126,11 @@ class BarometerPressTracker(
             consecutiveAbove += 1
             val fastSpike = delta >= safeThreshold * 1.45f && lastDeltaHpa >= safeThreshold * 0.35f
             if (elapsed >= minHoldMs && (consecutiveAbove >= 2 || fastSpike)) {
+                val fireX = anchorX
+                val fireY = anchorY
                 lastTriggerMs = nowMs
                 clearState()
-                return Action.FireTrigger(generation, delta)
+                return Action.FireTrigger(generation, delta, fireX, fireY)
             }
         } else {
             consecutiveAbove = 0
@@ -165,5 +172,8 @@ class BarometerPressTracker(
         const val DEFAULT_THRESHOLD_HPA = 0.45f
         const val LIGHT_THRESHOLD_HPA = 0.30f
         const val HEAVY_THRESHOLD_HPA = 0.70f
+
+        const val MODE_REGION_CAPTURE = "REGION_CAPTURE"
+        const val MODE_DIRECT_CAPTURE = "DIRECT_CAPTURE"
     }
 }

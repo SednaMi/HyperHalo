@@ -253,6 +253,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var ocrJob: Job? = null
     private var qqCacheUpgradeJob: Job? = null
     private var gifRecordJob: Job? = null
+    private var pendingBarometerFallbackRunnable: Runnable? = null
     private var gifRecordIndicatorView: GifRecordAuroraIndicatorView? = null
     private var gifRecordControlView: GifRecordControlPillView? = null
     private var gifRecordAuroraAnimator: ValueAnimator? = null
@@ -471,6 +472,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 putExtra(
                     SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
                     PortalPrefs.settings.value.barometerPressThresholdHpa
+                )
+                putExtra(
+                    SystemServerHook.KEY_BAROMETER_ACTION_MODE,
+                    PortalPrefs.settings.value.barometerPressActionMode
                 )
             }
             appContext.sendBroadcast(prefsIntent)
@@ -2212,6 +2217,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         keepCardOnStationaryRelease: Boolean = false,
         suppressDismissPopup: Boolean = false
     ) {
+        pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingBarometerFallbackRunnable = null
         if (!Settings.canDrawOverlays(appContext)) {
             SystemToastHelper.show(appContext, "请先在 HyperHalo 中授予悬浮窗权限", Toast.LENGTH_SHORT)
             return
@@ -2566,13 +2573,24 @@ class PortalOverlayController private constructor(private val appContext: Contex
         }
         val exBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching { BitmapFactory.decodeFile(existingFile.absolutePath, exBounds) }
-        return shouldAcceptImageResolutionUpgrade(
+        val resolutionBetter = shouldAcceptImageResolutionUpgrade(
             existingW = exBounds.outWidth,
             existingH = exBounds.outHeight,
             existingBytes = existingFile.length(),
             candidateW = candBounds.outWidth,
             candidateH = candBounds.outHeight,
             candidateBytes = candidateFile.length()
+        )
+        if (!resolutionBetter) return false
+        return ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+            existingW = exBounds.outWidth,
+            existingH = exBounds.outHeight,
+            existingDHash = ImageDeduplicator.computeDHash(existingFile),
+            candidateW = candBounds.outWidth,
+            candidateH = candBounds.outHeight,
+            candidateDHash = ImageDeduplicator.computeDHash(candidateFile),
+            maxRatioDiff = 0.24f,
+            maxHamming = 20
         )
     }
 
@@ -7765,6 +7783,33 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dismissOverlayImmediate()
     }
 
+    fun triggerBarometerDirectCapture(sourcePkg: String, touchX: Float, touchY: Float) {
+        pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingBarometerFallbackRunnable = null
+        val targetPkg = sourcePkg.ifBlank { resolveActiveCaptureTargetPackage("") }
+        val sent = targetPkg.isNotBlank() &&
+            touchX >= 0f &&
+            touchY >= 0f &&
+            sendHostCommand(
+                targetPkg,
+                ContentCaptureHook.MSG_HOST_DIRECT_CAPTURE_AT_POINT,
+                touchX.roundToInt(),
+                touchY.roundToInt()
+            )
+        if (sent) {
+            val fallback = Runnable {
+                pendingBarometerFallbackRunnable = null
+                if (dragDialog?.isShowing != true && !isCharging && screenRegionCaptureController?.isShowing != true) {
+                    openGestureBarScreenCapture(null, targetPkg, captured = false)
+                }
+            }
+            pendingBarometerFallbackRunnable = fallback
+            mainHandler.postDelayed(fallback, 320L)
+        } else {
+            openGestureBarScreenCapture(null, targetPkg, captured = false)
+        }
+    }
+
     fun dismissOverlayImmediate(
         preservePointerSession: Boolean = false,
         preserveLingeringHint: Boolean = false
@@ -7772,6 +7817,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         overlaySessionToken++
         pendingDismissFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDismissFallbackRunnable = null
+        pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingBarometerFallbackRunnable = null
         qrDecodeJob?.cancel()
         qrDecodeJob = null
         pendingSettingsSidebarFallback?.let { mainHandler.removeCallbacks(it) }

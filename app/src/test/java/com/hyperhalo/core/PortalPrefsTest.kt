@@ -203,16 +203,25 @@ class PortalPrefsTest {
     fun barometerPressPrefs_defaultOffAndClampThreshold() {
         assertEquals(false, PortalPrefs.settings.value.barometerPressScreenCapture)
         assertEquals(PortalPrefs.DEFAULT_BAROMETER_THRESHOLD_HPA, PortalPrefs.settings.value.barometerPressThresholdHpa, 0.0001f)
+        assertEquals(PortalPrefs.BAROMETER_MODE_REGION_CAPTURE, PortalPrefs.settings.value.barometerPressActionMode)
         assertEquals(0.20f, PortalPrefs.normalizeBarometerThresholdHpa(0.05f), 0.0001f)
         assertEquals(1.50f, PortalPrefs.normalizeBarometerThresholdHpa(5.0f), 0.0001f)
         assertEquals(PortalPrefs.DEFAULT_BAROMETER_THRESHOLD_HPA, PortalPrefs.normalizeBarometerThresholdHpa(Float.NaN), 0.0001f)
+        assertEquals(PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE, PortalPrefs.normalizeBarometerActionMode("direct_capture"))
+        assertEquals(PortalPrefs.BAROMETER_MODE_REGION_CAPTURE, PortalPrefs.normalizeBarometerActionMode("invalid"))
 
         PortalPrefs.update {
-            it.copy(barometerPressScreenCapture = true, barometerPressThresholdHpa = 0.70f)
+            it.copy(
+                barometerPressScreenCapture = true,
+                barometerPressThresholdHpa = 0.70f,
+                barometerPressActionMode = PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE
+            )
         }
         assertEquals(true, PortalPrefs.settings.value.barometerPressScreenCapture)
         assertEquals(0.70f, PortalPrefs.settings.value.barometerPressThresholdHpa, 0.0001f)
+        assertEquals(PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE, PortalPrefs.settings.value.barometerPressActionMode)
         assertEquals(true, fake.data["barometer_press_screen_capture"])
         assertEquals(0.70f, fake.data["barometer_press_threshold_hpa"])
+        assertEquals(PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE, fake.data["barometer_press_action_mode"])
     }
 }

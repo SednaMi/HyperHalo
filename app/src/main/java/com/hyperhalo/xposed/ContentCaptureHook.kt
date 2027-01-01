@@ -449,6 +449,7 @@ object ContentCaptureHook {
     const val MSG_HOST_FORWARD_TOUCH_CANCEL = 2006
     const val MSG_HOST_EXTRACT_ANIMATED_AT_POINT = 2007
     const val MSG_HOST_BACK_PRESS = 2008
+    const val MSG_HOST_DIRECT_CAPTURE_AT_POINT = 2009
 
     private val ZERO_HOOK_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
 
@@ -3888,6 +3889,10 @@ object ContentCaptureHook {
                         handleHostBackPress()
                         true
                     }
+                    MSG_HOST_DIRECT_CAPTURE_AT_POINT -> {
+                        handleDirectCaptureAtPoint(ctx, activePkg, msg.arg1.toFloat(), msg.arg2.toFloat())
+                        true
+                    }
                     else -> false
                 }
             }
@@ -4525,12 +4530,30 @@ object ContentCaptureHook {
         }
     }
 
+    private fun handleDirectCaptureAtPoint(appCtx: Context, hostPkg: String, tapX: Float, tapY: Float) {
+        registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = false)
+        val roots = collectVisibleWindowRoots()
+        val loc = IntArray(2)
+        for (root in roots) {
+            root.getLocationOnScreen(loc)
+            if (tapX < loc[0] || tapX > loc[0] + root.width || tapY < loc[1] || tapY > loc[1] + root.height) {
+                continue
+            }
+            if (captureContentAtPoint(appCtx, hostPkg, root, tapX, tapY, openPortalDirectly = true) ==
+                TapCaptureOutcome.CAPTURED
+            ) {
+                return
+            }
+        }
+    }
+
     private fun captureContentAtPoint(
         appCtx: Context,
         hostPkg: String,
         root: View,
         tapX: Float,
-        tapY: Float
+        tapY: Float,
+        openPortalDirectly: Boolean = false
     ): TapCaptureOutcome {
         val dm = root.resources.displayMetrics
         val screenW = dm.widthPixels
@@ -4700,7 +4723,7 @@ object ContentCaptureHook {
                     if (!hadLargeBefore && largeImageFallback != null) {
                         break
                     }
-                    if (i > 0 && child.visibility == View.VISIBLE && child.alpha > 0.01f) {
+                    if (!openPortalDirectly && i > 0 && child.visibility == View.VISIBLE && child.alpha > 0.01f) {
                         child.getLocationOnScreen(loc)
                         val cl = loc[0]
                         val ct = loc[1]
@@ -4771,6 +4794,35 @@ object ContentCaptureHook {
             return null
         }
 
+        fun emitHit(type: PayloadType, text: String, imagePath: String?, rect: Rect?) {
+            if (openPortalDirectly) {
+                val side = resolveLongPressDockSide(cachedDockSide, if (tapX < screenW * 0.42f) -1f else 1f)
+                sendToPortal(
+                    context = appCtx,
+                    type = type,
+                    text = text,
+                    imagePath = imagePath,
+                    sourcePkg = hostPkg,
+                    side = side,
+                    touchX = tapX,
+                    touchY = tapY,
+                    contentRect = rect,
+                    requireCharge = false
+                )
+            } else {
+                sendCollectedItemToBridge(
+                    context = appCtx,
+                    type = type,
+                    text = text,
+                    imagePath = imagePath,
+                    sourcePkg = hostPkg,
+                    touchX = tapX,
+                    touchY = tapY,
+                    contentRect = rect
+                )
+            }
+        }
+
         val hit = findTopmost(root) ?: largeImageFallback
         if (dismissedScrim) return TapCaptureOutcome.DISMISSED_SCRIM
         if (hit == null) return TapCaptureOutcome.NOT_FOUND
@@ -4778,16 +4830,7 @@ object ContentCaptureHook {
             val capturedText = hit.text
             val capturedRect = hit.rect
             mediaSignalExecutor.execute {
-                sendCollectedItemToBridge(
-                    context = appCtx,
-                    type = PayloadType.TEXT,
-                    text = capturedText,
-                    imagePath = null,
-                    sourcePkg = hostPkg,
-                    touchX = tapX,
-                    touchY = tapY,
-                    contentRect = capturedRect
-                )
+                emitHit(PayloadType.TEXT, capturedText, null, capturedRect)
             }
             return TapCaptureOutcome.CAPTURED
         }
@@ -4820,14 +4863,14 @@ object ContentCaptureHook {
                                 is XMediaExtractor.XMediaResult.Gif -> {
                                     val path = writeBytesToBridge(appCtx, "gif", xRes.bytes)
                                     if (path != null) {
-                                        sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", path, hostPkg, tapX, tapY, capturedRect)
+                                        emitHit(PayloadType.GIF, "", path, capturedRect)
                                         return@execute
                                     }
                                 }
                                 is XMediaExtractor.XMediaResult.Image -> {
                                     val path = writeBytesToBridge(appCtx, xRes.ext, xRes.bytes)
                                     if (path != null) {
-                                        sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", path, hostPkg, tapX, tapY, capturedRect)
+                                        emitHit(PayloadType.IMAGE, "", path, capturedRect)
                                         return@execute
                                     }
                                 }
@@ -4842,18 +4885,18 @@ object ContentCaptureHook {
                     ) {
                         val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled) }.getOrNull()
                         if (livePath != null) {
-                            sendCollectedItemToBridge(appCtx, PayloadType.LIVE_PHOTO, "", livePath, hostPkg, tapX, tapY, capturedRect)
+                            emitHit(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
                             return@execute
                         }
                         if (!isVideoSurface) {
                             val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (gifPath != null) {
-                                sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", gifPath, hostPkg, tapX, tapY, capturedRect)
+                                emitHit(PayloadType.GIF, "", gifPath, capturedRect)
                                 return@execute
                             }
                             val staticPath = runCatching { tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (staticPath != null) {
-                                sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", staticPath, hostPkg, tapX, tapY, capturedRect)
+                                emitHit(PayloadType.IMAGE, "", staticPath, capturedRect)
                                 return@execute
                             }
                         }
@@ -4861,21 +4904,21 @@ object ContentCaptureHook {
                         if (!isVideoSurface) {
                             val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (gifPath != null) {
-                                sendCollectedItemToBridge(appCtx, PayloadType.GIF, "", gifPath, hostPkg, tapX, tapY, capturedRect)
+                                emitHit(PayloadType.GIF, "", gifPath, capturedRect)
                                 return@execute
                             }
                         }
                         if (isLivePkg) {
                             val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled) }.getOrNull()
                             if (livePath != null) {
-                                sendCollectedItemToBridge(appCtx, PayloadType.LIVE_PHOTO, "", livePath, hostPkg, tapX, tapY, capturedRect)
+                                emitHit(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
                                 return@execute
                             }
                         }
                         if (!isVideoSurface) {
                             val staticPath = runCatching { tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (staticPath != null) {
-                                sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", staticPath, hostPkg, tapX, tapY, capturedRect)
+                                emitHit(PayloadType.IMAGE, "", staticPath, capturedRect)
                                 return@execute
                             }
                         }
@@ -4893,7 +4936,7 @@ object ContentCaptureHook {
                     if (snap != null && !snap.first.isRecycled) {
                         val imgPath = writeRawBitmapViaBridge(appCtx, snap.first)
                         if (imgPath != null) {
-                            sendCollectedItemToBridge(appCtx, PayloadType.IMAGE, "", imgPath, hostPkg, tapX, tapY, capturedRect)
+                            emitHit(PayloadType.IMAGE, "", imgPath, capturedRect)
                         }
                     }
                 }

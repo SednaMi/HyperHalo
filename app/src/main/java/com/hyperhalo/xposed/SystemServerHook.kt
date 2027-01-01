@@ -96,6 +96,7 @@ object SystemServerHook {
     const val KEY_GESTURE_BAR_CAPTURE = "gesture_bar_capture"
     const val KEY_BAROMETER_PRESS_CAPTURE = "barometer_press_capture"
     const val KEY_BAROMETER_THRESHOLD_HPA = "barometer_threshold_hpa"
+    const val KEY_BAROMETER_ACTION_MODE = "barometer_action_mode"
     const val ACTION_STASH_TRIGGER_BOUNDS = "com.hyperhalo.INTERNAL_STASH_TRIGGER_BOUNDS"
     const val ACTION_DISMISS_NATIVE_SIDEBAR = "com.hyperhalo.INTERNAL_DISMISS_NATIVE_SIDEBAR"
     const val ACTION_LUMA_WATCH = "com.hyperhalo.INTERNAL_LUMA_WATCH"
@@ -468,6 +469,8 @@ object SystemServerHook {
     @Volatile
     private var barometerThresholdHpa: Float = BarometerPressTracker.DEFAULT_THRESHOLD_HPA
     @Volatile
+    private var barometerActionMode: String = BarometerPressTracker.MODE_REGION_CAPTURE
+    @Volatile
     private var barometerSensorRegistered: Boolean = false
     @Volatile
     private var barometerSamplingGeneration: Int = 0
@@ -507,15 +510,20 @@ object SystemServerHook {
                         return
                     }
                     gestureBarLastTriggerUptimeMs = nowMs
+                    val actionMode = barometerActionMode
                     xposedInstance?.let {
                         XposedReflect.logInfo(
                             it,
                             TAG,
-                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa top=$curTopPkg"
+                            "barometer press trigger fired delta=${"%.2f".format(action.deltaHpa)}hPa mode=$actionMode top=$curTopPkg"
                         )
                         pilferActiveGesture(it)
                     }
-                    triggerGestureBarScreenCaptureFromHook()
+                    if (actionMode == BarometerPressTracker.MODE_DIRECT_CAPTURE) {
+                        triggerBarometerDirectCaptureFromHook(curTopPkg, action.anchorX, action.anchorY)
+                    } else {
+                        triggerGestureBarScreenCaptureFromHook()
+                    }
                 }
                 is BarometerPressTracker.Action.StartSampling,
                 is BarometerPressTracker.Action.None -> Unit
@@ -1013,6 +1021,33 @@ object SystemServerHook {
             sendGestureBarChargeCancelAsync()
         }
         toPost?.let { (r, delayMs) -> mainHandler.postDelayed(r, delayMs) }
+    }
+
+    private fun triggerBarometerDirectCaptureFromHook(topPkg: String, touchX: Float, touchY: Float) {
+        executeSafe(bridgeIpcExecutor, "barometerDirectCapture") {
+            val ctx = wmsContext ?: resolveSystemContext() ?: return@executeSafe
+            val extras = Bundle().apply {
+                putString(PortalOverlayService.EXTRA_SOURCE_PKG, topPkg)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+                putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+            }
+            val identity = Binder.clearCallingIdentity()
+            val res = try {
+                runCatching {
+                    ctx.contentResolver.call(
+                        PortalBridgeProvider.CONTENT_URI,
+                        PortalBridgeProvider.METHOD_BAROMETER_DIRECT_CAPTURE,
+                        null,
+                        extras
+                    )
+                }.getOrNull()
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+            if (res?.getBoolean("ok", false) != true) {
+                triggerGestureBarScreenCaptureFromHook()
+            }
+        }
     }
 
     private fun triggerGestureBarScreenCaptureFromHook() {
@@ -1859,6 +1894,18 @@ object SystemServerHook {
                                 }.getOrDefault(BarometerPressTracker.DEFAULT_THRESHOLD_HPA)
                                 if (nextThreshold.isFinite()) {
                                     barometerThresholdHpa = nextThreshold.coerceIn(0.20f, 1.50f)
+                                }
+                            }
+                            if (intent.hasExtra(KEY_BAROMETER_ACTION_MODE)) {
+                                val nextMode = runCatching {
+                                    intent.getStringExtra(KEY_BAROMETER_ACTION_MODE)
+                                }.getOrNull()
+                                barometerActionMode = if (
+                                    nextMode?.equals(BarometerPressTracker.MODE_DIRECT_CAPTURE, ignoreCase = true) == true
+                                ) {
+                                    BarometerPressTracker.MODE_DIRECT_CAPTURE
+                                } else {
+                                    BarometerPressTracker.MODE_REGION_CAPTURE
                                 }
                             }
                             return@intercept defaultBroadcastReturn(chain.executable as? Method)

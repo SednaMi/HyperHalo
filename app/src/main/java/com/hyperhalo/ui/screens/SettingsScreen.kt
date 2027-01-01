@@ -106,7 +106,8 @@ fun SettingsScreen(
     fun sendCapturePrefsBroadcast(
         gestureBarEnabled: Boolean,
         barometerEnabled: Boolean,
-        barometerThreshold: Float
+        barometerThreshold: Float,
+        barometerActionMode: String
     ) {
         runCatching {
             context.sendBroadcast(
@@ -123,6 +124,10 @@ fun SettingsScreen(
                     putExtra(
                         com.hyperhalo.xposed.SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
                         barometerThreshold
+                    )
+                    putExtra(
+                        com.hyperhalo.xposed.SystemServerHook.KEY_BAROMETER_ACTION_MODE,
+                        barometerActionMode
                     )
                 }
             )
@@ -320,14 +325,15 @@ fun SettingsScreen(
                         sendCapturePrefsBroadcast(
                             gestureBarEnabled = checked,
                             barometerEnabled = settings.barometerPressScreenCapture,
-                            barometerThreshold = settings.barometerPressThresholdHpa
+                            barometerThreshold = settings.barometerPressThresholdHpa,
+                            barometerActionMode = settings.barometerPressActionMode
                         )
                     }
                 )
                 SwitchPreference(
-                    title = "重按屏幕呼出识屏框（实验性·气压计）",
+                    title = "重按屏幕快捷触发（实验性·气压计）",
                     summary = if (pressureSensor != null) {
-                        "重按屏幕通过气压峰值触发识屏（已检测：${pressureSensor.name}；仅按住时短暂采样、不常驻耗电，仅支持 IP68 密封机型，首次启用需重启系统框架生效）"
+                        "重按屏幕通过气压峰值触发识屏或直抓当前图文（已检测：${pressureSensor.name}；仅按住时短暂采样、不常驻耗电，仅支持 IP68 密封机型，首次启用需重启系统框架生效）"
                     } else {
                         "当前设备未检测到气压传感器，无法启用"
                     },
@@ -338,7 +344,8 @@ fun SettingsScreen(
                         sendCapturePrefsBroadcast(
                             gestureBarEnabled = settings.gestureBarScreenCapture,
                             barometerEnabled = checked,
-                            barometerThreshold = settings.barometerPressThresholdHpa
+                            barometerThreshold = settings.barometerPressThresholdHpa,
+                            barometerActionMode = settings.barometerPressActionMode
                         )
                     }
                 )
@@ -352,12 +359,42 @@ fun SettingsScreen(
                         com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准 (0.45 hPa)",
                         com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按 (0.70 hPa)"
                     )
+                    val actionModeOptions = listOf(
+                        com.hyperhalo.core.PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
+                        com.hyperhalo.core.PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Text(
+                            text = "触发动作（直抓模式免长按，未命中或未勾选作用域时自动回退识屏框）",
+                            style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            actionModeOptions.forEach { (mode, label) ->
+                                SelectablePillChip(
+                                    label = label,
+                                    selected = settings.barometerPressActionMode == mode,
+                                    onClick = {
+                                        PortalPrefs.update { it.copy(barometerPressActionMode = mode) }
+                                        sendCapturePrefsBroadcast(
+                                            gestureBarEnabled = settings.gestureBarScreenCapture,
+                                            barometerEnabled = settings.barometerPressScreenCapture,
+                                            barometerThreshold = settings.barometerPressThresholdHpa,
+                                            barometerActionMode = mode
+                                        )
+                                    }
+                                )
+                            }
+                        }
                         Text(
                             text = "按压触发灵敏度（越低越容易触发，若易误触可调高）",
                             style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
@@ -378,7 +415,8 @@ fun SettingsScreen(
                                         sendCapturePrefsBroadcast(
                                             gestureBarEnabled = settings.gestureBarScreenCapture,
                                             barometerEnabled = settings.barometerPressScreenCapture,
-                                            barometerThreshold = value
+                                            barometerThreshold = value,
+                                            barometerActionMode = settings.barometerPressActionMode
                                         )
                                     }
                                 )

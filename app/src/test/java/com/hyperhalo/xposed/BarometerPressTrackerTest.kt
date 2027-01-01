@@ -44,9 +44,12 @@ class BarometerPressTrackerTest {
             BarometerPressTracker.Action.None,
             tracker.onPressureSample(start.generation, 811.27f, 0.45f, 1040L)
         )
-        // Second consecutive sample above threshold (+0.62 hPa) -> fires!
+        // Second consecutive sample above threshold (+0.62 hPa) -> fires with anchor coords!
         val fire = tracker.onPressureSample(start.generation, 811.35f, 0.45f, 1080L)
         assertTrue(fire is BarometerPressTracker.Action.FireTrigger)
+        val trigger = fire as BarometerPressTracker.Action.FireTrigger
+        assertEquals(560f, trigger.anchorX, 0.01f)
+        assertEquals(1200f, trigger.anchorY, 0.01f)
         assertFalse(tracker.isTracking())
     }
 

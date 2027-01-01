@@ -41,6 +41,10 @@ class BootWarmupReceiver : BroadcastReceiver() {
                                 SystemServerHook.KEY_BAROMETER_THRESHOLD_HPA,
                                 PortalPrefs.settings.value.barometerPressThresholdHpa
                             )
+                            putExtra(
+                                SystemServerHook.KEY_BAROMETER_ACTION_MODE,
+                                PortalPrefs.settings.value.barometerPressActionMode
+                            )
                         }
                     )
                 }

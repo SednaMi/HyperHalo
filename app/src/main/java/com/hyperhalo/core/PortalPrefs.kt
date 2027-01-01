@@ -23,6 +23,7 @@ data class PortalSettings(
     val gestureBarScreenCapture: Boolean = true,
     val barometerPressScreenCapture: Boolean = false,
     val barometerPressThresholdHpa: Float = PortalPrefs.DEFAULT_BAROMETER_THRESHOLD_HPA,
+    val barometerPressActionMode: String = PortalPrefs.BAROMETER_MODE_REGION_CAPTURE,
     val bypassTaplusCloudBlacklist: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
     val useHyperLightSfg: Boolean = true,
@@ -42,9 +43,18 @@ data class RulesExportBundle(
 object PortalPrefs {
     const val PREFS_NAME = "hyper_halo_prefs"
     const val DEFAULT_BAROMETER_THRESHOLD_HPA = 0.45f
+    const val BAROMETER_MODE_REGION_CAPTURE = "REGION_CAPTURE"
+    const val BAROMETER_MODE_DIRECT_CAPTURE = "DIRECT_CAPTURE"
 
     internal fun normalizeBarometerThresholdHpa(value: Float): Float =
         if (value.isFinite()) value.coerceIn(0.20f, 1.50f) else DEFAULT_BAROMETER_THRESHOLD_HPA
+
+    internal fun normalizeBarometerActionMode(raw: String?): String =
+        if (raw?.trim()?.equals(BAROMETER_MODE_DIRECT_CAPTURE, ignoreCase = true) == true) {
+            BAROMETER_MODE_DIRECT_CAPTURE
+        } else {
+            BAROMETER_MODE_REGION_CAPTURE
+        }
 
     private const val KEY_MODULE_ENABLED = "module_enabled"
     private const val KEY_LEFT_EDGE = "enable_left_edge"
@@ -59,6 +69,7 @@ object PortalPrefs {
     private const val KEY_GESTURE_BAR_CAPTURE = "gesture_bar_screen_capture"
     private const val KEY_BAROMETER_PRESS_CAPTURE = "barometer_press_screen_capture"
     private const val KEY_BAROMETER_THRESHOLD_HPA = "barometer_press_threshold_hpa"
+    private const val KEY_BAROMETER_ACTION_MODE = "barometer_press_action_mode"
     private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_USE_HYPERLIGHT_SFG = "use_hyperlight_sfg"
@@ -270,6 +281,9 @@ object PortalPrefs {
             barometerPressThresholdHpa = normalizeBarometerThresholdHpa(
                 source.getFloat(KEY_BAROMETER_THRESHOLD_HPA, DEFAULT_BAROMETER_THRESHOLD_HPA)
             ),
+            barometerPressActionMode = normalizeBarometerActionMode(
+                source.getString(KEY_BAROMETER_ACTION_MODE, BAROMETER_MODE_REGION_CAPTURE)
+            ),
             bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
@@ -324,6 +338,10 @@ object PortalPrefs {
                 .putFloat(
                     KEY_BAROMETER_THRESHOLD_HPA,
                     normalizeBarometerThresholdHpa(next.barometerPressThresholdHpa)
+                )
+                .putString(
+                    KEY_BAROMETER_ACTION_MODE,
+                    normalizeBarometerActionMode(next.barometerPressActionMode)
                 )
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
