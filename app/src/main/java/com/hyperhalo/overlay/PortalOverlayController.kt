@@ -257,6 +257,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var pendingBarometerFallbackRunnable: Runnable? = null
     private var barometerDirectCapturePendingUptimeMs: Long = 0L
     private var barometerDirectCapturePendingPkg: String = ""
+    private val standaloneHaloFlashViews = mutableListOf<View>()
     private var gifRecordIndicatorView: GifRecordAuroraIndicatorView? = null
     private var gifRecordControlView: GifRecordControlPillView? = null
     private var gifRecordAuroraAnimator: ValueAnimator? = null
@@ -5009,6 +5010,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dragCard.scaleY = 0.84f
         }
         if (!directBigBangMode) {
+            if (flashTargetBorder) {
+                spawnStandaloneTargetHaloFlash(payload, screenW, screenH)
+            }
             val cardShown = runCatching {
                 pDialog.show()
                 true
@@ -5016,9 +5020,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
             if (!cardShown) {
                 dismissOverlayImmediate()
                 return
-            }
-            if (flashTargetBorder) {
-                spawnTargetHaloFlash(payload, 360L)
             }
         }
 
@@ -7823,6 +7824,106 @@ class PortalOverlayController private constructor(private val appContext: Contex
         dismissOverlayImmediate()
     }
 
+    private fun spawnStandaloneTargetHaloFlash(
+        incoming: PortalPayload,
+        screenW: Int,
+        screenH: Int
+    ) {
+        val hasRawRect = incoming.contentLeft >= 0 && incoming.contentTop >= 0 &&
+            incoming.contentRight > incoming.contentLeft && incoming.contentBottom > incoming.contentTop
+        val rawW = if (hasRawRect) incoming.contentRight - incoming.contentLeft else 0
+        val rawH = if (hasRawRect) incoming.contentBottom - incoming.contentTop else 0
+        val isFullScreenContainer = isOversizedContainerRect(rawW, rawH, screenW, screenH, dp(2))
+        val (rect, haloCornerRadius) = if (
+            hasRawRect &&
+            !isFullScreenContainer &&
+            rawW >= dp(24) &&
+            rawH >= dp(20)
+        ) {
+            val left = incoming.contentLeft.coerceIn(dp(2), (screenW - dp(26)).coerceAtLeast(dp(2)))
+            val top = incoming.contentTop.coerceIn(dp(24), (screenH - dp(26)).coerceAtLeast(dp(24)))
+            val right = incoming.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
+            val bottom = incoming.contentBottom.coerceIn(top + dp(20), (screenH - dp(24)).coerceAtLeast(top + dp(20)))
+            val r = Rect(left, top, right, bottom)
+            val radius = minOf(dp(18).toFloat(), minOf(r.width(), r.height()) / 2f)
+            r to radius
+        } else {
+            val orbSize = dp(72)
+            val cx = (if (incoming.touchX >= 0f) incoming.touchX else screenW * 0.5f).roundToInt()
+            val cy = (if (incoming.touchY >= 0f) incoming.touchY else screenH * 0.5f).roundToInt()
+            val left = (cx - orbSize / 2).coerceIn(dp(6), (screenW - dp(6) - orbSize).coerceAtLeast(dp(6)))
+            val top = (cy - orbSize / 2).coerceIn(dp(24), (screenH - dp(24) - orbSize).coerceAtLeast(dp(24)))
+            Rect(left, top, left + orbSize, top + orbSize) to dp(36).toFloat()
+        }
+        val haloPad = dp(18)
+        val glow = GlowHaloView(appContext).apply {
+            cornerRadiusPx = haloCornerRadius
+            haloInsetPx = dp(16).toFloat()
+            progress = 0.25f
+            sweepAngle = 0f
+            alpha = 1f
+        }
+        val lp = WindowManager.LayoutParams(
+            rect.width() + haloPad * 2,
+            rect.height() + haloPad * 2,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            OverlayDesignTokens.configureEdgeToEdgeWindow(this)
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.left - haloPad
+            y = rect.top - haloPad
+            title = "HyperHaloBarometerFlash"
+        }
+        val added = runCatching {
+            windowManager?.addView(glow, lp)
+            true
+        }.getOrDefault(false)
+        if (!added) return
+        DiagnosticLogger.i(
+            "PortalOverlay",
+            "barometerDirectFlash rect=(${incoming.contentLeft},${incoming.contentTop},${incoming.contentRight},${incoming.contentBottom})"
+        )
+        standaloneHaloFlashViews.add(glow)
+        val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 280L
+            interpolator = DecelerateInterpolator(1.3f)
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                if (f <= 0.42f) {
+                    val t = f / 0.42f
+                    glow.progress = 0.25f + 0.75f * t
+                    glow.sweepAngle = 155f * t
+                    val s = 0.94f + 0.06f * t
+                    glow.scaleX = s
+                    glow.scaleY = s
+                    glow.alpha = 1f
+                } else {
+                    val t = (f - 0.42f) / 0.58f
+                    glow.progress = 1f - 0.35f * t
+                    glow.sweepAngle = 155f + 95f * t
+                    val s = 1f + 0.08f * t
+                    glow.scaleX = s
+                    glow.scaleY = s
+                    glow.alpha = 1f - t
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    activeAnimators.remove(animation)
+                    standaloneHaloFlashViews.remove(glow)
+                    runCatching { windowManager?.removeView(glow) }
+                }
+            })
+        }
+        activeAnimators.add(haloAnim)
+        haloAnim.start()
+    }
+
     fun triggerBarometerDirectCapture(sourcePkg: String, touchX: Float, touchY: Float) {
         pendingBarometerFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingBarometerFallbackRunnable = null
@@ -7905,6 +8006,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         activeHoldingCardCheck = null
         flyingCollectDialogs.toList().forEach { runCatching { it.dismiss() } }
         flyingCollectDialogs.clear()
+        standaloneHaloFlashViews.toList().forEach { runCatching { windowManager?.removeView(it) } }
+        standaloneHaloFlashViews.clear()
         transferStationController.dismissMultiCollectBackStack()
         activeDragTextView = null
         activeDragImageView = null
