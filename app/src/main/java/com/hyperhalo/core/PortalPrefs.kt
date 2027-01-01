@@ -24,6 +24,7 @@ data class PortalSettings(
     val bypassTaplusCloudBlacklist: Boolean = true,
     val autoCopyOnLaunch: Boolean = true,
     val useHyperLightSfg: Boolean = true,
+    val cardBadgeMaterialMode: String = PortalPrefs.CARD_MATERIAL_FOLLOW,
     val targetCurrencies: List<String> = listOf("CNY"),
     val longPressDelayMs: Int = 680,
     val disabledRuleIds: Set<String> = emptySet(),
@@ -40,6 +41,18 @@ data class RulesExportBundle(
 object PortalPrefs {
     const val PREFS_NAME = "hyper_halo_prefs"
 
+    const val CARD_MATERIAL_FOLLOW = "FOLLOW"
+    const val CARD_MATERIAL_SOFT_GLASS = "SOFT_GLASS"
+    const val CARD_MATERIAL_LIGHT_FROSTED = "LIGHT_FROSTED"
+    const val CARD_MATERIAL_DARK_PILL = "DARK_PILL"
+
+    internal fun normalizeCardBadgeMaterialMode(raw: String?): String = when (raw?.trim()?.uppercase()) {
+        CARD_MATERIAL_SOFT_GLASS -> CARD_MATERIAL_SOFT_GLASS
+        CARD_MATERIAL_LIGHT_FROSTED -> CARD_MATERIAL_LIGHT_FROSTED
+        CARD_MATERIAL_DARK_PILL -> CARD_MATERIAL_DARK_PILL
+        else -> CARD_MATERIAL_FOLLOW
+    }
+
     private const val KEY_MODULE_ENABLED = "module_enabled"
     private const val KEY_LEFT_EDGE = "enable_left_edge"
     private const val KEY_RIGHT_EDGE = "enable_right_edge"
@@ -54,6 +67,7 @@ object PortalPrefs {
     private const val KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST = "bypass_taplus_cloud_blacklist"
     private const val KEY_AUTO_COPY_LAUNCH = "auto_copy_on_launch"
     private const val KEY_USE_HYPERLIGHT_SFG = "use_hyperlight_sfg"
+    private const val KEY_CARD_BADGE_MATERIAL_MODE = "card_badge_material_mode"
     private const val KEY_TARGET_CURRENCIES_JSON = "target_currencies_json"
     private const val KEY_LONG_PRESS_DELAY = "long_press_delay_ms"
     private const val KEY_DISABLED_RULES = "disabled_rule_ids"
@@ -261,6 +275,9 @@ object PortalPrefs {
             bypassTaplusCloudBlacklist = source.getBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true),
             autoCopyOnLaunch = source.getBoolean(KEY_AUTO_COPY_LAUNCH, true),
             useHyperLightSfg = source.getBoolean(KEY_USE_HYPERLIGHT_SFG, true),
+            cardBadgeMaterialMode = normalizeCardBadgeMaterialMode(
+                source.getString(KEY_CARD_BADGE_MATERIAL_MODE, CARD_MATERIAL_FOLLOW)
+            ),
             targetCurrencies = readTargetCurrenciesFrom(source),
             longPressDelayMs = source.getInt(KEY_LONG_PRESS_DELAY, 680),
             disabledRuleIds = source.getStringSet(KEY_DISABLED_RULES, emptySet())?.toSet() ?: emptySet(),
@@ -311,6 +328,10 @@ object PortalPrefs {
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, next.bypassTaplusCloudBlacklist)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
                 .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)
+                .putString(
+                    KEY_CARD_BADGE_MATERIAL_MODE,
+                    normalizeCardBadgeMaterialMode(next.cardBadgeMaterialMode)
+                )
                 .putString(KEY_TARGET_CURRENCIES_JSON, json.encodeToString(next.targetCurrencies.take(2)))
                 .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
                 .putStringSet(KEY_DISABLED_RULES, HashSet(next.disabledRuleIds))

@@ -176,4 +176,12 @@ class LightweightGifCaptureTest {
         val winner = QqWeChatCacheGifResolver.selectBestDHashCandidate(targetHash, 200, 200, candidates)
         assertEquals("exact", winner?.path)
     }
+
+    @Test
+    fun regionGifRecorder_isRecordingCancelledReflectsFlag() {
+        val flag = java.util.concurrent.atomic.AtomicBoolean(false)
+        assertEquals(false, RegionGifRecorder.isRecordingCancelled(flag))
+        flag.set(true)
+        assertEquals(true, RegionGifRecorder.isRecordingCancelled(flag))
+    }
 }

@@ -198,4 +198,21 @@ class PortalPrefsTest {
         assertEquals(2, res.getOrNull())
         assertEquals(setOf("ok_https", "ok_action"), PortalPrefs.getCustomRules().map { it.id }.toSet())
     }
+
+    @Test
+    fun cardBadgeMaterialMode_defaultsToFollowAndNormalizesUnknownValues() {
+        assertEquals(PortalPrefs.CARD_MATERIAL_FOLLOW, PortalPrefs.settings.value.cardBadgeMaterialMode)
+        assertEquals(PortalPrefs.CARD_MATERIAL_SOFT_GLASS, PortalPrefs.normalizeCardBadgeMaterialMode("soft_glass"))
+        assertEquals(PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED, PortalPrefs.normalizeCardBadgeMaterialMode(" LIGHT_FROSTED "))
+        assertEquals(PortalPrefs.CARD_MATERIAL_DARK_PILL, PortalPrefs.normalizeCardBadgeMaterialMode("DARK_PILL"))
+        assertEquals(PortalPrefs.CARD_MATERIAL_FOLLOW, PortalPrefs.normalizeCardBadgeMaterialMode("bogus"))
+
+        fake.data["card_badge_material_mode"] = "INVALID_VALUE"
+        PortalPrefs.reload()
+        assertEquals(PortalPrefs.CARD_MATERIAL_FOLLOW, PortalPrefs.settings.value.cardBadgeMaterialMode)
+
+        PortalPrefs.update { it.copy(cardBadgeMaterialMode = PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED) }
+        assertEquals(PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED, PortalPrefs.settings.value.cardBadgeMaterialMode)
+        assertEquals(PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED, fake.data["card_badge_material_mode"])
+    }
 }

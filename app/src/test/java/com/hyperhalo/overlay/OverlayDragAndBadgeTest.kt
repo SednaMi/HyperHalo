@@ -141,4 +141,140 @@ class OverlayDragAndBadgeTest {
             PortalOverlayController.resolveMediaBadgeTag(PayloadType.IMAGE, "photo.jpg")
         )
     }
+
+    @Test
+    fun `hasValidNonOversizedContentRect filters invalid tiny and fullscreen rects`() {
+        assertTrue(
+            PortalOverlayController.hasValidNonOversizedContentRect(
+                contentLeft = 80, contentTop = 300, contentRight = 520, contentBottom = 760,
+                screenW = 1080, screenH = 2400, minWidthPx = 48, minHeightPx = 40, edgeMarginPx = 6
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.hasValidNonOversizedContentRect(
+                contentLeft = -1, contentTop = 300, contentRight = 520, contentBottom = 760,
+                screenW = 1080, screenH = 2400, minWidthPx = 48, minHeightPx = 40, edgeMarginPx = 6
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.hasValidNonOversizedContentRect(
+                contentLeft = 0, contentTop = 0, contentRight = 1080, contentBottom = 2300,
+                screenW = 1080, screenH = 2400, minWidthPx = 48, minHeightPx = 40, edgeMarginPx = 6
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.hasValidNonOversizedContentRect(
+                contentLeft = 100, contentTop = 100, contentRight = 120, contentBottom = 120,
+                screenW = 1080, screenH = 2400, minWidthPx = 48, minHeightPx = 40, edgeMarginPx = 6
+            )
+        )
+    }
+
+    @Test
+    fun `resolveChargingRestartDecision locks recognized border and upgrades fallback orb`() {
+        // Not charging or different session -> start new
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.START_NEW,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = false, activeHasLockedRect = false, isSameSession = true, incomingHasValidRect = false
+            )
+        )
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.START_NEW,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = true, activeHasLockedRect = true, isSameSession = false, incomingHasValidRect = false
+            )
+        )
+        // Locked border NEVER downgrades to fallback circle or restarts on same session
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = true, activeHasLockedRect = true, isSameSession = true, incomingHasValidRect = false
+            )
+        )
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = true, activeHasLockedRect = true, isSameSession = true, incomingHasValidRect = true
+            )
+        )
+        // Fallback circle upgrades when a valid border arrives, and does not flicker on another circle
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.START_NEW,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = true, activeHasLockedRect = false, isSameSession = true, incomingHasValidRect = true
+            )
+        )
+        assertEquals(
+            PortalOverlayController.Companion.ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD,
+            PortalOverlayController.resolveChargingRestartDecision(
+                isCurrentlyCharging = true, activeHasLockedRect = false, isSameSession = true, incomingHasValidRect = false
+            )
+        )
+    }
+
+    @Test
+    fun `mergeChargingPayload preserves locked bounds while upgrading media priority`() {
+        val active = com.hyperhalo.core.PortalPayload(
+            type = PayloadType.IMAGE,
+            text = "",
+            imagePath = "/cache/thumb.jpg",
+            sourcePackage = "com.ss.android.ugc.aweme",
+            contentLeft = 100, contentTop = 200, contentRight = 500, contentBottom = 600,
+            requireCharge = true
+        )
+        val incomingGif = com.hyperhalo.core.PortalPayload(
+            type = PayloadType.GIF,
+            text = "",
+            imagePath = "/cache/orig.gif",
+            sourcePackage = "com.ss.android.ugc.aweme",
+            contentLeft = -1, contentTop = -1, contentRight = -1, contentBottom = -1,
+            requireCharge = true
+        )
+        val merged = PortalOverlayController.mergeChargingPayload(
+            active = active,
+            incoming = incomingGif,
+            activeHasLockedRect = true,
+            incomingHasValidRect = false,
+            acceptIncomingImage = false
+        )
+        assertEquals(PayloadType.GIF, merged.type)
+        assertEquals("/cache/orig.gif", merged.imagePath)
+        assertEquals(100, merged.contentLeft)
+        assertEquals(200, merged.contentTop)
+        assertEquals(500, merged.contentRight)
+        assertEquals(600, merged.contentBottom)
+
+        // Incoming lower-priority IMAGE must not downgrade GIF
+        val downgraded = PortalOverlayController.mergeChargingPayload(
+            active = merged,
+            incoming = active,
+            activeHasLockedRect = true,
+            incomingHasValidRect = true,
+            acceptIncomingImage = true
+        )
+        assertEquals(PayloadType.GIF, downgraded.type)
+        assertEquals("/cache/orig.gif", downgraded.imagePath)
+    }
+
+    @Test
+    fun `computeGifRecordControlPillRect stays outside safeRect and flips above near bottom`() {
+        val below = PortalOverlayController.computeGifRecordControlPillRect(
+            safeLeft = 200, safeTop = 400, safeRight = 800, safeBottom = 900,
+            screenW = 1080, screenH = 2400,
+            pillW = 300, pillH = 80,
+            bottomGlowGapPx = 30, topGapPx = 24, marginPx = 24
+        )
+        assertTrue(below[1] >= 900 + 30)
+        assertEquals(350, below[0])
+
+        val above = PortalOverlayController.computeGifRecordControlPillRect(
+            safeLeft = 200, safeTop = 1800, safeRight = 800, safeBottom = 2350,
+            screenW = 1080, screenH = 2400,
+            pillW = 300, pillH = 80,
+            bottomGlowGapPx = 30, topGapPx = 24, marginPx = 24
+        )
+        assertTrue(above[3] <= 1800 - 24)
+        assertEquals(350, above[0])
+    }
 }

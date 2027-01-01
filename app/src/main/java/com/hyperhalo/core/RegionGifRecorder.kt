@@ -7,9 +7,13 @@ import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
@@ -20,6 +24,7 @@ import java.io.InputStream
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -52,6 +57,8 @@ object RegionGifRecorder {
     private const val PIXEL_FORMAT_RGBA_8888 = 1
     private const val PIXEL_FORMAT_RGBX_8888 = 2
     private const val FRAME_TIMEOUT_SEC = 4L
+
+    internal fun isRecordingCancelled(flag: AtomicBoolean): Boolean = flag.get()
 
     private val watchdogExecutor = ScheduledThreadPoolExecutor(1) { r ->
         Thread(r, "HyperHalo-GifRecWatchdog").apply { isDaemon = true }
@@ -229,105 +236,130 @@ object RegionGifRecorder {
         screenHeight: Int = 0,
         onProgress: (Float) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            currentCoroutineContext().ensureActive()
             val safeDuration = durationMs.coerceIn(800L, 4000L)
-
-            // Primary path: single hardware H.264 `screenrecord` -> sequential frame decode (15-20 FPS).
-            if (screenWidth > 0 && screenHeight > 0) {
-                val hwFile = recordViaScreenrecord(
-                    context = context,
-                    screenRect = screenRect,
-                    screenW = screenWidth,
-                    screenH = screenHeight,
-                    durationMs = safeDuration,
-                    onProgress = onProgress
-                )
-                if (hwFile != null && hwFile.isFile && hwFile.length() > 0L) {
-                    onProgress(1f)
-                    return@runCatching hwFile
+            val cancelledFlag = AtomicBoolean(false)
+            val activeProcRef = AtomicReference<Process?>(null)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    cancelledFlag.set(true)
+                    runCatching { activeProcRef.getAndSet(null)?.destroyForcibly() }
                 }
             }
 
-            // Fallback path: per-frame raw `screencap`
-            val intervalMs = (1000L / targetFps.coerceIn(4, 15)).coerceAtLeast(65L)
-            val startAt = SystemClock.uptimeMillis()
-            val endAt = startAt + safeDuration
-
-            val rawTimestamps = ArrayList<Long>(MAX_FRAMES)
-            val rawFrames = ArrayList<Pair<Pair<Int, Int>, IntArray>>(MAX_FRAMES)
-            var usePngFallback = false
-
-            while (rawFrames.size < MAX_FRAMES) {
-                val frameStart = SystemClock.uptimeMillis()
-                if (rawFrames.isNotEmpty() && frameStart >= endAt) break
-
-                val captured = if (!usePngFallback) {
-                    val raw = captureRawCroppedFrame(screenRect)
-                    if (raw == RawCaptureResult.UnsupportedFormat) {
-                        usePngFallback = true
-                        capturePngCroppedFrame(screenRect)
-                    } else if (raw is RawCaptureResult.Frame) {
-                        raw.outW to raw.outH to raw.argbPixels
-                    } else {
-                        null
+            val file = try {
+                // Primary path: single hardware H.264 `screenrecord` -> sequential frame decode (15-20 FPS).
+                if (screenWidth > 0 && screenHeight > 0) {
+                    val hwFile = recordViaScreenrecord(
+                        context = context,
+                        screenRect = screenRect,
+                        screenW = screenWidth,
+                        screenH = screenHeight,
+                        durationMs = safeDuration,
+                        cancelledFlag = cancelledFlag,
+                        activeProcRef = activeProcRef,
+                        onProgress = onProgress
+                    )
+                    currentCoroutineContext().ensureActive()
+                    if (hwFile != null && hwFile.isFile && hwFile.length() > 0L) {
+                        onProgress(1f)
+                        return@withContext Result.success(hwFile)
                     }
-                } else {
-                    capturePngCroppedFrame(screenRect)
                 }
 
-                if (captured != null) {
-                    rawFrames += captured
-                    rawTimestamps += frameStart
+                // Fallback path: per-frame raw `screencap`
+                val intervalMs = (1000L / targetFps.coerceIn(4, 15)).coerceAtLeast(65L)
+                val startAt = SystemClock.uptimeMillis()
+                val endAt = startAt + safeDuration
+
+                val rawTimestamps = ArrayList<Long>(MAX_FRAMES)
+                val rawFrames = ArrayList<Pair<Pair<Int, Int>, IntArray>>(MAX_FRAMES)
+                var usePngFallback = false
+
+                while (rawFrames.size < MAX_FRAMES) {
+                    currentCoroutineContext().ensureActive()
+                    if (isRecordingCancelled(cancelledFlag)) throw CancellationException("GIF recording cancelled")
+                    val frameStart = SystemClock.uptimeMillis()
+                    if (rawFrames.isNotEmpty() && frameStart >= endAt) break
+
+                    val captured = if (!usePngFallback) {
+                        val raw = captureRawCroppedFrame(screenRect)
+                        if (raw == RawCaptureResult.UnsupportedFormat) {
+                            usePngFallback = true
+                            capturePngCroppedFrame(screenRect)
+                        } else if (raw is RawCaptureResult.Frame) {
+                            raw.outW to raw.outH to raw.argbPixels
+                        } else {
+                            null
+                        }
+                    } else {
+                        capturePngCroppedFrame(screenRect)
+                    }
+
+                    if (captured != null) {
+                        rawFrames += captured
+                        rawTimestamps += frameStart
+                    }
+
+                    val elapsed = SystemClock.uptimeMillis() - startAt
+                    val progress = (elapsed.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                    onProgress(progress)
+
+                    val spent = SystemClock.uptimeMillis() - frameStart
+                    val remaining = intervalMs - spent
+                    if (remaining > 8L && SystemClock.uptimeMillis() + remaining < endAt + intervalMs / 2) {
+                        delay(remaining)
+                    }
                 }
 
-                val elapsed = SystemClock.uptimeMillis() - startAt
-                val progress = (elapsed.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-                onProgress(progress)
-
-                val spent = SystemClock.uptimeMillis() - frameStart
-                val remaining = intervalMs - spent
-                if (remaining > 8L && SystemClock.uptimeMillis() + remaining < endAt + intervalMs / 2) {
-                    delay(remaining)
+                currentCoroutineContext().ensureActive()
+                if (rawFrames.size < MIN_FRAMES) {
+                    error("捕获帧数不足（请确认 Root 权限正常）")
                 }
-            }
 
-            if (rawFrames.size < MIN_FRAMES) {
-                error("捕获帧数不足（请确认 Root 权限正常）")
-            }
-
-            val frames = ArrayList<CapturedFrame>(rawFrames.size)
-            for (i in rawFrames.indices) {
-                val (dims, pixels) = rawFrames[i]
-                val delayMs = if (i + 1 < rawTimestamps.size) {
-                    (rawTimestamps[i + 1] - rawTimestamps[i]).toInt().coerceIn(50, 600)
-                } else if (rawTimestamps.size >= 2) {
-                    (rawTimestamps.last() - rawTimestamps[rawTimestamps.lastIndex - 1]).toInt().coerceIn(60, 400)
-                } else {
-                    intervalMs.toInt()
+                val frames = ArrayList<CapturedFrame>(rawFrames.size)
+                for (i in rawFrames.indices) {
+                    val (dims, pixels) = rawFrames[i]
+                    val delayMs = if (i + 1 < rawTimestamps.size) {
+                        (rawTimestamps[i + 1] - rawTimestamps[i]).toInt().coerceIn(50, 600)
+                    } else if (rawTimestamps.size >= 2) {
+                        (rawTimestamps.last() - rawTimestamps[rawTimestamps.lastIndex - 1]).toInt().coerceIn(60, 400)
+                    } else {
+                        intervalMs.toInt()
+                    }
+                    frames += CapturedFrame(
+                        width = dims.first,
+                        height = dims.second,
+                        argbPixels = pixels,
+                        delayMs = delayMs
+                    )
                 }
-                frames += CapturedFrame(
-                    width = dims.first,
-                    height = dims.second,
-                    argbPixels = pixels,
-                    delayMs = delayMs
-                )
-            }
 
-            val gifFrames = deduplicateAndCheckMotion(frames)
-                ?: error("选中区域未检测到动态画面")
+                val gifFrames = deduplicateAndCheckMotion(frames)
+                    ?: error("选中区域未检测到动态画面")
 
-            val outDir = PortalBridgeProvider.captureDir(context)
-            PortalBridgeProvider.pruneOldCaptures(outDir)
-            val outFile = File(outDir, "rec_gif_${System.currentTimeMillis()}.gif")
-            val encoded = FileOutputStream(outFile).use { fos ->
-                SimpleGifEncoder.encode(gifFrames, fos, loopCount = 0)
+                currentCoroutineContext().ensureActive()
+                val outDir = PortalBridgeProvider.captureDir(context)
+                PortalBridgeProvider.pruneOldCaptures(outDir)
+                val outFile = File(outDir, "rec_gif_${System.currentTimeMillis()}.gif")
+                val encoded = FileOutputStream(outFile).use { fos ->
+                    SimpleGifEncoder.encode(gifFrames, fos, loopCount = 0)
+                }
+                if (!encoded || !outFile.isFile || outFile.length() <= 0L) {
+                    runCatching { outFile.delete() }
+                    error("GIF 编码失败")
+                }
+                onProgress(1f)
+                outFile
+            } finally {
+                cancelHandle?.dispose()
             }
-            if (!encoded || !outFile.isFile || outFile.length() <= 0L) {
-                runCatching { outFile.delete() }
-                error("GIF 编码失败")
-            }
-            onProgress(1f)
-            outFile
+            Result.success(file)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -337,6 +369,8 @@ object RegionGifRecorder {
         screenW: Int,
         screenH: Int,
         durationMs: Long,
+        cancelledFlag: AtomicBoolean,
+        activeProcRef: AtomicReference<Process?>,
         onProgress: (Float) -> Unit
     ): File? {
         val (recW, recH) = computeScreenrecordSize(screenW, screenH)
@@ -361,12 +395,22 @@ object RegionGifRecorder {
                     }
                 }
                 val ok = try {
-                    streamCommandOutputToFile(script, localMp4, (sec + 5).toLong(), MAX_MP4_BYTES)
+                    streamCommandOutputToFile(
+                        cmd = script,
+                        dest = localMp4,
+                        timeoutSec = (sec + 5).toLong(),
+                        maxBytes = MAX_MP4_BYTES,
+                        cancelledFlag = cancelledFlag,
+                        activeProcRef = activeProcRef,
+                        remoteTempPathForCleanup = remoteMp4
+                    )
                 } finally {
                     progressJob.cancel()
                 }
                 ok
             }
+            currentCoroutineContext().ensureActive()
+            if (isRecordingCancelled(cancelledFlag)) throw CancellationException("GIF recording cancelled")
             if (!recordOk || !localMp4.isFile || localMp4.length() < 4096L) return null
             onProgress(0.75f)
 
@@ -399,6 +443,8 @@ object RegionGifRecorder {
                     val batchSize = 8
                     var idx = 0
                     while (idx < totalFrames) {
+                        currentCoroutineContext().ensureActive()
+                        if (isRecordingCancelled(cancelledFlag)) throw CancellationException("GIF recording cancelled")
                         val end = minOf(totalFrames, idx + batchSize)
                         val needAny = (idx until end).any { it in selectedSet }
                         if (needAny) {
@@ -428,6 +474,8 @@ object RegionGifRecorder {
                     extracted.clear()
                     val sampleCount = 24
                     for (i in 0 until sampleCount) {
+                        currentCoroutineContext().ensureActive()
+                        if (isRecordingCancelled(cancelledFlag)) throw CancellationException("GIF recording cancelled")
                         val timeUs = ((i.toLong() * videoDurMs * 1000L) / sampleCount.toLong())
                         val bmp = runCatching {
                             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
@@ -442,6 +490,7 @@ object RegionGifRecorder {
                     }
                 }
 
+                currentCoroutineContext().ensureActive()
                 if (extracted.size < MIN_FRAMES) return null
                 val perFrameDelayMs = (videoDurMs.toFloat() / extracted.size.toFloat())
                     .roundToInt()
@@ -452,6 +501,7 @@ object RegionGifRecorder {
                 val gifFrames = deduplicateAndCheckMotion(frames)
                     ?: error("选中区域未检测到动态画面")
 
+                currentCoroutineContext().ensureActive()
                 onProgress(0.94f)
                 val outDir = PortalBridgeProvider.captureDir(context)
                 PortalBridgeProvider.pruneOldCaptures(outDir)
@@ -467,6 +517,8 @@ object RegionGifRecorder {
             } finally {
                 runCatching { retriever.release() }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (err: IllegalStateException) {
             throw err
         } catch (_: Throwable) {
@@ -510,14 +562,23 @@ object RegionGifRecorder {
         cmd: String,
         dest: File,
         timeoutSec: Long,
-        maxBytes: Long
+        maxBytes: Long,
+        cancelledFlag: AtomicBoolean,
+        activeProcRef: AtomicReference<Process?>,
+        remoteTempPathForCleanup: String? = null
     ): Boolean {
+        if (isRecordingCancelled(cancelledFlag)) return false
         var process: Process? = null
         return try {
             val proc = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(false)
                 .start()
             process = proc
+            activeProcRef.set(proc)
+            if (isRecordingCancelled(cancelledFlag)) {
+                runCatching { proc.destroyForcibly() }
+                return false
+            }
             val timedOut = AtomicBoolean(false)
             val killTask = watchdogExecutor.schedule({
                 timedOut.set(true)
@@ -528,7 +589,7 @@ object RegionGifRecorder {
                 val buf = ByteArray(16 * 1024)
                 FileOutputStream(dest).use { fos ->
                     proc.inputStream.use { input ->
-                        while (!timedOut.get()) {
+                        while (!timedOut.get() && !isRecordingCancelled(cancelledFlag)) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             total += n
@@ -537,15 +598,30 @@ object RegionGifRecorder {
                         }
                     }
                 }
+                if (isRecordingCancelled(cancelledFlag)) {
+                    runCatching { proc.destroyForcibly() }
+                    return false
+                }
                 val finished = proc.waitFor(1000, TimeUnit.MILLISECONDS)
-                !timedOut.get() && finished && proc.exitValue() == 0 && total > 0L
+                !timedOut.get() && !isRecordingCancelled(cancelledFlag) && finished && proc.exitValue() == 0 && total > 0L
             } finally {
                 killTask.cancel(false)
             }
         } catch (_: Throwable) {
             false
         } finally {
+            activeProcRef.compareAndSet(process, null)
             runCatching { process?.destroyForcibly() }
+            if (isRecordingCancelled(cancelledFlag) && !remoteTempPathForCleanup.isNullOrBlank()) {
+                watchdogExecutor.execute {
+                    runCatching {
+                        ProcessBuilder("su", "-c", "rm -f '$remoteTempPathForCleanup'")
+                            .redirectErrorStream(true)
+                            .start()
+                            .waitFor(2, TimeUnit.SECONDS)
+                    }
+                }
+            }
         }
     }
 

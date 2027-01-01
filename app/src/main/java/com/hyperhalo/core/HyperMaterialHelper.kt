@@ -128,6 +128,236 @@ object HyperMaterialHelper {
         BLUR_DISABLED("系统模糊已关闭")
     }
 
+    enum class EffectiveCardMaterial {
+        SOFT_GLASS,
+        LIGHT_FROSTED,
+        SOLID,
+        DARK_PILL
+    }
+
+    data class MediaBadgeStyle(
+        val background: Drawable,
+        val textColor: Int,
+        val shadowColor: Int
+    )
+
+    internal fun resolveEffectiveCardMaterial(
+        cardMaterialPref: String,
+        useHyperLightSfg: Boolean,
+        systemMode: SystemMaterialMode
+    ): EffectiveCardMaterial = when (PortalPrefs.normalizeCardBadgeMaterialMode(cardMaterialPref)) {
+        PortalPrefs.CARD_MATERIAL_SOFT_GLASS -> EffectiveCardMaterial.SOFT_GLASS
+        PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED -> EffectiveCardMaterial.LIGHT_FROSTED
+        PortalPrefs.CARD_MATERIAL_DARK_PILL -> EffectiveCardMaterial.DARK_PILL
+        else -> if (useHyperLightSfg) {
+            EffectiveCardMaterial.SOFT_GLASS
+        } else {
+            when (systemMode) {
+                SystemMaterialMode.SOFT_GLASS -> EffectiveCardMaterial.SOFT_GLASS
+                SystemMaterialMode.LIGHT_FROSTED -> EffectiveCardMaterial.LIGHT_FROSTED
+                SystemMaterialMode.BLUR_DISABLED -> EffectiveCardMaterial.SOLID
+            }
+        }
+    }
+
+    private class OpticalCardRimDrawable(
+        private val cornerRadiusPx: Float,
+        private val isDark: Boolean,
+        private val density: Float,
+        private val topAlpha: Int,
+        private val midAlpha: Int,
+        private val bottomAlpha: Int,
+        private val strokeDp: Float,
+        private val contourAlpha: Int
+    ) : Drawable() {
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (strokeDp * density).coerceAtLeast(1.5f)
+        }
+        private val contourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (0.5f * density).coerceAtLeast(1f)
+            color = Color.argb(contourAlpha, if (isDark) 0 else 20, if (isDark) 0 else 23, if (isDark) 0 else 31)
+        }
+        private val rimRect = RectF()
+        private val contourRect = RectF()
+
+        override fun onBoundsChange(bounds: android.graphics.Rect) {
+            super.onBoundsChange(bounds)
+            val w = bounds.width().toFloat()
+            val h = bounds.height().toFloat()
+            if (w <= 0f || h <= 0f) return
+            val inset = rimPaint.strokeWidth * 0.5f
+            rimRect.set(inset, inset, w - inset, h - inset)
+            val cInset = contourPaint.strokeWidth * 0.5f
+            contourRect.set(cInset, cInset, w - cInset, h - cInset)
+            rimPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(
+                    Color.argb(topAlpha, 255, 255, 255),
+                    Color.argb(midAlpha, 255, 255, 255),
+                    Color.argb(bottomAlpha, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+
+        override fun draw(canvas: Canvas) {
+            val w = rimRect.width()
+            val h = rimRect.height()
+            if (w <= 0f || h <= 0f) return
+            val maxR = minOf(bounds.width(), bounds.height()) / 2f
+            val r = (cornerRadiusPx - rimPaint.strokeWidth * 0.5f).coerceIn(0f, maxR)
+            canvas.drawRoundRect(rimRect, r, r, rimPaint)
+            if (contourAlpha > 0) {
+                val cr = (cornerRadiusPx - contourPaint.strokeWidth * 0.5f).coerceIn(0f, maxR)
+                canvas.drawRoundRect(contourRect, cr, cr, contourPaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            val clamped = alpha.coerceIn(0, 255)
+            rimPaint.alpha = clamped
+            contourPaint.alpha = (contourAlpha * (clamped / 255f)).roundToInt()
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            rimPaint.colorFilter = colorFilter
+            contourPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    fun createMediaBadgeStyle(
+        context: Context,
+        cornerRadiusPx: Float,
+        isDark: Boolean
+    ): MediaBadgeStyle {
+        val settings = PortalPrefs.settings.value
+        val sysMode = resolveSystemMaterialMode(context)
+        val effective = resolveEffectiveCardMaterial(
+            cardMaterialPref = settings.cardBadgeMaterialMode,
+            useHyperLightSfg = settings.useHyperLightSfg,
+            systemMode = sysMode
+        )
+        val density = context.resources.displayMetrics.density
+        return when (effective) {
+            EffectiveCardMaterial.SOFT_GLASS -> {
+                val sfg = getSfgSnapshot(context)
+                val sfgActive = sfg.connected && sfg.softGlassEnabled
+                val params42 = buildMiGlassParams(sfg)
+                MediaBadgeStyle(
+                    background = SoftGlassOpticalDrawable(
+                        cornerRadiusPx = cornerRadiusPx,
+                        isDark = isDark,
+                        params42 = params42,
+                        sfgActive = sfgActive,
+                        unifyEnabled = sfg.unifyEnabled,
+                        offsetSidePanel = sfg.offsetSidePanel,
+                        density = density,
+                        surfaceStyle = GlassSurfaceStyle.READABLE_PANEL
+                    ),
+                    textColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR,
+                    shadowColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
+                )
+            }
+            EffectiveCardMaterial.LIGHT_FROSTED -> MediaBadgeStyle(
+                background = SystemLightFrostedDrawable(
+                    cornerRadiusPx = cornerRadiusPx,
+                    isDark = isDark,
+                    density = density,
+                    surfaceStyle = GlassSurfaceStyle.READABLE_PANEL
+                ),
+                textColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR,
+                shadowColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_SHADOW else BackdropContrastResolver.DARK_TEXT_SHADOW
+            )
+            EffectiveCardMaterial.SOLID -> MediaBadgeStyle(
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = cornerRadiusPx
+                    setColor(Color.parseColor(if (isDark) "#E61D222B" else "#EBFFFFFF"))
+                    setStroke((0.8f * density).roundToInt().coerceAtLeast(1), Color.parseColor(if (isDark) "#38FFFFFF" else "#22000000"))
+                },
+                textColor = if (isDark) BackdropContrastResolver.LIGHT_TEXT_COLOR else BackdropContrastResolver.DARK_TEXT_COLOR,
+                shadowColor = Color.TRANSPARENT
+            )
+            EffectiveCardMaterial.DARK_PILL -> MediaBadgeStyle(
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = cornerRadiusPx
+                    setColor(Color.parseColor("#88000000"))
+                    setStroke((1f * density).roundToInt().coerceAtLeast(1), Color.parseColor("#44FFFFFF"))
+                },
+                textColor = Color.WHITE,
+                shadowColor = Color.parseColor("#66000000")
+            )
+        }
+    }
+
+    fun createCardBorderDrawable(
+        context: Context,
+        cornerRadiusPx: Float,
+        isDark: Boolean
+    ): Drawable {
+        val settings = PortalPrefs.settings.value
+        val sysMode = resolveSystemMaterialMode(context)
+        val effective = resolveEffectiveCardMaterial(
+            cardMaterialPref = settings.cardBadgeMaterialMode,
+            useHyperLightSfg = settings.useHyperLightSfg,
+            systemMode = sysMode
+        )
+        val density = context.resources.displayMetrics.density
+        return when (effective) {
+            EffectiveCardMaterial.SOFT_GLASS -> {
+                val sfg = getSfgSnapshot(context)
+                val params42 = buildMiGlassParams(sfg)
+                val dirScale = (params42[28].coerceIn(0.2f, 3.0f) / 1.4f).coerceIn(0.45f, 1.5f)
+                val oppScale = (params42[29].coerceIn(0.1f, 2.0f) / 0.7f).coerceIn(0.45f, 1.4f)
+                OpticalCardRimDrawable(
+                    cornerRadiusPx = cornerRadiusPx,
+                    isDark = isDark,
+                    density = density,
+                    topAlpha = ((if (isDark) 0xA8 else 0xD8) * dirScale).roundToInt().coerceIn(80, 235),
+                    midAlpha = ((if (isDark) 0x3C else 0x5A) * dirScale).roundToInt().coerceIn(28, 128),
+                    bottomAlpha = ((if (isDark) 0x6A else 0x98) * oppScale).roundToInt().coerceIn(48, 180),
+                    strokeDp = 1.5f,
+                    contourAlpha = if (isDark) 0x26 else 0x16
+                )
+            }
+            EffectiveCardMaterial.LIGHT_FROSTED -> OpticalCardRimDrawable(
+                cornerRadiusPx = cornerRadiusPx,
+                isDark = isDark,
+                density = density,
+                topAlpha = if (isDark) 0x96 else 0xE6,
+                midAlpha = if (isDark) 0x36 else 0x6E,
+                bottomAlpha = if (isDark) 0x5E else 0xA4,
+                strokeDp = 1.5f,
+                contourAlpha = if (isDark) 0x2C else 0x18
+            )
+            EffectiveCardMaterial.SOLID -> GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = cornerRadiusPx
+                setStroke(
+                    (1.5f * density).roundToInt().coerceAtLeast(1),
+                    Color.parseColor(if (isDark) "#55FFFFFF" else "#26000000")
+                )
+            }
+            EffectiveCardMaterial.DARK_PILL -> GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = cornerRadiusPx
+                setStroke(
+                    (2f * density).roundToInt().coerceAtLeast(1),
+                    Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF")
+                )
+            }
+        }
+    }
+
     private data class TrackedWindow(
         val windowRef: WeakReference<Window>,
         val cornerRadiusPx: Float,

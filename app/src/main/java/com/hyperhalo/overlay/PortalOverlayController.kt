@@ -107,6 +107,7 @@ import com.hyperhalo.core.TransferStationStore
 import com.hyperhalo.ui.BuiltInRuleIcons
 import com.hyperhalo.xposed.ContentCaptureHook
 import com.hyperhalo.xposed.SystemServerHook
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -252,7 +253,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var ocrJob: Job? = null
     private var qqCacheUpgradeJob: Job? = null
     private var gifRecordJob: Job? = null
-    private var gifRecordIndicatorView: View? = null
+    private var gifRecordIndicatorView: GifRecordAuroraIndicatorView? = null
+    private var gifRecordControlView: GifRecordControlPillView? = null
+    private var gifRecordAuroraAnimator: ValueAnimator? = null
     private var screenRegionCaptureController: ScreenRegionCaptureController? = null
     private var lastOverlayBackInterceptActive: Boolean = false
     private var activePortalPayloadType: PayloadType? = null
@@ -378,6 +381,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var chargingView: GlowHaloView? = null
     private var chargingAnimator: ValueAnimator? = null
     private var activeChargingPayload: PortalPayload? = null
+    private var activeChargingHasLockedRect: Boolean = false
     private var isCharging = false
     private var activePortalUpgradeHandler: ((PayloadType, String) -> Unit)? = null
     private var activePortalSourcePkg: String = ""
@@ -2247,6 +2251,55 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         if (!openBigBangDirectly && payload.requireCharge && overrideSide == null && !forceSmartHold) {
+            val existingCharging = activeChargingPayload
+            if (isCharging && existingCharging != null) {
+                val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
+                val incomingHasValidRect = hasValidNonOversizedContentRect(
+                    contentLeft = payload.contentLeft,
+                    contentTop = payload.contentTop,
+                    contentRight = payload.contentRight,
+                    contentBottom = payload.contentBottom,
+                    screenW = metrics.width,
+                    screenH = metrics.height,
+                    minWidthPx = dp(24),
+                    minHeightPx = dp(20),
+                    edgeMarginPx = dp(2)
+                )
+                val sameSession = shouldUpgradeSessionMatch(
+                    activeSourcePkg = existingCharging.sourcePackage,
+                    activeTouchX = existingCharging.touchX,
+                    activeTouchY = existingCharging.touchY,
+                    upgradeSourcePkg = payload.sourcePackage,
+                    upgradeTouchX = payload.touchX,
+                    upgradeTouchY = payload.touchY,
+                    maxDistancePx = dp(72).toFloat()
+                )
+                if (resolveChargingRestartDecision(
+                        isCurrentlyCharging = isCharging,
+                        activeHasLockedRect = activeChargingHasLockedRect,
+                        isSameSession = sameSession,
+                        incomingHasValidRect = incomingHasValidRect
+                    ) == ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD
+                ) {
+                    val incomingFile = payload.imagePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    val acceptIncomingImage = incomingFile != null && incomingFile.isFile && incomingFile.length() > 0L && (
+                        existingCharging.imagePath.isNullOrBlank() ||
+                            isStrictlyBetterImageFile(existingCharging.imagePath, incomingFile)
+                        )
+                    activeChargingPayload = mergeChargingPayload(
+                        active = existingCharging,
+                        incoming = payload,
+                        activeHasLockedRect = activeChargingHasLockedRect,
+                        incomingHasValidRect = incomingHasValidRect,
+                        acceptIncomingImage = acceptIncomingImage
+                    )
+                    DiagnosticLogger.i(
+                        "PortalOverlay",
+                        "kept locked charging halo and merged payload pkg=${payload.sourcePackage} type=${activeChargingPayload?.type}"
+                    )
+                    return
+                }
+            }
             startChargingSequence(payload)
             return
         }
@@ -2271,19 +2324,19 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val metrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
         val screenW = metrics.width
         val screenH = metrics.height
-        val hasRawRect = payload.contentLeft >= 0 && payload.contentTop >= 0 &&
-            payload.contentRight > payload.contentLeft && payload.contentBottom > payload.contentTop
-        val rawW = if (hasRawRect) payload.contentRight - payload.contentLeft else 0
-        val rawH = if (hasRawRect) payload.contentBottom - payload.contentTop else 0
+        val hasLockedRect = hasValidNonOversizedContentRect(
+            contentLeft = payload.contentLeft,
+            contentTop = payload.contentTop,
+            contentRight = payload.contentRight,
+            contentBottom = payload.contentBottom,
+            screenW = screenW,
+            screenH = screenH,
+            minWidthPx = dp(24),
+            minHeightPx = dp(20),
+            edgeMarginPx = dp(2)
+        )
 
-        val isFullScreenContainer = isOversizedContainerRect(rawW, rawH, screenW, screenH, dp(2))
-
-        val (rect, haloCornerRadius) = if (
-            hasRawRect &&
-            !isFullScreenContainer &&
-            rawW >= dp(24) &&
-            rawH >= dp(20)
-        ) {
+        val (rect, haloCornerRadius) = if (hasLockedRect) {
             val left = payload.contentLeft.coerceIn(dp(2), (screenW - dp(26)).coerceAtLeast(dp(2)))
             val top = payload.contentTop.coerceIn(dp(24), (screenH - dp(26)).coerceAtLeast(dp(24)))
             val right = payload.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
@@ -2333,6 +2386,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         chargingView = glowView
         activeChargingPayload = payload
+        activeChargingHasLockedRect = hasLockedRect
         isCharging = true
         installOverlaySystemGuards(payload.sourcePackage)
 
@@ -2408,6 +2462,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         }
                         val finalPayload = (activeChargingPayload ?: payload).copy(requireCharge = false)
                         activeChargingPayload = null
+                        activeChargingHasLockedRect = false
                         showPortalNow(finalPayload, overrideSide = null, fromLiveCharge = true)
                     }
                 }
@@ -2914,6 +2969,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
     private fun cancelChargingSequence(fadeOut: Boolean) {
         activeChargingPayload = null
+        activeChargingHasLockedRect = false
         if (!isCharging && chargingView == null && chargingAnimator == null) return
         isCharging = false
         activePointerCallback = null
@@ -6729,7 +6785,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         return targetW to targetH
     }
 
-    private fun attachMediaBadgeIfNeeded(cardView: View, label: String, badgeTag: String) {
+    private fun attachMediaBadgeIfNeeded(
+        cardView: View,
+        label: String,
+        badgeTag: String,
+        isDark: Boolean = isSystemDarkMode()
+    ) {
         val host = cardView as? ViewGroup ?: return
         val conflictingTag = when (badgeTag) {
             BADGE_TAG_LIVE_PHOTO -> BADGE_TAG_GIF
@@ -6739,20 +6800,24 @@ class PortalOverlayController private constructor(private val appContext: Contex
         if (conflictingTag != null) {
             host.findViewWithTag<View>(conflictingTag)?.let { host.removeView(it) }
         }
-        if (host.findViewWithTag<View>(badgeTag) != null) return
+        val style = HyperMaterialHelper.createMediaBadgeStyle(appContext, dp(10).toFloat(), isDark)
+        val existing = host.findViewWithTag<TextView>(badgeTag)
+        if (existing != null) {
+            existing.text = label
+            existing.background = style.background
+            existing.setTextColor(style.textColor)
+            existing.setShadowLayer(dp(2).toFloat(), 0f, 0f, style.shadowColor)
+            return
+        }
         val badge = TextView(appContext).apply {
             tag = badgeTag
             text = label
-            setTextColor(Color.WHITE)
+            setTextColor(style.textColor)
+            setShadowLayer(dp(2).toFloat(), 0f, 0f, style.shadowColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(7), dp(2), dp(7), dp(2))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#88000000"))
-                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
-            }
+            background = style.background
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -6765,12 +6830,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
         host.addView(badge)
     }
 
-    private fun attachLivePhotoBadgeIfNeeded(cardView: View) {
-        attachMediaBadgeIfNeeded(cardView, label = "实况", badgeTag = BADGE_TAG_LIVE_PHOTO)
+    private fun attachLivePhotoBadgeIfNeeded(cardView: View, isDark: Boolean = isSystemDarkMode()) {
+        attachMediaBadgeIfNeeded(cardView, label = "实况", badgeTag = BADGE_TAG_LIVE_PHOTO, isDark = isDark)
     }
 
-    private fun attachGifBadgeIfNeeded(cardView: View) {
-        attachMediaBadgeIfNeeded(cardView, label = "GIF", badgeTag = BADGE_TAG_GIF)
+    private fun attachGifBadgeIfNeeded(cardView: View, isDark: Boolean = isSystemDarkMode()) {
+        attachMediaBadgeIfNeeded(cardView, label = "GIF", badgeTag = BADGE_TAG_GIF, isDark = isDark)
     }
 
     private fun buildLiftedPayloadView(payload: PortalPayload, isDark: Boolean): LiftedPayloadViews {
@@ -6795,8 +6860,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             val fileName = imagePath.substringAfterLast('/').substringAfterLast('\\')
             when (resolveMediaBadgeTag(payload.type, fileName)) {
-                BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView)
-                BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView)
+                BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView, isDark = isDark)
+                BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView, isDark = isDark)
             }
 
             val sessionTok = overlaySessionToken
@@ -6836,7 +6901,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     animDrawable.start()
                     imgView.background = null
                     imgView.setImageDrawable(animDrawable)
-                    attachGifBadgeIfNeeded(views.cardView)
+                    attachGifBadgeIfNeeded(views.cardView, isDark = isDark)
                     decodedW = rawW
                     decodedH = rawH
                 } else if (thumbBitmap != null && !thumbBitmap.isRecycled) {
@@ -6852,8 +6917,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             isAnimatedFormat = fmt.isAnimated
                         )
                     ) {
-                        BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView)
-                        BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView)
+                        BADGE_TAG_LIVE_PHOTO -> attachLivePhotoBadgeIfNeeded(views.cardView, isDark = isDark)
+                        BADGE_TAG_GIF -> attachGifBadgeIfNeeded(views.cardView, isDark = isDark)
                     }
                 } else {
                     return@launch
@@ -7003,11 +7068,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 setColor(Color.TRANSPARENT)
                 cornerRadius = frameRadius
             }
-            foreground = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                cornerRadius = frameRadius
-                setStroke(dp(2), Color.parseColor(if (isDark) "#66FFFFFF" else "#CCFFFFFF"))
-            }
+            foreground = HyperMaterialHelper.createCardBorderDrawable(appContext, frameRadius, isDark)
             elevation = dp(7).toFloat()
             clipChildren = false
             clipToPadding = false
@@ -7468,15 +7529,37 @@ class PortalOverlayController private constructor(private val appContext: Contex
     }
 
     private fun removeGifRecordIndicator() {
-        val view = gifRecordIndicatorView ?: return
+        gifRecordAuroraAnimator?.cancel()
+        gifRecordAuroraAnimator = null
+        val indicator = gifRecordIndicatorView
         gifRecordIndicatorView = null
-        runCatching { windowManager?.removeView(view) }
+        if (indicator != null) {
+            runCatching { windowManager?.removeView(indicator) }
+        }
+        val control = gifRecordControlView
+        gifRecordControlView = null
+        if (control != null) {
+            runCatching { windowManager?.removeView(control) }
+        }
+    }
+
+    private fun cancelRegionGifRecording(userInitiated: Boolean) {
+        val job = gifRecordJob
+        gifRecordJob = null
+        val hadActive = job?.isActive == true || gifRecordIndicatorView != null || gifRecordControlView != null
+        job?.cancel()
+        removeGifRecordIndicator()
+        if (hadActive) {
+            syncOverlayBackInterceptState()
+            if (userInitiated) {
+                SystemToastHelper.show(appContext, "已取消动图录制")
+            }
+        }
     }
 
     private fun startRegionGifRecording(screenRect: Rect, sourcePkg: String) {
         val wm = windowManager ?: return
-        gifRecordJob?.cancel()
-        removeGifRecordIndicator()
+        cancelRegionGifRecording(userInitiated = false)
 
         val metrics = OverlayDesignTokens.getSafeScreenMetrics(wm, appContext.resources)
         val screenW = metrics.width
@@ -7492,68 +7575,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             return
         }
 
-        // Indicator draws strictly OUTSIDE safeRect so it never pollutes captured GIF pixels.
-        var progressFrac = 0f
-        val indicator = object : View(appContext) {
-            private val framePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = dp(2).toFloat()
-                color = 0xEEFF5252.toInt()
-            }
-            private val pillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = 0xD91A1C22.toInt()
-            }
-            private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = 0x44FFFFFF
-            }
-            private val barPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = 0xFFFF5252.toInt()
-            }
-            private val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xF5FFFFFF.toInt()
-                textSize = dp(11).toFloat()
-                textAlign = android.graphics.Paint.Align.CENTER
-                isFakeBoldText = true
-            }
-            private val frameRect = android.graphics.RectF()
-            private val pillRect = android.graphics.RectF()
-            private val barRect = android.graphics.RectF()
-
-            override fun onDraw(canvas: android.graphics.Canvas) {
-                val outset = dp(3).toFloat()
-                frameRect.set(
-                    (safeRect.left - outset).coerceAtLeast(1f),
-                    (safeRect.top - outset).coerceAtLeast(1f),
-                    (safeRect.right + outset).coerceAtMost(width - 1f),
-                    (safeRect.bottom + outset).coerceAtMost(height - 1f)
-                )
-                canvas.drawRoundRect(frameRect, dp(10).toFloat(), dp(10).toFloat(), framePaint)
-
-                val pillW = dp(98).toFloat()
-                val pillH = dp(26).toFloat()
-                val gap = dp(8).toFloat()
-                val px = (frameRect.centerX() - pillW * 0.5f).coerceIn(dp(8).toFloat(), (width - pillW - dp(8)).coerceAtLeast(dp(8).toFloat()))
-                val py = if (frameRect.top - gap - pillH >= dp(24)) {
-                    frameRect.top - gap - pillH
-                } else {
-                    (frameRect.bottom + gap).coerceAtMost(height - pillH - dp(24))
-                }
-                pillRect.set(px, py, px + pillW, py + pillH)
-                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, pillPaint)
-                canvas.drawText("录制动图中…", pillRect.centerX(), pillRect.top + dp(14).toFloat(), textPaint)
-                val barLeft = pillRect.left + dp(12).toFloat()
-                val barRight = pillRect.right - dp(12).toFloat()
-                val barTop = pillRect.bottom - dp(5).toFloat()
-                barRect.set(barLeft, barTop, barRight, barTop + dp(2).toFloat())
-                canvas.drawRoundRect(barRect, dp(2).toFloat(), dp(2).toFloat(), trackPaint)
-                barRect.right = barLeft + (barRight - barLeft) * progressFrac.coerceIn(0f, 1f)
-                canvas.drawRoundRect(barRect, dp(2).toFloat(), dp(2).toFloat(), barPaint)
-            }
-        }
-        val lp = WindowManager.LayoutParams(
+        val isDark = isSystemDarkMode()
+        val indicator = GifRecordAuroraIndicatorView(appContext, safeRect)
+        val indicatorLp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -7567,54 +7591,118 @@ class PortalOverlayController private constructor(private val appContext: Contex
             gravity = Gravity.TOP or Gravity.START
         }
 
-        gifRecordJob = controllerScope.launch {
-            delay(140)
-            runCatching {
-                wm.addView(indicator, lp)
-                gifRecordIndicatorView = indicator
-            }
-            val result = RegionGifRecorder.recordRegionToGif(
-                context = appContext,
-                screenRect = safeRect,
-                screenWidth = screenW,
-                screenHeight = screenH,
-                onProgress = { p ->
-                    mainHandler.post {
-                        progressFrac = p
-                        indicator.invalidate()
+        val controlPill = GifRecordControlPillView(
+            context = appContext,
+            isDark = isDark,
+            onCancelClick = { cancelRegionGifRecording(userInitiated = true) }
+        )
+        val estPillW = dp(152)
+        val estPillH = dp(34)
+        val pillBounds = computeGifRecordControlPillRect(
+            safeLeft = safeRect.left,
+            safeTop = safeRect.top,
+            safeRight = safeRect.right,
+            safeBottom = safeRect.bottom,
+            screenW = screenW,
+            screenH = screenH,
+            pillW = estPillW,
+            pillH = estPillH,
+            bottomGlowGapPx = dp(14),
+            topGapPx = dp(12),
+            marginPx = dp(12)
+        )
+        val controlLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            OverlayDesignTokens.configureEdgeToEdgeWindow(this)
+            gravity = Gravity.TOP or Gravity.START
+            x = pillBounds[0]
+            y = pillBounds[1]
+        }
+
+        val job = controllerScope.launch {
+            try {
+                delay(140)
+                runCatching {
+                    wm.addView(indicator, indicatorLp)
+                    gifRecordIndicatorView = indicator
+                }
+                runCatching {
+                    wm.addView(controlPill, controlLp)
+                    gifRecordControlView = controlPill
+                }
+                gifRecordAuroraAnimator = ValueAnimator.ofFloat(0f, 100f).apply {
+                    duration = 100_000L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = android.view.animation.LinearInterpolator()
+                    addUpdateListener { anim ->
+                        indicator.auroraPhaseSec = anim.animatedValue as Float
                     }
+                    start()
                 }
-            )
-            removeGifRecordIndicator()
-            result.onSuccess { gifFile ->
-                val preferredSide = when (PortalPrefs.settings.value.defaultDockSide) {
-                    "LEFT" -> PortalSide.LEFT
-                    else -> PortalSide.RIGHT
-                }
-                showPortal(
-                    PortalPayload(
-                        type = PayloadType.GIF,
-                        text = "",
-                        imagePath = gifFile.absolutePath,
-                        sourcePackage = sourcePkg,
-                        preferredSide = preferredSide,
-                        contentLeft = safeRect.left,
-                        contentTop = safeRect.top,
-                        contentRight = safeRect.right,
-                        contentBottom = safeRect.bottom,
-                        requireCharge = false
-                    ),
-                    overrideSide = null,
-                    startPointerSession = false,
-                    suppressDismissPopup = true
+                syncOverlayBackInterceptState(forceActive = true)
+
+                val result = RegionGifRecorder.recordRegionToGif(
+                    context = appContext,
+                    screenRect = safeRect,
+                    screenWidth = screenW,
+                    screenHeight = screenH,
+                    onProgress = { p ->
+                        mainHandler.post {
+                            indicator.progressFrac = p
+                            controlPill.setProgress(p)
+                        }
+                    }
                 )
-            }.onFailure { err ->
-                SystemToastHelper.show(appContext, "录转动图失败：${err.message ?: "请检查 Root 权限"}")
+                removeGifRecordIndicator()
+                gifRecordJob = null
+                syncOverlayBackInterceptState()
+                result.onSuccess { gifFile ->
+                    val preferredSide = when (PortalPrefs.settings.value.defaultDockSide) {
+                        "LEFT" -> PortalSide.LEFT
+                        else -> PortalSide.RIGHT
+                    }
+                    showPortal(
+                        PortalPayload(
+                            type = PayloadType.GIF,
+                            text = "",
+                            imagePath = gifFile.absolutePath,
+                            sourcePackage = sourcePkg,
+                            preferredSide = preferredSide,
+                            contentLeft = safeRect.left,
+                            contentTop = safeRect.top,
+                            contentRight = safeRect.right,
+                            contentBottom = safeRect.bottom,
+                            requireCharge = false
+                        ),
+                        overrideSide = null,
+                        startPointerSession = false,
+                        suppressDismissPopup = true
+                    )
+                }.onFailure { err ->
+                    SystemToastHelper.show(appContext, "录转动图失败：${err.message ?: "请检查 Root 权限"}")
+                }
+            } catch (_: CancellationException) {
+                removeGifRecordIndicator()
+                gifRecordJob = null
+                syncOverlayBackInterceptState()
             }
         }
+        gifRecordJob = job
+        syncOverlayBackInterceptState(forceActive = true)
     }
 
     fun handleSystemBackPress(): Boolean {
+        if (gifRecordJob?.isActive == true) {
+            cancelRegionGifRecording(userInitiated = true)
+            return true
+        }
         val region = screenRegionCaptureController
         if (region != null && region.isShowing) {
             region.dismissAnimatedFromBack()
@@ -7647,7 +7735,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
         } == true
         val active = forceActive ?: (
             !dismissing && (
-                screenRegionCaptureController?.isShowing == true ||
+                gifRecordJob?.isActive == true ||
+                    screenRegionCaptureController?.isShowing == true ||
                     backdropTouchable ||
                     bigBangController != null ||
                     transferStationController.isPanelOpen
@@ -7740,6 +7829,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             cachedBackdropUptimeMs = 0L
         }
         cancelChargingSequence(fadeOut = false)
+        cancelRegionGifRecording(userInitiated = false)
         activeAutoScrollStop?.invoke()
         activeAutoScrollStop = null
         activeSecondarySwipeRouter?.let { router ->
@@ -7928,6 +8018,119 @@ class PortalOverlayController private constructor(private val appContext: Contex
     companion object {
         internal const val BADGE_TAG_LIVE_PHOTO = "live_photo_badge"
         internal const val BADGE_TAG_GIF = "gif_badge"
+
+        internal enum class ChargingRestartDecision {
+            START_NEW,
+            KEEP_AND_MERGE_PAYLOAD
+        }
+
+        internal fun hasValidNonOversizedContentRect(
+            contentLeft: Int,
+            contentTop: Int,
+            contentRight: Int,
+            contentBottom: Int,
+            screenW: Int,
+            screenH: Int,
+            minWidthPx: Int,
+            minHeightPx: Int,
+            edgeMarginPx: Int
+        ): Boolean {
+            if (contentLeft < 0 || contentTop < 0 || contentRight <= contentLeft || contentBottom <= contentTop) {
+                return false
+            }
+            val rawW = contentRight - contentLeft
+            val rawH = contentBottom - contentTop
+            if (rawW < minWidthPx || rawH < minHeightPx) return false
+            return !isOversizedContainerRect(rawW, rawH, screenW, screenH, edgeMarginPx)
+        }
+
+        internal fun resolveChargingRestartDecision(
+            isCurrentlyCharging: Boolean,
+            activeHasLockedRect: Boolean,
+            isSameSession: Boolean,
+            incomingHasValidRect: Boolean
+        ): ChargingRestartDecision {
+            if (!isCurrentlyCharging || !isSameSession) {
+                return ChargingRestartDecision.START_NEW
+            }
+            if (activeHasLockedRect) {
+                return ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD
+            }
+            return if (incomingHasValidRect) {
+                ChargingRestartDecision.START_NEW
+            } else {
+                ChargingRestartDecision.KEEP_AND_MERGE_PAYLOAD
+            }
+        }
+
+        private fun payloadTypePriority(type: PayloadType): Int = when (type) {
+            PayloadType.LIVE_PHOTO -> 4
+            PayloadType.GIF -> 3
+            PayloadType.IMAGE, PayloadType.SCREENSHOT -> 2
+            PayloadType.TEXT, PayloadType.LINK -> 1
+        }
+
+        internal fun mergeChargingPayload(
+            active: PortalPayload,
+            incoming: PortalPayload,
+            activeHasLockedRect: Boolean,
+            incomingHasValidRect: Boolean,
+            acceptIncomingImage: Boolean
+        ): PortalPayload {
+            val activePrio = payloadTypePriority(active.type)
+            val incomingPrio = payloadTypePriority(incoming.type)
+            val incomingHasMedia = !incoming.imagePath.isNullOrBlank()
+            val shouldUpgradeMedia = when {
+                incomingPrio > activePrio && incomingHasMedia -> true
+                incomingPrio == activePrio && incomingPrio >= 2 && incomingHasMedia &&
+                    (active.imagePath.isNullOrBlank() || acceptIncomingImage) -> true
+                else -> false
+            }
+            val keepActiveBounds = activeHasLockedRect || !incomingHasValidRect
+            return active.copy(
+                type = if (shouldUpgradeMedia) incoming.type else active.type,
+                imagePath = if (shouldUpgradeMedia) incoming.imagePath else active.imagePath,
+                text = if (active.text.isBlank() && incoming.text.isNotBlank()) incoming.text else active.text,
+                contentLeft = if (keepActiveBounds) active.contentLeft else incoming.contentLeft,
+                contentTop = if (keepActiveBounds) active.contentTop else incoming.contentTop,
+                contentRight = if (keepActiveBounds) active.contentRight else incoming.contentRight,
+                contentBottom = if (keepActiveBounds) active.contentBottom else incoming.contentBottom
+            )
+        }
+
+        internal fun computeGifRecordControlPillRect(
+            safeLeft: Int,
+            safeTop: Int,
+            safeRight: Int,
+            safeBottom: Int,
+            screenW: Int,
+            screenH: Int,
+            pillW: Int,
+            pillH: Int,
+            bottomGlowGapPx: Int,
+            topGapPx: Int,
+            marginPx: Int
+        ): IntArray {
+            val maxLeft = (screenW - pillW - marginPx).coerceAtLeast(marginPx)
+            val centeredLeft = ((safeLeft + safeRight) / 2) - (pillW / 2)
+            val clampedLeft = centeredLeft.coerceIn(marginPx, maxLeft)
+            val belowTop = safeBottom + bottomGlowGapPx
+            val aboveTop = safeTop - topGapPx - pillH
+            val top = when {
+                belowTop + pillH <= screenH - marginPx -> belowTop
+                aboveTop >= marginPx -> aboveTop
+                else -> {
+                    val spaceBelow = (screenH - marginPx) - safeBottom
+                    val spaceAbove = safeTop - marginPx
+                    if (spaceBelow >= spaceAbove) {
+                        (screenH - marginPx - pillH).coerceAtLeast(marginPx)
+                    } else {
+                        marginPx
+                    }
+                }
+            }
+            return intArrayOf(clampedLeft, top, clampedLeft + pillW, top + pillH)
+        }
 
         internal fun resolveMediaBadgeTag(
             payloadType: PayloadType,

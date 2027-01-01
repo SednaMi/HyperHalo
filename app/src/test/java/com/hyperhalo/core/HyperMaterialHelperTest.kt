@@ -250,4 +250,44 @@ class HyperMaterialHelperTest {
         // Clock going backwards must not serve a stale value.
         assertEquals(false, HyperMaterialHelper.isSystemModeCacheValid(true, 500L, 100L))
     }
+
+    @Test
+    fun resolveEffectiveCardMaterial_handlesExplicitAndFollowModes() {
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.SOFT_GLASS,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_FOLLOW, true, HyperMaterialHelper.SystemMaterialMode.LIGHT_FROSTED
+            )
+        )
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.LIGHT_FROSTED,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_FOLLOW, false, HyperMaterialHelper.SystemMaterialMode.LIGHT_FROSTED
+            )
+        )
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.SOLID,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_FOLLOW, false, HyperMaterialHelper.SystemMaterialMode.BLUR_DISABLED
+            )
+        )
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.SOFT_GLASS,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_SOFT_GLASS, false, HyperMaterialHelper.SystemMaterialMode.BLUR_DISABLED
+            )
+        )
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.LIGHT_FROSTED,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_LIGHT_FROSTED, true, HyperMaterialHelper.SystemMaterialMode.SOFT_GLASS
+            )
+        )
+        assertEquals(
+            HyperMaterialHelper.EffectiveCardMaterial.DARK_PILL,
+            HyperMaterialHelper.resolveEffectiveCardMaterial(
+                PortalPrefs.CARD_MATERIAL_DARK_PILL, true, HyperMaterialHelper.SystemMaterialMode.SOFT_GLASS
+            )
+        )
+    }
 }

@@ -44,19 +44,19 @@
 - **修复内容**：[`PortalContentFilter.kt`](../app/src/main/java/com/hyperhalo/core/PortalContentFilter.kt) 新增 `isDouyinFullscreenEdgeSpeedZone`；[`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 在 `ACTION_DOWN` 和 `ACTION_MOVE` 中检测抖音全屏侧边加速区与相邻/祖先视频 Surface，禁止调度大图长按抢占；同时新增 `isEffectivelyEmptyBitmapPixels` / `isEffectivelyEmptyBitmap` 在 `writeRawBitmapViaBridge` 写入前拦截全透明与纯色空图。
 
 ### `[P2]` 修复抖音 GIF 图抓取
-- **状态**：`[ ]` 待处理（2026-12-31 Dennis 记录）
-- **反馈现象**：抖音 GIF 图抓取不正常，需修复（具体场景待真机复现补充：评论区 GIF / 表情等）。
-- **待排查**：与「动图抓取增强（酷安 / 小红书 / 抖音 & 抖音极速版）」一条相关，该项仍为 `[~]` 待真机验证；需确认抖音 GIF 是抓不到、抓成静态图，还是抓到的不是原图，再针对性修复。
+- **状态**：`[x]` 已修复（2027-01-01，待真机复核）
+- **反馈现象**：抖音 GIF 图抓取不正常，需修复（评论区 GIF / 聊天表情等）。
+- **修复内容**：[`AnimatedMediaExtractor.kt`](../app/src/main/java/com/hyperhalo/xposed/AnimatedMediaExtractor.kt) 扩展抖音 IM/表情 Fresco 缓存目录与 `getCustomImageDiskCacheMap` 查询、补齐混淆 `CloseableReference` 与 `AnimationBackend` 反射回退、为小尺寸抖音聊天/评论视图放开父 ViewHolder 元数据扫描（`shouldSkipParentScan`），并新增 API 28+ `AnimatedImageDrawable` / `WebpDrawable` / `APNGDrawable` 限时采样编码兜底。
 
 ### `[P2]` 抓图光圈已识别正确边框却闪退回圆形回退光圈
-- **状态**：`[ ]` 待处理（2026-12-31 Dennis 实测记录）
-- **反馈现象**：抓图时光圈明明已经识别到了图片正确的边框，但还会闪一下，最后变成回退方案——在手底下形成一个圆形的光圈。第一下明明都识别到了。
-- **待排查**：边框识别成功后为何又被回退逻辑覆盖：可能是识别结果未锁定、后续帧/超时判定把已识别边框丢弃，或回退光圈的触发条件误判。修复方向：识别到正确边框后锁定结果，不再闪退回圆形回退光圈。
+- **状态**：`[x]` 已修复（2027-01-01）
+- **反馈现象**：抓图时光圈明明已经识别到了图片正确的边框，但还会闪一下，最后变成回退方案——在手底下形成一个圆形的光圈。
+- **修复内容**：[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 新增 `activeChargingHasLockedRect` 与 `resolveChargingRestartDecision` / `mergeChargingPayload`，一旦识别到有效边框即锁定结果，同次会话后续无边框触发仅原地合并更高优先级载荷、不再闪退回圆形光圈（反向：圆形回退光圈可升级为新识别边框）；[`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 新增 `captureViewScreenRect` 在图片/动图/实况抓取分支同步携带 `contentRect`。
 
 ### `[P2]` 抖音聊天已发送动图转发到 TIM 变静止、贴边表情呼不出转发侧边栏
-- **状态**：`[ ]` 待处理（2027-01-01 用户反馈，附日志 `hyperhalo_log_20270101_002831`）
-- **反馈现象**：在抖音聊天界面发送出去的动图，转发到 TIM 里是静止的；但在收藏表情栏里转发就是动态的。另外，靠近屏幕两侧位置的表情包不会弹出转发侧边栏，中间部位的可以。
-- **待排查**：① 已发送动图与收藏表情的抓取路径差异：已发送的可能只抓到静态帧/封面，收藏栏走的是原动图；需让已发送动图也抓到动态原图。② 贴边位置长按/拖拽判定与系统侧边手势冲突，导致转发侧边栏不弹出；需排查边缘区域的触发判定。
+- **状态**：`[x]` 已修复（2027-01-01，待真机复核）
+- **反馈现象**：抖音聊天界面已发送动图转发到 TIM 静止，收藏表情栏正常；贴近屏幕两侧的表情无法弹出转发侧边栏。
+- **修复内容**：① [`PortalContentFilter.kt`](../app/src/main/java/com/hyperhalo/core/PortalContentFilter.kt) 新增 `shouldBlockTaplusEdgeSpeedZone`，[`MiuiContentExtensionHook.kt`](../app/src/main/java/com/hyperhalo/xposed/MiuiContentExtensionHook.kt) 接入尺寸感知的边缘判定，放行贴边小表情与聊天气泡（保留全屏视频 2x 加速防误触）；② [`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 扩展聊天/表情容器与视图识别，并在 240ms 静止长按后补做一次实时动图帧采样兜底；③ [`AnimatedMediaConverter.kt`](../app/src/main/java/com/hyperhalo/core/AnimatedMediaConverter.kt) 转发 TIM/QQ/微信时同步支持 APNG/动态 PNG 转码 GIF。
 
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
@@ -82,9 +82,10 @@
   - [`GallerySaver.kt`](../app/src/main/java/com/hyperhalo/core/GallerySaver.kt) 与 [`AnimatedMediaConverter.kt`](../app/src/main/java/com/hyperhalo/core/AnimatedMediaConverter.kt) 无损保留 `MVIMG_*.jpg`（微信原生支持实况图，不降级为 GIF）。
   - [`PortalBridgeProvider.kt`](../app/src/main/java/com/hyperhalo/core/PortalBridgeProvider.kt) 支持 `MVIMG_` / `crop_` 白名单与分配；浮层卡片左上角新增玻璃态 `实况` 角标。
 - `[~]` **动图抓取增强（酷安 / 小红书 / 抖音 & 抖音极速版）**：已新增 APNG 检测（`acTL` 先于 `IDAT`）、API 28+ `ImageDecoder.decodeDrawable` 源捕获（`drawableSourceFiles` / `drawableSourceBytes`）、Glide/WebP/混淆 Drawable 有界反射扫描、`apng`/`webp` 转码 GIF 兜底及 Fresco 缓存深度扩展；抖音冷启动 GIF 优化新增 `warmCacheRootsAsync`、调整 `PRE_EXTRACT_DELAY_MS = 110L`、`PENDING_WAIT_TIMEOUT_MS = 3200L`、`RECENT_MEDIA_TTL_MS = 3500L`；待 LSPosed 作用域内真机验证。
-- `[ ]` **卡片角标材质跟随边框**：卡片左上角「GIF / 实况」角标文字加上和边框一样的材质（玻璃/柔光等），并和设置内一样可切换。（2026-12-31 Dennis 记录）
-- `[ ]` **GIF 录制框样式优化与可打断**：GIF 录制时的红框不好看，改成识屏那种光圈效果——选区框底部亮起的光圈/流光（类似识屏的底部光效），替代红色边框；同时录制过程要支持打断（可取消）。（2026-12-31 Dennis 记录）
+- `[x]` **卡片角标材质跟随边框**：新增 `PortalSettings.cardBadgeMaterialMode`（`FOLLOW` / `SOFT_GLASS` / `LIGHT_FROSTED` / `DARK_PILL`），[`HyperMaterialHelper.kt`](../app/src/main/java/com/hyperhalo/core/HyperMaterialHelper.kt) 新增 `createMediaBadgeStyle` / `createCardBorderDrawable` 与光学边框绘制器；[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 让抓图卡片边框与「GIF / 实况」角标统一跟随同一材质配置；[`SettingsScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/SettingsScreen.kt) 新增 Miuix 切换入口。（2027-01-01 已实现）
+- `[x]` **GIF 录制框样式优化与可打断**：新增 [`GifRecordAuroraOverlay.kt`](../app/src/main/java/com/hyperhalo/overlay/GifRecordAuroraOverlay.kt) 将红色录制框替换为选区外侧「识屏同款」底部流光光圈（`clipOutRect(safeRect)` 严格不污染录制像素），并在选区外侧悬浮「录制动图中 · 取消」进度胶囊支持点击与返回键/侧滑打断；[`RegionGifRecorder.kt`](../app/src/main/java/com/hyperhalo/core/RegionGifRecorder.kt) 补齐协作式取消与临时文件清理。（2027-01-01 已实现）
 - `[ ]` **气压计按压触发识别框**：用户建议把气压计当触发条件，重一点按压屏幕即可呼出识别框，类似酷安「hyper手势」用按压实现锁屏的便捷触发；需评估机型气压计可用性、误触发与功耗，再决定是否做。（2027-01-01 用户建议）
+  - **评估结论（待 Dennis 决策）**：① 硬件覆盖受限：仅 IP68 密封机身机型在按压屏幕时有较稳定气压变化，无气压计或非防水机型无法使用；② 功耗与架构约束：HyperHalo 无常驻后台服务，需在 `system_server` 亮屏且存在活跃触摸时短时采样气压传感器并做基线差分，避免常驻耗电；③ 误触发风险：开关门、电梯、捏握机身均会引起气压跳变，必须叠加触摸压力/面积门限与冷却窗口。待确认是否作为实验性可选开关（默认关闭）实现。
 - `[ ]` **更多第三方应用适配**：根据 GitHub `[适配]` Issue 持续补充常用应用的动图抓取、多卡片收集与搜词路由。
 
 ---
