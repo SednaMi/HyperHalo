@@ -357,4 +357,27 @@ class LightweightGifCaptureTest {
         val darkBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(darkPx, 16, 16)
         assertTrue(((darkBg ushr 16) and 0xFF) <= 24)
     }
+
+    @Test
+    fun qqCacheGifResolver_orderCandidatesRecentFirstDeprioritizesDiskcache() {
+        val base = "/data/media/0/Android/data/com.tencent.mobileqq/Tencent"
+        val input = listOf(
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/diskcache/ui_icon", "apng", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/hotpic/newest", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/chatpic/chatraw/a/second", "gif", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/MobileQQ/diskcache/ui_icon_2", "apng", 100, 100),
+            QqWeChatCacheGifResolver.HeaderCandidate("$base/QQ_Favorite/third", "gif", 100, 100)
+        )
+        val ordered = QqWeChatCacheGifResolver.orderCandidatesRecentFirst(input, maxOut = 10)
+        assertEquals(
+            listOf(
+                "$base/MobileQQ/hotpic/newest",
+                "$base/MobileQQ/chatpic/chatraw/a/second",
+                "$base/QQ_Favorite/third",
+                "$base/MobileQQ/diskcache/ui_icon",
+                "$base/MobileQQ/diskcache/ui_icon_2"
+            ),
+            ordered.map { it.path }
+        )
+    }
 }
