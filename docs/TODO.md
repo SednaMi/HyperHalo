@@ -94,7 +94,7 @@
 - `[x]` **抖音评论区抓错图修复（2027-01-01）**：[`ImageDeduplicator.kt`](../app/src/main/java/com/hyperhalo/core/ImageDeduplicator.kt) 新增 `computeDHash(Bitmap/ByteArray)` 与 `isVisuallyConsistentImageUpgrade`；[`AnimatedMediaExtractor.kt`](../app/src/main/java/com/hyperhalo/xposed/AnimatedMediaExtractor.kt) 改为优先只取当前视图自身 Fresco `DraweeController` URL 并在原图缓存/下载升级前校验宽高比与 dHash 一致性，[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 原地升级图片前同样校验视觉一致性。
 - `[x]` **气压计按压触发识别框（实验性开关，默认关闭）**：新增纯 Kotlin 状态机 [`BarometerPressTracker.kt`](../app/src/main/java/com/hyperhalo/xposed/BarometerPressTracker.kt)，在 [`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 中实现触摸门控短时气压采样（仅单指按住期间注册 `Sensor.TYPE_PRESSURE`，松手/滑动/超时立即注销、零常驻耗电，排除底部小白条与锁屏/输入法场景），并在 [`SettingsScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/SettingsScreen.kt) 新增默认关闭的实验性开关、触发动作切换（`呼出识屏框` / `直抓当前图文（免长按）`，直抓命中后以独立叠加层复刻多抓同款 `GlowHaloView` 边框光圈确认，未命中或未勾选作用域自动回退识屏框）及 3 档灵敏度（轻按 `0.30` / 标准 `0.45` / 重按 `0.70 hPa`）。已在连接设备 `M610BB` 验证存在 `bosch_bmp5 Pressure Sensor`（25Hz）。（2027-01-01 已实现，需重启系统框架生效）
 - `[ ]` **单指按词多卡片时下滑滚动屏幕**：单指按词选多卡片时，手会按直觉往下试探、想让屏幕滚动；顺应这个直觉，支持按住往下拖时屏幕内容滚动，继续选下面的词。（2027-01-01 Dennis 记录）
-- `[ ]` **抓卡片动画：边框亮起后变形小卡片飞到手下堆叠**：抓卡片时只有一个光圈有点无聊；改为图片/文字边框亮完后，变形成小卡片，经过自然的曲线动画飞到手底下，形成堆叠卡片。（2027-01-01 Dennis 记录）
+- `[ ]` **抓卡片动画：边框亮起后缩小变形到手指底下堆叠**：抓卡片时只有一个光圈有点无聊；改为图片/文字边框亮完后变形成小卡片，经过自然的曲线动画飞到手底下形成堆叠卡片。如果手指就按在图片/文本之上，则从边框开始缩小变化、一直缩到手指底下。（2027-01-01 Dennis 记录）
 - `[ ]` **长文本滑动选词时内容同步滚动**：长文本滑动选词时，文本内容应一起滚动；预选文本卡片的内容也一样同步滚动。（2027-01-01 Dennis 记录）
 - `[ ]` **更多第三方应用适配**：根据 GitHub `[适配]` Issue 持续补充常用应用的动图抓取、多卡片收集与搜词路由。
 
