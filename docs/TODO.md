@@ -58,6 +58,11 @@
 - **反馈现象**：抖音聊天界面已发送动图转发到 TIM 静止，收藏表情栏正常；贴近屏幕两侧的表情无法弹出转发侧边栏。
 - **修复内容**：① [`PortalContentFilter.kt`](../app/src/main/java/com/hyperhalo/core/PortalContentFilter.kt) 新增 `shouldBlockTaplusEdgeSpeedZone`，[`MiuiContentExtensionHook.kt`](../app/src/main/java/com/hyperhalo/xposed/MiuiContentExtensionHook.kt) 接入尺寸感知的边缘判定，放行贴边小表情与聊天气泡（保留全屏视频 2x 加速防误触）；② [`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 扩展聊天/表情容器与视图识别，并在 240ms 静止长按后补做一次实时动图帧采样兜底；③ [`AnimatedMediaConverter.kt`](../app/src/main/java/com/hyperhalo/core/AnimatedMediaConverter.kt) 转发 TIM/QQ/微信时同步支持 APNG/动态 PNG 转码 GIF。
 
+### `[P2]` 大爆炸「按词/按句」切换在浅色背景下看不清
+- **状态**：`[ ]` 待处理（2027-01-01 Dennis 实测记录，附截图）
+- **反馈现象**：文字大爆炸的「按词 / 按句」切换都是白色的，浅色背景下看不清楚；深色背景还差不多。
+- **待排查**：切换控件需跟随背景深浅适配（浅色背景用深色文字/底色，或加描边/阴影保证对比度），深浅两种背景下都清晰可辨。
+
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
 - `#1`：WhatsApp 图片拖拽适配（已在 `v0.6.0` 回复，等待反馈者实测确认）。
@@ -88,6 +93,9 @@
 - `[x]` **QQ 外部缓存 GIF 匹配修复（2027-01-01）**：基于真机（QQ 9.5.0）实测重构 [`QqWeChatCacheGifResolver.kt`](../app/src/main/java/com/hyperhalo/core/QqWeChatCacheGifResolver.kt)：使用单次 `find -exec head -v -c 64 {} +`（跳过 `chatthumb` 约 415ms 扫全，带 15s 扫描缓存）覆盖 `.sticker_recommended_pics`、`chatpic`（`chatraw`/`chatimg`）、`.emotionsm`、`QQ_Favorite`、`nt_data/Emoji` 与 `diskcache`；独立低优先级后台线程解码，采用 16×16 RGB 零均值归一化互相关（NCC）+ 平均像素差 + 64 槽位颜色直方图 + 角点背景色推断与两阶段流水线（第 1 阶段仅帧 0 `BitmapFactory`，第 2 阶段仅对前 5 个色板相近 GIF 跑 `Movie` 关键帧），消除首抓卡顿与白底误匹配。
 - `[x]` **抖音评论区抓错图修复（2027-01-01）**：[`ImageDeduplicator.kt`](../app/src/main/java/com/hyperhalo/core/ImageDeduplicator.kt) 新增 `computeDHash(Bitmap/ByteArray)` 与 `isVisuallyConsistentImageUpgrade`；[`AnimatedMediaExtractor.kt`](../app/src/main/java/com/hyperhalo/xposed/AnimatedMediaExtractor.kt) 改为优先只取当前视图自身 Fresco `DraweeController` URL 并在原图缓存/下载升级前校验宽高比与 dHash 一致性，[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 原地升级图片前同样校验视觉一致性。
 - `[x]` **气压计按压触发识别框（实验性开关，默认关闭）**：新增纯 Kotlin 状态机 [`BarometerPressTracker.kt`](../app/src/main/java/com/hyperhalo/xposed/BarometerPressTracker.kt)，在 [`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 中实现触摸门控短时气压采样（仅单指按住期间注册 `Sensor.TYPE_PRESSURE`，松手/滑动/超时立即注销、零常驻耗电，排除底部小白条与锁屏/输入法场景），并在 [`SettingsScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/SettingsScreen.kt) 新增默认关闭的实验性开关、触发动作切换（`呼出识屏框` / `直抓当前图文（免长按）`，直抓命中后以独立叠加层复刻多抓同款 `GlowHaloView` 边框光圈确认，未命中或未勾选作用域自动回退识屏框）及 3 档灵敏度（轻按 `0.30` / 标准 `0.45` / 重按 `0.70 hPa`）。已在连接设备 `M610BB` 验证存在 `bosch_bmp5 Pressure Sensor`（25Hz）。（2027-01-01 已实现，需重启系统框架生效）
+- `[ ]` **单指按词多卡片时下滑滚动屏幕**：单指按词选多卡片时，手会按直觉往下试探、想让屏幕滚动；顺应这个直觉，支持按住往下拖时屏幕内容滚动，继续选下面的词。（2027-01-01 Dennis 记录）
+- `[ ]` **抓卡片动画：边框亮起后变形小卡片飞到手下堆叠**：抓卡片时只有一个光圈有点无聊；改为图片/文字边框亮完后，变形成小卡片，经过自然的曲线动画飞到手底下，形成堆叠卡片。（2027-01-01 Dennis 记录）
+- `[ ]` **长文本滑动选词时内容同步滚动**：长文本滑动选词时，文本内容应一起滚动；预选文本卡片的内容也一样同步滚动。（2027-01-01 Dennis 记录）
 - `[ ]` **更多第三方应用适配**：根据 GitHub `[适配]` Issue 持续补充常用应用的动图抓取、多卡片收集与搜词路由。
 
 ---
