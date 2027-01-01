@@ -1724,7 +1724,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
             .coerceIn(-dp(180), dp(180))
         dDialog.window?.let { win ->
             win.setTitle("HyperHaloDock")
-            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(20).toFloat(), isDark)
+            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(), isDark)
             win.setLayout(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 title = "HyperHaloDock"
@@ -4614,7 +4614,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
         )
         dDialog.window?.let { win ->
             win.setTitle("HyperHaloDock")
-            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(20).toFloat(), isDark)
+            HyperMaterialHelper.applyWindowGlassBlur(appContext, win, dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(), isDark)
             win.setLayout(dockWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.attributes = win.attributes.apply {
                 title = "HyperHaloDock"
@@ -4708,7 +4708,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     val right = incoming.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
                     val bottom = incoming.contentBottom.coerceIn(top + dp(20), (screenH - dp(24)).coerceAtLeast(top + dp(20)))
                     val r = Rect(left, top, right, bottom)
-                    val radius = minOf(dp(18).toFloat(), minOf(r.width(), r.height()) / 2f)
+                    val radius = minOf(dp(OverlayDesignTokens.CARD_RADIUS_DP).toFloat(), minOf(r.width(), r.height()) / 2f)
                     r to radius
                 } else {
                     val orbSize = dp(72)
@@ -4722,8 +4722,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 val glow = GlowHaloView(appContext).apply {
                     cornerRadiusPx = haloCornerRadius
                     haloInsetPx = dp(16).toFloat()
-                    progress = 0.25f
+                    progress = 0.18f
                     sweepAngle = 0f
+                    whiteCoreBoost = 0f
+                    innerFillGlowAlpha = 0f
                     alpha = 1f
                     translationX = (rect.left - haloPad).toFloat()
                     translationY = (rect.top - haloPad).toFloat()
@@ -4738,27 +4740,47 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     )
                 )
                 flyingCollectViews.add(glow)
+                val snapInterp = OverlayDesignTokens.appleSpringInterpolator(0.76f, 12f)
                 val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
                     duration = durationMs
-                    interpolator = DecelerateInterpolator(1.3f)
+                    interpolator = android.view.animation.LinearInterpolator()
                     addUpdateListener { anim ->
                         val f = anim.animatedFraction
-                        if (f <= 0.42f) {
-                            val t = f / 0.42f
-                            glow.progress = 0.25f + 0.75f * t
-                            glow.sweepAngle = 155f * t
-                            val s = 0.94f + 0.06f * t
-                            glow.scaleX = s
-                            glow.scaleY = s
-                            glow.alpha = 1f
-                        } else {
-                            val t = (f - 0.42f) / 0.58f
-                            glow.progress = 1f - 0.35f * t
-                            glow.sweepAngle = 155f + 95f * t
-                            val s = 1f + 0.08f * t
-                            glow.scaleX = s
-                            glow.scaleY = s
-                            glow.alpha = 1f - t
+                        when {
+                            f <= 0.34f -> {
+                                val t = f / 0.34f
+                                val sVal = snapInterp.getInterpolation(t)
+                                glow.progress = 0.18f + 0.82f * t
+                                glow.sweepAngle = 115f * t
+                                glow.whiteCoreBoost = 0.85f * t
+                                glow.innerFillGlowAlpha = 0.13f * t
+                                val s = 1.055f - 0.055f * sVal
+                                glow.scaleX = s
+                                glow.scaleY = s
+                                glow.alpha = 1f
+                            }
+                            f <= 0.58f -> {
+                                val t = (f - 0.34f) / 0.24f
+                                glow.progress = 1f
+                                glow.sweepAngle = 115f + 70f * t
+                                glow.whiteCoreBoost = 0.85f - 0.45f * t
+                                glow.innerFillGlowAlpha = 0.13f - 0.08f * t
+                                glow.scaleX = 1f
+                                glow.scaleY = 1f
+                                glow.alpha = 1f
+                            }
+                            else -> {
+                                val t = (f - 0.58f) / 0.42f
+                                val ease = t * t * (3f - 2f * t)
+                                glow.progress = 1f - 0.45f * ease
+                                glow.sweepAngle = 185f + 90f * t
+                                glow.whiteCoreBoost = 0.40f * (1f - ease)
+                                glow.innerFillGlowAlpha = 0.05f * (1f - ease)
+                                val s = 1f + 0.03f * ease
+                                glow.scaleX = s
+                                glow.scaleY = s
+                                glow.alpha = (1f - ease).coerceIn(0f, 1f)
+                            }
                         }
                     }
                     addListener(object : AnimatorListenerAdapter() {
@@ -4774,105 +4796,225 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
         }
         val spawnCollectHaloFlash: (PortalPayload) -> Unit = { incoming ->
-            spawnTargetHaloFlash(incoming, 250L)
+            spawnTargetHaloFlash(incoming, 290L)
         }
 
-        val spawnCollectFlyInChip: (PortalPayload, Int, Int) -> Unit = { incoming, destCX, destCY ->
-            val sx = if (incoming.touchX >= 0f) incoming.touchX else screenW * 0.5f
-            val sy = if (incoming.touchY >= 0f) incoming.touchY else screenH * 0.5f
-            val chipW = dp(52)
-            val chipH = dp(40)
-            val isImageChip = SecondaryActions.isImagePayload(incoming) && !incoming.imagePath.isNullOrBlank()
-            val launchFlyIn: (android.graphics.Bitmap?) -> Unit = { bmp ->
-                if (!dismissing && dragDialog === pDialog && backdrop.isAttachedToWindow) {
-                    var chipImageView: ImageView? = null
-                    val chipView: View = if (isImageChip) {
-                        ImageView(appContext).apply {
-                            chipImageView = this
-                            scaleType = ImageView.ScaleType.CENTER_CROP
-                            if (bmp != null) setImageBitmap(bmp)
-                            clipToOutline = true
-                            outlineProvider = object : ViewOutlineProvider() {
-                                override fun getOutline(v: View, outline: Outline) {
-                                    outline.setRoundRect(0, 0, v.width, v.height, dp(OverlayDesignTokens.MINI_CARD_RADIUS_DP).toFloat())
+        val spawnCollectFlyInChip: (PortalPayload, Int, Int, Int, Int, () -> Unit) -> Unit =
+            { incoming, destCX, destCY, destW, destH, onArrived ->
+                val hasRawRect = incoming.contentLeft >= 0 && incoming.contentTop >= 0 &&
+                    incoming.contentRight > incoming.contentLeft && incoming.contentBottom > incoming.contentTop
+                val rawW = if (hasRawRect) incoming.contentRight - incoming.contentLeft else 0
+                val rawH = if (hasRawRect) incoming.contentBottom - incoming.contentTop else 0
+                val isFullScreenContainer = isOversizedContainerRect(rawW, rawH, screenW, screenH, dp(2))
+                val isImageChip = SecondaryActions.isImagePayload(incoming) && !incoming.imagePath.isNullOrBlank()
+                val srcRect = if (hasRawRect && !isFullScreenContainer && rawW >= dp(24) && rawH >= dp(20)) {
+                    val left = incoming.contentLeft.coerceIn(dp(2), (screenW - dp(26)).coerceAtLeast(dp(2)))
+                    val top = incoming.contentTop.coerceIn(dp(24), (screenH - dp(26)).coerceAtLeast(dp(24)))
+                    val right = incoming.contentRight.coerceIn(left + dp(24), (screenW - dp(2)).coerceAtLeast(left + dp(24)))
+                    val bottom = incoming.contentBottom.coerceIn(top + dp(20), (screenH - dp(24)).coerceAtLeast(top + dp(20)))
+                    Rect(left, top, right, bottom)
+                } else {
+                    val fallbackW = dp(if (isImageChip) 116 else 136)
+                    val fallbackH = dp(if (isImageChip) 92 else 64)
+                    val sx = (if (incoming.touchX >= 0f) incoming.touchX else screenW * 0.5f).roundToInt()
+                    val sy = (if (incoming.touchY >= 0f) incoming.touchY else screenH * 0.5f).roundToInt()
+                    val left = (sx - fallbackW / 2).coerceIn(dp(4), (screenW - dp(4) - fallbackW).coerceAtLeast(dp(4)))
+                    val top = (sy - fallbackH / 2).coerceIn(dp(24), (screenH - dp(24) - fallbackH).coerceAtLeast(dp(24)))
+                    Rect(left, top, left + fallbackW, top + fallbackH)
+                }
+                val srcW = srcRect.width().coerceAtLeast(dp(24))
+                val srcH = srcRect.height().coerceAtLeast(dp(20))
+                val srcCX = srcRect.exactCenterX()
+                val srcCY = srcRect.exactCenterY()
+                val targetScaleX = (destW.toFloat() / srcW.toFloat()).coerceIn(0.18f, 1.25f)
+                val targetScaleY = (destH.toFloat() / srcH.toFloat()).coerceIn(0.18f, 1.25f)
+                val morphMode = classifyCaptureMorphMode(
+                    srcLeft = srcRect.left,
+                    srcTop = srcRect.top,
+                    srcRight = srcRect.right,
+                    srcBottom = srcRect.bottom,
+                    destCX = destCX,
+                    destCY = destCY
+                )
+                var arrivalApplied = false
+                val fireArrivalOnce = {
+                    if (!arrivalApplied) {
+                        arrivalApplied = true
+                        onArrived()
+                    }
+                }
+                val launchFlyIn: (android.graphics.Bitmap?) -> Unit = { bmp ->
+                    if (!dismissing && dragDialog === pDialog && backdrop.isAttachedToWindow) {
+                        val cardRadiusPx = dp(OverlayDesignTokens.CARD_RADIUS_DP).toFloat()
+                        var chipImageView: ImageView? = null
+                        val chipView: View = if (isImageChip) {
+                            FrameLayout(appContext).apply {
+                                val iv = ImageView(appContext).apply {
+                                    chipImageView = this
+                                    scaleType = ImageView.ScaleType.CENTER_CROP
+                                    if (bmp != null) setImageBitmap(bmp)
+                                    clipToOutline = true
+                                    outlineProvider = object : ViewOutlineProvider() {
+                                        override fun getOutline(v: View, outline: Outline) {
+                                            outline.setRoundRect(0, 0, v.width, v.height, cardRadiusPx)
+                                        }
+                                    }
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        FrameLayout.LayoutParams.MATCH_PARENT,
+                                        FrameLayout.LayoutParams.MATCH_PARENT
+                                    )
                                 }
+                                addView(iv)
+                                foreground = HyperMaterialHelper.createCardBorderDrawable(appContext, cardRadiusPx, isDark)
+                                elevation = dp(8).toFloat()
+                            }
+                        } else {
+                            FrameLayout(appContext).apply {
+                                background = GradientDrawable().apply {
+                                    setColor(Color.parseColor(if (isDark) "#D9222630" else "#EBFFFFFF"))
+                                    cornerRadius = cardRadiusPx
+                                }
+                                foreground = HyperMaterialHelper.createCardBorderDrawable(appContext, cardRadiusPx, isDark)
+                                elevation = dp(8).toFloat()
+                                addView(
+                                    TextView(appContext).apply {
+                                        text = incoming.text.trim().take(48)
+                                        maxLines = 3
+                                        ellipsize = TextUtils.TruncateAt.END
+                                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                        gravity = Gravity.CENTER
+                                        setTextColor(
+                                            if (isDark) OverlayDesignTokens.DARK_PRIMARY_INK
+                                            else OverlayDesignTokens.LIGHT_PRIMARY_INK
+                                        )
+                                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                                        layoutParams = FrameLayout.LayoutParams(
+                                            FrameLayout.LayoutParams.MATCH_PARENT,
+                                            FrameLayout.LayoutParams.MATCH_PARENT
+                                        )
+                                    }
+                                )
                             }
                         }
+                        chipView.pivotX = srcW * 0.5f
+                        chipView.pivotY = srcH * 0.5f
+                        chipView.translationX = srcRect.left.toFloat()
+                        chipView.translationY = srcRect.top.toFloat()
+                        chipView.scaleX = 1f
+                        chipView.scaleY = 1f
+                        chipView.alpha = 0f
+                        backdrop.addView(chipView, FrameLayout.LayoutParams(srcW, srcH, Gravity.TOP or Gravity.START))
+                        flyingCollectViews.add(chipView)
+
+                        val flyAnim = if (morphMode == CaptureMorphMode.SHRINK_IN_PLACE) {
+                            ValueAnimator.ofFloat(0f, 1f).apply {
+                                startDelay = 85L
+                                duration = 230L
+                                interpolator = OverlayDesignTokens.appleSpringInterpolator(0.84f, 10.5f)
+                                addUpdateListener { anim ->
+                                    val t = anim.animatedValue as Float
+                                    val raw = anim.animatedFraction
+                                    val curCX = srcCX + (destCX - srcCX) * t
+                                    val curCY = srcCY + (destCY - srcCY) * t
+                                    chipView.translationX = curCX - srcW * 0.5f
+                                    chipView.translationY = curCY - srcH * 0.5f
+                                    chipView.scaleX = 1f + (targetScaleX - 1f) * t
+                                    chipView.scaleY = 1f + (targetScaleY - 1f) * t
+                                    chipView.alpha = when {
+                                        raw < 0.18f -> (raw / 0.18f) * 0.96f
+                                        raw > 0.80f -> 0.96f * (1f - (raw - 0.80f) / 0.20f)
+                                        else -> 0.96f
+                                    }.coerceIn(0f, 1f)
+                                }
+                                addListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        activeAnimators.remove(animation)
+                                        chipImageView?.setImageDrawable(null)
+                                        flyingCollectViews.remove(chipView)
+                                        runCatching { backdrop.removeView(chipView) }
+                                        if (!dismissing) fireArrivalOnce()
+                                    }
+
+                                    override fun onAnimationCancel(animation: Animator) {
+                                        activeAnimators.remove(animation)
+                                        chipImageView?.setImageDrawable(null)
+                                        flyingCollectViews.remove(chipView)
+                                        runCatching { backdrop.removeView(chipView) }
+                                        if (!dismissing) fireArrivalOnce()
+                                    }
+                                })
+                            }
+                        } else {
+                            val dist = hypot(destCX - srcCX, destCY - srcCY)
+                            val arcLift = minOf(dp(64).toFloat(), dist * 0.24f).coerceAtLeast(dp(20).toFloat())
+                            val ctrlBiasX = if (destCX >= srcCX) -dp(12).toFloat() else dp(12).toFloat()
+                            val ctrlX = (srcCX + destCX) * 0.5f + ctrlBiasX
+                            val ctrlY = minOf(srcCY, destCY.toFloat()) - arcLift
+                            val bankDeg = if (destCX >= srcCX) -9f else 9f
+                            ValueAnimator.ofFloat(0f, 1f).apply {
+                                startDelay = 85L
+                                duration = 265L
+                                interpolator = PathInterpolator(0.22f, 0.05f, 0.28f, 1f)
+                                addUpdateListener { anim ->
+                                    val t = anim.animatedValue as Float
+                                    val raw = anim.animatedFraction
+                                    val omt = 1f - t
+                                    val curCX = omt * omt * srcCX + 2f * omt * t * ctrlX + t * t * destCX
+                                    val curCY = omt * omt * srcCY + 2f * omt * t * ctrlY + t * t * destCY
+                                    val arcDip = 1f - 0.10f * kotlin.math.sin(raw * Math.PI).toFloat()
+                                    chipView.translationX = curCX - srcW * 0.5f
+                                    chipView.translationY = curCY - srcH * 0.5f
+                                    chipView.scaleX = (1f + (targetScaleX - 1f) * t) * arcDip
+                                    chipView.scaleY = (1f + (targetScaleY - 1f) * t) * arcDip
+                                    chipView.rotation = bankDeg * kotlin.math.sin(raw * Math.PI).toFloat()
+                                    chipView.alpha = when {
+                                        raw < 0.14f -> (raw / 0.14f) * 0.98f
+                                        raw > 0.82f -> 0.98f * (1f - (raw - 0.82f) / 0.18f)
+                                        else -> 0.98f
+                                    }.coerceIn(0f, 1f)
+                                }
+                                addListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        activeAnimators.remove(animation)
+                                        chipImageView?.setImageDrawable(null)
+                                        flyingCollectViews.remove(chipView)
+                                        runCatching { backdrop.removeView(chipView) }
+                                        if (!dismissing) fireArrivalOnce()
+                                    }
+
+                                    override fun onAnimationCancel(animation: Animator) {
+                                        activeAnimators.remove(animation)
+                                        chipImageView?.setImageDrawable(null)
+                                        flyingCollectViews.remove(chipView)
+                                        runCatching { backdrop.removeView(chipView) }
+                                        if (!dismissing) fireArrivalOnce()
+                                    }
+                                })
+                            }
+                        }
+                        activeAnimators.add(flyAnim)
+                        flyAnim.start()
                     } else {
-                        TextView(appContext).apply {
-                            text = incoming.text.trim().take(12)
-                            maxLines = 2
-                            ellipsize = TextUtils.TruncateAt.END
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                            gravity = Gravity.CENTER
-                            setTextColor(if (isDark) Color.WHITE else OverlayDesignTokens.LIGHT_PRIMARY_INK)
-                            setPadding(dp(6), dp(4), dp(6), dp(4))
-                            background = GradientDrawable().apply {
-                                setColor(Color.parseColor(if (isDark) "#B3242A36" else "#D9FFFFFF"))
-                                cornerRadius = dp(OverlayDesignTokens.MINI_CARD_RADIUS_DP).toFloat()
-                            }
-                        }
-                    }
-                    val startX = sx - chipW / 2f
-                    val startY = sy - chipH / 2f
-                    val endX = destCX - chipW / 2f
-                    val endY = destCY - chipH / 2f
-                    val dist = hypot(endX - startX, endY - startY)
-                    val arcLift = minOf(dp(56).toFloat(), dist * 0.24f).coerceAtLeast(dp(18).toFloat())
-                    val ctrlX = (startX + endX) * 0.5f + if (endX >= startX) -dp(10) else dp(10)
-                    val ctrlY = minOf(startY, endY) - arcLift
-                    val startRot = if (endX >= startX) -9f else 9f
-                    chipView.translationX = startX
-                    chipView.translationY = startY
-                    chipView.scaleX = 1.04f
-                    chipView.scaleY = 1.04f
-                    chipView.rotation = startRot
-                    chipView.alpha = 0.96f
-                    chipView.elevation = dp(8).toFloat()
-                    backdrop.addView(chipView, FrameLayout.LayoutParams(chipW, chipH, Gravity.TOP or Gravity.START))
-                    flyingCollectViews.add(chipView)
-                    val flyAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 225L
-                        interpolator = PathInterpolator(0.22f, 0.05f, 0.32f, 1f)
-                        addUpdateListener { anim ->
-                            val t = anim.animatedValue as Float
-                            val omt = 1f - t
-                            chipView.translationX = omt * omt * startX + 2f * omt * t * ctrlX + t * t * endX
-                            chipView.translationY = omt * omt * startY + 2f * omt * t * ctrlY + t * t * endY
-                            val s = 1.04f - 0.54f * t
-                            chipView.scaleX = s
-                            chipView.scaleY = s
-                            chipView.rotation = startRot * (1f - t)
-                            chipView.alpha = if (t < 0.72f) 0.96f else (0.96f * (1f - (t - 0.72f) / 0.28f)).coerceAtLeast(0.10f)
-                        }
-                        addListener(object : AnimatorListenerAdapter() {
-                            override fun onAnimationEnd(animation: Animator) {
-                                activeAnimators.remove(animation)
-                                chipImageView?.setImageDrawable(null)
-                                flyingCollectViews.remove(chipView)
-                                runCatching { backdrop.removeView(chipView) }
-                            }
-                        })
-                    }
-                    activeAnimators.add(flyAnim)
-                    flyAnim.start()
-                }
-            }
-            if (isImageChip) {
-                val imgPath = incoming.imagePath!!
-                val sessionTok = overlaySessionToken
-                controllerScope.launch {
-                    val bmp = withContext(Dispatchers.IO) {
-                        runCatching { decodeThumbnail(imgPath, maxOf(chipW, chipH)) }.getOrNull()
-                    }
-                    if (overlaySessionToken == sessionTok) {
-                        launchFlyIn(bmp)
+                        fireArrivalOnce()
                     }
                 }
-            } else {
-                launchFlyIn(null)
+                if (isImageChip) {
+                    val imgPath = incoming.imagePath!!
+                    val sessionTok = overlaySessionToken
+                    controllerScope.launch {
+                        val bmp = withContext(Dispatchers.IO) {
+                            runCatching { decodeThumbnail(imgPath, maxOf(destW, dp(140))) }.getOrNull()
+                        }
+                        if (overlaySessionToken == sessionTok) {
+                            launchFlyIn(bmp)
+                        } else {
+                            fireArrivalOnce()
+                        }
+                    }
+                } else {
+                    launchFlyIn(null)
+                }
             }
-        }
 
         var continuousDragging = false
         var lastPrimaryPointerX = payload.touchX
@@ -4991,69 +5133,23 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     }
                     collectedItems += newItem
                     fadeOutTopHintDialog(80L)
-                    dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
 
                     val cardWin = pDialog.window
                     val curX = cardWin?.attributes?.x ?: 0
                     val curY = cardWin?.attributes?.y ?: 0
                     val cw = dragRoot.width.takeIf { it > 0 } ?: activeDragCardW.coerceAtLeast(dp(96))
                     val ch = dragRoot.height.takeIf { it > 0 } ?: activeDragCardH.coerceAtLeast(dp(56))
-                    spawnCollectHaloFlash(incoming)
-                    spawnCollectFlyInChip(incoming, curX + cw / 2, curY + ch / 2)
+                    val destVisW = activeVisibleCardW.takeIf { it > 0 } ?: cw
+                    val destVisH = activeVisibleCardH.takeIf { it > 0 } ?: ch
+                    val destCX = curX + activeDragInsetX + destVisW / 2
+                    val destCY = curY + activeDragInsetY + destVisH / 2
+                    val targetCount = collectedItems.size
+                    val backItemsSnapshot = collectedItems.drop(1).take(2)
+                    val isFirstTextAddition = !collectTextRightPadApplied && lifted.textView != null
 
-                    val scaleTarget = if (lifted.isWindowGlass) {
-                        cardWin?.let { HyperMaterialHelper.resolveScaleTargetView(it) }
-                    } else {
-                        dragCard
-                    }
-                    val pulse = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
-                    scaleTarget?.resetPivot()
-                    scaleTarget?.animate()?.cancel()
-                    scaleTarget?.animate()
-                        ?.scaleX(pulse.pulseScale)
-                        ?.scaleY(pulse.pulseScale)
-                        ?.setDuration(80L)
-                        ?.setInterpolator(DecelerateInterpolator(1.5f))
-                        ?.withEndAction {
-                            val settle = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
-                            scaleTarget.resetPivot()
-                            scaleTarget.animate()
-                                .scaleX(settle.settleScale)
-                                .scaleY(settle.settleScale)
-                                .setDuration(120L)
-                                .setInterpolator(
-                                    if (settle.allowSettleOvershoot) OvershootInterpolator(1.2f)
-                                    else DecelerateInterpolator(1.6f)
-                                )
-                                .start()
-                        }?.start()
-                    pendingBackStackPulseRunnable?.let { mainHandler.removeCallbacks(it) }
-                    pendingBackStackPulseRunnable = null
-                    if (hadBackStackBefore) {
-                        transferStationController.animateMultiCollectBackStackScale(
-                            targetScale = pulse.pulseScale,
-                            durationMs = 80L,
-                            interpolator = DecelerateInterpolator(1.5f)
-                        )
-                        val settleRunnable = Runnable {
-                            pendingBackStackPulseRunnable = null
-                            if (!dismissing && dragDialog === pDialog) {
-                                val settle = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
-                                transferStationController.animateMultiCollectBackStackScale(
-                                    targetScale = settle.settleScale,
-                                    durationMs = 120L,
-                                    interpolator = if (settle.allowSettleOvershoot) OvershootInterpolator(1.2f)
-                                    else DecelerateInterpolator(1.6f)
-                                )
-                            }
-                        }
-                        pendingBackStackPulseRunnable = settleRunnable
-                        mainHandler.postDelayed(settleRunnable, 80L)
-                    }
-
-                    if (!collectTextRightPadApplied && lifted.textView != null) {
+                    if (isFirstTextAddition) {
                         collectTextRightPadApplied = true
-                        lifted.textView.setPadding(dp(15), dp(11), dp(30), dp(11))
+                        lifted.textView!!.setPadding(dp(15), dp(11), dp(30), dp(11))
                         lifted.haloView?.requestLayout()
                         lifted.haloView?.invalidate()
                         pDialog.window?.let { win ->
@@ -5063,53 +5159,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             win.decorView.invalidateOutline()
                         }
                     }
-                    val badgeHost = (if (lifted.isWindowGlass) dragRoot else dragCard) as? FrameLayout
-                    if (badgeHost != null) {
-                        val existingBadge = collectBadgeView
-                        if (existingBadge == null) {
-                            val badge = transferStationController.createGlassCountBadge(
-                                count = collectedItems.size,
-                                isDark = effectiveStackDark(),
-                                onImage = !lifted.isWindowGlass
-                            )
-                            badge.scaleX = 0.35f
-                            badge.scaleY = 0.35f
-                            badge.alpha = 0f
-                            collectBadgeView = badge
-                            activeCollectBadgeView = badge
-                            badgeHost.addView(badge)
-                            badge.animate()
-                                .scaleX(1f)
-                                .scaleY(1f)
-                                .alpha(1f)
-                                .setDuration(235L)
-                                .setInterpolator(OverlayDesignTokens.appleBouncySpringInterpolator())
-                                .start()
-                        } else {
-                            existingBadge.text = collectedItems.size.toString()
-                            existingBadge.animate().cancel()
-                            existingBadge.animate()
-                                .scaleX(1.26f)
-                                .scaleY(1.26f)
-                                .translationY(-dp(2).toFloat())
-                                .setDuration(85L)
-                                .setInterpolator(DecelerateInterpolator(1.5f))
-                                .withEndAction {
-                                    existingBadge.animate()
-                                        .scaleX(1f)
-                                        .scaleY(1f)
-                                        .translationY(0f)
-                                        .setDuration(180L)
-                                        .setInterpolator(OverlayDesignTokens.appleBouncySpringInterpolator())
-                                        .start()
-                                }
-                                .start()
-                        }
-                    }
-                    // Entering multi-capture: if sidebar was already expanded in Smart Hold mode
-                    // and the user isn't hovering it or near the outer edge, tuck it away smoothly
-                    // so it stops obstructing the screen while collecting more items.
-                    if (collectedItems.size >= 2 &&
+
+                    // Entering multi-capture: tuck expanded sidebar cleanly away unless hovering/near outer edge.
+                    if (targetCount >= 2 &&
                         smartHoldMode &&
                         dockExpanded &&
                         !dragController.isHoveringAnyTarget &&
@@ -5129,16 +5181,112 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         }
                     }
 
-                    var stackSyncRan = false
-                    val showStackNow = {
-                        if (!stackSyncRan && !dismissing && dragDialog === pDialog) {
-                            stackSyncRan = true
+                    val applyStackArrivalFeedback: () -> Unit = {
+                        if (!dismissing && dragDialog === pDialog) {
+                            // Beat 2 haptic: crisp confirmation right as the morphing card lands on the stack!
+                            dragCard.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            val liveWin = pDialog.window
+                            val scaleTarget = if (lifted.isWindowGlass) {
+                                liveWin?.let { HyperMaterialHelper.resolveScaleTargetView(it) }
+                            } else {
+                                dragCard
+                            }
+                            val pulse = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
+                            scaleTarget?.resetPivot()
+                            scaleTarget?.animate()?.cancel()
+                            scaleTarget?.animate()
+                                ?.scaleX(pulse.pulseScale)
+                                ?.scaleY(pulse.pulseScale)
+                                ?.setDuration(80L)
+                                ?.setInterpolator(DecelerateInterpolator(1.5f))
+                                ?.withEndAction {
+                                    val settle = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
+                                    scaleTarget.resetPivot()
+                                    scaleTarget.animate()
+                                        .scaleX(settle.settleScale)
+                                        .scaleY(settle.settleScale)
+                                        .setDuration(150L)
+                                        .setInterpolator(
+                                            if (settle.allowSettleOvershoot) OverlayDesignTokens.appleSpringInterpolator(0.72f, 12f)
+                                            else DecelerateInterpolator(1.6f)
+                                        )
+                                        .start()
+                                }?.start()
+                            pendingBackStackPulseRunnable?.let { mainHandler.removeCallbacks(it) }
+                            pendingBackStackPulseRunnable = null
+                            if (hadBackStackBefore) {
+                                transferStationController.animateMultiCollectBackStackScale(
+                                    targetScale = pulse.pulseScale,
+                                    durationMs = 80L,
+                                    interpolator = DecelerateInterpolator(1.5f)
+                                )
+                                val settleRunnable = Runnable {
+                                    pendingBackStackPulseRunnable = null
+                                    if (!dismissing && dragDialog === pDialog) {
+                                        val settle = computeCollectPulseSpec(lifted.isWindowGlass, currentCardRestScale())
+                                        transferStationController.animateMultiCollectBackStackScale(
+                                            targetScale = settle.settleScale,
+                                            durationMs = 150L,
+                                            interpolator = if (settle.allowSettleOvershoot) {
+                                                OverlayDesignTokens.appleSpringInterpolator(0.72f, 12f)
+                                            } else {
+                                                DecelerateInterpolator(1.6f)
+                                            }
+                                        )
+                                    }
+                                }
+                                pendingBackStackPulseRunnable = settleRunnable
+                                mainHandler.postDelayed(settleRunnable, 80L)
+                            }
+                            val badgeHost = (if (lifted.isWindowGlass) dragRoot else dragCard) as? FrameLayout
+                            if (badgeHost != null) {
+                                val existingBadge = collectBadgeView
+                                if (existingBadge == null) {
+                                    val badge = transferStationController.createGlassCountBadge(
+                                        count = collectedItems.size,
+                                        isDark = effectiveStackDark(),
+                                        onImage = !lifted.isWindowGlass
+                                    )
+                                    badge.scaleX = 0.35f
+                                    badge.scaleY = 0.35f
+                                    badge.alpha = 0f
+                                    collectBadgeView = badge
+                                    activeCollectBadgeView = badge
+                                    badgeHost.addView(badge)
+                                    badge.animate()
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .alpha(1f)
+                                        .setDuration(235L)
+                                        .setInterpolator(OverlayDesignTokens.appleBouncySpringInterpolator())
+                                        .start()
+                                } else {
+                                    existingBadge.text = collectedItems.size.toString()
+                                    existingBadge.animate().cancel()
+                                    existingBadge.animate()
+                                        .scaleX(1.34f)
+                                        .scaleY(1.34f)
+                                        .translationY(-dp(2).toFloat())
+                                        .setDuration(80L)
+                                        .setInterpolator(DecelerateInterpolator(1.5f))
+                                        .withEndAction {
+                                            existingBadge.animate()
+                                                .scaleX(1f)
+                                                .scaleY(1f)
+                                                .translationY(0f)
+                                                .setDuration(200L)
+                                                .setInterpolator(OverlayDesignTokens.appleBouncySpringInterpolator())
+                                                .start()
+                                        }
+                                        .start()
+                                }
+                            }
                             syncDragCardGeometry()
                             val rx = pDialog.window?.attributes?.x ?: curX
                             val ry = pDialog.window?.attributes?.y ?: curY
                             transferStationController.showMultiCollectBackStack(
-                                backItems = collectedItems.drop(1).take(2),
-                                totalItemCount = collectedItems.size,
+                                backItems = collectedItems.drop(1).take(2).ifEmpty { backItemsSnapshot },
+                                totalItemCount = collectedItems.size.coerceAtLeast(targetCount),
                                 frontCardW = activeVisibleCardW,
                                 frontCardH = activeVisibleCardH,
                                 frontX = rx + activeDragInsetX,
@@ -5149,19 +5297,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             )
                         }
                     }
-                    if (dragRoot.isAttachedToWindow && (dragRoot.isLayoutRequested || dragCard.isLayoutRequested)) {
-                        dragRoot.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
-                            override fun onPreDraw(): Boolean {
-                                val vto = dragRoot.viewTreeObserver
-                                if (vto.isAlive) vto.removeOnPreDrawListener(this)
-                                showStackNow()
-                                return true
-                            }
-                        })
-                        dragRoot.postDelayed({ showStackNow() }, 48L)
-                    } else {
-                        dragRoot.post { showStackNow() }
-                    }
+
+                    spawnCollectHaloFlash(incoming)
+                    spawnCollectFlyInChip(incoming, destCX, destCY, destVisW, destVisH, applyStackArrivalFeedback)
 
                     val mergedText = TransferStationStore.mergeTexts(collectedItems)
                     if (mergedText.isNotBlank() && mergedText != activePayload.text) {
@@ -5418,6 +5556,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 dragCard.translationY = liftShiftY
             }
 
+            val canPlayBorderLiftMorph = !lifted.isWindowGlass &&
+                hasContentRect &&
+                !isOversizedContainerRect(
+                    payload.contentRight - payload.contentLeft,
+                    payload.contentBottom - payload.contentTop,
+                    screenW,
+                    screenH,
+                    dp(2)
+                ) &&
+                !continuousDragging
             var materialReady = !lifted.isWindowGlass
             var lumaOrTimeoutReady = !(lifted.isWindowGlass && activeDragTextView != null)
             val revealDragCardOnce: () -> Unit = {
@@ -5425,8 +5573,8 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     activeDragCardRevealed = true
                     pendingCardRevealFallback?.let { mainHandler.removeCallbacks(it) }
                     pendingCardRevealFallback = null
-                    dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     if (lifted.isWindowGlass) {
+                        dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         pDialog.window?.let { win ->
                             win.decorView.invalidateOutline()
                             val st = HyperMaterialHelper.resolveScaleTargetView(win)
@@ -5452,7 +5600,46 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             durationMs = OverlayDesignTokens.CARD_ENTER_MS,
                             interpolator = enterInterpolator
                         )
+                    } else if (canPlayBorderLiftMorph && backdrop.isAttachedToWindow) {
+                        // Border-to-card shrink morph hosted on full-screen backdrop so nothing clips at dialog edge.
+                        val destVisW = activeVisibleCardW.takeIf { it > 0 } ?: w
+                        val destVisH = activeVisibleCardH.takeIf { it > 0 } ?: h
+                        val destCX = startX + activeDragInsetX + destVisW * 0.5f
+                        val destCY = startY + activeDragInsetY + destVisH * 0.5f
+                        dragCard.translationX = 0f
+                        dragCard.translationY = 0f
+                        dragCard.alpha = 0f
+                        dragCard.scaleX = 0.94f
+                        dragCard.scaleY = 0.94f
+                        spawnCollectFlyInChip(
+                            payload,
+                            destCX.roundToInt(),
+                            destCY.roundToInt(),
+                            destVisW,
+                            destVisH
+                        ) {
+                            if (!dismissing && dragDialog === pDialog) {
+                                dragCard.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                dragCard.animate()
+                                    .setStartDelay(0L)
+                                    .alpha(1f)
+                                    .scaleX(1f)
+                                    .scaleY(1f)
+                                    .setDuration(175L)
+                                    .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.76f, 10.5f))
+                                    .start()
+                            }
+                        }
+                        // Safety reveal if user begins dragging before the morph completes.
+                        dragCard.postDelayed({
+                            if (!dismissing && dragDialog === pDialog && dragCard.alpha < 0.95f && continuousDragging) {
+                                dragCard.alpha = 1f
+                                dragCard.scaleX = 1.05f
+                                dragCard.scaleY = 1.05f
+                            }
+                        }, 90L)
                     } else {
+                        dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         dragCard.animate()
                             .setStartDelay(0L)
                             .alpha(1f)
@@ -5958,9 +6145,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         }
 
                         SystemServerHook.MSG_BAROMETER_COLLECT -> {
-                            if (requestTapCaptureAt(rawX, rawY, "", true)) {
-                                dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            }
+                            // Beat 1 haptic already fired instantaneously in SystemServerHook on spike detection;
+                            // Beat 2 fires when the morphing card lands on the stack.
+                            requestTapCaptureAt(rawX, rawY, "", true)
                         }
 
                         SystemServerHook.MSG_SECONDARY_SWIPE_START -> {
@@ -8571,8 +8758,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val glow = GlowHaloView(appContext).apply {
             cornerRadiusPx = haloCornerRadius
             haloInsetPx = dp(16).toFloat()
-            progress = 0.25f
+            progress = 0.18f
             sweepAngle = 0f
+            whiteCoreBoost = 0f
+            innerFillGlowAlpha = 0f
             alpha = 1f
         }
         val lp = WindowManager.LayoutParams(
@@ -8601,37 +8790,46 @@ class PortalOverlayController private constructor(private val appContext: Contex
             "barometerDirectFlash rect=(${incoming.contentLeft},${incoming.contentTop},${incoming.contentRight},${incoming.contentBottom})"
         )
         standaloneHaloFlashViews.add(glow)
+        val snapInterp = OverlayDesignTokens.appleSpringInterpolator(0.76f, 12f)
         val haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 520L
-            interpolator = DecelerateInterpolator(1.3f)
+            duration = 320L
+            interpolator = android.view.animation.LinearInterpolator()
             addUpdateListener { anim ->
                 val f = anim.animatedFraction
                 when {
-                    f <= 0.32f -> {
-                        val t = f / 0.32f
-                        glow.progress = 0.25f + 0.75f * t
-                        glow.sweepAngle = 150f * t
-                        val s = 0.95f + 0.05f * t
+                    f <= 0.34f -> {
+                        val t = f / 0.34f
+                        val sVal = snapInterp.getInterpolation(t)
+                        glow.progress = 0.18f + 0.82f * t
+                        glow.sweepAngle = 115f * t
+                        glow.whiteCoreBoost = 0.85f * t
+                        glow.innerFillGlowAlpha = 0.13f * t
+                        val s = 1.055f - 0.055f * sVal
                         glow.scaleX = s
                         glow.scaleY = s
                         glow.alpha = 1f
                     }
                     f <= 0.58f -> {
-                        val t = (f - 0.32f) / 0.26f
+                        val t = (f - 0.34f) / 0.24f
                         glow.progress = 1f
-                        glow.sweepAngle = 150f + 90f * t
+                        glow.sweepAngle = 115f + 70f * t
+                        glow.whiteCoreBoost = 0.85f - 0.45f * t
+                        glow.innerFillGlowAlpha = 0.13f - 0.08f * t
                         glow.scaleX = 1f
                         glow.scaleY = 1f
                         glow.alpha = 1f
                     }
                     else -> {
                         val t = (f - 0.58f) / 0.42f
-                        glow.progress = 1f - 0.45f * t
-                        glow.sweepAngle = 240f + 100f * t
-                        val s = 1f + 0.05f * t
+                        val ease = t * t * (3f - 2f * t)
+                        glow.progress = 1f - 0.45f * ease
+                        glow.sweepAngle = 185f + 90f * t
+                        glow.whiteCoreBoost = 0.40f * (1f - ease)
+                        glow.innerFillGlowAlpha = 0.05f * (1f - ease)
+                        val s = 1f + 0.03f * ease
                         glow.scaleX = s
                         glow.scaleY = s
-                        glow.alpha = 1f - t
+                        glow.alpha = (1f - ease).coerceIn(0f, 1f)
                     }
                 }
             }
@@ -9139,6 +9337,34 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 isAnimatedFormat ||
                 fileName.endsWith(".gif", ignoreCase = true) -> BADGE_TAG_GIF
             else -> null
+        }
+
+        internal enum class CaptureMorphMode {
+            SHRINK_IN_PLACE,
+            CURVED_FLIGHT
+        }
+
+        internal fun classifyCaptureMorphMode(
+            srcLeft: Int,
+            srcTop: Int,
+            srcRight: Int,
+            srcBottom: Int,
+            destCX: Int,
+            destCY: Int
+        ): CaptureMorphMode {
+            val w = (srcRight - srcLeft).coerceAtLeast(1)
+            val h = (srcBottom - srcTop).coerceAtLeast(1)
+            if (destCX in srcLeft..srcRight && destCY in srcTop..srcBottom) {
+                return CaptureMorphMode.SHRINK_IN_PLACE
+            }
+            val cx = (srcLeft + srcRight) * 0.5f
+            val cy = (srcTop + srcBottom) * 0.5f
+            val dist = hypot(destCX - cx, destCY - cy)
+            return if (dist < maxOf(w, h) * 0.48f) {
+                CaptureMorphMode.SHRINK_IN_PLACE
+            } else {
+                CaptureMorphMode.CURVED_FLIGHT
+            }
         }
 
         @Volatile

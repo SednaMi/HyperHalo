@@ -112,6 +112,8 @@ internal class BigBangPanelController(
             rawText = baseText
         )
     private var hasUserInteracted: Boolean = false
+    private var topUseLightInk: Boolean = isDark
+    private var previewScrollToEnd: Boolean = true
     private val selectedIndices = linkedSetOf<Int>()
     private val chipViews = mutableMapOf<Int, TextView>()
 
@@ -124,6 +126,8 @@ internal class BigBangPanelController(
 
     private var topRootLayout: LinearLayout? = null
     private var modeHeaderView: LinearLayout? = null
+    private var modeSegmentedTrack: FrameLayout? = null
+    private var modeHeaderDivider: View? = null
     private var modeIndicatorPill: View? = null
     private var modeIndicatorAnimator: ValueAnimator? = null
     private var modeWordTab: TextView? = null
@@ -266,10 +270,13 @@ internal class BigBangPanelController(
             )
         }
         modeHeaderView = headerRow
+        val initPalette = resolveModeHeaderPalette(topUseLightInk)
+        val strokePx = (0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
         val segmentedGroup = FrameLayout(appContext).apply {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isDark) "#1FFFFFFF" else "#14000000"))
+                setColor(initPalette.trackBg)
+                setStroke(strokePx, initPalette.trackStroke)
                 cornerRadius = dp(999).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
@@ -277,14 +284,19 @@ internal class BigBangPanelController(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
+        modeSegmentedTrack = segmentedGroup
         val indicatorPill = View(appContext).apply {
-            val strokePx = (0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
             background = GradientDrawable().apply {
                 cornerRadius = dp(999).toFloat()
-                setColor(Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF"))
-                setStroke(strokePx, Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF"))
+                setColor(initPalette.pillBg)
+                setStroke(strokePx, initPalette.pillStroke)
             }
-            elevation = dp(1).toFloat()
+            elevation = dp(2).toFloat()
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                val shadowColor = if (!topUseLightInk) Color.parseColor("#1F000000") else Color.TRANSPARENT
+                outlineAmbientShadowColor = shadowColor
+                outlineSpotShadowColor = shadowColor
+            }
         }
         modeIndicatorPill = indicatorPill
         val tabRow = LinearLayout(appContext).apply {
@@ -311,8 +323,9 @@ internal class BigBangPanelController(
 
         val headerDivider = View(appContext).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
-            setBackgroundColor(if (isDark) OverlayDesignTokens.DARK_DIVIDER else OverlayDesignTokens.LIGHT_DIVIDER)
+            setBackgroundColor(initPalette.divider)
         }
+        modeHeaderDivider = headerDivider
 
         val wrapLayout = WrapChipLayout(appContext).apply {
             clipChildren = false
@@ -425,7 +438,11 @@ internal class BigBangPanelController(
                 toAlpha = 1f,
                 durationMs = 240L,
                 interpolator = panelSpring
-            )
+            ) {
+                if (!dismissed && topDialog === tDialog && tDialog.isShowing) {
+                    startTopCardLumaWatch(topCardX, currentTopY, topCardW, topCardH)
+                }
+            }
         }
     }
 
@@ -473,10 +490,58 @@ internal class BigBangPanelController(
     }
 
     private fun updateModeHeaderStyle(animate: Boolean = true) {
+        val palette = resolveModeHeaderPalette(topUseLightInk)
+        val strokePx = (0.75f * appContext.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+        (modeSegmentedTrack?.background as? GradientDrawable)?.let { bg ->
+            bg.setColor(palette.trackBg)
+            bg.setStroke(strokePx, palette.trackStroke)
+        }
+        modeIndicatorPill?.let { pill ->
+            (pill.background as? GradientDrawable)?.let { bg ->
+                bg.setColor(palette.pillBg)
+                bg.setStroke(strokePx, palette.pillStroke)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                val shadowColor = if (!topUseLightInk) Color.parseColor("#1F000000") else Color.TRANSPARENT
+                pill.outlineAmbientShadowColor = shadowColor
+                pill.outlineSpotShadowColor = shadowColor
+            }
+        }
+        modeHeaderDivider?.setBackgroundColor(palette.divider)
         val wordSelected = mode == BigBangMode.WORD
-        applyModeTabStyle(modeWordTab, wordSelected, animate)
-        applyModeTabStyle(modeSentenceTab, !wordSelected, animate)
+        applyModeTabStyle(modeWordTab, wordSelected, animate, palette)
+        applyModeTabStyle(modeSentenceTab, !wordSelected, animate, palette)
         syncModeIndicatorPill(animate)
+    }
+
+    private fun startTopCardLumaWatch(x: Int, y: Int, w: Int, h: Int) {
+        if (dismissed || w <= 0 || h <= 0) return
+        LiveBackdropLumaClient.watch(
+            context = appContext,
+            watchId = LiveBackdropLumaClient.WATCH_BIGBANG_TOP,
+            rect = Rect(x, y, x + w, y + h),
+            stopWindowTitle = "HyperHaloBackdrop"
+        ) { luma ->
+            if (dismissed) return@watch
+            val surface = HyperMaterialHelper.resolveSurfaceContrastMetrics(
+                appContext,
+                isDark,
+                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+            )
+            val useLight = BackdropContrastResolver.resolveSurfaceUseLightText(
+                backdropLuma = luma,
+                isDarkTheme = isDark,
+                currentlyLightText = topUseLightInk,
+                surface = surface
+            )
+            if (useLight == topUseLightInk) return@watch
+            topUseLightInk = useLight
+            updateModeHeaderStyle(animate = true)
+            for (token in tokens) {
+                val chip = chipViews[token.index] ?: continue
+                applyChipStyle(chip, token, token.index in selectedIndices)
+            }
+        }
     }
 
     private fun syncModeIndicatorPill(animate: Boolean) {
@@ -516,15 +581,16 @@ internal class BigBangPanelController(
         }
     }
 
-    private fun applyModeTabStyle(tab: TextView?, selected: Boolean, animate: Boolean) {
+    private fun applyModeTabStyle(
+        tab: TextView?,
+        selected: Boolean,
+        animate: Boolean,
+        palette: ModeHeaderPalette = resolveModeHeaderPalette(topUseLightInk)
+    ) {
         tab ?: return
         tab.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
-        val targetColor = when {
-            selected && isDark -> OverlayDesignTokens.DARK_PRIMARY_INK
-            selected && !isDark -> OverlayDesignTokens.LIGHT_PRIMARY_INK
-            isDark -> OverlayDesignTokens.DARK_SECONDARY_INK
-            else -> OverlayDesignTokens.LIGHT_SECONDARY_INK
-        }
+        val targetColor = if (selected) palette.selectedText else palette.unselectedText
+        tab.setShadowLayer(if (palette.textShadow != Color.TRANSPARENT) dp(1).toFloat() else 0f, 0f, 0f, palette.textShadow)
         if (animate && tab.isAttachedToWindow && tab.currentTextColor != targetColor) {
             val tabRef = java.lang.ref.WeakReference(tab)
             ValueAnimator.ofArgb(tab.currentTextColor, targetColor).apply {
@@ -630,7 +696,13 @@ internal class BigBangPanelController(
                         toAlpha = 1f,
                         durationMs = 240L,
                         interpolator = enterInterpolator
-                    )
+                    ) {
+                        if (!dismissed && topDialog === dlg && dlg.isShowing) {
+                            startTopCardLumaWatch(topCardX, newTopY, newTopW, newTopH)
+                        }
+                    }
+                } else {
+                    startTopCardLumaWatch(topCardX, newTopY, newTopW, newTopH)
                 }
             }
         }
@@ -673,6 +745,7 @@ internal class BigBangPanelController(
             return
         }
         dismissed = true
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_BIGBANG_TOP)
         bottomHintGeneration++
         bottomHintJob?.cancel()
         bottomHintJob = null
@@ -767,6 +840,7 @@ internal class BigBangPanelController(
 
     fun dismissImmediate() {
         dismissed = true
+        LiveBackdropLumaClient.unwatch(appContext, LiveBackdropLumaClient.WATCH_BIGBANG_TOP)
         bottomVisible = false
         bottomHintGeneration++
         bottomHintJob?.cancel()
@@ -793,6 +867,8 @@ internal class BigBangPanelController(
         bottomDialog = null
         topRootLayout = null
         modeHeaderView = null
+        modeSegmentedTrack = null
+        modeHeaderDivider = null
         modeIndicatorPill = null
         modeWordTab = null
         modeSentenceTab = null
@@ -1110,6 +1186,7 @@ internal class BigBangPanelController(
         }
         if (!changed) return false
         clearFocusHighlightIfNeeded()
+        previewScrollToEnd = selectedIndices.isEmpty() || tokenIndex >= (selectedIndices.maxOrNull() ?: tokenIndex)
 
         val token = tokens.getOrNull(tokenIndex)
         val chip = chipViews[tokenIndex]
@@ -1562,7 +1639,21 @@ internal class BigBangPanelController(
                 visibility = View.GONE
             }
         }
-        bottomScrollView?.scrollTo(0, 0)
+        bottomScrollView?.let { sv ->
+            val followEnd = previewScrollToEnd
+            sv.post {
+                if (dismissed || bottomScrollView !== sv) return@post
+                val contentH = bottomTextView?.height ?: sv.getChildAt(0)?.height ?: 0
+                val maxScroll = (contentH - sv.height).coerceAtLeast(0)
+                if (maxScroll <= 0) {
+                    sv.scrollTo(0, 0)
+                } else if (followEnd) {
+                    sv.smoothScrollTo(0, maxScroll)
+                } else {
+                    sv.smoothScrollTo(0, 0)
+                }
+            }
+        }
 
         bDlg.window?.let { win ->
             dialogAnimators.remove(bDlg)?.cancel()
@@ -1917,34 +2008,35 @@ internal class BigBangPanelController(
         val strokeWidth: Int
         val textColor: Int
 
+        val useLight = topUseLightInk
         if (token.kind == TokenKind.URL) {
             if (selected) {
-                bgColor = Color.parseColor(if (isDark) "#5238BDF8" else "#523B82F6")
-                strokeColor = Color.parseColor(if (isDark) "#CC7DD3FC" else "#CC60A5FA")
+                bgColor = Color.parseColor(if (useLight) "#5238BDF8" else "#523B82F6")
+                strokeColor = Color.parseColor(if (useLight) "#CC7DD3FC" else "#CC60A5FA")
                 strokeWidth = hairlinePx
-                textColor = Color.parseColor(if (isDark) "#FFF0F9FF" else "#FF1E40AF")
+                textColor = Color.parseColor(if (useLight) "#FFF0F9FF" else "#FF1E40AF")
             } else {
-                bgColor = Color.parseColor(if (isDark) "#2938BDF8" else "#222563EB")
-                strokeColor = Color.parseColor(if (isDark) "#6638BDF8" else "#592563EB")
+                bgColor = Color.parseColor(if (useLight) "#2938BDF8" else "#222563EB")
+                strokeColor = Color.parseColor(if (useLight) "#6638BDF8" else "#592563EB")
                 strokeWidth = hairlinePx
-                textColor = Color.parseColor(if (isDark) "#FF7DD3FC" else "#FF1D4ED8")
+                textColor = Color.parseColor(if (useLight) "#FF7DD3FC" else "#FF1D4ED8")
             }
         } else if (selected) {
-            bgColor = Color.parseColor(if (isDark) "#47FFFFFF" else "#EBFFFFFF")
-            strokeColor = Color.parseColor(if (isDark) "#66FFFFFF" else "#B8FFFFFF")
+            bgColor = Color.parseColor(if (useLight) "#52FFFFFF" else "#F2FFFFFF")
+            strokeColor = Color.parseColor(if (useLight) "#80FFFFFF" else "#3814171F")
             strokeWidth = hairlinePx
-            textColor = if (isDark) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK
+            textColor = if (useLight) OverlayDesignTokens.DARK_PRIMARY_INK else OverlayDesignTokens.LIGHT_PRIMARY_INK
         } else {
-            bgColor = Color.parseColor(if (isDark) "#14FFFFFF" else "#12000000")
+            bgColor = Color.parseColor(if (useLight) "#1FFFFFFF" else "#1A14171F")
             strokeColor = Color.TRANSPARENT
             strokeWidth = 0
-            textColor = Color.parseColor(if (isDark) "#CCFFFFFF" else "#D9111827")
+            textColor = Color.parseColor(if (useLight) "#D6FFFFFF" else "#DE14171F")
         }
 
         chip.typeface = resolveChipTypeface(token, selected)
         chip.elevation = if (selected) dp(2).toFloat() else 0f
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-            val shadowColor = if (!isDark && selected) {
+            val shadowColor = if (!useLight && selected) {
                 Color.parseColor("#1F000000")
             } else {
                 Color.TRANSPARENT
@@ -2500,6 +2592,7 @@ internal class BigBangPanelController(
         }
         if (nextSelected == selectedIndices) return false
         clearFocusHighlightIfNeeded()
+        previewScrollToEnd = currentIndex >= anchorIndex
 
         val prevSelected = selectedIndices.toSet()
         selectedIndices.clear()
@@ -2540,48 +2633,57 @@ internal class BigBangPanelController(
         private var sweepTargetSelect = true
         private var preSweepSelected: Set<Int> = emptySet()
         private var lastSweptChipIndex = -1
+        private var lastTouchRawX = 0f
         private var lastTouchRawY = 0f
-        private var sentenceEdgeScrollRunning = false
-        private val sentenceHoldRunnable = Runnable {
-            if (!dismissed && mode == BigBangMode.SENTENCE && gestureMode == GestureMode.PENDING && downChipIndex >= 0) {
+        private var sweepEdgeScrollRunning = false
+        private val sweepHoldRunnable = Runnable {
+            if (!dismissed && gestureMode == GestureMode.PENDING && downChipIndex >= 0) {
                 gestureMode = GestureMode.SWEEP
                 parent?.requestDisallowInterceptTouchEvent(true)
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 lastSweptChipIndex = downChipIndex
                 applySweepRange(downChipIndex, downChipIndex, sweepTargetSelect, preSweepSelected)
-                updateSentenceEdgeScroll(lastTouchRawY)
+                updateSweepEdgeScroll(lastTouchRawY)
             }
         }
-        private val sentenceScrollLoc = IntArray(2)
-        private val sentenceEdgeScrollCallback = object : Choreographer.FrameCallback {
+        private val sweepScrollLoc = IntArray(2)
+        private val sweepEdgeScrollCallback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
-                if (!sentenceEdgeScrollRunning || dismissed || gestureMode != GestureMode.SWEEP) {
-                    sentenceEdgeScrollRunning = false
+                if (!sweepEdgeScrollRunning || dismissed || gestureMode != GestureMode.SWEEP) {
+                    sweepEdgeScrollRunning = false
                     return
                 }
                 val sv = topScrollView ?: run {
-                    sentenceEdgeScrollRunning = false
+                    sweepEdgeScrollRunning = false
                     return
                 }
-                sv.getLocationOnScreen(sentenceScrollLoc)
-                val edgeZone = dp(40).toFloat()
-                val topEdge = sentenceScrollLoc[1] + edgeZone
-                val bottomEdge = sentenceScrollLoc[1] + sv.height - edgeZone
-                val step = when {
-                    lastTouchRawY < topEdge && sv.canScrollVertically(-1) -> {
-                        val t = ((topEdge - lastTouchRawY) / edgeZone).coerceIn(0f, 1f)
-                        -(dp(4) + (t * dp(10)).roundToInt())
-                    }
-                    lastTouchRawY > bottomEdge && sv.canScrollVertically(1) -> {
-                        val t = ((lastTouchRawY - bottomEdge) / edgeZone).coerceIn(0f, 1f)
-                        dp(4) + (t * dp(10)).roundToInt()
-                    }
-                    else -> 0
-                }
+                sv.getLocationOnScreen(sweepScrollLoc)
+                val edgeZone = dp(44).toFloat()
+                val step = computeSweepAutoScrollStepPx(
+                    touchRawY = lastTouchRawY,
+                    viewTopOnScreen = sweepScrollLoc[1],
+                    viewHeight = sv.height,
+                    edgeZonePx = edgeZone,
+                    canScrollUp = sv.canScrollVertically(-1),
+                    canScrollDown = sv.canScrollVertically(1),
+                    density = appContext.resources.displayMetrics.density
+                )
                 if (step != 0) {
                     sv.scrollBy(0, step)
-                    val localY = lastTouchRawY - sentenceScrollLoc[1] + sv.scrollY
-                    val hit = hitTestChipIndex(width / 2f, localY)
+                    val localX = if (mode == BigBangMode.SENTENCE) {
+                        width / 2f
+                    } else {
+                        (lastTouchRawX - sweepScrollLoc[0]).coerceIn(
+                            paddingLeft.toFloat(),
+                            (width - paddingRight).coerceAtLeast(paddingLeft).toFloat()
+                        )
+                    }
+                    val localY = (lastTouchRawY - sweepScrollLoc[1] + sv.scrollY).coerceIn(
+                        paddingTop.toFloat(),
+                        (height - paddingBottom).coerceAtLeast(paddingTop).toFloat()
+                    )
+                    val hit = hitTestChipIndex(localX, localY).takeIf { it >= 0 }
+                        ?: findNearestChipIndex(localX, localY)
                     if (hit >= 0 && hit != lastSweptChipIndex) {
                         lastSweptChipIndex = hit
                         if (applySweepRange(downChipIndex, hit, sweepTargetSelect, preSweepSelected)) {
@@ -2590,38 +2692,45 @@ internal class BigBangPanelController(
                     }
                     Choreographer.getInstance().postFrameCallback(this)
                 } else {
-                    sentenceEdgeScrollRunning = false
+                    sweepEdgeScrollRunning = false
                 }
             }
         }
 
         fun cancelSentenceAssist() {
-            removeCallbacks(sentenceHoldRunnable)
-            if (sentenceEdgeScrollRunning) {
-                sentenceEdgeScrollRunning = false
-                Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+            removeCallbacks(sweepHoldRunnable)
+            if (sweepEdgeScrollRunning) {
+                sweepEdgeScrollRunning = false
+                Choreographer.getInstance().removeFrameCallback(sweepEdgeScrollCallback)
             }
         }
 
-        private fun updateSentenceEdgeScroll(rawY: Float) {
-            if (mode != BigBangMode.SENTENCE || gestureMode != GestureMode.SWEEP) {
-                if (sentenceEdgeScrollRunning) {
-                    sentenceEdgeScrollRunning = false
-                    Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+        private fun updateSweepEdgeScroll(rawY: Float) {
+            if (gestureMode != GestureMode.SWEEP) {
+                if (sweepEdgeScrollRunning) {
+                    sweepEdgeScrollRunning = false
+                    Choreographer.getInstance().removeFrameCallback(sweepEdgeScrollCallback)
                 }
                 return
             }
             val sv = topScrollView ?: return
-            sv.getLocationOnScreen(sentenceScrollLoc)
-            val edgeZone = dp(40).toFloat()
-            val nearEdge = (rawY < sentenceScrollLoc[1] + edgeZone && sv.canScrollVertically(-1)) ||
-                (rawY > sentenceScrollLoc[1] + sv.height - edgeZone && sv.canScrollVertically(1))
-            if (nearEdge && !sentenceEdgeScrollRunning) {
-                sentenceEdgeScrollRunning = true
-                Choreographer.getInstance().postFrameCallback(sentenceEdgeScrollCallback)
-            } else if (!nearEdge && sentenceEdgeScrollRunning) {
-                sentenceEdgeScrollRunning = false
-                Choreographer.getInstance().removeFrameCallback(sentenceEdgeScrollCallback)
+            sv.getLocationOnScreen(sweepScrollLoc)
+            val edgeZone = dp(44).toFloat()
+            val step = computeSweepAutoScrollStepPx(
+                touchRawY = rawY,
+                viewTopOnScreen = sweepScrollLoc[1],
+                viewHeight = sv.height,
+                edgeZonePx = edgeZone,
+                canScrollUp = sv.canScrollVertically(-1),
+                canScrollDown = sv.canScrollVertically(1),
+                density = appContext.resources.displayMetrics.density
+            )
+            if (step != 0 && !sweepEdgeScrollRunning) {
+                sweepEdgeScrollRunning = true
+                Choreographer.getInstance().postFrameCallback(sweepEdgeScrollCallback)
+            } else if (step == 0 && sweepEdgeScrollRunning) {
+                sweepEdgeScrollRunning = false
+                Choreographer.getInstance().removeFrameCallback(sweepEdgeScrollCallback)
             }
         }
 
@@ -2840,6 +2949,25 @@ internal class BigBangPanelController(
             return -1
         }
 
+        private fun findNearestChipIndex(x: Float, y: Float): Int {
+            var bestIdx = -1
+            var bestDist = Float.MAX_VALUE
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility != View.VISIBLE) continue
+                val cx = (child.left + child.right) * 0.5f
+                val cy = (child.top + child.bottom) * 0.5f
+                val dy = abs(y - cy) * 2.2f
+                val dx = abs(x - cx)
+                val score = dx + dy
+                if (score < bestDist) {
+                    bestDist = score
+                    bestIdx = (child.tag as? Int) ?: -1
+                }
+            }
+            return bestIdx
+        }
+
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
@@ -2849,6 +2977,7 @@ internal class BigBangPanelController(
                     clearFocusHighlightIfNeeded()
                     downX = event.x
                     downY = event.y
+                    lastTouchRawX = event.rawX
                     lastTouchRawY = event.rawY
                     downChipIndex = hit
                     sweepTargetSelect = hit !in selectedIndices
@@ -2864,77 +2993,60 @@ internal class BigBangPanelController(
                             .setInterpolator(OverlayDesignTokens.appleSmoothInterpolator())
                             .start()
                     }
-                    if (mode == BigBangMode.SENTENCE) {
-                        val sv = topScrollView
-                        val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
-                        if (scrollable) {
-                            postDelayed(sentenceHoldRunnable, 180L)
-                        }
+                    val sv = topScrollView
+                    val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
+                    if (scrollable) {
+                        postDelayed(sweepHoldRunnable, 180L)
                     }
                     return true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    lastTouchRawX = event.rawX
                     lastTouchRawY = event.rawY
                     val dx = abs(event.x - downX)
                     val dy = abs(event.y - downY)
                     when (gestureMode) {
                         GestureMode.PENDING -> {
-                            if (mode == BigBangMode.SENTENCE) {
-                                val sv = topScrollView
-                                val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
-                                if (!scrollable && (dy > sweepSlop || dx > sweepSlop)) {
-                                    removeCallbacks(sentenceHoldRunnable)
-                                    gestureMode = GestureMode.SWEEP
-                                    parent?.requestDisallowInterceptTouchEvent(true)
-                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
-                                    lastSweptChipIndex = cur
-                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
-                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    }
-                                } else if (scrollable && dx > sweepSlop && dx >= dy * 0.85f) {
-                                    removeCallbacks(sentenceHoldRunnable)
-                                    gestureMode = GestureMode.SWEEP
-                                    parent?.requestDisallowInterceptTouchEvent(true)
-                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
-                                    lastSweptChipIndex = cur
-                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
-                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    }
-                                } else if (scrollable && dy > sweepSlop && dy > dx * 1.15f) {
-                                    removeCallbacks(sentenceHoldRunnable)
-                                    gestureMode = GestureMode.SCROLL
-                                    parent?.requestDisallowInterceptTouchEvent(false)
-                                    return false
+                            val sv = topScrollView
+                            val scrollable = sv != null && (sv.canScrollVertically(1) || sv.canScrollVertically(-1))
+                            if (!scrollable && (dy > sweepSlop || dx > sweepSlop)) {
+                                removeCallbacks(sweepHoldRunnable)
+                                gestureMode = GestureMode.SWEEP
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
+                                lastSweptChipIndex = cur
+                                if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
-                            } else {
-                                if (dx > sweepSlop && dx >= dy * 0.85f) {
-                                    gestureMode = GestureMode.SWEEP
-                                    parent?.requestDisallowInterceptTouchEvent(true)
-                                    val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
-                                    lastSweptChipIndex = cur
-                                    if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
-                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    }
-                                } else if (dy > sweepSlop && dy > dx * 1.15f) {
-                                    gestureMode = GestureMode.SCROLL
-                                    parent?.requestDisallowInterceptTouchEvent(false)
-                                    return false
+                            } else if (scrollable && dx > sweepSlop && dx >= dy * 0.85f) {
+                                removeCallbacks(sweepHoldRunnable)
+                                gestureMode = GestureMode.SWEEP
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                val cur = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 } ?: downChipIndex
+                                lastSweptChipIndex = cur
+                                if (applySweepRange(downChipIndex, cur, sweepTargetSelect, preSweepSelected)) {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
+                                updateSweepEdgeScroll(event.rawY)
+                            } else if (scrollable && dy > sweepSlop && dy > dx * 1.15f) {
+                                removeCallbacks(sweepHoldRunnable)
+                                gestureMode = GestureMode.SCROLL
+                                parent?.requestDisallowInterceptTouchEvent(false)
+                                return false
                             }
                         }
 
                         GestureMode.SWEEP -> {
-                            val hit = hitTestChipIndex(event.x, event.y)
+                            val hit = hitTestChipIndex(event.x, event.y).takeIf { it >= 0 }
+                                ?: findNearestChipIndex(event.x, event.y)
                             if (hit >= 0 && hit != lastSweptChipIndex) {
                                 lastSweptChipIndex = hit
                                 if (applySweepRange(downChipIndex, hit, sweepTargetSelect, preSweepSelected)) {
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
                             }
-                            if (mode == BigBangMode.SENTENCE) {
-                                updateSentenceEdgeScroll(event.rawY)
-                            }
+                            updateSweepEdgeScroll(event.rawY)
                         }
 
                         else -> return false
@@ -2993,6 +3105,68 @@ internal class BigBangPanelController(
 
     companion object {
         private const val MAX_BIGBANG_CHARS = 4000
+
+        internal data class ModeHeaderPalette(
+            val trackBg: Int,
+            val trackStroke: Int,
+            val pillBg: Int,
+            val pillStroke: Int,
+            val selectedText: Int,
+            val unselectedText: Int,
+            val textShadow: Int,
+            val divider: Int
+        )
+
+        internal fun resolveModeHeaderPalette(useLightInk: Boolean): ModeHeaderPalette {
+            return if (useLightInk) {
+                ModeHeaderPalette(
+                    trackBg = 0x29FFFFFF,
+                    trackStroke = 0x30FFFFFF,
+                    pillBg = 0x57FFFFFF,
+                    pillStroke = 0x80FFFFFF.toInt(),
+                    selectedText = OverlayDesignTokens.DARK_PRIMARY_INK,
+                    unselectedText = 0xCCFFFFFF.toInt(),
+                    textShadow = 0x4D000000,
+                    divider = OverlayDesignTokens.DARK_DIVIDER
+                )
+            } else {
+                ModeHeaderPalette(
+                    trackBg = 0x2414171F,
+                    trackStroke = 0x2214171F,
+                    pillBg = 0xF5FFFFFF.toInt(),
+                    pillStroke = 0x3814171F,
+                    selectedText = OverlayDesignTokens.LIGHT_PRIMARY_INK,
+                    unselectedText = 0xAD14171F.toInt(),
+                    textShadow = Color.TRANSPARENT,
+                    divider = OverlayDesignTokens.LIGHT_DIVIDER
+                )
+            }
+        }
+
+        internal fun computeSweepAutoScrollStepPx(
+            touchRawY: Float,
+            viewTopOnScreen: Int,
+            viewHeight: Int,
+            edgeZonePx: Float,
+            canScrollUp: Boolean,
+            canScrollDown: Boolean,
+            density: Float
+        ): Int {
+            if (viewHeight <= 0 || edgeZonePx <= 1f || density <= 0f) return 0
+            val topEdge = viewTopOnScreen + edgeZonePx
+            val bottomEdge = viewTopOnScreen + viewHeight - edgeZonePx
+            return when {
+                touchRawY < topEdge && canScrollUp -> {
+                    val t = ((topEdge - touchRawY) / edgeZonePx).coerceIn(0f, 1.8f)
+                    -(4f * density + t * 8f * density).roundToInt().coerceAtLeast(1)
+                }
+                touchRawY > bottomEdge && canScrollDown -> {
+                    val t = ((touchRawY - bottomEdge) / edgeZonePx).coerceIn(0f, 1.8f)
+                    (4f * density + t * 8f * density).roundToInt().coerceAtLeast(1)
+                }
+                else -> 0
+            }
+        }
 
         internal fun shouldRelayoutTopCard(
             currentW: Int,

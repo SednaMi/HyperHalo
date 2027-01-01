@@ -1418,19 +1418,27 @@ fun RoutesScreen(
                     val cardRadius = 16.dp
                     val topCornerRadius by animateDpAsState(
                         targetValue = if (isFirst || isDragging) cardRadius else 0.dp,
-                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
                         label = "slice_top_r"
                     )
                     val bottomCornerRadius by animateDpAsState(
                         targetValue = if (isLast || isDragging) cardRadius else 0.dp,
-                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
                         label = "slice_bottom_r"
                     )
+                    val safeTopCorner = topCornerRadius.coerceAtLeast(0.dp)
+                    val safeBottomCorner = bottomCornerRadius.coerceAtLeast(0.dp)
                     val sliceShape = RoundedCornerShape(
-                        topStart = topCornerRadius,
-                        topEnd = topCornerRadius,
-                        bottomStart = bottomCornerRadius,
-                        bottomEnd = bottomCornerRadius
+                        topStart = safeTopCorner,
+                        topEnd = safeTopCorner,
+                        bottomStart = safeBottomCorner,
+                        bottomEnd = safeBottomCorner
                     )
                     val dragScale by animateFloatAsState(
                         targetValue = if (isDragging && !dragSettling) 1.025f else 1f,
@@ -1503,7 +1511,7 @@ fun RoutesScreen(
                                 scaleX = dragScale
                                 scaleY = dragScale
                             }
-                            .shadow(elevation = dragElevation, shape = sliceShape)
+                            .shadow(elevation = dragElevation.coerceAtLeast(0.dp), shape = sliceShape)
                             .clip(sliceShape)
                             .background(rowBg)
                     ) {

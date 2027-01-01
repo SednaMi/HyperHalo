@@ -65,6 +65,24 @@ class GlowHaloView(context: Context) : View(context) {
             invalidate()
         }
 
+    /** Optional translucent iridescent fill sheen inside the glowing border (0f..1f). */
+    var innerFillGlowAlpha: Float = 0f
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (field == clamped) return
+            field = clamped
+            invalidate()
+        }
+
+    /** Optional specular pearl white rim boost overlaid on the rotating aurora core (0f..1f). */
+    var whiteCoreBoost: Float = 0f
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (field == clamped) return
+            field = clamped
+            invalidate()
+        }
+
     private var ambientMode: Boolean = false
 
     private val haloColors = HyperAuroraShaders.AURORA_COLORS
@@ -109,6 +127,15 @@ class GlowHaloView(context: Context) : View(context) {
         style = Paint.Style.STROKE
     }
 
+    private val innerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val whiteCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = android.graphics.Color.WHITE
+    }
+
     private val dp0_5: Float = dp(0.5f)
     private val dp4: Float = dp(4f)
 
@@ -128,6 +155,7 @@ class GlowHaloView(context: Context) : View(context) {
         softHaloPaint.strokeCap = cap
         midGlowPaint.strokeCap = cap
         crispRimPaint.strokeCap = cap
+        whiteCorePaint.strokeCap = cap
         when {
             edgeMarquee -> {
                 wideBloomPaint.strokeWidth = dp(32f)
@@ -135,6 +163,7 @@ class GlowHaloView(context: Context) : View(context) {
                 softHaloPaint.strokeWidth = dp(12f)
                 midGlowPaint.strokeWidth = dp(5.8f)
                 crispRimPaint.strokeWidth = dp(2.0f)
+                whiteCorePaint.strokeWidth = dp(1.2f)
             }
             compact -> {
                 wideBloomPaint.strokeWidth = dp(6.0f)
@@ -142,6 +171,7 @@ class GlowHaloView(context: Context) : View(context) {
                 softHaloPaint.strokeWidth = dp(2.6f)
                 midGlowPaint.strokeWidth = dp(1.6f)
                 crispRimPaint.strokeWidth = dp(0.95f)
+                whiteCorePaint.strokeWidth = dp(0.75f)
             }
             else -> {
                 wideBloomPaint.strokeWidth = dp(18.5f)
@@ -149,6 +179,7 @@ class GlowHaloView(context: Context) : View(context) {
                 softHaloPaint.strokeWidth = dp(7.6f)
                 midGlowPaint.strokeWidth = dp(4.0f)
                 crispRimPaint.strokeWidth = dp(1.8f)
+                whiteCorePaint.strokeWidth = dp(1.2f)
             }
         }
     }
@@ -261,6 +292,7 @@ class GlowHaloView(context: Context) : View(context) {
             softHaloPaint.shader = nextShader
             midGlowPaint.shader = nextShader
             crispRimPaint.shader = nextShader
+            innerFillPaint.shader = nextShader
         }
 
         val activeShader = shader ?: return
@@ -333,11 +365,19 @@ class GlowHaloView(context: Context) : View(context) {
             canvas.drawPath(leftSegPath, crispRimPaint)
             canvas.drawPath(rightSegPath, crispRimPaint)
         } else {
+            if (innerFillGlowAlpha > 0.005f) {
+                innerFillPaint.alpha = (innerFillGlowAlpha * progress * 255f).toInt().coerceIn(0, 56)
+                canvas.drawRoundRect(drawRect, drawRadius, drawRadius, innerFillPaint)
+            }
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, wideBloomPaint)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, outerBloomPaint)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, softHaloPaint)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, midGlowPaint)
             canvas.drawRoundRect(drawRect, drawRadius, drawRadius, crispRimPaint)
+            if (whiteCoreBoost > 0.005f) {
+                whiteCorePaint.alpha = (whiteCoreBoost * progress * 210f).toInt().coerceIn(0, 255)
+                canvas.drawRoundRect(drawRect, drawRadius, drawRadius, whiteCorePaint)
+            }
         }
     }
 

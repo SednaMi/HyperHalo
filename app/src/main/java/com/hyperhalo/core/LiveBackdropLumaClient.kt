@@ -28,6 +28,7 @@ object LiveBackdropLumaClient {
     const val WATCH_STASH_TRIGGER = 5
     const val WATCH_STASH_DRAG_CARD = 6
     const val WATCH_DOCK_STASH = 7
+    const val WATCH_BIGBANG_TOP = 8
 
     private const val MOVE_THRESHOLD_PX = 8
     private const val MAX_UNACKED_PROBES = 3

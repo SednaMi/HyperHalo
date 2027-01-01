@@ -427,4 +427,92 @@ class OverlayDragAndBadgeTest {
         val peak = (1..40).maxOf { i -> bouncy.getInterpolation(i / 40f) }
         assertTrue("Expected subtle spring overshoot > 1.0, got $peak", peak > 1.01f && peak < 1.15f)
     }
+
+    @Test
+    fun `classifyCaptureMorphMode shrinks in place over target and arcs when distant`() {
+        assertEquals(
+            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_IN_PLACE,
+            PortalOverlayController.classifyCaptureMorphMode(
+                srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
+                destCX = 300, destCY = 650
+            )
+        )
+        assertEquals(
+            PortalOverlayController.Companion.CaptureMorphMode.SHRINK_IN_PLACE,
+            PortalOverlayController.classifyCaptureMorphMode(
+                srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
+                destCX = 530, destCY = 650
+            )
+        )
+        assertEquals(
+            PortalOverlayController.Companion.CaptureMorphMode.CURVED_FLIGHT,
+            PortalOverlayController.classifyCaptureMorphMode(
+                srcLeft = 100, srcTop = 400, srcRight = 500, srcBottom = 900,
+                destCX = 900, destCY = 1500
+            )
+        )
+    }
+
+    @Test
+    fun `BigBang mode header palette preserves clear contrast on light and dark backdrops`() {
+        val light = BigBangPanelController.resolveModeHeaderPalette(useLightInk = false)
+        assertEquals(OverlayDesignTokens.LIGHT_PRIMARY_INK, light.selectedText)
+        assertTrue((light.pillStroke ushr 24) > 0)
+        assertTrue((light.unselectedText ushr 24) >= 0xA0)
+        assertEquals(OverlayDesignTokens.LIGHT_DIVIDER, light.divider)
+
+        val dark = BigBangPanelController.resolveModeHeaderPalette(useLightInk = true)
+        assertEquals(OverlayDesignTokens.DARK_PRIMARY_INK, dark.selectedText)
+        assertTrue((dark.pillStroke ushr 24) >= 0x60)
+        assertEquals(OverlayDesignTokens.DARK_DIVIDER, dark.divider)
+    }
+
+    @Test
+    fun `BigBang computeSweepAutoScrollStepPx scrolls near or beyond edges when scrollable`() {
+        val top = 200
+        val height = 800
+        val edge = 132f
+        val density = 3f
+        // Middle zone -> no scroll
+        assertEquals(
+            0,
+            BigBangPanelController.computeSweepAutoScrollStepPx(
+                touchRawY = 600f, viewTopOnScreen = top, viewHeight = height,
+                edgeZonePx = edge, canScrollUp = true, canScrollDown = true, density = density
+            )
+        )
+        // Near top with room to scroll up -> negative step
+        val upStep = BigBangPanelController.computeSweepAutoScrollStepPx(
+            touchRawY = 230f, viewTopOnScreen = top, viewHeight = height,
+            edgeZonePx = edge, canScrollUp = true, canScrollDown = true, density = density
+        )
+        assertTrue("Expected negative scroll step near top, got $upStep", upStep < 0)
+        // Cannot scroll up -> 0
+        assertEquals(
+            0,
+            BigBangPanelController.computeSweepAutoScrollStepPx(
+                touchRawY = 230f, viewTopOnScreen = top, viewHeight = height,
+                edgeZonePx = edge, canScrollUp = false, canScrollDown = true, density = density
+            )
+        )
+        // Near bottom / pulled past bottom -> positive progressive step
+        val nearBottom = BigBangPanelController.computeSweepAutoScrollStepPx(
+            touchRawY = 950f, viewTopOnScreen = top, viewHeight = height,
+            edgeZonePx = edge, canScrollUp = true, canScrollDown = true, density = density
+        )
+        val pastBottom = BigBangPanelController.computeSweepAutoScrollStepPx(
+            touchRawY = 1090f, viewTopOnScreen = top, viewHeight = height,
+            edgeZonePx = edge, canScrollUp = true, canScrollDown = true, density = density
+        )
+        assertTrue("Expected positive scroll step near bottom, got $nearBottom", nearBottom > 0)
+        assertTrue("Expected faster scroll past bottom ($pastBottom > $nearBottom)", pastBottom > nearBottom)
+        // Cannot scroll down -> 0
+        assertEquals(
+            0,
+            BigBangPanelController.computeSweepAutoScrollStepPx(
+                touchRawY = 1090f, viewTopOnScreen = top, viewHeight = height,
+                edgeZonePx = edge, canScrollUp = true, canScrollDown = false, density = density
+            )
+        )
+    }
 }

@@ -12,9 +12,9 @@
 ## Bug 列表
 
 ### `[P1]` 打开应用点「路由规则」直接闪退
-- **状态**：`[ ]` 待处理（2027-01-01 Dennis 实测记录）
+- **状态**：`[x]` 已修复（2027-01-01）
 - **反馈现象**：直接打开 HyperHalo 应用程序，再点「路由规则」，会直接闪退。
-- **待排查**：RoutesScreen 进入即崩，优先查最近改动（智能识别正则规则可读性整理、侧边栏应用列表补全/转发规则二级菜单均改过 RoutesScreen）；抓崩溃日志定位堆栈。
+- **修复内容**：抓包定位堆栈为 `IllegalArgumentException: Corner size in Px can't be negative`——[`RoutesScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/RoutesScreen.kt) 中 `topCornerRadius`/`bottomCornerRadius` 的 `animateDpAsState` 使用了欠阻尼弹簧（`dampingRatio = 0.86f`），从 `16.dp` 收敛到 `0.dp` 时轻微超调成负值。已改为无回弹弹簧 `Spring.DampingRatioNoBouncy` 并在传入 `RoundedCornerShape` 前统一 `.coerceAtLeast(0.dp)`（同时保护 `dragElevation`）。
 
 ### `[P1]` 新测试版工具箱收纳后中转站入口不出现
 - **状态**：`[x]` 已修复（2026-12-30）
@@ -64,9 +64,9 @@
 - **修复内容**：① [`PortalContentFilter.kt`](../app/src/main/java/com/hyperhalo/core/PortalContentFilter.kt) 新增 `shouldBlockTaplusEdgeSpeedZone`，[`MiuiContentExtensionHook.kt`](../app/src/main/java/com/hyperhalo/xposed/MiuiContentExtensionHook.kt) 接入尺寸感知的边缘判定，放行贴边小表情与聊天气泡（保留全屏视频 2x 加速防误触）；② [`ContentCaptureHook.kt`](../app/src/main/java/com/hyperhalo/xposed/ContentCaptureHook.kt) 扩展聊天/表情容器与视图识别，并在 240ms 静止长按后补做一次实时动图帧采样兜底；③ [`AnimatedMediaConverter.kt`](../app/src/main/java/com/hyperhalo/core/AnimatedMediaConverter.kt) 转发 TIM/QQ/微信时同步支持 APNG/动态 PNG 转码 GIF。
 
 ### `[P2]` 大爆炸「按词/按句」切换在浅色背景下看不清
-- **状态**：`[ ]` 待处理（2027-01-01 Dennis 实测记录，附截图）
+- **状态**：`[x]` 已修复（2027-01-01）
 - **反馈现象**：文字大爆炸的「按词 / 按句」切换都是白色的，浅色背景下看不清楚；深色背景还差不多。
-- **待排查**：切换控件需跟随背景深浅适配（浅色背景用深色文字/底色，或加描边/阴影保证对比度），深浅两种背景下都清晰可辨。
+- **修复内容**：[`LiveBackdropLumaClient.kt`](../app/src/main/java/com/hyperhalo/core/LiveBackdropLumaClient.kt) 新增 `WATCH_BIGBANG_TOP`；[`BigBangPanelController.kt`](../app/src/main/java/com/hyperhalo/overlay/BigBangPanelController.kt) 新增 `resolveModeHeaderPalette(useLightInk)` 并接入实时背景亮度监听，浅色背景自动切换为深色文字、高对比白底滑动胶囊与 `0.75dp` 描边/阴影，深色背景保持明亮透白，词块配色同步跟随实际背景亮度。
 
 ### `[待反馈]` GitHub Issue 外部验证跟踪
 - **状态**：`[~]` 等待反馈者确认
@@ -98,10 +98,10 @@
 - `[x]` **QQ 外部缓存 GIF 匹配修复（2027-01-01）**：基于真机（QQ 9.5.0）实测重构 [`QqWeChatCacheGifResolver.kt`](../app/src/main/java/com/hyperhalo/core/QqWeChatCacheGifResolver.kt)：使用单次 `find -exec head -v -c 64 {} +`（跳过 `chatthumb` 约 415ms 扫全，带 15s 扫描缓存）覆盖 `.sticker_recommended_pics`、`chatpic`（`chatraw`/`chatimg`）、`.emotionsm`、`QQ_Favorite`、`nt_data/Emoji` 与 `diskcache`；独立低优先级后台线程解码，采用 16×16 RGB 零均值归一化互相关（NCC）+ 平均像素差 + 64 槽位颜色直方图 + 角点背景色推断与两阶段流水线（第 1 阶段仅帧 0 `BitmapFactory`，第 2 阶段仅对前 5 个色板相近 GIF 跑 `Movie` 关键帧），消除首抓卡顿与白底误匹配。
 - `[x]` **抖音评论区抓错图修复（2027-01-01）**：[`ImageDeduplicator.kt`](../app/src/main/java/com/hyperhalo/core/ImageDeduplicator.kt) 新增 `computeDHash(Bitmap/ByteArray)` 与 `isVisuallyConsistentImageUpgrade`；[`AnimatedMediaExtractor.kt`](../app/src/main/java/com/hyperhalo/xposed/AnimatedMediaExtractor.kt) 改为优先只取当前视图自身 Fresco `DraweeController` URL 并在原图缓存/下载升级前校验宽高比与 dHash 一致性，[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 原地升级图片前同样校验视觉一致性。
 - `[x]` **气压计按压触发识别框（实验性开关，默认关闭）**：新增纯 Kotlin 状态机 [`BarometerPressTracker.kt`](../app/src/main/java/com/hyperhalo/xposed/BarometerPressTracker.kt)，在 [`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 中实现触摸门控短时气压采样（仅单指按住期间注册 `Sensor.TYPE_PRESSURE`，松手/滑动/超时立即注销、零常驻耗电，排除底部小白条与锁屏/输入法场景），并在 [`SettingsScreen.kt`](../app/src/main/java/com/hyperhalo/ui/screens/SettingsScreen.kt) 新增默认关闭的实验性开关、触发动作切换（`呼出识屏框` / `直抓当前图文（免长按）`，直抓命中后以独立叠加层复刻多抓同款 `GlowHaloView` 边框光圈确认，未命中或未勾选作用域自动回退识屏框）及 3 档灵敏度（轻按 `0.30` / 标准 `0.45` / 重按 `0.70 hPa`）。已在连接设备 `M610BB` 验证存在 `bosch_bmp5 Pressure Sensor`（25Hz）。（2027-01-01 已实现，需重启系统框架生效）
-- `[ ]` **单指按词多卡片时下滑滚动屏幕**：单指按词选多卡片时，手会按直觉往下试探、想让屏幕滚动；顺应这个直觉，支持按住往下拖时屏幕内容滚动，继续选下面的词。（2027-01-01 Dennis 记录）
-- `[ ]` **抓卡片动画：边框亮起后缩小变形到手指底下堆叠**：抓卡片时只有一个光圈有点无聊；改为图片/文字边框亮完后变形成小卡片，经过自然的曲线动画飞到手底下形成堆叠卡片。如果手指就按在图片/文本之上，则从边框开始缩小变化、一直缩到手指底下。（2027-01-01 Dennis 记录）
-- `[ ]` **长文本滑动选词时内容同步滚动**：长文本滑动选词时，文本内容应一起滚动；预选文本卡片的内容也一样同步滚动。（2027-01-01 Dennis 记录）
-- `[ ]` **气压计重按与抓取堆叠的震动反馈**：气压计重按下去触发时先震一下（优先保证按下去时的触感反馈），到手底下变成堆叠卡片时再震一下。（2027-01-01 Dennis 记录）
+- `[x]` **单指按词多卡片时下滑滚动屏幕**：[`BigBangPanelController.kt`](../app/src/main/java/com/hyperhalo/overlay/BigBangPanelController.kt) 将按句边缘自动滚动升级为按词/按句通用的 `sweepHoldRunnable` + `computeSweepAutoScrollStepPx`，支持长按 180ms 或横滑进入划选后上下推至/越过卡片边缘自动渐进滚动并连续扩选，配合 `findNearestChipIndex` 防止行间空隙卡顿。（2027-01-01 已实现）
+- `[x]` **抓卡片动画：边框亮起后缩小变形到手指底下堆叠**：[`GlowHaloView.kt`](../app/src/main/java/com/hyperhalo/overlay/GlowHaloView.kt) 新增 `innerFillGlowAlpha` 与 `whiteCoreBoost` 实现三段式光学锁定高光；[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 在全屏 `backdrop` 上托管边框→卡片变形动画（目标在指下走 `SHRINK_IN_PLACE` 原位缩小，远端目标走 `CURVED_FLIGHT` 曲线飞入堆叠，并同步初次抓起变形），彻底避免窗口裁切。（2027-01-01 已实现）
+- `[x]` **长文本滑动选词时内容同步滚动**：[`BigBangPanelController.kt`](../app/src/main/java/com/hyperhalo/overlay/BigBangPanelController.kt) 为底部预选文本卡片新增 `previewScrollToEnd` 跟随逻辑，前向划选/点选时平滑滚动到底部展示最新选词，反向划选时平滑回到顶部。（2027-01-01 已实现）
+- `[x]` **气压计重按与抓取堆叠的震动反馈**：[`SystemServerHook.kt`](../app/src/main/java/com/hyperhalo/xposed/SystemServerHook.kt) 在气压计首抓及按住重按触发瞬间通过缓存的 `Vibrator` 立即触发 `EFFECT_HEAVY_CLICK` 第一拍震动；[`PortalOverlayController.kt`](../app/src/main/java/com/hyperhalo/overlay/PortalOverlayController.kt) 在变形卡片落入堆叠瞬间触发 `HapticFeedbackConstants.CONFIRM` 第二拍震动。（2027-01-01 已实现，需重启系统框架生效）
 - `[ ]` **更多第三方应用适配**：根据 GitHub `[适配]` Issue 持续补充常用应用的动图抓取、多卡片收集与搜词路由。
 
 ---
