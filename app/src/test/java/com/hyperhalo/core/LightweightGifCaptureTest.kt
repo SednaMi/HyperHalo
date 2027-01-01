@@ -350,12 +350,20 @@ class LightweightGifCaptureTest {
         assertEquals(false, QqWeChatCacheGifResolver.isStrongVisualMatch(diffColorScore))
         assertEquals(false, QqWeChatCacheGifResolver.isStrongVisualMatch(diffShapeScore))
 
-        // Corner background color inference
+        // Corner background color inference (transparent corners fall back to white)
         val lightBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(targetPx, 16, 16)
         assertTrue(((lightBg ushr 16) and 0xFF) >= 240)
         val darkPx = IntArray(256) { 0xFF121212.toInt() }
         val darkBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(darkPx, 16, 16)
         assertTrue(((darkBg ushr 16) and 0xFF) <= 24)
+        val roundedCornerPx = IntArray(256) { 0xFF888888.toInt() }.apply {
+            this[0] = 0x00000000
+            this[15] = 0x00000000
+            this[240] = 0x00000000
+            this[255] = 0x00000000
+        }
+        val roundedBg = QqWeChatCacheGifResolver.inferCornerBackgroundColor(roundedCornerPx, 16, 16)
+        assertEquals(0xFFFFFFFF.toInt(), roundedBg)
     }
 
     @Test

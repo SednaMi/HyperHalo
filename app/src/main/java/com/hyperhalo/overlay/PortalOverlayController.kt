@@ -3299,13 +3299,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         payloadType = upgradedType
                     )
                 }
-                activeDragCard?.let { card ->
-                    if (upgradedType == PayloadType.LIVE_PHOTO) {
-                        attachLivePhotoBadgeIfNeeded(card)
-                    } else if (upgradedType == PayloadType.GIF) {
-                        attachGifBadgeIfNeeded(card)
-                    }
-                }
                 val imgView = activeDragImageView
                 val sessionTok = overlaySessionToken
                 val cardRef = activeDragCard
@@ -3331,6 +3324,11 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             decoded.second?.let { if (!it.isRecycled) it.recycle() }
                             return@launch
                         }
+                        if (upgradedType == PayloadType.LIVE_PHOTO) {
+                            attachLivePhotoBadgeIfNeeded(cardRef)
+                        } else if (upgradedType == PayloadType.GIF) {
+                            attachGifBadgeIfNeeded(cardRef)
+                        }
                         val (animPreview, thumbBitmap) = decoded
                         if (animPreview != null) {
                             val (animDrawable, _, _) = animPreview
@@ -3342,6 +3340,14 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         } else if (thumbBitmap != null && !thumbBitmap.isRecycled) {
                             imgView.background = null
                             imgView.setImageBitmap(thumbBitmap)
+                        }
+                    }
+                } else {
+                    activeDragCard?.let { card ->
+                        if (upgradedType == PayloadType.LIVE_PHOTO) {
+                            attachLivePhotoBadgeIfNeeded(card)
+                        } else if (upgradedType == PayloadType.GIF) {
+                            attachGifBadgeIfNeeded(card)
                         }
                     }
                 }
