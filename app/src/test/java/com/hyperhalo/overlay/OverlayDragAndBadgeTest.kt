@@ -391,4 +391,59 @@ class OverlayDragAndBadgeTest {
         assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(sourcePackage = "com.tencent.mm"), openBigBangDirectly = false))
         assertTrue(!PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg.copy(imagePath = null), openBigBangDirectly = false))
     }
+
+    @Test
+    fun `shouldKeepPinnedBarometerCardOnRelease re-pins on gentle reposition and dismisses on fast flick or open dock`() {
+        assertTrue(
+            PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
+                barometerMultiCapture = true,
+                dockExpanded = false,
+                hasActiveTarget = false,
+                flickSpeedPxPerSec = 320f,
+                flickDismissThresholdPxPerSec = 3000f
+            )
+        )
+        // Fast flick dismisses
+        assertTrue(
+            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
+                barometerMultiCapture = true,
+                dockExpanded = false,
+                hasActiveTarget = false,
+                flickSpeedPxPerSec = 3500f,
+                flickDismissThresholdPxPerSec = 3000f
+            )
+        )
+        // Open dock or non-barometer mode does not re-pin
+        assertTrue(
+            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
+                barometerMultiCapture = true,
+                dockExpanded = true,
+                hasActiveTarget = false,
+                flickSpeedPxPerSec = 0f,
+                flickDismissThresholdPxPerSec = 3000f
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.shouldKeepPinnedBarometerCardOnRelease(
+                barometerMultiCapture = false,
+                dockExpanded = false,
+                hasActiveTarget = false,
+                flickSpeedPxPerSec = 0f,
+                flickDismissThresholdPxPerSec = 3000f
+            )
+        )
+    }
+
+    @Test
+    fun `AppleSpringInterpolator satisfies boundary conditions and smooth overshoot`() {
+        val snappy = OverlayDesignTokens.AppleSpringInterpolator(dampingRatio = 0.82f, angularFreq = 9.5f)
+        assertEquals(0f, snappy.getInterpolation(0f), 1e-5f)
+        assertEquals(1f, snappy.getInterpolation(1f), 1e-5f)
+        val mid = snappy.getInterpolation(0.4f)
+        assertTrue("Expected smooth forward progress at t=0.4, got $mid", mid in 0.5f..1.15f)
+
+        val bouncy = OverlayDesignTokens.AppleSpringInterpolator(dampingRatio = 0.66f, angularFreq = 10.5f)
+        val peak = (1..40).maxOf { i -> bouncy.getInterpolation(i / 40f) }
+        assertTrue("Expected subtle spring overshoot > 1.0, got $peak", peak > 1.01f && peak < 1.15f)
+    }
 }

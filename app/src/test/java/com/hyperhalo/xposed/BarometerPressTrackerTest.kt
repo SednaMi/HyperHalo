@@ -142,4 +142,34 @@ class BarometerPressTrackerTest {
         )
         assertFalse(tracker.isTracking())
     }
+
+    @Test
+    fun supportsShorterCooldownOverrideForSequentialBarometerMultiCollect() {
+        val tracker = BarometerPressTracker()
+        val first = down(tracker, nowMs = 1000L)
+        tracker.onPressureSample(first.generation, 810.70f, 0.45f, 1000L)
+        tracker.onPressureSample(first.generation, 811.25f, 0.45f, 1040L)
+        val fired = tracker.onPressureSample(first.generation, 811.35f, 0.45f, 1080L)
+        assertTrue(fired is BarometerPressTracker.Action.FireTrigger)
+
+        // Default 1100ms cooldown still blocks at +600ms
+        assertEquals(
+            BarometerPressTracker.Action.None,
+            tracker.onTouch(BarometerPressTracker.ACTION_DOWN, 1, 560f, 1200f, screenW, screenH, excludeBottom, slop, 1680L)
+        )
+        // Multi-collect 520ms override allows arming at +600ms
+        val second = tracker.onTouch(
+            actionMasked = BarometerPressTracker.ACTION_DOWN,
+            pointerCount = 1,
+            x = 560f,
+            y = 1400f,
+            screenW = screenW,
+            screenH = screenH,
+            bottomExcludePx = excludeBottom,
+            slopPx = slop,
+            nowMs = 1680L,
+            cooldownOverrideMs = BarometerPressTracker.MULTI_COLLECT_COOLDOWN_MS
+        )
+        assertTrue("Expected StartSampling with multi-collect cooldown, got $second", second is BarometerPressTracker.Action.StartSampling)
+    }
 }

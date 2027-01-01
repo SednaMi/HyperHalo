@@ -50,6 +50,14 @@ internal class GifRecordAuroraIndicatorView(
             invalidate()
         }
 
+    var intensityFrac: Float = 1f
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (field == clamped) return
+            field = clamped
+            invalidate()
+        }
+
     private val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -113,9 +121,9 @@ internal class GifRecordAuroraIndicatorView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (width <= 0 || height <= 0 || safeRect.isEmpty) return
+        if (width <= 0 || height <= 0 || safeRect.isEmpty || intensityFrac <= 0.005f) return
 
-        val pulse = 0.88f + 0.12f * sin(auroraPhaseSec * 3.1f)
+        val pulse = (0.88f + 0.12f * sin(auroraPhaseSec * 3.1f)) * intensityFrac
         val cx = safeRect.exactCenterX()
         val cy = safeRect.exactCenterY()
         if (sweepShader == null || cachedCx != cx || cachedCy != cy) {

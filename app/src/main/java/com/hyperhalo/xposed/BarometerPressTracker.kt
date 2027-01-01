@@ -46,11 +46,13 @@ class BarometerPressTracker(
         screenH: Int,
         bottomExcludePx: Float,
         slopPx: Float,
-        nowMs: Long
+        nowMs: Long,
+        cooldownOverrideMs: Long? = null
     ): Action {
         return when (actionMasked) {
             ACTION_DOWN -> {
-                val cooldownOk = lastTriggerMs < 0L || (nowMs - lastTriggerMs) >= cooldownMs
+                val effectiveCooldownMs = cooldownOverrideMs ?: cooldownMs
+                val cooldownOk = lastTriggerMs < 0L || (nowMs - lastTriggerMs) >= effectiveCooldownMs
                 val insideAllowedArea = screenW > 0 && screenH > 0 && y < screenH - bottomExcludePx
                 if (pointerCount == 1 && insideAllowedArea && cooldownOk) {
                     tracking = true
@@ -175,5 +177,6 @@ class BarometerPressTracker(
 
         const val MODE_REGION_CAPTURE = "REGION_CAPTURE"
         const val MODE_DIRECT_CAPTURE = "DIRECT_CAPTURE"
+        const val MULTI_COLLECT_COOLDOWN_MS = 520L
     }
 }

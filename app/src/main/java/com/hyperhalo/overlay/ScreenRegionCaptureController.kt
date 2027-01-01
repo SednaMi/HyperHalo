@@ -1991,12 +1991,12 @@ internal class ScreenRegionCaptureController(
 
             morphAnimator?.cancel()
             morphAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 265L
-                interpolator = DecelerateInterpolator(1.2f)
+                duration = 280L
+                interpolator = OverlayDesignTokens.appleSpringInterpolator(0.80f, 9.5f)
                 addUpdateListener { a ->
                     val f = a.animatedValue as Float
                     morphFrac = f
-                    selectionAlpha = (f * 1.25f).coerceIn(0f, 1f)
+                    selectionAlpha = (a.animatedFraction * 1.30f).coerceIn(0f, 1f)
                     invalidate()
                 }
                 start()

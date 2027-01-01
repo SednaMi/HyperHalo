@@ -7,14 +7,47 @@ import com.hyperhalo.core.PortalSide
  */
 object SmartHoldSideResolver {
 
+    // Multi-capture requires pushing much closer to the screen edge (outer 14%) before revealing
+    // the sidebar, and automatically collapses it again when pulling back past 30% toward center
+    // so the sidebar does not obstruct content while collecting multiple items.
+    const val MULTI_CAPTURE_EDGE_REVEAL_FRACTION = 0.14f
+    const val MULTI_CAPTURE_COLLAPSE_FRACTION = 0.30f
+
     fun resolveNextSide(
         currentSide: PortalSide?,
         rawX: Float,
         anchorX: Float,
         screenW: Int,
-        dragThresholdPx: Float
+        dragThresholdPx: Float,
+        isMultiCapture: Boolean = false
     ): PortalSide? {
         val safeW = screenW.coerceAtLeast(1).toFloat()
+        if (isMultiCapture) {
+            val leftReveal = safeW * MULTI_CAPTURE_EDGE_REVEAL_FRACTION
+            val rightReveal = safeW - leftReveal
+            val leftCollapse = safeW * MULTI_CAPTURE_COLLAPSE_FRACTION
+            val rightCollapse = safeW - leftCollapse
+            if (currentSide == null) {
+                return when {
+                    rawX <= leftReveal -> PortalSide.LEFT
+                    rawX >= rightReveal -> PortalSide.RIGHT
+                    else -> null
+                }
+            }
+            return when (currentSide) {
+                PortalSide.LEFT -> when {
+                    rawX >= rightReveal -> PortalSide.RIGHT
+                    rawX >= leftCollapse -> null
+                    else -> PortalSide.LEFT
+                }
+                PortalSide.RIGHT -> when {
+                    rawX <= leftReveal -> PortalSide.LEFT
+                    rawX <= rightCollapse -> null
+                    else -> PortalSide.RIGHT
+                }
+            }
+        }
+
         // Derive right-hand thresholds from the left ones so both sides are exactly mirrored
         // (0.70f / 0.65f literals are not float-exact complements of 0.30f / 0.35f).
         val leftZone = safeW * 0.30f

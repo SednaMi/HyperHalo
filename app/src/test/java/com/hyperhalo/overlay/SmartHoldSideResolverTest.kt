@@ -94,4 +94,58 @@ class SmartHoldSideResolverTest {
             SmartHoldSideResolver.resolveNextSide(PortalSide.LEFT, 710f, 540f, 1080, 60f)
         )
     }
+
+    @Test
+    fun `multi-capture requires outer 14 percent edge and ignores central drag nudges`() {
+        // Big horizontal drag near center (300px delta) still stays hidden while outside outer 14% (151px / 929px)
+        assertNull(
+            SmartHoldSideResolver.resolveNextSide(
+                currentSide = null,
+                rawX = 240f,
+                anchorX = 540f,
+                screenW = 1080,
+                dragThresholdPx = 60f,
+                isMultiCapture = true
+            )
+        )
+        assertNull(
+            SmartHoldSideResolver.resolveNextSide(
+                currentSide = null,
+                rawX = 840f,
+                anchorX = 540f,
+                screenW = 1080,
+                dragThresholdPx = 60f,
+                isMultiCapture = true
+            )
+        )
+        // Entering outer 14% edge reveals the corresponding sidebar
+        assertEquals(
+            PortalSide.LEFT,
+            SmartHoldSideResolver.resolveNextSide(null, 140f, 540f, 1080, 60f, isMultiCapture = true)
+        )
+        assertEquals(
+            PortalSide.RIGHT,
+            SmartHoldSideResolver.resolveNextSide(null, 940f, 540f, 1080, 60f, isMultiCapture = true)
+        )
+    }
+
+    @Test
+    fun `multi-capture collapses sidebar when pulling back past 30 percent toward center`() {
+        // Staying within 30% keeps sidebar open (hysteresis band: 14%..30%)
+        assertEquals(
+            PortalSide.LEFT,
+            SmartHoldSideResolver.resolveNextSide(PortalSide.LEFT, 260f, 100f, 1080, 60f, isMultiCapture = true)
+        )
+        assertEquals(
+            PortalSide.RIGHT,
+            SmartHoldSideResolver.resolveNextSide(PortalSide.RIGHT, 820f, 980f, 1080, 60f, isMultiCapture = true)
+        )
+        // Pulling back past 30% (324px / 756px) collapses sidebar back to null
+        assertNull(
+            SmartHoldSideResolver.resolveNextSide(PortalSide.LEFT, 350f, 100f, 1080, 60f, isMultiCapture = true)
+        )
+        assertNull(
+            SmartHoldSideResolver.resolveNextSide(PortalSide.RIGHT, 730f, 980f, 1080, 60f, isMultiCapture = true)
+        )
+    }
 }

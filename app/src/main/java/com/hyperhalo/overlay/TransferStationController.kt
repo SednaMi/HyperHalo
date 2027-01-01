@@ -2061,6 +2061,11 @@ internal class TransferStationController(
         }
 
         private fun hideStandby() {
+            mainHandler.removeCallbacks(lagSettleRunnable)
+            lastLagFrontX = Int.MIN_VALUE
+            lastLagFrontY = Int.MIN_VALUE
+            currentLagX = 0f
+            currentLagY = 0f
             enterAlphaAnimator?.cancel()
             enterAlphaAnimator = null
             scaleAnimator?.cancel()
@@ -2068,6 +2073,7 @@ internal class TransferStationController(
             exitAnimator?.cancel()
             exitAnimator = null
             layerHosts.clear()
+            activeLayerHosts.clear()
             backRoot?.animate()?.cancel()
             backRoot?.removeAllViews()
             isVisible = false
@@ -2094,6 +2100,29 @@ internal class TransferStationController(
         private fun buildKey(backItems: List<StashItem>): String =
             backItems.joinToString("|") { "${it.id}:${it.kind}:${it.imagePath.orEmpty()}:${it.text.take(16)}" }
 
+        private val activeLayerHosts = mutableListOf<Pair<View, DragStackLayerSpec>>()
+        private var lastLagFrontX: Int = Int.MIN_VALUE
+        private var lastLagFrontY: Int = Int.MIN_VALUE
+        private var currentLagX: Float = 0f
+        private var currentLagY: Float = 0f
+        private val lagSettleRunnable = Runnable { settleDragLag() }
+
+        private fun settleDragLag() {
+            currentLagX = 0f
+            currentLagY = 0f
+            if (activeLayerHosts.isEmpty()) return
+            val springInterp = OverlayDesignTokens.appleSpringInterpolator(0.76f, 10f)
+            for ((host, layer) in activeLayerHosts) {
+                host.animate()
+                    .translationX(layer.translationXPx)
+                    .translationY(layer.translationYPx)
+                    .rotation(layer.rotationDeg)
+                    .setDuration(190L)
+                    .setInterpolator(springInterp)
+                    .start()
+            }
+        }
+
         private fun populateLayers(
             stackRoot: CutoutStackRootLayout,
             backItems: List<StashItem>,
@@ -2104,6 +2133,7 @@ internal class TransferStationController(
             animateFanIn: Boolean
         ) {
             stackRoot.removeAllViews()
+            activeLayerHosts.clear()
             layerHosts.clear()
             val density = appContext.resources.displayMetrics.density
             val layers = computeDragStackLayers(totalItemCount, frontCardW, frontCardH, density)
@@ -2176,6 +2206,7 @@ internal class TransferStationController(
                     layerHost,
                     FrameLayout.LayoutParams(cardW + blurPad * 2, cardH + blurPad * 2, Gravity.CENTER)
                 )
+                activeLayerHosts.add(layerHost to layer)
                 if (animateFanIn) {
                     layerHosts.add(layerHost to layer)
                 }
@@ -2500,9 +2531,28 @@ internal class TransferStationController(
             val ny = frontY + (frontCardH - bh) / 2
             val lp = win.attributes
             if (lp.x != nx || lp.y != ny) {
+                val dx = if (lastLagFrontX != Int.MIN_VALUE) (frontX - lastLagFrontX).toFloat() else 0f
+                val dy = if (lastLagFrontY != Int.MIN_VALUE) (frontY - lastLagFrontY).toFloat() else 0f
+                lastLagFrontX = frontX
+                lastLagFrontY = frontY
                 lp.x = nx
                 lp.y = ny
                 runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                if (activeLayerHosts.isNotEmpty() && (abs(dx) > 0.5f || abs(dy) > 0.5f)) {
+                    val maxLagPx = dp(9).toFloat()
+                    currentLagX = (currentLagX * 0.68f - dx * 0.24f).coerceIn(-maxLagPx, maxLagPx)
+                    currentLagY = (currentLagY * 0.68f - dy * 0.20f).coerceIn(-maxLagPx, maxLagPx)
+                    val tiltNudge = (currentLagX / maxLagPx) * 2.8f
+                    for ((host, layer) in activeLayerHosts) {
+                        val depthFactor = 0.65f + layer.depthIndex * 0.35f
+                        host.animate().cancel()
+                        host.translationX = layer.translationXPx + currentLagX * depthFactor
+                        host.translationY = layer.translationYPx + currentLagY * depthFactor
+                        host.rotation = layer.rotationDeg + tiltNudge * depthFactor
+                    }
+                    mainHandler.removeCallbacks(lagSettleRunnable)
+                    mainHandler.postDelayed(lagSettleRunnable, 45L)
+                }
             }
             hasPendingPosition = false
         }
@@ -2652,6 +2702,12 @@ internal class TransferStationController(
         }
 
         fun dismiss() {
+            mainHandler.removeCallbacks(lagSettleRunnable)
+            lastLagFrontX = Int.MIN_VALUE
+            lastLagFrontY = Int.MIN_VALUE
+            currentLagX = 0f
+            currentLagY = 0f
+            activeLayerHosts.clear()
             val prevEnter = enterAlphaAnimator
             enterAlphaAnimator = null
             prevEnter?.cancel()

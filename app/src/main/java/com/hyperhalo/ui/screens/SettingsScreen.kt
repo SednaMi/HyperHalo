@@ -470,7 +470,7 @@ fun SettingsScreen(
                     val actionModeOptions = remember {
                         listOf(
                             PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
-                            PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
+                            PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（支持单手多抓）"
                         )
                     }
                     Column(

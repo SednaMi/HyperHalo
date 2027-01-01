@@ -7,7 +7,11 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Shared motion curves, timing, corner geometry, ink tokens, and safe-area helpers
@@ -15,10 +19,41 @@ import kotlin.math.roundToInt
  */
 object OverlayDesignTokens {
 
+    /**
+     * Exact analytical damped harmonic oscillator curve matching Apple's
+     * CASpringAnimation / UISpringTimingParameters, normalized to f(0)=0 and f(1)=1.
+     */
+    class AppleSpringInterpolator(
+        private val dampingRatio: Float = 0.82f,
+        private val angularFreq: Float = 9.5f
+    ) : Interpolator {
+        private val zeta = dampingRatio.coerceIn(0.35f, 0.995f).toDouble()
+        private val omega = angularFreq.coerceIn(4f, 24f).toDouble()
+        private val omegaD = omega * sqrt(1.0 - zeta * zeta)
+        private val zetaScale = zeta / sqrt(1.0 - zeta * zeta)
+        private val endValue = rawResponse(1.0)
+
+        private fun rawResponse(t: Double): Double {
+            val decay = exp(-zeta * omega * t)
+            return 1.0 - decay * (cos(omegaD * t) + zetaScale * sin(omegaD * t))
+        }
+
+        override fun getInterpolation(input: Float): Float {
+            if (input <= 0f) return 0f
+            if (input >= 1f) return 1f
+            return (rawResponse(input.toDouble()) / endValue).toFloat()
+        }
+    }
+
     fun enterInterpolator(): Interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     fun exitInterpolator(): Interpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
     fun hoverInterpolator(): Interpolator = DecelerateInterpolator(1.5f)
     fun springOvershoot(tension: Float = 1.2f): Interpolator = OvershootInterpolator(tension)
+    fun appleSpringInterpolator(dampingRatio: Float = 0.82f, angularFreq: Float = 9.5f): Interpolator =
+        AppleSpringInterpolator(dampingRatio, angularFreq)
+    fun appleBouncySpringInterpolator(): Interpolator =
+        AppleSpringInterpolator(dampingRatio = 0.66f, angularFreq = 10.5f)
+    fun appleSmoothInterpolator(): Interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
 
     const val PANEL_ENTER_MS = 220L
     const val PANEL_EXIT_MS = 160L
