@@ -16,6 +16,9 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.hyperhalo.core.RouteRule
 import com.hyperhalo.core.UrlExtractor
 import kotlin.math.abs
@@ -35,6 +38,31 @@ object BuiltInRuleIcons {
     private var cachedBrowserPkg: String? = null
     @Volatile
     private var cachedBrowserPkgAtMs: Long = 0L
+
+    private val iconImageCache = LruCache<String, ImageBitmap>(128)
+
+    fun getCachedImageBitmap(key: String, sizePx: Int): ImageBitmap? =
+        iconImageCache.get("$key@$sizePx")
+
+    fun putCachedImageBitmap(key: String, sizePx: Int, bitmap: ImageBitmap) {
+        iconImageCache.put("$key@$sizePx", bitmap)
+    }
+
+    fun getOrLoadImageBitmap(context: Context, rule: RouteRule, sizePx: Int): Pair<String, ImageBitmap> {
+        val k = cacheKey(context, rule)
+        val cached = iconImageCache.get("$k@$sizePx")
+        if (cached != null) return k to cached
+        val loaded = loadRoundedIcon(context, rule, sizePx).asImageBitmap()
+        iconImageCache.put("$k@$sizePx", loaded)
+        return k to loaded
+    }
+
+    fun fastCacheKey(rule: RouteRule): String {
+        if (rule.id == "browser") {
+            return "browser:${cachedBrowserPkg.orEmpty()}"
+        }
+        return "${rule.id}:${rule.packageName}"
+    }
 
     private fun getDefaultBrowserPackageCached(context: Context): String {
         val now = android.os.SystemClock.uptimeMillis()

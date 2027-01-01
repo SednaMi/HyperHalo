@@ -1,5 +1,6 @@
 package com.hyperhalo.core
 
+import java.io.BufferedOutputStream
 import java.io.OutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -38,76 +39,92 @@ object SimpleGifEncoder {
         }
 
         val palette = buildSharedMedianCutPalette(frames)
-        val lut = buildRgb555LookupTable(palette)
+        val palR = IntArray(palette.size) { (palette[it] ushr 16) and 0xFF }
+        val palG = IntArray(palette.size) { (palette[it] ushr 8) and 0xFF }
+        val palB = IntArray(palette.size) { palette[it] and 0xFF }
+        val lut = IntArray(32 * 32 * 32) { -1 }
+
+        val out: OutputStream = if (output is BufferedOutputStream) {
+            output
+        } else {
+            BufferedOutputStream(output, 16 * 1024)
+        }
 
         // Header: GIF89a
-        output.write("GIF89a".toByteArray(Charsets.US_ASCII))
+        out.write("GIF89a".toByteArray(Charsets.US_ASCII))
 
         // Logical Screen Descriptor (with 256-color Global Color Table: 0xF7 = 1 111 0 111)
-        writeShortLE(output, width)
-        writeShortLE(output, height)
-        output.write(0xF7)
-        output.write(0x00) // Background color index
-        output.write(0x00) // Pixel aspect ratio
+        writeShortLE(out, width)
+        writeShortLE(out, height)
+        out.write(0xF7)
+        out.write(0x00) // Background color index
+        out.write(0x00) // Pixel aspect ratio
 
         // Global Color Table (256 * 3 bytes)
         for (i in 0 until 256) {
             val rgb = if (i < palette.size) palette[i] else 0
-            output.write((rgb ushr 16) and 0xFF)
-            output.write((rgb ushr 8) and 0xFF)
-            output.write(rgb and 0xFF)
+            out.write((rgb ushr 16) and 0xFF)
+            out.write((rgb ushr 8) and 0xFF)
+            out.write(rgb and 0xFF)
         }
 
         // NETSCAPE2.0 looping extension
-        output.write(0x21)
-        output.write(0xFF)
-        output.write(0x0B)
-        output.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
-        output.write(0x03)
-        output.write(0x01)
-        writeShortLE(output, loopCount.coerceIn(0, 65535))
-        output.write(0x00)
+        out.write(0x21)
+        out.write(0xFF)
+        out.write(0x0B)
+        out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
+        out.write(0x03)
+        out.write(0x01)
+        writeShortLE(out, loopCount.coerceIn(0, 65535))
+        out.write(0x00)
 
+        val lzwScratch = LzwScratch()
         val indices = ByteArray(width * height)
         for (frame in frames) {
             val delayCs = max(2, (frame.delayMs + 5) / 10).coerceAtMost(65535)
 
             // Graphic Control Extension
-            output.write(0x21)
-            output.write(0xF9)
-            output.write(0x04)
-            output.write(0x00)
-            writeShortLE(output, delayCs)
-            output.write(0x00) // Transparent index (unused)
-            output.write(0x00)
+            out.write(0x21)
+            out.write(0xF9)
+            out.write(0x04)
+            out.write(0x00)
+            writeShortLE(out, delayCs)
+            out.write(0x00) // Transparent index (unused)
+            out.write(0x00)
 
             // Image Descriptor
-            output.write(0x2C)
-            writeShortLE(output, 0)
-            writeShortLE(output, 0)
-            writeShortLE(output, width)
-            writeShortLE(output, height)
-            output.write(0x00) // No local color table
+            out.write(0x2C)
+            writeShortLE(out, 0)
+            writeShortLE(out, 0)
+            writeShortLE(out, width)
+            writeShortLE(out, height)
+            out.write(0x00) // No local color table
 
-            // Quantize frame via O(1) 5-bit RGB LUT
+            // Quantize frame via lazy on-demand O(1) 5-bit RGB LUT
             val pixels = frame.argbPixels
             for (i in indices.indices) {
                 val c = pixels[i]
                 val r5 = (c ushr 19) and 0x1F
                 val g5 = (c ushr 11) and 0x1F
                 val b5 = (c ushr 3) and 0x1F
-                indices[i] = lut[(r5 shl 10) or (g5 shl 5) or b5]
+                val key = (r5 shl 10) or (g5 shl 5) or b5
+                var palIdx = lut[key]
+                if (palIdx < 0) {
+                    palIdx = findNearestPaletteIndex(r5, g5, b5, palR, palG, palB)
+                    lut[key] = palIdx
+                }
+                indices[i] = palIdx.toByte()
             }
 
             // Image Data (LZW)
-            output.write(MIN_CODE_SIZE)
-            encodeLzw(indices, output)
-            output.write(0x00) // Block terminator
+            out.write(MIN_CODE_SIZE)
+            encodeLzw(indices, out, lzwScratch)
+            out.write(0x00) // Block terminator
         }
 
         // Trailer
-        output.write(0x3B)
-        output.flush()
+        out.write(0x3B)
+        out.flush()
         return true
     }
 
@@ -247,36 +264,48 @@ object SimpleGifEncoder {
         return palette
     }
 
-    private fun buildRgb555LookupTable(palette: IntArray): ByteArray {
-        val palR = IntArray(palette.size) { (palette[it] ushr 16) and 0xFF }
-        val palG = IntArray(palette.size) { (palette[it] ushr 8) and 0xFF }
-        val palB = IntArray(palette.size) { palette[it] and 0xFF }
-        val lut = ByteArray(32 * 32 * 32)
-        var idx = 0
-        for (r5 in 0 until 32) {
-            val r = (r5 shl 3) or (r5 ushr 2)
-            for (g5 in 0 until 32) {
-                val g = (g5 shl 3) or (g5 ushr 2)
-                for (b5 in 0 until 32) {
-                    val b = (b5 shl 3) or (b5 ushr 2)
-                    var bestI = 0
-                    var bestDist = Int.MAX_VALUE
-                    for (p in palette.indices) {
-                        val dr = r - palR[p]
-                        val dg = g - palG[p]
-                        val db = b - palB[p]
-                        val dist = dr * dr * 3 + dg * dg * 4 + db * db * 2
-                        if (dist < bestDist) {
-                            bestDist = dist
-                            bestI = p
-                            if (dist == 0) break
-                        }
-                    }
-                    lut[idx++] = bestI.toByte()
-                }
+    private fun findNearestPaletteIndex(
+        r5: Int,
+        g5: Int,
+        b5: Int,
+        palR: IntArray,
+        palG: IntArray,
+        palB: IntArray
+    ): Int {
+        val r = (r5 shl 3) or (r5 ushr 2)
+        val g = (g5 shl 3) or (g5 ushr 2)
+        val b = (b5 shl 3) or (b5 ushr 2)
+        var bestI = 0
+        var bestDist = Int.MAX_VALUE
+        for (p in palR.indices) {
+            val dr = r - palR[p]
+            val dg = g - palG[p]
+            val db = b - palB[p]
+            val dist = dr * dr * 3 + dg * dg * 4 + db * db * 2
+            if (dist < bestDist) {
+                bestDist = dist
+                bestI = p
+                if (dist == 0) break
             }
         }
-        return lut
+        return bestI
+    }
+
+    private class LzwScratch {
+        val hashSize = 8192
+        val hashKeys = IntArray(hashSize)
+        val hashVals = IntArray(hashSize)
+        val hashEpochs = IntArray(hashSize)
+        var epoch = 0
+
+        fun nextEpoch() {
+            if (epoch == Int.MAX_VALUE) {
+                hashEpochs.fill(0)
+                epoch = 1
+            } else {
+                epoch++
+            }
+        }
     }
 
     private class LzwBitWriter(private val out: OutputStream) {
@@ -320,19 +349,20 @@ object SimpleGifEncoder {
         }
     }
 
-    private fun encodeLzw(indices: ByteArray, out: OutputStream) {
+    private fun encodeLzw(indices: ByteArray, out: OutputStream, scratch: LzwScratch) {
         val writer = LzwBitWriter(out)
-        val hashSize = 8192
-        val hashKeys = IntArray(hashSize)
-        val hashVals = IntArray(hashSize)
-        hashKeys.fill(-1)
+        val hashSize = scratch.hashSize
+        val hashKeys = scratch.hashKeys
+        val hashVals = scratch.hashVals
+        val hashEpochs = scratch.hashEpochs
+        scratch.nextEpoch()
 
         var codeSize = MIN_CODE_SIZE + 1 // 9
         var maxCode = (1 shl codeSize) - 1 // 511
         var nextCode = EOI_CODE + 1 // 258
 
         fun resetTable() {
-            hashKeys.fill(-1)
+            scratch.nextEpoch()
             codeSize = MIN_CODE_SIZE + 1
             maxCode = (1 shl codeSize) - 1
             nextCode = EOI_CODE + 1
@@ -350,11 +380,11 @@ object SimpleGifEncoder {
             val k = indices[i].toInt() and 0xFF
             val key = (prefix shl 8) or k
             var slot = ((key * 2654435761L).toInt() ushr 19) and (hashSize - 1)
+            val curEpoch = scratch.epoch
             var found = -1
             while (true) {
-                val existing = hashKeys[slot]
-                if (existing == -1) break
-                if (existing == key) {
+                if (hashEpochs[slot] != curEpoch) break
+                if (hashKeys[slot] == key) {
                     found = hashVals[slot]
                     break
                 }
@@ -369,6 +399,7 @@ object SimpleGifEncoder {
                         codeSize++
                         maxCode = (1 shl codeSize) - 1
                     }
+                    hashEpochs[slot] = curEpoch
                     hashKeys[slot] = key
                     hashVals[slot] = nextCode++
                 } else {

@@ -27,29 +27,21 @@ object QrCodeDecoder {
         var primarySample = 1
         while (maxSide / primarySample > MAX_SIDE_PX) primarySample *= 2
 
-        decodeWithSample(path, primarySample)?.let { return@runCatching it }
-
-        // Retry with a smaller sample size for high-res screenshots / posters where HybridBinarizer misses small codes.
         var fallbackSample = primarySample
         while (maxSide / fallbackSample > FALLBACK_SIDE_PX) fallbackSample *= 2
-        if (fallbackSample > primarySample) {
-            decodeWithSample(path, fallbackSample)?.let { return@runCatching it }
-        }
-        null
-    }.getOrNull()?.takeIf { it.isNotBlank() }
 
-    private fun decodeWithSample(path: String, sampleSize: Int): String? {
         val rawBitmap = BitmapFactory.decodeFile(
             path,
             BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
+                inSampleSize = primarySample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-        ) ?: return null
+        ) ?: return@runCatching null
         var scaled: Bitmap? = null
+        var fallbackScaled: Bitmap? = null
         try {
             val maxDim = maxOf(rawBitmap.width, rawBitmap.height)
-            val working = if (maxDim > MAX_SIDE_PX) {
+            val primaryWorking = if (maxDim > MAX_SIDE_PX) {
                 val ratio = MAX_SIDE_PX.toFloat() / maxDim.toFloat()
                 val tw = (rawBitmap.width * ratio).toInt().coerceAtLeast(1)
                 val th = (rawBitmap.height * ratio).toInt().coerceAtLeast(1)
@@ -59,15 +51,35 @@ object QrCodeDecoder {
             } else {
                 rawBitmap
             }
-            val w = working.width
-            val h = working.height
-            val pixels = IntArray(w * h)
-            working.getPixels(pixels, 0, w, 0, 0, w, h)
-            return decodePixels(w, h, pixels)
+            decodeBitmap(primaryWorking)?.let { return@runCatching it }
+
+            // Retry with a smaller resolution from the already-decoded bitmap (no second disk read).
+            if (fallbackSample > primarySample) {
+                val srcW = rawBitmap.width
+                val srcH = rawBitmap.height
+                val tw = ((srcW.toLong() * primarySample) / fallbackSample).toInt().coerceAtLeast(1)
+                val th = ((srcH.toLong() * primarySample) / fallbackSample).toInt().coerceAtLeast(1)
+                if (tw < primaryWorking.width || th < primaryWorking.height) {
+                    val downscaled = Bitmap.createScaledBitmap(rawBitmap, tw, th, true).also {
+                        if (it !== rawBitmap) fallbackScaled = it
+                    }
+                    decodeBitmap(downscaled)?.let { return@runCatching it }
+                }
+            }
+            null
         } finally {
+            fallbackScaled?.let { if (!it.isRecycled) it.recycle() }
             scaled?.let { if (!it.isRecycled) it.recycle() }
             if (!rawBitmap.isRecycled) rawBitmap.recycle()
         }
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun decodeBitmap(working: Bitmap): String? {
+        val w = working.width
+        val h = working.height
+        val pixels = IntArray(w * h)
+        working.getPixels(pixels, 0, w, 0, 0, w, h)
+        return decodePixels(w, h, pixels)
     }
 
     internal fun decodePixels(width: Int, height: Int, argbPixels: IntArray): String? {
@@ -101,22 +113,28 @@ object QrCodeDecoder {
     }
 
     internal fun flattenAlphaOnWhite(pixels: IntArray, count: Int = pixels.size): IntArray {
-        val out = IntArray(count)
+        var out: IntArray? = null
         for (i in 0 until count) {
             val p = pixels[i]
             val a = (p ushr 24) and 0xFF
             if (a == 0xFF) {
-                out[i] = p
-            } else if (a == 0) {
-                out[i] = 0xFFFFFFFF.toInt()
+                if (out != null) out[i] = p
             } else {
-                val invA = 255 - a
-                val r = (((p ushr 16) and 0xFF) * a + 255 * invA + 127) / 255
-                val g = (((p ushr 8) and 0xFF) * a + 255 * invA + 127) / 255
-                val b = ((p and 0xFF) * a + 255 * invA + 127) / 255
-                out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                val buf = out ?: IntArray(count).also {
+                    System.arraycopy(pixels, 0, it, 0, i)
+                    out = it
+                }
+                if (a == 0) {
+                    buf[i] = 0xFFFFFFFF.toInt()
+                } else {
+                    val invA = 255 - a
+                    val r = (((p ushr 16) and 0xFF) * a + 255 * invA + 127) / 255
+                    val g = (((p ushr 8) and 0xFF) * a + 255 * invA + 127) / 255
+                    val b = ((p and 0xFF) * a + 255 * invA + 127) / 255
+                    buf[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
             }
         }
-        return out
+        return out ?: pixels
     }
 }

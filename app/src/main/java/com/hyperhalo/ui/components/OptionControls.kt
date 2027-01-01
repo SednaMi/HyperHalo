@@ -33,6 +33,11 @@ import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+private val SegmentTrackShape = RoundedCornerShape(14.dp)
+private val SegmentPillShape = RoundedCornerShape(10.dp)
+private val SelectablePillShape = RoundedCornerShape(12.dp)
+private val StatusBadgeShape = RoundedCornerShape(999.dp)
+
 @Composable
 fun <T> SegmentedOptionRow(
     options: List<Pair<T, String>>,
@@ -43,8 +48,8 @@ fun <T> SegmentedOptionRow(
     if (options.isEmpty()) return
     val haptic = LocalHapticFeedback.current
     val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
-    val trackShape = RoundedCornerShape(14.dp)
-    val pillShape = RoundedCornerShape(10.dp)
+    val trackShape = SegmentTrackShape
+    val pillShape = SegmentPillShape
 
     BoxWithConstraints(
         modifier = modifier
@@ -159,7 +164,7 @@ fun SelectablePillChip(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(RoundedCornerShape(12.dp))
+            .clip(SelectablePillShape)
             .background(bgColor)
             .selectable(
                 selected = selected,
@@ -199,7 +204,7 @@ fun StatusBadgeChip(
     }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
+            .clip(StatusBadgeShape)
             .background(bgColor)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center

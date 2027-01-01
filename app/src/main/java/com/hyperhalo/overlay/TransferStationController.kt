@@ -199,8 +199,25 @@ internal class TransferStationController(
     private val selectedIds = linkedSetOf<Long>()
     private val itemRowViews = linkedMapOf<Long, View>()
     private val itemRowSignatures = linkedMapOf<Long, String>()
+    private val thumbBucketsByPath = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
     private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
+            if (newValue == null) {
+                val sep = key.lastIndexOf('@')
+                if (sep > 0) {
+                    val path = key.substring(0, sep)
+                    val bucket = key.substring(sep + 1).toIntOrNull()
+                    if (bucket != null) {
+                        val buckets = thumbBucketsByPath[path]
+                        if (buckets != null) {
+                            buckets.remove(bucket)
+                            if (buckets.isEmpty()) thumbBucketsByPath.remove(path, buckets)
+                        }
+                    }
+                }
+            }
+        }
     }
     private val blurredBackThumbCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
@@ -4050,17 +4067,27 @@ internal class TransferStationController(
     private fun lookupCachedThumbnail(path: String, minBucketPx: Int): Bitmap? {
         val exactKey = "$path@$minBucketPx"
         thumbCache.get(exactKey)?.takeIf { !it.isRecycled }?.let { return it }
-        val prefix = "$path@"
-        for ((k, bmp) in thumbCache.snapshot()) {
-            if (bmp.isRecycled) continue
-            if (!k.startsWith(prefix)) continue
-            val bucket = k.substringAfter('@').toIntOrNull() ?: continue
-            if (bucket >= minBucketPx) return bmp
+        val buckets = thumbBucketsByPath[path] ?: return null
+        for (bucket in buckets) {
+            if (bucket >= minBucketPx) {
+                val bmp = thumbCache.get("$path@$bucket")
+                if (bmp != null && !bmp.isRecycled) return bmp
+            }
         }
         return null
     }
 
     private fun putCachedThumbnail(key: String, bmp: Bitmap) {
+        val sep = key.lastIndexOf('@')
+        if (sep > 0) {
+            val path = key.substring(0, sep)
+            val bucket = key.substring(sep + 1).toIntOrNull()
+            if (bucket != null) {
+                thumbBucketsByPath.computeIfAbsent(path) {
+                    java.util.concurrent.ConcurrentHashMap.newKeySet()
+                }.add(bucket)
+            }
+        }
         thumbCache.put(key, bmp)
     }
 

@@ -557,12 +557,19 @@ fun RoutesScreen(
         if (activeTab == RoutesTab.SIDEBAR_ORDER) visibleOrderedRules else filteredBuiltInApps
     }
     LaunchedEffect(iconRulesToLoad, iconSizePx) {
+        val existingKeys = iconBitmaps.keys.toHashSet()
         val loaded = withContext(Dispatchers.IO) {
             val out = LinkedHashMap<String, ImageBitmap>(iconRulesToLoad.size)
             for (rule in iconRulesToLoad) {
-                val k = BuiltInRuleIcons.cacheKey(context, rule)
-                if (k !in iconBitmaps) {
-                    out[k] = BuiltInRuleIcons.loadRoundedIcon(context, rule, iconSizePx).asImageBitmap()
+                val fastKey = BuiltInRuleIcons.fastCacheKey(rule)
+                val lruHit = BuiltInRuleIcons.getCachedImageBitmap(fastKey, iconSizePx)
+                if (lruHit != null) {
+                    if (fastKey !in existingKeys) out[fastKey] = lruHit
+                    continue
+                }
+                val (k, img) = BuiltInRuleIcons.getOrLoadImageBitmap(context, rule, iconSizePx)
+                if (k !in existingKeys) {
+                    out[k] = img
                 }
             }
             out
@@ -1401,18 +1408,21 @@ fun RoutesScreen(
             } else {
                 itemsIndexed(
                     items = localOrder,
-                    key = { _, rule -> "sort_${rule.id}" }
+                    key = { _, rule -> "sort_${rule.id}" },
+                    contentType = { _, _ -> "sort_row" }
                 ) { index, rule ->
                     val isDragging = draggingRuleId == rule.id
                     val isFirst = index == 0
                     val isLast = index == localOrder.lastIndex
                     val cardRadius = 16.dp
-                    val sliceShape = RoundedCornerShape(
-                        topStart = if (isFirst || isDragging) cardRadius else 0.dp,
-                        topEnd = if (isFirst || isDragging) cardRadius else 0.dp,
-                        bottomStart = if (isLast || isDragging) cardRadius else 0.dp,
-                        bottomEnd = if (isLast || isDragging) cardRadius else 0.dp
-                    )
+                    val sliceShape = remember(isFirst, isLast, isDragging) {
+                        RoundedCornerShape(
+                            topStart = if (isFirst || isDragging) cardRadius else 0.dp,
+                            topEnd = if (isFirst || isDragging) cardRadius else 0.dp,
+                            bottomStart = if (isLast || isDragging) cardRadius else 0.dp,
+                            bottomEnd = if (isLast || isDragging) cardRadius else 0.dp
+                        )
+                    }
                     val dragScale by animateFloatAsState(
                         targetValue = if (isDragging && !dragSettling) 1.015f else 1f,
                         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
@@ -1433,19 +1443,15 @@ fun RoutesScreen(
                         label = "drag_bg"
                     )
                     val iconCacheKey = remember(rule.id, rule.packageName) {
-                        BuiltInRuleIcons.cacheKey(context, rule)
+                        BuiltInRuleIcons.fastCacheKey(rule)
                     }
                     val iconBitmap = iconBitmaps[iconCacheKey]
+                        ?: BuiltInRuleIcons.getCachedImageBitmap(iconCacheKey, iconSizePx)
                     val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
                         maxOf(it.imageActivities.size, it.textActivities.size)
                     } ?: 0
-                    val caps = buildCapabilityTags(rule, shareSubCount)
+                    val caps = remember(rule, shareSubCount) { buildCapabilityTags(rule, shareSubCount) }
 
-                    val activeTranslationY = when {
-                        isDragging && dragSettling -> settleAnim.value
-                        isDragging -> dragOffsetY
-                        else -> 0f
-                    }
                     var rowTopWindowY by remember { mutableFloatStateOf(0f) }
 
                     Column(
@@ -1466,7 +1472,11 @@ fun RoutesScreen(
                                 rowTopWindowY = coords.boundsInWindow().top
                             }
                             .graphicsLayer {
-                                translationY = activeTranslationY
+                                translationY = when {
+                                    isDragging && dragSettling -> settleAnim.value
+                                    isDragging -> dragOffsetY
+                                    else -> 0f
+                                }
                                 scaleX = dragScale
                                 scaleY = dragScale
                             }
@@ -1886,75 +1896,101 @@ fun RoutesScreen(
                 }
             }
 
-            item(key = "builtin_apps_card") {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                        .animateContentSize(animationSpec = tween(180))
-                ) {
-                    if (filteredBuiltInApps.isEmpty()) {
+            if (filteredBuiltInApps.isEmpty()) {
+                item(key = "builtin_apps_empty", contentType = "empty_card") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    ) {
                         Text(
                             text = "当前筛选条件下没有匹配的应用，可切换到「全部应用」或清空搜索词。",
                             style = MiuixTheme.textStyles.body2.copy(lineHeight = 1.4.em),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             modifier = Modifier.padding(16.dp)
                         )
-                    } else {
-                        filteredBuiltInApps.forEachIndexed { idx, rule ->
-                            val enabled = rule.id !in settings.disabledRuleIds
-                            val installed = rule.packageName.isBlank() || rule.packageName in installedPackages
-                            val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
-                                maxOf(it.imageActivities.size, it.textActivities.size)
-                            } ?: 0
-                            val iconBitmap = iconBitmaps[BuiltInRuleIcons.cacheKey(context, rule)]
-                            val subtitle = buildList {
-                                if (!installed) add("未安装")
-                                if (rule.id in IntentRouter.pinnedTextActionIds) add("底部固定")
-                                val caps = buildCapabilityTags(rule, shareSubCount)
-                                if (caps.isNotBlank()) add(caps)
-                            }.joinToString(" · ")
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = filteredBuiltInApps,
+                    key = { _, rule -> "builtin_${rule.id}" },
+                    contentType = { _, _ -> "builtin_app_row" }
+                ) { idx, rule ->
+                    val enabled = rule.id !in settings.disabledRuleIds
+                    val installed = rule.packageName.isBlank() || rule.packageName in installedPackages
+                    val isFirst = idx == 0
+                    val isLast = idx == filteredBuiltInApps.lastIndex
+                    val sliceShape = remember(isFirst, isLast) {
+                        when {
+                            isFirst && isLast -> RoundedCornerShape(16.dp)
+                            isFirst -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                            isLast -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                            else -> RoundedCornerShape(0.dp)
+                        }
+                    }
+                    val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
+                        maxOf(it.imageActivities.size, it.textActivities.size)
+                    } ?: 0
+                    val iconCacheKey = remember(rule.id, rule.packageName) {
+                        BuiltInRuleIcons.fastCacheKey(rule)
+                    }
+                    val iconBitmap = iconBitmaps[iconCacheKey]
+                        ?: BuiltInRuleIcons.getCachedImageBitmap(iconCacheKey, iconSizePx)
+                    val subtitle = remember(rule, installed, shareSubCount) {
+                        buildList {
+                            if (!installed) add("未安装")
+                            if (rule.id in IntentRouter.pinnedTextActionIds) add("底部固定")
+                            val caps = buildCapabilityTags(rule, shareSubCount)
+                            if (caps.isNotBlank()) add(caps)
+                        }.joinToString(" · ")
+                    }
 
-                            Column(modifier = Modifier.alpha(if (installed) 1f else 0.56f)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { PortalPrefs.toggleRule(rule.id, !enabled) }
-                                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    RoundedRuleIcon(bitmap = iconBitmap, contentDescription = rule.name)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = rule.name,
-                                            style = MiuixTheme.textStyles.headline1,
-                                            fontWeight = FontWeight.Medium,
-                                            color = MiuixTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = subtitle.ifBlank { rule.category.displayName },
-                                            style = MiuixTheme.textStyles.footnote1,
-                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Switch(
-                                        checked = enabled,
-                                        onCheckedChange = { checked -> PortalPrefs.toggleRule(rule.id, checked) }
-                                    )
-                                }
-                                if (idx < filteredBuiltInApps.lastIndex) {
-                                    HorizontalDivider(modifier = Modifier.padding(start = 64.dp, end = 16.dp))
-                                }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = if (isLast) 12.dp else 0.dp)
+                            .clip(sliceShape)
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(if (installed) 1f else 0.56f)
+                                .clickable { PortalPrefs.toggleRule(rule.id, !enabled) }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RoundedRuleIcon(bitmap = iconBitmap, contentDescription = rule.name)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = rule.name,
+                                    style = MiuixTheme.textStyles.headline1,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = subtitle.ifBlank { rule.category.displayName },
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Switch(
+                                checked = enabled,
+                                onCheckedChange = { checked -> PortalPrefs.toggleRule(rule.id, checked) }
+                            )
+                        }
+                        if (!isLast) {
+                            HorizontalDivider(modifier = Modifier.padding(start = 64.dp, end = 16.dp))
                         }
                     }
                 }
@@ -2026,6 +2062,8 @@ fun RoutesScreen(
     }
 }
 
+private val RuleIconShape = RoundedCornerShape(9.dp)
+
 @Composable
 private fun RoundedRuleIcon(
     bitmap: ImageBitmap?,
@@ -2034,26 +2072,20 @@ private fun RoundedRuleIcon(
     Box(
         modifier = Modifier
             .size(36.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .clip(RuleIconShape)
             .border(
                 width = 0.5.dp,
                 color = MiuixTheme.colorScheme.outline.copy(alpha = 0.25f),
-                shape = RoundedCornerShape(9.dp)
+                shape = RuleIconShape
             )
             .background(MiuixTheme.colorScheme.surfaceContainerHigh)
     ) {
-        Crossfade(
-            targetState = bitmap,
-            animationSpec = tween(140),
-            label = "rule_icon"
-        ) { bmp ->
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp,
-                    contentDescription = contentDescription,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = contentDescription,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }

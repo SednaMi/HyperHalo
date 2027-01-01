@@ -153,7 +153,7 @@ internal object XposedReflect {
         return null
     }
 
-    private fun findFieldOrNull(clazz: Class<*>, fieldName: String): Field? {
+    internal fun findFieldOrNull(clazz: Class<*>, fieldName: String): Field? {
         val fieldCache = cacheFor(clazz).fields
         val cached = fieldCache[fieldName]
         if (cached != null) {
@@ -192,6 +192,14 @@ internal object XposedReflect {
         findField(obj.javaClass, fieldName).set(obj, value)
     }
 
+    fun setObjectFieldOrNull(obj: Any, fieldName: String, value: Any?): Boolean {
+        val field = findFieldOrNull(obj.javaClass, fieldName) ?: return false
+        return runCatching {
+            field.set(obj, value)
+            true
+        }.getOrDefault(false)
+    }
+
     fun setBooleanField(obj: Any, fieldName: String, value: Boolean) {
         findField(obj.javaClass, fieldName).setBoolean(obj, value)
     }
@@ -220,6 +228,14 @@ internal object XposedReflect {
 
     fun setStaticObjectField(clazz: Class<*>, fieldName: String, value: Any?) {
         findField(clazz, fieldName).set(null, value)
+    }
+
+    fun setStaticObjectFieldOrNull(clazz: Class<*>, fieldName: String, value: Any?): Boolean {
+        val field = findFieldOrNull(clazz, fieldName) ?: return false
+        return runCatching {
+            field.set(null, value)
+            true
+        }.getOrDefault(false)
     }
 
     fun setStaticBooleanField(clazz: Class<*>, fieldName: String, value: Boolean) {

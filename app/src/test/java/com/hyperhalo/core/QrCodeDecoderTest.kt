@@ -43,4 +43,15 @@ class QrCodeDecoderTest {
         val midR = (out[2] ushr 16) and 0xFF
         assertEquals(127, midR)
     }
+
+    @Test
+    fun flattenAlphaOnWhite_returnsSameArrayInstanceWhenAllPixelsOpaque() {
+        val opaque = intArrayOf(
+            0xFF000000.toInt(),
+            0xFFFFFFFF.toInt(),
+            0xFF123456.toInt()
+        )
+        val out = QrCodeDecoder.flattenAlphaOnWhite(opaque)
+        org.junit.Assert.assertSame(opaque, out)
+    }
 }

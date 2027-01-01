@@ -479,6 +479,10 @@ object ContentCaptureHook {
     private var activeTouchState: TouchState? = null
     @Volatile
     private var activeTrackedCount: Int = 0
+    @Volatile
+    private var hasOverflowTouchStates: Boolean = false
+    private val allowedLongPressViewGroupCache = ConcurrentHashMap<Class<*>, Boolean>()
+    private val hitLeafLocScratch = IntArray(2)
 
     private var injectingCancel = false
     @Volatile
@@ -785,6 +789,7 @@ object ContentCaptureHook {
                 }
             }
         }
+        hasOverflowTouchStates = overflowTouchStates.isNotEmpty()
         activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
     }
 
@@ -798,6 +803,7 @@ object ContentCaptureHook {
             } else {
                 overflowTouchStates[view] = state
             }
+            hasOverflowTouchStates = overflowTouchStates.isNotEmpty()
             activeTrackedCount = (if (activeTouchState != null) 1 else 0) + overflowTouchStates.size
         }
     }
@@ -805,6 +811,7 @@ object ContentCaptureHook {
     private fun getTouchState(view: View): TouchState? {
         val active = activeTouchState
         if (active != null && activeViewRef?.get() === view) return active
+        if (!hasOverflowTouchStates) return null
         return synchronized(touchStatesLock) {
             pruneStaleTouchStatesLocked(SystemClock.uptimeMillis())
             if (activeViewRef?.get() === view) {
@@ -1391,19 +1398,29 @@ object ContentCaptureHook {
         baselineCapturedAtMs = SystemClock.uptimeMillis()
     }
 
-    private fun isAllowedLongPressViewGroup(view: View, pkgName: String): Boolean {
+    private fun isAllowedLongPressViewGroup(view: View, pkgName: String, isXPkg: Boolean = XMediaExtractor.isSupportedPackage(pkgName)): Boolean {
         if (view !is ViewGroup) return false
-        if (isAllowedLongPressViewGroupClassName(view.javaClass.name, pkgName)) return true
-        if (XMediaExtractor.isSupportedPackage(pkgName) && XMediaExtractor.isXComposeHostView(view)) {
+        val cls = view.javaClass
+        val classMatched = allowedLongPressViewGroupCache[cls] ?: isAllowedLongPressViewGroupClassName(cls.name, pkgName).also {
+            if (allowedLongPressViewGroupCache.size >= 512) allowedLongPressViewGroupCache.clear()
+            allowedLongPressViewGroupCache[cls] = it
+        }
+        if (classMatched) return true
+        if (isXPkg && XMediaExtractor.isXComposeHostView(view)) {
             return true
         }
         return false
     }
 
-    private fun hasHitInteractiveLeafChild(group: ViewGroup, rawX: Float, rawY: Float, pkgName: String): Boolean {
-        val loc = IntArray(2)
-        val isLivePkg = LivePhotoExtractor.isSupportedPackage(pkgName)
-        val isXPkg = XMediaExtractor.isSupportedPackage(pkgName)
+    private fun hasHitInteractiveLeafChild(
+        group: ViewGroup,
+        rawX: Float,
+        rawY: Float,
+        pkgName: String,
+        isLivePkg: Boolean = LivePhotoExtractor.isSupportedPackage(pkgName),
+        isXPkg: Boolean = XMediaExtractor.isSupportedPackage(pkgName)
+    ): Boolean {
+        val loc = hitLeafLocScratch
         fun visit(parent: ViewGroup, depth: Int): Boolean {
             if (depth > 6) return false
             for (i in parent.childCount - 1 downTo 0) {
@@ -2114,6 +2131,8 @@ object ContentCaptureHook {
         pkgName: String,
         prefs: SharedPreferences?
     ) {
+        val isLivePkg = LivePhotoExtractor.isSupportedPackage(pkgName)
+        val isXPkg = XMediaExtractor.isSupportedPackage(pkgName)
         XposedReflect.hookMethod(
             xposed,
             View::class.java,
@@ -2127,10 +2146,10 @@ object ContentCaptureHook {
                 MotionEvent.ACTION_MOVE -> {
                     if (activeTrackedCount == 0) return@hookMethod chain.proceed()
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
-                    if (view is ViewGroup && !isAllowedLongPressViewGroup(view, pkgName)) {
+                    val state = getTouchState(view) ?: return@hookMethod chain.proceed()
+                    if (view is ViewGroup && !isAllowedLongPressViewGroup(view, pkgName, isXPkg)) {
                         return@hookMethod chain.proceed()
                     }
-                    val state = getTouchState(view) ?: return@hookMethod chain.proceed()
                     if (event.pointerCount > 1) {
                         removeTouchState(view)
                         return@hookMethod chain.proceed()
@@ -2213,10 +2232,10 @@ object ContentCaptureHook {
                 MotionEvent.ACTION_DOWN -> {
                     if (event.pointerCount > 1) return@hookMethod chain.proceed()
                     val view = chain.thisObject as? View ?: return@hookMethod chain.proceed()
-                    val isAllowedGroup = view is ViewGroup && isAllowedLongPressViewGroup(view, pkgName)
+                    val isAllowedGroup = view is ViewGroup && isAllowedLongPressViewGroup(view, pkgName, isXPkg)
                     if (view is ViewGroup) {
                         if (!isAllowedGroup) return@hookMethod chain.proceed()
-                        if (hasHitInteractiveLeafChild(view, event.rawX, event.rawY, pkgName)) {
+                        if (hasHitInteractiveLeafChild(view, event.rawX, event.rawY, pkgName, isLivePkg, isXPkg)) {
                             return@hookMethod chain.proceed()
                         }
                     }
@@ -2225,20 +2244,20 @@ object ContentCaptureHook {
                     val isAnimatedCustom = !isText && !isImage &&
                         AnimatedMediaExtractor.isLikelyAnimatedViewClass(view.javaClass)
                     val isLiveCustom = !isText && !isImage && !isAnimatedCustom &&
-                        LivePhotoExtractor.isSupportedPackage(pkgName) &&
+                        isLivePkg &&
                         LivePhotoExtractor.isLikelyLivePhotoView(view, pkgName)
                     val isXTarget = !isText && !isImage && !isAnimatedCustom &&
-                        XMediaExtractor.isSupportedPackage(pkgName) &&
+                        isXPkg &&
                         XMediaExtractor.isXCaptureTargetView(view)
                     if (!isText && !isImage && !isAnimatedCustom && !isLiveCustom && !isXTarget && !isAllowedGroup) {
                         return@hookMethod chain.proceed()
                     }
                     if (view is TextView) {
-                        val tvText = view.text?.toString().orEmpty()
-                        val tvDesc = view.contentDescription?.toString().orEmpty()
-                        if (PortalContentFilter.isNoisePlayerText(tvText) ||
-                            PortalContentFilter.isVoiceHoldButtonText(tvDesc)
-                        ) {
+                        val rawText = view.text
+                        val rawDesc = view.contentDescription
+                        val isNoise = !rawText.isNullOrEmpty() && PortalContentFilter.isNoisePlayerText(rawText.toString())
+                        val isVoiceHold = !isNoise && !rawDesc.isNullOrEmpty() && PortalContentFilter.isVoiceHoldButtonText(rawDesc.toString())
+                        if (isNoise || isVoiceHold) {
                             return@hookMethod chain.proceed()
                         }
                     }

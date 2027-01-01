@@ -136,7 +136,7 @@ fun OverviewScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item(key = "status_card") {
+        item(key = "status_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -201,7 +201,7 @@ fun OverviewScreen(
         }
 
         updateInfo?.let { info ->
-            item(key = "update_card") {
+            item(key = "update_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -258,7 +258,7 @@ fun OverviewScreen(
         }
 
         if (!canDrawOverlays) {
-            item(key = "overlay_perm_card") {
+            item(key = "overlay_perm_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -289,7 +289,7 @@ fun OverviewScreen(
             }
         }
 
-        item(key = "taplus_settings") {
+        item(key = "taplus_settings", contentType = "card") {
             Card(modifier = Modifier.fillMaxWidth()) {
                 ArrowPreference(
                     title = "打开小米原生传送门设置",
@@ -310,9 +310,9 @@ fun OverviewScreen(
             }
         }
 
-        item(key = "interaction_header") { SmallTitle(text = "交互与开门方式") }
+        item(key = "interaction_header", contentType = "header") { SmallTitle(text = "交互与开门方式") }
 
-        item(key = "interaction_card") {
+        item(key = "interaction_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()

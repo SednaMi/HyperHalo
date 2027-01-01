@@ -303,9 +303,9 @@ fun SettingsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item(key = "material_header") { SmallTitle(text = "外观与模糊材质") }
+        item(key = "material_header", contentType = "header") { SmallTitle(text = "外观与模糊材质") }
 
-        item(key = "material_card") {
+        item(key = "material_card", contentType = "card") {
             Card(modifier = Modifier.fillMaxWidth()) {
                 SwitchPreference(
                     title = "HyperLight 柔光玻璃（SFG）",
@@ -319,21 +319,23 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "fx_header") { SmallTitle(text = "顺手换算") }
+        item(key = "fx_header", contentType = "header") { SmallTitle(text = "顺手换算") }
 
-        item(key = "fx_card") {
+        item(key = "fx_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .animateContentSize(animationSpec = tween(180))
             ) {
-                val selectedCurrencySummary = settings.targetCurrencies
-                    .map { code ->
-                        QuickConversionEngine.SUPPORTED_TARGET_CURRENCIES
-                            .firstOrNull { it.first == code }?.second ?: code
-                    }
-                    .joinToString(" · ")
-                    .ifBlank { "人民币 (CNY)" }
+                val selectedCurrencySummary = remember(settings.targetCurrencies) {
+                    settings.targetCurrencies
+                        .map { code ->
+                            QuickConversionEngine.SUPPORTED_TARGET_CURRENCIES
+                                .firstOrNull { it.first == code }?.second ?: code
+                        }
+                        .joinToString(" · ")
+                        .ifBlank { "人民币 (CNY)" }
+                }
                 ArrowPreference(
                     title = "换算目标货币",
                     summary = "$selectedCurrencySummary（最多选 2 种）",
@@ -412,9 +414,9 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "triggers_header") { SmallTitle(text = "快捷识屏与触发") }
+        item(key = "triggers_header", contentType = "header") { SmallTitle(text = "快捷识屏与触发") }
 
-        item(key = "triggers_card") {
+        item(key = "triggers_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -458,15 +460,19 @@ fun SettingsScreen(
                     enter = expandVertically(tween(180)) + fadeIn(tween(140)),
                     exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
                 ) {
-                    val thresholdOptions = listOf(
-                        com.hyperhalo.xposed.BarometerPressTracker.LIGHT_THRESHOLD_HPA to "轻按",
-                        com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准",
-                        com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按"
-                    )
-                    val actionModeOptions = listOf(
-                        PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
-                        PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
-                    )
+                    val thresholdOptions = remember {
+                        listOf(
+                            com.hyperhalo.xposed.BarometerPressTracker.LIGHT_THRESHOLD_HPA to "轻按",
+                            com.hyperhalo.xposed.BarometerPressTracker.DEFAULT_THRESHOLD_HPA to "标准",
+                            com.hyperhalo.xposed.BarometerPressTracker.HEAVY_THRESHOLD_HPA to "重按"
+                        )
+                    }
+                    val actionModeOptions = remember {
+                        listOf(
+                            PortalPrefs.BAROMETER_MODE_REGION_CAPTURE to "呼出识屏框",
+                            PortalPrefs.BAROMETER_MODE_DIRECT_CAPTURE to "直抓当前图文（免长按）"
+                        )
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -531,9 +537,9 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "blacklist_header") { SmallTitle(text = "防误触黑名单") }
+        item(key = "blacklist_header", contentType = "header") { SmallTitle(text = "防误触黑名单") }
 
-        item(key = "blacklist_card") {
+        item(key = "blacklist_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -572,9 +578,9 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "about_header") { SmallTitle(text = "关于与更新") }
+        item(key = "about_header", contentType = "header") { SmallTitle(text = "关于与更新") }
 
-        item(key = "about_card") {
+        item(key = "about_card", contentType = "card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()

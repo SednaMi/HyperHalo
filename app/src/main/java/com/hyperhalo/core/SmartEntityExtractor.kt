@@ -112,12 +112,30 @@ object SmartEntityExtractor {
     fun extractCode(
         rawText: String,
         customCleanRules: List<UrlCleanRule> = emptyList()
+    ): ExtractedCode? = extractCodeInternal(
+        rawText = rawText,
+        customCleanRules = customCleanRules,
+        precomputedExpressNo = null,
+        hasPrecomputedExpressNo = false,
+        precomputedUrlMasked = null
+    )
+
+    internal fun extractCodeInternal(
+        rawText: String,
+        customCleanRules: List<UrlCleanRule> = emptyList(),
+        precomputedExpressNo: String? = null,
+        hasPrecomputedExpressNo: Boolean = false,
+        precomputedUrlMasked: String? = null
     ): ExtractedCode? {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_CODE_TEXT_LEN) return null
 
-        val masked = maskUrls(trimmed, customCleanRules)
-        val expressNo = IntentRouter.extractExpressNumber(trimmed, customCleanRules)
+        val masked = precomputedUrlMasked ?: maskUrls(trimmed, customCleanRules)
+        val expressNo = if (hasPrecomputedExpressNo) {
+            precomputedExpressNo
+        } else {
+            IntentRouter.extractExpressNumberFromMasked(masked)
+        }
 
         // 1. Pickup code (checked first when pickup context exists)
         if (pickupContextRegex.containsMatchIn(masked)) {
@@ -236,12 +254,31 @@ object SmartEntityExtractor {
     fun extractPhoneNumber(
         rawText: String,
         customCleanRules: List<UrlCleanRule> = emptyList()
+    ): String? = extractPhoneNumber(
+        rawText = rawText,
+        customCleanRules = customCleanRules,
+        precomputedExpressNo = null,
+        hasPrecomputedExpressNo = false,
+        precomputedUrlMasked = null
+    )
+
+    internal fun extractPhoneNumber(
+        rawText: String,
+        customCleanRules: List<UrlCleanRule> = emptyList(),
+        precomputedExpressNo: String? = null,
+        hasPrecomputedExpressNo: Boolean = true,
+        precomputedUrlMasked: String? = null
     ): String? {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_PHONE_TEXT_LEN) return null
 
-        val expressNo = IntentRouter.extractExpressNumber(trimmed, customCleanRules)
-        val masked = maskEmails(maskUrls(trimmed, customCleanRules))
+        val urlMasked = precomputedUrlMasked ?: maskUrls(trimmed, customCleanRules)
+        val expressNo = if (hasPrecomputedExpressNo) {
+            precomputedExpressNo
+        } else {
+            IntentRouter.extractExpressNumberFromMasked(urlMasked)
+        }
+        val masked = maskEmails(urlMasked)
 
         // 1. CN mobile (+86 optional -> clean 11 digits)
         for (match in cnMobileRegex.findAll(masked)) {
@@ -282,7 +319,13 @@ object SmartEntityExtractor {
         val isShortStandalone = shortHotlineRegex.matchEntire(trimmed) != null
         val hasPhoneContext = phoneContextRegex.containsMatchIn(masked)
         if (isShortStandalone || hasPhoneContext) {
-            val hasCode = extractCode(trimmed, customCleanRules) != null
+            val hasCode = extractCodeInternal(
+                rawText = trimmed,
+                customCleanRules = customCleanRules,
+                precomputedExpressNo = expressNo,
+                hasPrecomputedExpressNo = true,
+                precomputedUrlMasked = urlMasked
+            ) != null
             if (!hasCode) {
                 for (match in shortHotlineRegex.findAll(masked)) {
                     val clean = match.groupValues[1]
@@ -299,6 +342,18 @@ object SmartEntityExtractor {
     fun extractWeChatMiniProgramLink(
         rawText: String,
         customCleanRules: List<UrlCleanRule> = emptyList()
+    ): WeChatMiniProgramLink? = extractWeChatMiniProgramLink(
+        rawText = rawText,
+        customCleanRules = customCleanRules,
+        precomputedFirstUrl = null,
+        hasPrecomputedFirstUrl = false
+    )
+
+    internal fun extractWeChatMiniProgramLink(
+        rawText: String,
+        customCleanRules: List<UrlCleanRule> = emptyList(),
+        precomputedFirstUrl: String? = null,
+        hasPrecomputedFirstUrl: Boolean = true
     ): WeChatMiniProgramLink? {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return null
@@ -345,8 +400,13 @@ object SmartEntityExtractor {
                 token = token
             )
         }
-        UrlExtractor.extractFirstUrl(trimmed, customCleanRules)?.let { extractedUrl ->
-            mpWxaUrlRegex.find(extractedUrl)?.let { match ->
+        val extractedUrl = if (hasPrecomputedFirstUrl) {
+            precomputedFirstUrl
+        } else {
+            UrlExtractor.extractFirstUrl(trimmed, customCleanRules)
+        }
+        extractedUrl?.let { url ->
+            mpWxaUrlRegex.find(url)?.let { match ->
                 val token = match.groupValues[1].trimEnd { it in mpTrailingPunctuation }
                 val rawLink = match.value.trimEnd { it in mpTrailingPunctuation }
                 return WeChatMiniProgramLink(
@@ -380,14 +440,13 @@ object SmartEntityExtractor {
     }
 
     private fun maskEmails(text: String): String {
-        val matches = emailRegex.findAll(text).toList()
-        if (matches.isEmpty()) return text
-        val chars = text.toCharArray()
-        for (m in matches) {
+        var chars: CharArray? = null
+        for (m in emailRegex.findAll(text)) {
+            val buf = chars ?: text.toCharArray().also { chars = it }
             for (i in m.range.first..m.range.last) {
-                chars[i] = ' '
+                buf[i] = ' '
             }
         }
-        return String(chars)
+        return if (chars == null) text else String(chars)
     }
 }

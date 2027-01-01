@@ -7,9 +7,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import com.hyperhalo.core.PortalPrefs
-import com.hyperhalo.core.TransferStationStore
 import com.hyperhalo.ui.screens.OverviewScreen
 import com.hyperhalo.ui.screens.RoutesScreen
 import com.hyperhalo.ui.screens.SettingsScreen
@@ -26,8 +25,6 @@ import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        PortalPrefs.init(applicationContext)
-        TransferStationStore.init(applicationContext)
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         setContent {
@@ -42,12 +39,11 @@ class MainActivity : ComponentActivity() {
 private fun HyperHaloRoot() {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val scope = rememberCoroutineScope()
-    val titles = listOf("HyperHalo", "路由规则", "设置")
-    val scrollBehaviors = listOf(
-        MiuixScrollBehavior(rememberTopAppBarState()),
-        MiuixScrollBehavior(rememberTopAppBarState()),
-        MiuixScrollBehavior(rememberTopAppBarState())
-    )
+    val titles = remember { listOf("HyperHalo", "路由规则", "设置") }
+    val sb0 = MiuixScrollBehavior(rememberTopAppBarState())
+    val sb1 = MiuixScrollBehavior(rememberTopAppBarState())
+    val sb2 = MiuixScrollBehavior(rememberTopAppBarState())
+    val scrollBehaviors = remember(sb0, sb1, sb2) { listOf(sb0, sb1, sb2) }
     val selectedTab = pagerState.currentPage
 
     Scaffold(
@@ -82,7 +78,7 @@ private fun HyperHaloRoot() {
     ) { innerPadding ->
         HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = 2,
+            beyondViewportPageCount = 0,
             userScrollEnabled = false
         ) { page ->
             when (page) {

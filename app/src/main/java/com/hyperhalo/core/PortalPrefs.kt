@@ -262,14 +262,12 @@ object PortalPrefs {
     }
 
     private fun readSettingsFrom(source: SharedPreferences): PortalSettings {
+        val rawDockSide = source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }
         return PortalSettings(
             moduleEnabled = source.getBoolean(KEY_MODULE_ENABLED, true),
             enableLeftEdge = source.getBoolean(KEY_LEFT_EDGE, true),
             enableRightEdge = source.getBoolean(KEY_RIGHT_EDGE, true),
-            defaultDockSide = when (source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }) {
-                "AUTO" -> "SMART"
-                else -> source.getString(KEY_DEFAULT_DOCK_SIDE, "SMART").orEmpty().ifBlank { "SMART" }
-            },
+            defaultDockSide = if (rawDockSide == "AUTO") "SMART" else rawDockSide,
             hoverToPin = source.getBoolean(KEY_HOVER_PIN, true),
             openInFreeform = source.getBoolean(KEY_FREEFORM, true),
             // Core capture hooks are always enabled so turning off an obscure toggle never breaks base UX.
@@ -321,7 +319,12 @@ object PortalPrefs {
         }.getOrDefault(listOf("CNY"))
     }
 
-    private fun writeSettingsTo(target: SharedPreferences, next: PortalSettings) {
+    private fun writeSettingsTo(
+        target: SharedPreferences,
+        next: PortalSettings,
+        targetCurrenciesJson: String = json.encodeToString(next.targetCurrencies.take(2)),
+        ruleOrderJson: String = json.encodeToString(next.ruleOrderIds)
+    ) {
         runCatching {
             target.edit()
                 .putBoolean(KEY_MODULE_ENABLED, next.moduleEnabled)
@@ -347,11 +350,11 @@ object PortalPrefs {
                 .putBoolean(KEY_BYPASS_TAPLUS_CLOUD_BLACKLIST, true)
                 .putBoolean(KEY_AUTO_COPY_LAUNCH, next.autoCopyOnLaunch)
                 .putBoolean(KEY_USE_HYPERLIGHT_SFG, next.useHyperLightSfg)
-                .putString(KEY_TARGET_CURRENCIES_JSON, json.encodeToString(next.targetCurrencies.take(2)))
+                .putString(KEY_TARGET_CURRENCIES_JSON, targetCurrenciesJson)
                 .putInt(KEY_LONG_PRESS_DELAY, next.longPressDelayMs)
                 .putStringSet(KEY_DISABLED_RULES, HashSet(next.disabledRuleIds))
                 .putStringSet(KEY_BLACKLIST, HashSet(next.blacklistedPackages))
-                .putString(KEY_RULE_ORDER_IDS_JSON, json.encodeToString(next.ruleOrderIds))
+                .putString(KEY_RULE_ORDER_IDS_JSON, ruleOrderJson)
                 .apply()
         }.onFailure { err ->
             DiagnosticLogger.w("PortalPrefs", "writeSettingsTo failed: ${err.message}")
@@ -362,12 +365,14 @@ object PortalPrefs {
         synchronized(prefsLock) {
             val next = transform(_settings.value)
             _settings.value = next
+            val currenciesJson = json.encodeToString(next.targetCurrencies.take(2))
+            val orderJson = json.encodeToString(next.ruleOrderIds)
             if (::prefs.isInitialized) {
-                writeSettingsTo(prefs, next)
+                writeSettingsTo(prefs, next, currenciesJson, orderJson)
             }
             val rp = remotePrefs
             if (rp != null) {
-                writeSettingsTo(rp, next)
+                writeSettingsTo(rp, next, currenciesJson, orderJson)
                 localSettingsDirty = false
             } else {
                 localSettingsDirty = true

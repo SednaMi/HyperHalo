@@ -94,6 +94,18 @@ object SecurityCenterSidebarHook {
 
     private val installed = AtomicBoolean(false)
     private val toolBoxObserverRegistered = AtomicBoolean(false)
+    @Volatile
+    private var cachedToolBoxShowing: Boolean? = null
+    @Volatile
+    private var cachedScreenW: Int = 0
+    @Volatile
+    private var cachedScreenH: Int = 0
+    @Volatile
+    private var cachedScreenDensity: Float = 0f
+    @Volatile
+    private var cachedScreenMetricsAtMs: Long = 0L
+    private val rootScreenLocScratch = IntArray(2)
+    private val rootWinLocScratch = IntArray(2)
 
     @Volatile
     private var activeRootRef: WeakReference<View>? = null
@@ -189,7 +201,9 @@ object SecurityCenterSidebarHook {
             val uri = Settings.Global.getUriFor("tool_box_show_state") ?: return@runCatching false
             val observer = object : ContentObserver(mainHandler) {
                 override fun onChange(selfChange: Boolean) {
-                    if (!isNativeToolBoxShowing(appCtx)) {
+                    val showing = readToolBoxShowingFromSettings(appCtx)
+                    cachedToolBoxShowing = showing
+                    if (!showing) {
                         val snapshot = synchronized(trackedRoots) { trackedRoots.values.toList() }
                         for (tracked in snapshot) {
                             cancelRootWatchers(tracked)
@@ -208,10 +222,12 @@ object SecurityCenterSidebarHook {
                 }
             }
             appCtx.contentResolver.registerContentObserver(uri, false, observer)
+            cachedToolBoxShowing = readToolBoxShowingFromSettings(appCtx)
             true
         }.getOrDefault(false)
         if (!registered) {
             toolBoxObserverRegistered.set(false)
+            cachedToolBoxShowing = null
         }
     }
 
@@ -312,9 +328,17 @@ object SecurityCenterSidebarHook {
     ): Boolean = rootTouchable && rect != null &&
         NativeSidebarGeometry.isVisibleSidebarOrCollapsedToolboxRect(rect, screenW, screenH, density)
 
-    private fun isNativeToolBoxShowing(ctx: Context): Boolean = runCatching {
+    private fun readToolBoxShowingFromSettings(ctx: Context): Boolean = runCatching {
         Settings.Global.getInt(ctx.contentResolver, "tool_box_show_state", 0) != 0
     }.getOrDefault(false)
+
+    private fun isNativeToolBoxShowing(ctx: Context): Boolean {
+        val cached = cachedToolBoxShowing
+        if (toolBoxObserverRegistered.get() && cached != null) {
+            return cached
+        }
+        return readToolBoxShowingFromSettings(ctx)
+    }
 
     private fun isRootWindowTouchable(root: View): Boolean {
         val lp = root.layoutParams as? WindowManager.LayoutParams ?: return true
@@ -536,14 +560,27 @@ object SecurityCenterSidebarHook {
     }
 
     private fun readRealScreenMetrics(root: View, ctx: Context): Triple<Int, Int, Float> {
+        val now = SystemClock.uptimeMillis()
+        val prevW = cachedScreenW
+        val prevH = cachedScreenH
+        val prevD = cachedScreenDensity
+        if (prevW > 0 && prevH > 0 && prevD > 0f && (now - cachedScreenMetricsAtMs) in 0L..500L) {
+            return Triple(prevW, prevH, prevD)
+        }
         val density = ctx.resources.displayMetrics.density
         val wm = runCatching { ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
         val bounds: Rect? = runCatching { wm?.maximumWindowMetrics?.bounds }.getOrNull()
-        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-            return Triple(bounds.width(), bounds.height(), density)
+        val result = if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            Triple(bounds.width(), bounds.height(), density)
+        } else {
+            val dm = ctx.resources.displayMetrics
+            Triple(dm.widthPixels, dm.heightPixels, density)
         }
-        val dm = ctx.resources.displayMetrics
-        return Triple(dm.widthPixels, dm.heightPixels, density)
+        cachedScreenW = result.first
+        cachedScreenH = result.second
+        cachedScreenDensity = result.third
+        cachedScreenMetricsAtMs = now
+        return result
     }
 
     private fun findSidebarPillRect(
@@ -556,8 +593,8 @@ object SecurityCenterSidebarHook {
         val rootH = root.height
         if (rootW <= 0 || rootH <= 0) return null
 
-        val rootScreenLoc = IntArray(2)
-        val rootWinLoc = IntArray(2)
+        val rootScreenLoc = rootScreenLocScratch
+        val rootWinLoc = rootWinLocScratch
         root.getLocationOnScreen(rootScreenLoc)
         root.getLocationInWindow(rootWinLoc)
         val rootWinScreenX = (rootScreenLoc[0] - rootWinLoc[0]).toFloat()

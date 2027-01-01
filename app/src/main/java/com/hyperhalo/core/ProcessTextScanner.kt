@@ -67,6 +67,7 @@ object ProcessTextScanner {
             .filter { it.isNotBlank() }
             .toSet()
 
+        val existingRuleIds = existingRules.mapTo(HashSet(existingRules.size)) { it.id }
         val seenComponents = HashSet<String>()
         val results = mutableListOf<ProcessTextServiceInfo>()
 
@@ -92,7 +93,7 @@ object ProcessTextScanner {
             if (isDuplicateOfBuiltIn(pkg, rawLabel, existingProcessTextPkgs)) continue
 
             val stableId = buildServiceRuleId(pkg, act)
-            if (existingRules.any { it.id == stableId }) continue
+            if (stableId in existingRuleIds) continue
 
             results += ProcessTextServiceInfo(
                 id = stableId,

@@ -22,7 +22,11 @@ class HyperHaloApp : Application() {
         HyperFreeformLauncher.scheduleStartupTempMediaSweep(this)
         HyperFreeformLauncher.ensureMiuiBackgroundPopupAllowedAsync(this)
         if (!TransferStationStore.isEmpty()) {
-            PortalOverlayController.getInstance(this)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (!TransferStationStore.isEmpty()) {
+                    PortalOverlayController.getInstance(this)
+                }
+            }
         }
         HyperMaterialHelper.init(this)
         Thread({ FxRateCache.init(this) }, "HyperHalo-FxWarmup").apply {
@@ -42,10 +46,14 @@ class HyperHaloApp : Application() {
                 }
             }
         })
-        runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.cancel(4096)
-            nm?.deleteNotificationChannel("hyper_halo_overlay")
+        val cleanupPrefs = getSharedPreferences("hyper_halo_internal_flags", MODE_PRIVATE)
+        if (!cleanupPrefs.getBoolean("legacy_overlay_notif_cleaned_v1", false)) {
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.cancel(4096)
+                nm?.deleteNotificationChannel("hyper_halo_overlay")
+            }
+            cleanupPrefs.edit().putBoolean("legacy_overlay_notif_cleaned_v1", true).apply()
         }
     }
 

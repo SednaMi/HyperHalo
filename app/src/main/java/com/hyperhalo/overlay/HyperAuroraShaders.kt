@@ -329,6 +329,31 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         style = Paint.Style.STROKE
     }
     private val fallbackSweepMatrix = Matrix()
+    private val fallbackMistMatrix = Matrix()
+    private val fallbackPillMatrix = Matrix()
+    private val fallbackMistShader = RadialGradient(
+        0f, 0f, 1f,
+        intArrayOf(
+            Color.argb(255, 255, 130, 128),
+            Color.argb(184, 167, 139, 250),
+            Color.argb(107, 79, 158, 255),
+            Color.TRANSPARENT
+        ),
+        floatArrayOf(0f, 0.40f, 0.72f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    private val fallbackPillShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(255, 255, 162, 118),
+            Color.argb(255, 255, 224, 240),
+            Color.argb(255, 110, 180, 255),
+            Color.TRANSPARENT
+        ),
+        floatArrayOf(0f, 0.22f, 0.5f, 0.78f, 1f),
+        Shader.TileMode.CLAMP
+    )
     private var fallbackSweepShader: SweepGradient? = null
     private var fallbackSweepW = -1
     private var fallbackSweepH = -1
@@ -343,6 +368,8 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             bezelShader = HyperAuroraShaders.createBezelAuroraShader()
         }
+        fallbackMistPaint.shader = fallbackMistShader
+        fallbackPillPaint.shader = fallbackPillShader
     }
 
     fun startCharging(durationMs: Long) {
@@ -454,39 +481,22 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         val domeCy = h + domeR * 0.35f
         val driftX = w * 0.08f * sin(shaderTimeSec * 2.2f)
         val mistAlpha = (165 * glowIntensity * (0.5f + 0.5f * cp)).roundToInt().coerceIn(0, 255)
-        fallbackMistPaint.shader = RadialGradient(
-            w * 0.5f + driftX,
-            domeCy,
-            domeR,
-            intArrayOf(
-                Color.argb(mistAlpha, 255, 130, 128),
-                Color.argb((mistAlpha * 0.72f).roundToInt(), 167, 139, 250),
-                Color.argb((mistAlpha * 0.42f).roundToInt(), 79, 158, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.40f, 0.72f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        fallbackMistMatrix.setScale(domeR, domeR)
+        fallbackMistMatrix.postTranslate(w * 0.5f + driftX, domeCy)
+        fallbackMistShader.setLocalMatrix(fallbackMistMatrix)
+        fallbackMistPaint.alpha = mistAlpha
         canvas.drawRect(0f, h - domeR, w, h, fallbackMistPaint)
 
         // Luminous pill highlight along bottom edge
         val pillW = w * (0.28f + 0.44f * cp)
         val pillH = dp(10f + 8f * cp)
         val pillAlpha = (220 * glowIntensity).roundToInt().coerceIn(0, 255)
-        fallbackPillPaint.shader = LinearGradient(
-            w * 0.5f - pillW * 0.5f, h,
-            w * 0.5f + pillW * 0.5f, h,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(pillAlpha, 255, 162, 118),
-                Color.argb(pillAlpha, 255, 224, 240),
-                Color.argb(pillAlpha, 110, 180, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.22f, 0.5f, 0.78f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        fallbackRect.set(w * 0.5f - pillW * 0.5f, h - pillH, w * 0.5f + pillW * 0.5f, h + pillH * 0.5f)
+        val pillLeft = w * 0.5f - pillW * 0.5f
+        fallbackPillMatrix.setScale(pillW.coerceAtLeast(1f), 1f)
+        fallbackPillMatrix.postTranslate(pillLeft, h)
+        fallbackPillShader.setLocalMatrix(fallbackPillMatrix)
+        fallbackPillPaint.alpha = pillAlpha
+        fallbackRect.set(pillLeft, h - pillH, pillLeft + pillW, h + pillH * 0.5f)
         canvas.drawRoundRect(fallbackRect, pillH, pillH, fallbackPillPaint)
 
         // Lower edge glow

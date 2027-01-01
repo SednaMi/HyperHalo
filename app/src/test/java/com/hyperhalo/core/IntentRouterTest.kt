@@ -573,4 +573,19 @@ class IntentRouterTest {
             assertTrue(filtered.none { it.rule.id == "share_com_discord" })
         }
     }
+
+    @Test
+    fun matchLocal_singlePassUrlMaskingPreservesPhoneExpressAndMiniProgramMatches() {
+        val text = "顺丰SF1234567890123 联系13800138000 #小程序://测试助手/AbCdEf123456 https://wxaurl.cn/xyz789"
+        val matches = IntentRouter.matchLocal(
+            payload = PortalPayload(type = PayloadType.TEXT, text = text),
+            installedPackages = setOf("com.tencent.mm", "com.sf.activity", "com.android.browser"),
+            onlyInstalled = true
+        )
+        val ids = matches.map { it.rule.id }
+        assertTrue("Expected dial rule for phone, got $ids", "dial" in ids)
+        assertTrue("Expected browser rule for url, got $ids", "browser" in ids)
+        assertTrue("Expected sf_express rule, got $ids", "sf_express" in ids)
+        assertTrue("Expected wechat rule for mini-program, got $ids", "wechat" in ids)
+    }
 }

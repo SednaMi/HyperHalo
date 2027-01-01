@@ -272,9 +272,10 @@ object ShareTargetScanner {
         val appContext = context.applicationContext ?: context
         val pm = appContext.packageManager ?: return cachedSnapshot
         val entries = mutableListOf<RawShareEntry>()
-        queryMimeEntries(pm, "image/*", supportsText = false, supportsImage = true, out = entries)
-        queryMimeEntries(pm, "text/plain", supportsText = true, supportsImage = false, out = entries)
-        val snapshot = aggregateRawEntries(entries, selfPackage = appContext.packageName)
+        val selfPkg = appContext.packageName
+        queryMimeEntries(pm, "image/*", supportsText = false, supportsImage = true, selfPackage = selfPkg, out = entries)
+        queryMimeEntries(pm, "text/plain", supportsText = true, supportsImage = false, selfPackage = selfPkg, out = entries)
+        val snapshot = aggregateRawEntries(entries, selfPackage = selfPkg)
         cachedSnapshot = snapshot
         lastScanUptimeMs = SystemClock.uptimeMillis()
         return snapshot
@@ -290,6 +291,7 @@ object ShareTargetScanner {
         mimeType: String,
         supportsText: Boolean,
         supportsImage: Boolean,
+        selfPackage: String,
         out: MutableList<RawShareEntry>
     ) {
         val queryIntent = Intent(Intent.ACTION_SEND).apply {
@@ -312,6 +314,8 @@ object ShareTargetScanner {
             val pkg = actInfo.packageName.orEmpty()
             val act = actInfo.name.orEmpty()
             if (pkg.isBlank() || act.isBlank()) continue
+            if (selfPackage.isNotBlank() && pkg == selfPackage) continue
+            if (pkg in EXCLUDED_PACKAGES) continue
             if (!actInfo.exported || !actInfo.applicationInfo.enabled) continue
             if (!actInfo.permission.isNullOrBlank()) continue
 

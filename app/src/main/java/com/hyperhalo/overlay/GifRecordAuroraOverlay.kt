@@ -64,6 +64,33 @@ internal class GifRecordAuroraIndicatorView(
     }
     private val bottomDomePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bottomBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val domeMatrix = Matrix()
+    private val barMatrix = Matrix()
+    private val bottomDomeShader = RadialGradient(
+        0f,
+        0f,
+        1f,
+        intArrayOf(
+            Color.argb(255, 255, 136, 132),
+            Color.argb(173, 167, 139, 250),
+            Color.argb(92, 79, 158, 255),
+            Color.TRANSPARENT
+        ),
+        floatArrayOf(0f, 0.38f, 0.72f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    private val bottomBarShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(255, 255, 148, 108),
+            Color.argb(255, 255, 226, 244),
+            Color.argb(255, 102, 186, 255),
+            Color.TRANSPARENT
+        ),
+        floatArrayOf(0f, 0.18f, 0.50f, 0.82f, 1f),
+        Shader.TileMode.CLAMP
+    )
 
     private val haloRect = RectF()
     private val barRect = RectF()
@@ -78,6 +105,8 @@ internal class GifRecordAuroraIndicatorView(
         outerHaloPaint.strokeWidth = dp(18f)
         midHaloPaint.strokeWidth = dp(9f)
         rimPaint.strokeWidth = dp(2.2f)
+        bottomDomePaint.shader = bottomDomeShader
+        bottomBarPaint.shader = bottomBarShader
     }
 
     private fun dp(v: Float): Float = v * density
@@ -134,19 +163,10 @@ internal class GifRecordAuroraIndicatorView(
         val domeR = maxOf(dp(44f), selW * (0.44f + 0.08f * progressFrac))
         val domeCy = safeRect.bottom + dp(6f)
         val domeAlpha = (145f * pulse).roundToInt().coerceIn(0, 255)
-        bottomDomePaint.shader = RadialGradient(
-            cx + driftX,
-            domeCy,
-            domeR,
-            intArrayOf(
-                Color.argb(domeAlpha, 255, 136, 132),
-                Color.argb((domeAlpha * 0.68f).roundToInt(), 167, 139, 250),
-                Color.argb((domeAlpha * 0.36f).roundToInt(), 79, 158, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.38f, 0.72f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        domeMatrix.setScale(domeR, domeR)
+        domeMatrix.postTranslate(cx + driftX, domeCy)
+        bottomDomeShader.setLocalMatrix(domeMatrix)
+        bottomDomePaint.alpha = domeAlpha
         val domeTop = safeRect.bottom.toFloat()
         val domeBottom = (safeRect.bottom + domeR * 0.58f).coerceAtMost(height.toFloat())
         canvas.drawRect(
@@ -164,18 +184,10 @@ internal class GifRecordAuroraIndicatorView(
         val barL = (cx - barHalf).coerceAtLeast(1f)
         val barR = (cx + barHalf).coerceAtMost(width - 1f)
         val barAlpha = (232f * pulse).roundToInt().coerceIn(0, 255)
-        bottomBarPaint.shader = LinearGradient(
-            barL, barTop, barR, barTop,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(barAlpha, 255, 148, 108),
-                Color.argb(barAlpha, 255, 226, 244),
-                Color.argb(barAlpha, 102, 186, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.18f, 0.50f, 0.82f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        barMatrix.setScale((barR - barL).coerceAtLeast(1f), 1f)
+        barMatrix.postTranslate(barL, barTop)
+        bottomBarShader.setLocalMatrix(barMatrix)
+        bottomBarPaint.alpha = barAlpha
         barRect.set(barL, barTop, barR, barTop + barH)
         canvas.drawRoundRect(barRect, barH * 0.5f, barH * 0.5f, bottomBarPaint)
 
@@ -197,6 +209,9 @@ internal class GifRecordControlPillView(
         color = if (isDark) 0x38FFFFFF else 0x26000000
     }
     private val progressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var progressShader: LinearGradient? = null
+    private var cachedProgressLeft = Float.NaN
+    private var cachedProgressRight = Float.NaN
     private val trackRect = RectF()
     private val progressRect = RectF()
     private val density = context.resources.displayMetrics.density
@@ -266,12 +281,17 @@ internal class GifRecordControlPillView(
         canvas.drawRoundRect(trackRect, barH * 0.5f, barH * 0.5f, trackPaint)
         val fillR = left + (right - left) * progressFrac
         if (fillR > left + 1f) {
-            progressPaint.shader = LinearGradient(
-                left, top, right, top,
-                intArrayOf(0xFFFF8866.toInt(), 0xFFA78BFA.toInt(), 0xFF4F9EFF.toInt()),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            if (progressShader == null || cachedProgressLeft != left || cachedProgressRight != right) {
+                cachedProgressLeft = left
+                cachedProgressRight = right
+                progressShader = LinearGradient(
+                    left, top, right, top,
+                    intArrayOf(0xFFFF8866.toInt(), 0xFFA78BFA.toInt(), 0xFF4F9EFF.toInt()),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                progressPaint.shader = progressShader
+            }
             progressRect.set(left, top, fillR, top + barH)
             canvas.drawRoundRect(progressRect, barH * 0.5f, barH * 0.5f, progressPaint)
         }

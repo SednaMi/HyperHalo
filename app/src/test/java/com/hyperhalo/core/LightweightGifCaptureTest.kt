@@ -40,6 +40,27 @@ class LightweightGifCaptureTest {
         val ascii = String(bytes, Charsets.ISO_8859_1)
         assertTrue(ascii.contains("NETSCAPE2.0"))
         assertEquals("gif", QqWeChatCacheGifResolver.detectAnimatedHeaderExt(bytes))
+
+        // Repeat encode with larger noisy frames exercises lazy RGB555 cache + LZW epoch reuse across frames
+        val noisyFrames = (0 until 5).map { idx ->
+            SimpleGifEncoder.GifFrame(
+                32,
+                32,
+                IntArray(32 * 32) { i ->
+                    val r = ((i * 7 + idx * 31) and 0xFF)
+                    val g = ((i * 13 + idx * 17) and 0xFF)
+                    val b = ((i * 23 + idx * 43) and 0xFF)
+                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                },
+                60
+            )
+        }
+        val noisyOut = ByteArrayOutputStream()
+        assertTrue(SimpleGifEncoder.encode(noisyFrames, noisyOut, loopCount = 0))
+        val noisyBytes = noisyOut.toByteArray()
+        assertEquals("GIF89a", String(noisyBytes, 0, 6, Charsets.US_ASCII))
+        assertEquals(0x3B, noisyBytes.last().toInt() and 0xFF)
+        assertEquals("gif", QqWeChatCacheGifResolver.detectAnimatedHeaderExt(noisyBytes))
     }
 
     @Test

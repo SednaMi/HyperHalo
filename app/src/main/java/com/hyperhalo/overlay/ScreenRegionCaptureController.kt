@@ -507,9 +507,12 @@ internal class ScreenRegionCaptureController(
     private var cropView: HaloCropOverlayView? = null
     private var backInvokedCallback: Any? = null
     private var dismissing: Boolean = false
+    @Volatile
+    private var loadingBitmap: Boolean = false
+    private var savingCropInFlight: Boolean = false
 
     val isShowing: Boolean
-        get() = dialog?.isShowing == true
+        get() = loadingBitmap || dialog?.isShowing == true
 
     private fun dpF(v: Float): Float = v * density
 
@@ -550,7 +553,31 @@ internal class ScreenRegionCaptureController(
         dismissing = false
         val file = File(imagePath)
         if (!file.isFile || file.length() <= 0L) return false
-        val bmp = runCatching { BitmapFactory.decodeFile(imagePath) }.getOrNull() ?: return false
+        loadingBitmap = true
+        Thread({
+            val bmp = runCatching { BitmapFactory.decodeFile(imagePath) }.getOrNull()
+            mainHandler.post {
+                loadingBitmap = false
+                if (dismissing) {
+                    if (bmp != null && !bmp.isRecycled) runCatching { bmp.recycle() }
+                    return@post
+                }
+                if (bmp == null) {
+                    onDismissed()
+                    return@post
+                }
+                if (!attachAndShowWithBitmap(bmp)) {
+                    onDismissed()
+                }
+            }
+        }, "HyperHalo-RegionDecode").apply {
+            isDaemon = true
+            start()
+        }
+        return true
+    }
+
+    private fun attachAndShowWithBitmap(bmp: Bitmap): Boolean {
         sourceBitmap = bmp
 
         val safeMetrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
@@ -709,6 +736,7 @@ internal class ScreenRegionCaptureController(
 
     fun dismissImmediate() {
         dismissing = true
+        loadingBitmap = false
         cropView?.stopAnimators()
         rootLayout?.animate()?.cancel()
         val dlg = dialog
@@ -724,19 +752,19 @@ internal class ScreenRegionCaptureController(
         }
         val bmp = sourceBitmap
         sourceBitmap = null
-        if (bmp != null && !bmp.isRecycled) {
+        if (!savingCropInFlight && bmp != null && !bmp.isRecycled) {
             runCatching { bmp.recycle() }
         }
     }
 
     private fun saveCroppedBitmap(
+        bmp: Bitmap,
         selection: RectF,
         canvasRect: FloatRect,
         viewW: Int,
         viewH: Int
     ): Pair<String, Rect>? {
-        val bmp = sourceBitmap
-        if (bmp == null || bmp.isRecycled) return null
+        if (bmp.isRecycled) return null
         val cropBounds = computeCropBoundsFromCanvas(
             selLeft = selection.left,
             selTop = selection.top,
@@ -801,29 +829,50 @@ internal class ScreenRegionCaptureController(
         if (dismissing) return
         dismissing = true
         cropView?.stopInteractionTimers()
-        val result = saveCroppedBitmap(selection, canvasRect, viewW, viewH)
-        if (result == null) {
+        val bmp = sourceBitmap
+        if (bmp == null || bmp.isRecycled) {
             dismissImmediate()
             onDismissed()
             return
         }
-        val (croppedPath, screenRect) = result
+        val selectionCopy = RectF(selection)
+        val canvasCopy = canvasRect.copy()
         dialog?.window?.addFlags(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         )
-        onRegionCropped(croppedPath, screenRect, liveDrag, touchX, touchY)
-        val root = rootLayout
-        if (root != null) {
-            root.animate().cancel()
-            root.animate()
-                .alpha(0f)
-                .setDuration(135L)
-                .setInterpolator(DecelerateInterpolator(1.3f))
-                .withEndAction { dismissImmediate() }
-                .start()
-        } else {
-            dismissImmediate()
+        savingCropInFlight = true
+        Thread({
+            val result = saveCroppedBitmap(bmp, selectionCopy, canvasCopy, viewW, viewH)
+            mainHandler.post {
+                savingCropInFlight = false
+                if (sourceBitmap !== bmp) {
+                    if (!bmp.isRecycled) runCatching { bmp.recycle() }
+                    return@post
+                }
+                if (result == null) {
+                    dismissImmediate()
+                    onDismissed()
+                    return@post
+                }
+                val (croppedPath, screenRect) = result
+                onRegionCropped(croppedPath, screenRect, liveDrag, touchX, touchY)
+                val root = rootLayout
+                if (root != null) {
+                    root.animate().cancel()
+                    root.animate()
+                        .alpha(0f)
+                        .setDuration(135L)
+                        .setInterpolator(DecelerateInterpolator(1.3f))
+                        .withEndAction { dismissImmediate() }
+                        .start()
+                } else {
+                    dismissImmediate()
+                }
+            }
+        }, "HyperHalo-RegionSave").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -923,7 +972,36 @@ internal class ScreenRegionCaptureController(
         private val scrimPath = Path().apply { fillType = Path.FillType.EVEN_ODD }
         private val selectionClipPath = Path()
         private val ribbonPath = Path()
+        private val ribbonWidePath = Path()
+        private val ribbonMidPath = Path()
+        private val ribbonCorePath = Path()
         private val handlePath = Path()
+        private val bezelRect = RectF()
+        private val fallbackAuraWidths = floatArrayOf(dpF(34f), dpF(22f), dpF(13f), dpF(6f))
+        private val fallbackAuraAlphas = floatArrayOf(30f, 60f, 108f, 165f)
+        private val fallbackBezelWidths = floatArrayOf(dpF(34f), dpF(20f), dpF(10f), dpF(3.5f))
+        private val fallbackBezelAlphas = floatArrayOf(34f, 76f, 145f, 225f)
+        private var spineXBuf = FloatArray(128)
+        private var spineYBuf = FloatArray(128)
+        private var spineNxBuf = FloatArray(128)
+        private var spineNyBuf = FloatArray(128)
+        private var spineHeadTx = 1f
+        private var spineHeadTy = 0f
+        private var cachedRibbonCount = -1
+        private var cachedRibbonFirstX = Float.NaN
+        private var cachedRibbonFirstY = Float.NaN
+        private var cachedRibbonLastX = Float.NaN
+        private var cachedRibbonLastY = Float.NaN
+        private var cachedRibbonTailW = -1f
+        private var cachedRibbonHeadW = -1f
+        private var cachedPillSelL = Float.NaN
+        private var cachedPillSelT = Float.NaN
+        private var cachedPillSelR = Float.NaN
+        private var cachedPillSelB = Float.NaN
+        private var cachedPillBoundsT = Float.NaN
+        private var cachedPillBoundsB = Float.NaN
+        private var cachedPillBoundsL = Float.NaN
+        private var cachedPillBoundsR = Float.NaN
 
         private var targetCanvasRect = FloatRect(0f, 0f, 0f, 0f)
         private val displayCardRect = RectF()
@@ -1275,16 +1353,146 @@ internal class ScreenRegionCaptureController(
             return s
         }
 
-        private fun fillPolygonPath(poly: Pair<FloatArray, FloatArray>) {
-            val xs = poly.first
-            val ys = poly.second
-            ribbonPath.rewind()
-            if (xs.isEmpty()) return
-            ribbonPath.moveTo(xs[0], ys[0])
-            for (i in 1 until xs.size) {
-                ribbonPath.lineTo(xs[i], ys[i])
+        private fun ensureSpineCapacity(required: Int) {
+            if (required <= spineXBuf.size) return
+            var nextCap = spineXBuf.size
+            while (nextCap < required) nextCap *= 2
+            spineXBuf = spineXBuf.copyOf(nextCap)
+            spineYBuf = spineYBuf.copyOf(nextCap)
+            spineNxBuf = FloatArray(nextCap)
+            spineNyBuf = FloatArray(nextCap)
+        }
+
+        private fun rebuildRibbonPathsIfNeeded(
+            points: List<Pair<Float, Float>>,
+            tailW: Float,
+            headW: Float,
+            stepPx: Float
+        ) {
+            val count = points.size
+            val first = points[0]
+            val last = points[count - 1]
+            if (count == cachedRibbonCount &&
+                first.first == cachedRibbonFirstX &&
+                first.second == cachedRibbonFirstY &&
+                last.first == cachedRibbonLastX &&
+                last.second == cachedRibbonLastY &&
+                tailW == cachedRibbonTailW &&
+                headW == cachedRibbonHeadW
+            ) {
+                return
             }
-            ribbonPath.close()
+            cachedRibbonCount = count
+            cachedRibbonFirstX = first.first
+            cachedRibbonFirstY = first.second
+            cachedRibbonLastX = last.first
+            cachedRibbonLastY = last.second
+            cachedRibbonTailW = tailW
+            cachedRibbonHeadW = headW
+
+            val safeStep = stepPx.coerceAtLeast(1f)
+            var n = 0
+            ensureSpineCapacity(count * 4 + 8)
+            spineXBuf[n] = first.first
+            spineYBuf[n] = first.second
+            n++
+            for (i in 1 until count - 1) {
+                val p0x = if (i == 1) points[0].first else (points[i - 1].first + points[i].first) * 0.5f
+                val p0y = if (i == 1) points[0].second else (points[i - 1].second + points[i].second) * 0.5f
+                val cx = points[i].first
+                val cy = points[i].second
+                val p2x = (points[i].first + points[i + 1].first) * 0.5f
+                val p2y = (points[i].second + points[i + 1].second) * 0.5f
+                val approxLen = hypot(cx - p0x, cy - p0y) + hypot(p2x - cx, p2y - cy)
+                val segs = (approxLen / safeStep).roundToInt().coerceIn(2, 10)
+                ensureSpineCapacity(n + segs + 2)
+                for (k in 1..segs) {
+                    val t = k.toFloat() / segs.toFloat()
+                    val omt = 1f - t
+                    spineXBuf[n] = omt * omt * p0x + 2f * omt * t * cx + t * t * p2x
+                    spineYBuf[n] = omt * omt * p0y + 2f * omt * t * cy + t * t * p2y
+                    n++
+                }
+            }
+            ensureSpineCapacity(n + 1)
+            spineXBuf[n] = last.first
+            spineYBuf[n] = last.second
+            n++
+            if (n < 2) {
+                ribbonWidePath.rewind()
+                ribbonMidPath.rewind()
+                ribbonCorePath.rewind()
+                return
+            }
+
+            var lastNx = 0f
+            var lastNy = -1f
+            var headTx = 1f
+            var headTy = 0f
+            for (i in 0 until n) {
+                val prev = (i - 1).coerceAtLeast(0)
+                val next = (i + 1).coerceAtMost(n - 1)
+                val dx = spineXBuf[next] - spineXBuf[prev]
+                val dy = spineYBuf[next] - spineYBuf[prev]
+                val len = hypot(dx, dy)
+                if (len > 0.001f) {
+                    val tx = dx / len
+                    val ty = dy / len
+                    lastNx = -ty
+                    lastNy = tx
+                    if (i == n - 1) {
+                        headTx = tx
+                        headTy = ty
+                    }
+                }
+                spineNxBuf[i] = lastNx
+                spineNyBuf[i] = lastNy
+            }
+            spineHeadTx = headTx
+            spineHeadTy = headTy
+
+            fillRibbonPath(ribbonWidePath, n, tailW * 2.35f, headW * 2.15f)
+            fillRibbonPath(ribbonMidPath, n, tailW * 1.28f, headW * 1.18f)
+            fillRibbonPath(ribbonCorePath, n, tailW * 0.56f, headW * 0.58f)
+        }
+
+        private fun fillRibbonPath(target: Path, n: Int, tailHalfW: Float, headHalfW: Float) {
+            target.rewind()
+            val denom = (n - 1).toFloat()
+            val lastIdx = n - 1
+            for (i in 0 until n) {
+                val eased = (i / denom).toDouble().pow(0.68).toFloat()
+                val halfW = (tailHalfW + (headHalfW - tailHalfW) * eased).coerceAtLeast(0.5f)
+                val px = spineXBuf[i] + spineNxBuf[i] * halfW
+                val py = spineYBuf[i] + spineNyBuf[i] * halfW
+                if (i == 0) target.moveTo(px, py) else target.lineTo(px, py)
+            }
+            val hx = spineXBuf[lastIdx]
+            val hy = spineYBuf[lastIdx]
+            val hr = headHalfW.coerceAtLeast(0.5f)
+            val lastNx = spineNxBuf[lastIdx]
+            val lastNy = spineNyBuf[lastIdx]
+            val baseAngle = Math.atan2(lastNy.toDouble(), lastNx.toDouble())
+            val headCross = lastNx * spineHeadTy - lastNy * spineHeadTx
+            val dir = if (headCross >= 0f) 1.0 else -1.0
+            val capSteps = 6
+            for (k in 1..capSteps) {
+                val frac = k.toDouble() / (capSteps + 1).toDouble()
+                val ang = baseAngle + dir * Math.PI * frac
+                target.lineTo(
+                    (hx + cos(ang) * hr).toFloat(),
+                    (hy + sin(ang) * hr).toFloat()
+                )
+            }
+            for (i in lastIdx downTo 0) {
+                val eased = (i / denom).toDouble().pow(0.68).toFloat()
+                val halfW = (tailHalfW + (headHalfW - tailHalfW) * eased).coerceAtLeast(0.5f)
+                target.lineTo(
+                    spineXBuf[i] - spineNxBuf[i] * halfW,
+                    spineYBuf[i] - spineNyBuf[i] * halfW
+                )
+            }
+            target.close()
         }
 
         private fun drawXiaomiLiquidRibbon(canvas: Canvas, alphaScale: Float) {
@@ -1311,25 +1519,20 @@ internal class ScreenRegionCaptureController(
             val tailW = dpF(2.2f)
             val headW = dpF(7.0f)
             if (strokePoints.size >= 2) {
-                val widePoly = buildSmoothRibbonPolygon(strokePoints, tailW * 2.35f, headW * 2.15f, stepPx)
-                if (widePoly != null) {
-                    fillPolygonPath(widePoly)
+                rebuildRibbonPathsIfNeeded(strokePoints, tailW, headW, stepPx)
+                if (!ribbonWidePath.isEmpty) {
                     ribbonWidePaint.alpha = (54 * alphaScale).roundToInt().coerceIn(0, 255)
-                    canvas.drawPath(ribbonPath, ribbonWidePaint)
+                    canvas.drawPath(ribbonWidePath, ribbonWidePaint)
                 }
-                val midPoly = buildSmoothRibbonPolygon(strokePoints, tailW * 1.28f, headW * 1.18f, stepPx)
-                if (midPoly != null) {
-                    fillPolygonPath(midPoly)
+                if (!ribbonMidPath.isEmpty) {
                     ribbonMidPaint.alpha = (182 * alphaScale).roundToInt().coerceIn(0, 255)
-                    canvas.drawPath(ribbonPath, ribbonMidPaint)
+                    canvas.drawPath(ribbonMidPath, ribbonMidPaint)
                 }
-                val corePoly = buildSmoothRibbonPolygon(strokePoints, tailW * 0.56f, headW * 0.58f, stepPx)
-                if (corePoly != null) {
-                    fillPolygonPath(corePoly)
+                if (!ribbonCorePath.isEmpty) {
                     ribbonCorePaint.alpha = (232 * alphaScale).roundToInt().coerceIn(0, 255)
-                    canvas.drawPath(ribbonPath, ribbonCorePaint)
+                    canvas.drawPath(ribbonCorePath, ribbonCorePaint)
                     ribbonPearlPaint.alpha = (118 * alphaScale).roundToInt().coerceIn(0, 255)
-                    canvas.drawPath(ribbonPath, ribbonPearlPaint)
+                    canvas.drawPath(ribbonCorePath, ribbonPearlPaint)
                 }
             } else {
                 val head = strokePoints[0]
@@ -1376,8 +1579,8 @@ internal class ScreenRegionCaptureController(
             selectionClipPath.addRoundRect(rect, cornerR, cornerR, Path.Direction.CW)
             canvas.save()
             canvas.clipOutPath(selectionClipPath)
-            val widths = floatArrayOf(dpF(34f), dpF(22f), dpF(13f), dpF(6f))
-            val alphas = floatArrayOf(30f, 60f, 108f, 165f)
+            val widths = fallbackAuraWidths
+            val alphas = fallbackAuraAlphas
             for (i in widths.indices) {
                 fallbackAuraPaint.strokeWidth = widths[i]
                 fallbackAuraPaint.alpha = (alphas[i] * intensity).roundToInt().coerceIn(0, 255)
@@ -1483,10 +1686,10 @@ internal class ScreenRegionCaptureController(
             val s = updateRibbonShader(w * 0.5f, h * 0.5f, shaderTimeSec * 60f)
             fallbackBezelPaint.shader = s
             val inset = dpF(1.5f)
-            val bezelRect = RectF(inset, inset, w - inset, h - inset)
+            bezelRect.set(inset, inset, w - inset, h - inset)
             val r = physicalCornerPx.coerceIn(0f, min(w, h) * 0.5f)
-            val widths = floatArrayOf(dpF(34f), dpF(20f), dpF(10f), dpF(3.5f))
-            val alphas = floatArrayOf(34f, 76f, 145f, 225f)
+            val widths = fallbackBezelWidths
+            val alphas = fallbackBezelAlphas
             for (i in widths.indices) {
                 fallbackBezelPaint.strokeWidth = widths[i]
                 fallbackBezelPaint.alpha = (alphas[i] * bezelAuraIntensity).roundToInt().coerceIn(0, 255)
@@ -1630,18 +1833,36 @@ internal class ScreenRegionCaptureController(
 
                 // Sleek "录为 GIF" action pill anchored outside selection cutout (never covers image interior)
                 if (onRecordRegionGif != null && selectionAlpha > 0.25f) {
-                    val pill = computeRecordGifPillRect(
-                        selLeft = activeSelRect.left,
-                        selTop = activeSelRect.top,
-                        selRight = activeSelRect.right,
-                        selBottom = activeSelRect.bottom,
-                        boundsTop = effectiveCardRect.top,
-                        boundsBottom = effectiveCardRect.bottom,
-                        boundsLeft = effectiveCardRect.left,
-                        boundsRight = effectiveCardRect.right,
-                        density = density
-                    )
-                    recordGifPillRect.set(pill.left, pill.top, pill.right, pill.bottom)
+                    if (activeSelRect.left != cachedPillSelL ||
+                        activeSelRect.top != cachedPillSelT ||
+                        activeSelRect.right != cachedPillSelR ||
+                        activeSelRect.bottom != cachedPillSelB ||
+                        effectiveCardRect.top != cachedPillBoundsT ||
+                        effectiveCardRect.bottom != cachedPillBoundsB ||
+                        effectiveCardRect.left != cachedPillBoundsL ||
+                        effectiveCardRect.right != cachedPillBoundsR
+                    ) {
+                        val pill = computeRecordGifPillRect(
+                            selLeft = activeSelRect.left,
+                            selTop = activeSelRect.top,
+                            selRight = activeSelRect.right,
+                            selBottom = activeSelRect.bottom,
+                            boundsTop = effectiveCardRect.top,
+                            boundsBottom = effectiveCardRect.bottom,
+                            boundsLeft = effectiveCardRect.left,
+                            boundsRight = effectiveCardRect.right,
+                            density = density
+                        )
+                        recordGifPillRect.set(pill.left, pill.top, pill.right, pill.bottom)
+                        cachedPillSelL = activeSelRect.left
+                        cachedPillSelT = activeSelRect.top
+                        cachedPillSelR = activeSelRect.right
+                        cachedPillSelB = activeSelRect.bottom
+                        cachedPillBoundsT = effectiveCardRect.top
+                        cachedPillBoundsB = effectiveCardRect.bottom
+                        cachedPillBoundsL = effectiveCardRect.left
+                        cachedPillBoundsR = effectiveCardRect.right
+                    }
                     recordGifPillVisible = true
                     val pAlpha = (selectionAlpha * 255f).roundToInt().coerceIn(0, 255)
                     val pCorner = recordGifPillRect.height() * 0.5f

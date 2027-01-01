@@ -661,8 +661,9 @@ object RegionGifRecorder {
                     val cropH = cropBottom - cropTop
                     val (outW, outH) = computeScaledDimensions(cropW, cropH, MAX_GIF_EDGE)
 
+                    val skipScratch = ByteArray(16 * 1024)
                     val skipStart = cropTop.toLong() * stride.toLong()
-                    if (!skipFully(input, skipStart)) return RawCaptureResult.Failed
+                    if (!skipFully(input, skipStart, skipScratch)) return RawCaptureResult.Failed
 
                     val rowBuf = ByteArray(stride)
                     val outPixels = IntArray(outW * outH)
@@ -675,7 +676,7 @@ object RegionGifRecorder {
                         val targetSrcRow = ((oy + 0.5f) * cropH / outH).toInt().coerceIn(0, cropH - 1)
                         val rowsToSkip = targetSrcRow - currentSrcRow
                         if (rowsToSkip > 0) {
-                            if (!skipFully(input, rowsToSkip.toLong() * stride.toLong())) {
+                            if (!skipFully(input, rowsToSkip.toLong() * stride.toLong(), skipScratch)) {
                                 return RawCaptureResult.Failed
                             }
                             currentSrcRow = targetSrcRow
@@ -776,9 +777,8 @@ object RegionGifRecorder {
         return true
     }
 
-    private fun skipFully(input: InputStream, count: Long): Boolean {
+    private fun skipFully(input: InputStream, count: Long, scratch: ByteArray): Boolean {
         var remaining = count
-        val scratch = ByteArray(16 * 1024)
         while (remaining > 0L) {
             val skipped = input.skip(remaining)
             if (skipped > 0L) {

@@ -649,7 +649,7 @@ object BigBangTokenizer {
         if (rawTokens.isEmpty()) return emptyList()
         val merged = ArrayList<BigBangToken>(rawTokens.size)
         for (token in rawTokens) {
-            val clean = cleanVisibleToken(token.text)
+            val clean = token.text
             if (clean.isEmpty()) continue
             val prev = merged.lastOrNull()
             if (prev != null &&

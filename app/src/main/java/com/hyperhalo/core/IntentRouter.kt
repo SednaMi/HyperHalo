@@ -615,7 +615,9 @@ object IntentRouter {
             PayloadType.LIVE_PHOTO
         )
 
-        val cleanedUrl = if (!isImage) UrlExtractor.extractFirstUrl(text, customCleanRules) else null
+        val urlSpans = if (!isImage) UrlExtractor.findUrlSpans(text, customCleanRules) else emptyList()
+        val cleanedUrl = urlSpans.firstOrNull()?.normalizedUrl
+        val urlMaskedText = if (!isImage) UrlExtractor.maskUrlSpans(text, urlSpans) else ""
         val regexProbeText = if (!cleanedUrl.isNullOrBlank() && cleanedUrl !in text) {
             "$text\n$cleanedUrl"
         } else {
@@ -634,17 +636,27 @@ object IntentRouter {
             installedPackages != null && spec.packageName in installedPackages
         }
         val matchedExpressNo = if (!isImage) {
-            extractExpressNumber(text, customCleanRules)
+            extractExpressNumberFromMasked(urlMaskedText)
         } else {
             null
         }
         val matchedPhone = if (!isImage) {
-            SmartEntityExtractor.extractPhoneNumber(text, customCleanRules)
+            SmartEntityExtractor.extractPhoneNumber(
+                rawText = text,
+                customCleanRules = customCleanRules,
+                precomputedExpressNo = matchedExpressNo,
+                precomputedUrlMasked = urlMaskedText
+            )
         } else {
             null
         }
         val matchedMiniProgram = if (!isImage) {
-            SmartEntityExtractor.extractWeChatMiniProgramLink(text, customCleanRules)
+            SmartEntityExtractor.extractWeChatMiniProgramLink(
+                rawText = text,
+                customCleanRules = customCleanRules,
+                precomputedFirstUrl = cleanedUrl,
+                hasPrecomputedFirstUrl = true
+            )
         } else {
             null
         }
@@ -1147,15 +1159,20 @@ object IntentRouter {
     private val templatePlaceholderRegex = Regex("""\{(match|q|\d+)\}""")
     private const val MAX_REGEX_CACHE_SIZE = 64
     private val whitespaceCollapseRegex = Regex("""\s+""")
-    private val compiledRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+    private val compiledRegexCacheLock = Any()
+    private val compiledRegexCache = object : LinkedHashMap<String, Regex>(MAX_REGEX_CACHE_SIZE + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Regex>?): Boolean =
+            size > MAX_REGEX_CACHE_SIZE
+    }
 
     private fun getCachedRegex(pattern: String): Regex {
-        compiledRegexCache[pattern]?.let { return it }
-        val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
-        if (compiledRegexCache.size >= MAX_REGEX_CACHE_SIZE) {
-            compiledRegexCache.clear()
+        synchronized(compiledRegexCacheLock) {
+            compiledRegexCache[pattern]?.let { return it }
         }
-        compiledRegexCache[pattern] = compiled
+        val compiled = Regex(pattern, RegexOption.IGNORE_CASE)
+        synchronized(compiledRegexCacheLock) {
+            compiledRegexCache[pattern] = compiled
+        }
         return compiled
     }
 
@@ -1174,19 +1191,12 @@ object IntentRouter {
         if (text.isBlank()) return null
         val bounded = if (text.length > MAX_LOCAL_MATCH_CHARS) text.substring(0, MAX_LOCAL_MATCH_CHARS) else text
         val urlSpans = UrlExtractor.findUrlSpans(bounded, customCleanRules)
-        val maskedText = if (urlSpans.isEmpty()) {
-            bounded
-        } else {
-            val chars = bounded.toCharArray()
-            for (span in urlSpans) {
-                val s = span.start.coerceIn(0, chars.size)
-                val e = span.end.coerceIn(s, chars.size)
-                for (i in s until e) {
-                    chars[i] = ' '
-                }
-            }
-            String(chars)
-        }
+        val maskedText = UrlExtractor.maskUrlSpans(bounded, urlSpans)
+        return extractExpressNumberFromMasked(maskedText)
+    }
+
+    internal fun extractExpressNumberFromMasked(maskedText: String): String? {
+        if (maskedText.isBlank()) return null
 
         for (match in expressPrefixedRegex.findAll(maskedText)) {
             val value = match.groupValues[1]

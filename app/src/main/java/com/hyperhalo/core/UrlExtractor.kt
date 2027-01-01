@@ -29,7 +29,42 @@ object UrlExtractor {
 
     private const val MAX_SCAN_CHARS = 16_384
     private const val MAX_CLEAN_REGEX_CACHE = 64
-    private val cleanRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+    private val cleanRegexCacheLock = Any()
+    private val cleanRegexCache = object : LinkedHashMap<String, Regex>(MAX_CLEAN_REGEX_CACHE + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Regex>?): Boolean =
+            size > MAX_CLEAN_REGEX_CACHE
+    }
+    private const val BROWSER_CACHE_TTL_MS = 60_000L
+    @Volatile
+    private var cachedDefaultBrowserPkg: String? = null
+    @Volatile
+    private var cachedDefaultBrowserAtMs: Long = 0L
+    @Volatile
+    private var cachedDefaultBrowserValid: Boolean = false
+
+    private fun getCachedCleanRegex(pattern: String): Regex {
+        synchronized(cleanRegexCacheLock) {
+            cleanRegexCache[pattern]?.let { return it }
+        }
+        val compiled = Regex(pattern)
+        synchronized(cleanRegexCacheLock) {
+            cleanRegexCache[pattern] = compiled
+        }
+        return compiled
+    }
+
+    internal fun maskUrlSpans(text: String, spans: List<UrlSpan>): String {
+        if (spans.isEmpty()) return text
+        val chars = text.toCharArray()
+        for (span in spans) {
+            val s = span.start.coerceIn(0, chars.size)
+            val e = span.end.coerceIn(s, chars.size)
+            for (i in s until e) {
+                chars[i] = ' '
+            }
+        }
+        return String(chars)
+    }
 
     private val SHARE_CODE_REGEX = Regex(
         """(?:(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|分享码)(?:[ \t]*[:：=][ \t]*|[ \t]+)?|(?<![A-Za-z])(?:pwd|passcode|code)(?:[ \t]*[:：=][ \t]*|[ \t]+))[\[\(（【「『]?([0-9A-Za-z]{4,8})(?![0-9A-Za-z])""",
@@ -257,16 +292,24 @@ object UrlExtractor {
         for (rule in rules) {
             if (!rule.enabled || rule.pattern.isBlank()) continue
             val next = runCatching {
-                val regex = cleanRegexCache[rule.pattern] ?: Regex(rule.pattern).also { compiled ->
-                    if (cleanRegexCache.size >= MAX_CLEAN_REGEX_CACHE) cleanRegexCache.clear()
-                    cleanRegexCache[rule.pattern] = compiled
-                }
+                val regex = getCachedCleanRegex(rule.pattern)
                 val matcher = regex.toPattern().matcher(curText)
                 if (!matcher.find()) return@runCatching null
 
                 val nextSb = StringBuilder(curText.length)
-                val startsList = ArrayList<Int>(curText.length)
-                val endsList = ArrayList<Int>(curText.length)
+                var startsArr = IntArray(curText.length)
+                var endsArr = IntArray(curText.length)
+                var outLen = 0
+                fun appendOffset(s: Int, e: Int) {
+                    if (outLen >= startsArr.size) {
+                        val nextCap = (startsArr.size * 2).coerceAtLeast(16)
+                        startsArr = startsArr.copyOf(nextCap)
+                        endsArr = endsArr.copyOf(nextCap)
+                    }
+                    startsArr[outLen] = s
+                    endsArr[outLen] = e
+                    outLen++
+                }
                 val expandBuf = StringBuffer()
                 var lastEnd = 0
 
@@ -275,8 +318,7 @@ object UrlExtractor {
                     val mEnd = matcher.end()
                     for (idx in lastEnd until mStart) {
                         nextSb.append(curText[idx])
-                        startsList.add(curStarts[idx])
-                        endsList.add(curEnds[idx])
+                        appendOffset(curStarts[idx], curEnds[idx])
                     }
                     expandBuf.setLength(0)
                     matcher.appendReplacement(expandBuf, rule.replacement)
@@ -301,8 +343,7 @@ object UrlExtractor {
                         }
                         for (c in replacementText) {
                             nextSb.append(c)
-                            startsList.add(repOrigStart)
-                            endsList.add(repOrigEnd)
+                            appendOffset(repOrigStart, repOrigEnd)
                         }
                     }
                     lastEnd = mEnd
@@ -310,14 +351,13 @@ object UrlExtractor {
 
                 for (idx in lastEnd until curText.length) {
                     nextSb.append(curText[idx])
-                    startsList.add(curStarts[idx])
-                    endsList.add(curEnds[idx])
+                    appendOffset(curStarts[idx], curEnds[idx])
                 }
 
                 DeobfuscatedText(
                     cleaned = nextSb.toString(),
-                    origStarts = startsList.toIntArray(),
-                    origEnds = endsList.toIntArray()
+                    origStarts = if (outLen == startsArr.size) startsArr else startsArr.copyOf(outLen),
+                    origEnds = if (outLen == endsArr.size) endsArr else endsArr.copyOf(outLen)
                 )
             }.getOrNull()
 
@@ -351,6 +391,10 @@ object UrlExtractor {
     }
 
     fun resolveDefaultBrowserPackage(context: Context): String? {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (cachedDefaultBrowserValid && (now - cachedDefaultBrowserAtMs) in 0L..BROWSER_CACHE_TTL_MS) {
+            return cachedDefaultBrowserPkg
+        }
         val pm = context.packageManager ?: return null
         val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.example.com")).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
@@ -372,22 +416,24 @@ object UrlExtractor {
         }.getOrNull()
         val defaultPkg = defaultInfo?.activityInfo?.packageName
         val defaultAct = defaultInfo?.activityInfo?.name
-        if (isValidBrowser(defaultPkg, defaultAct)) {
-            return defaultPkg
+        val resolved = if (isValidBrowser(defaultPkg, defaultAct)) {
+            defaultPkg
+        } else {
+            val candidates = runCatching {
+                pm.queryIntentActivities(probe, PackageManager.MATCH_ALL)
+            }.getOrDefault(emptyList())
+                .mapNotNull { info ->
+                    val pkg = info.activityInfo?.packageName
+                    val act = info.activityInfo?.name
+                    if (isValidBrowser(pkg, act)) pkg else null
+                }
+                .distinct()
+            if (candidates.isEmpty()) null else PREFERRED_BROWSER_PACKAGES.firstOrNull { it in candidates } ?: candidates.first()
         }
-
-        val candidates = runCatching {
-            pm.queryIntentActivities(probe, PackageManager.MATCH_ALL)
-        }.getOrDefault(emptyList())
-            .mapNotNull { info ->
-                val pkg = info.activityInfo?.packageName
-                val act = info.activityInfo?.name
-                if (isValidBrowser(pkg, act)) pkg else null
-            }
-            .distinct()
-
-        if (candidates.isEmpty()) return null
-        return PREFERRED_BROWSER_PACKAGES.firstOrNull { it in candidates } ?: candidates.first()
+        cachedDefaultBrowserPkg = resolved
+        cachedDefaultBrowserAtMs = now
+        cachedDefaultBrowserValid = true
+        return resolved
     }
 
     private fun trimTrailingDelimiters(raw: String): String {

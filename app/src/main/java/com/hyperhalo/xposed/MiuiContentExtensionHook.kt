@@ -692,9 +692,9 @@ object MiuiContentExtensionHook {
 
     private fun readField(svcClass: Class<*>, svc: Service, vararg names: String): Any? {
         for (name in names) {
-            val staticVal = runCatching { XposedReflect.getStaticObjectField(svcClass, name) }.getOrNull()
+            val staticVal = XposedReflect.getStaticObjectFieldOrNull(svcClass, name)
             if (staticVal != null) return staticVal
-            val instanceVal = runCatching { XposedReflect.getObjectField(svc, name) }.getOrNull()
+            val instanceVal = XposedReflect.getObjectFieldOrNull(svc, name)
             if (instanceVal != null) return instanceVal
         }
         return null
@@ -758,13 +758,13 @@ object MiuiContentExtensionHook {
     ) {
         if (keepBitmap != null) {
             for (name in arrayOf("sBitmap", "sBackupBitmap")) {
-                val b = runCatching { XposedReflect.getStaticObjectField(svcClass, name) as? Bitmap }.getOrNull()
+                val b = XposedReflect.getStaticObjectFieldOrNull(svcClass, name) as? Bitmap
                 if (b != null && b !== keepBitmap && !b.isRecycled) {
                     runCatching { b.recycle() }
                 }
             }
             for (name in arrayOf("mBitmap", "mBackupBitmap")) {
-                val b = runCatching { XposedReflect.getObjectField(svc, name) as? Bitmap }.getOrNull()
+                val b = XposedReflect.getObjectFieldOrNull(svc, name) as? Bitmap
                 if (b != null && b !== keepBitmap && !b.isRecycled) {
                     runCatching { b.recycle() }
                 }
@@ -773,10 +773,10 @@ object MiuiContentExtensionHook {
             runCatching { XposedReflect.callMethod(svc, "recycleBitmaps") }
         }
         for (name in arrayOf("sBitmap", "sBackupBitmap")) {
-            runCatching { XposedReflect.setStaticObjectField(svcClass, name, null) }
+            XposedReflect.setStaticObjectFieldOrNull(svcClass, name, null)
         }
         for (name in arrayOf("mBitmap", "mBackupBitmap")) {
-            runCatching { XposedReflect.setObjectField(svc, name, null) }
+            XposedReflect.setObjectFieldOrNull(svc, name, null)
         }
     }
 
