@@ -30,6 +30,7 @@ import android.view.View
 import android.widget.ImageView
 import com.hyperhalo.BuildConfig
 import com.hyperhalo.core.AnimatedMediaConverter
+import com.hyperhalo.core.ImageDeduplicator
 import io.github.libxposed.api.XposedInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -3001,24 +3002,28 @@ object AnimatedMediaExtractor {
     ): ExtractedMedia? {
         val candidateUrls = LinkedHashSet<String>(16)
         val candidateResIds = LinkedHashSet<String>(6)
-        for (tag in ownKeyedTags) {
-            if (isCancelled()) return null
-            if (tag is String) {
-                if (isLikelyStaticOriginalCandidateUrl(tag)) candidateUrls += tag
-            } else {
-                val visitedTag = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-                scanObjectForContainerOrUrls(tag, 0, visitedTag, candidateUrls, candidateResIds, skipDrawables = true)
-            }
-        }
+        // Prioritize the view's own Fresco DraweeController URLs first so parent/sibling
+        // ViewHolder models (e.g. Douyin main post cover or neighboring comment photos) cannot leak in.
         if (controllers.isNotEmpty()) {
             collectUrlsFromFrescoControllers(controllers, candidateUrls, candidateResIds)
         }
-        val visitedView = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        scanObjectForContainerOrUrls(view, 0, visitedView, candidateUrls, candidateResIds, skipDrawables = true)
-        val visitedDrawables = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        for (d in drawables) {
-            if (isCancelled()) return null
-            scanObjectForContainerOrUrls(d, 0, visitedDrawables, candidateUrls, candidateResIds, skipDrawables = false)
+        if (controllers.isEmpty() || candidateUrls.none { isLikelyStaticOriginalCandidateUrl(it) }) {
+            for (tag in ownKeyedTags) {
+                if (isCancelled()) return null
+                if (tag is String) {
+                    if (isLikelyStaticOriginalCandidateUrl(tag)) candidateUrls += tag
+                } else {
+                    val visitedTag = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                    scanObjectForContainerOrUrls(tag, 0, visitedTag, candidateUrls, candidateResIds, skipDrawables = true)
+                }
+            }
+            val visitedView = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            scanObjectForContainerOrUrls(view, 0, visitedView, candidateUrls, candidateResIds, skipDrawables = true)
+            val visitedDrawables = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            for (d in drawables) {
+                if (isCancelled()) return null
+                scanObjectForContainerOrUrls(d, 0, visitedDrawables, candidateUrls, candidateResIds, skipDrawables = false)
+            }
         }
         if (hostPkg == PKG_COOLAPK && view is android.view.ViewGroup) {
             val previewAct = unwrapHostActivity(view.context)
@@ -3064,9 +3069,13 @@ object AnimatedMediaExtractor {
         probeUrls.addAll(originalUnchanged)
         if (probeUrls.isEmpty()) return null
 
-        val localThumbArea = drawables
+        val localThumbBmp = drawables
             .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
-            .maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val localThumbW = localThumbBmp?.width ?: 0
+        val localThumbH = localThumbBmp?.height ?: 0
+        val localThumbArea = localThumbW.toLong() * localThumbH.toLong()
+        val localThumbDHash = localThumbBmp?.let { ImageDeduplicator.computeDHash(it) }
 
         var bestCached: ExtractedMedia? = null
         var bestArea = 0L
@@ -3092,6 +3101,18 @@ object AnimatedMediaExtractor {
                         val area = opts.outWidth.toLong() * opts.outHeight.toLong()
                         val qualifies = area > localThumbArea || (isUpgraded && area >= localThumbArea && area > 0L)
                         if (qualifies && area > bestArea) {
+                            val candDHash = ImageDeduplicator.computeDHash(body)
+                            if (!ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                                    existingW = localThumbW,
+                                    existingH = localThumbH,
+                                    existingDHash = localThumbDHash,
+                                    candidateW = opts.outWidth,
+                                    candidateH = opts.outHeight,
+                                    candidateDHash = candDHash
+                                )
+                            ) {
+                                continue
+                            }
                             inspectStaticOriginalFile(body)?.let { media ->
                                 bestCached = media
                                 bestArea = area
@@ -3121,6 +3142,18 @@ object AnimatedMediaExtractor {
                         val area = opts.outWidth.toLong() * opts.outHeight.toLong()
                         val qualifies = area > localThumbArea || (isUpgraded && area >= localThumbArea && area > 0L)
                         if (qualifies && area > bestArea) {
+                            val candDHash = ImageDeduplicator.computeDHash(candidate)
+                            if (!ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                                    existingW = localThumbW,
+                                    existingH = localThumbH,
+                                    existingDHash = localThumbDHash,
+                                    candidateW = opts.outWidth,
+                                    candidateH = opts.outHeight,
+                                    candidateDHash = candDHash
+                                )
+                            ) {
+                                continue
+                            }
                             inspectStaticOriginalFile(candidate)?.let { media ->
                                 bestCached = media
                                 bestArea = area
@@ -3150,6 +3183,18 @@ object AnimatedMediaExtractor {
                 localThumbArea == 0L ||
                 (url in upgradedSet && bytes.isNotEmpty() && area >= localThumbArea)
             if (maxSide >= MIN_STATIC_LONG_SIDE && minSide >= MIN_STATIC_SHORT_SIDE && isBetter) {
+                val candDHash = ImageDeduplicator.computeDHash(bytes)
+                if (!ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                        existingW = localThumbW,
+                        existingH = localThumbH,
+                        existingDHash = localThumbDHash,
+                        candidateW = opts.outWidth,
+                        candidateH = opts.outHeight,
+                        candidateDHash = candDHash
+                    )
+                ) {
+                    continue
+                }
                 return ExtractedMedia(ext, bytes)
             }
         }

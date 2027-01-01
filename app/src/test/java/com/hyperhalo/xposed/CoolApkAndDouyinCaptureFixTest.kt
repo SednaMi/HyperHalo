@@ -315,4 +315,30 @@ class CoolApkAndDouyinCaptureFixTest {
         assertTrue(isDedicatedEmojiViewClassName("com.example.StickerView"))
         assertTrue(isDedicatedEmojiViewClassName("com.example.GifImageView"))
     }
+
+    @Test
+    fun isVisuallyConsistentImageUpgrade_rejectsWrongAspectOrDifferentDHash() {
+        val baseHash = 0x0F0F0F0F0F0F0F0FL
+        // Same image upgraded to higher resolution -> accepted
+        assertTrue(
+            com.hyperhalo.core.ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                existingW = 480, existingH = 640, existingDHash = baseHash,
+                candidateW = 960, candidateH = 1280, candidateDHash = baseHash xor 0b111L
+            )
+        )
+        // Different aspect ratio (e.g. post cover replacing comment photo) -> rejected
+        assertFalse(
+            com.hyperhalo.core.ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                existingW = 480, existingH = 480, existingDHash = baseHash,
+                candidateW = 1080, candidateH = 1920, candidateDHash = baseHash
+            )
+        )
+        // Same aspect ratio but totally different image content -> rejected
+        assertFalse(
+            com.hyperhalo.core.ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+                existingW = 480, existingH = 640, existingDHash = baseHash,
+                candidateW = 960, candidateH = 1280, candidateDHash = baseHash.inv()
+            )
+        )
+    }
 }

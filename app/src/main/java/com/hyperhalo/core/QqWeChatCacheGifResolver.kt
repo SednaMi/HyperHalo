@@ -1,7 +1,11 @@
 package com.hyperhalo.core
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Movie
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -26,11 +30,12 @@ object QqWeChatCacheGifResolver {
         val width: Int,
         val height: Int,
         val dHash: Long,
-        val mtimeSec: Long = 0L
+        val mtimeSec: Long = 0L,
+        val dHashes: List<Long> = listOf(dHash)
     )
 
-    const val MAX_CACHE_MATCH_HAMMING = 10
-    private const val MAX_CANDIDATES = 8
+    const val MAX_CACHE_MATCH_HAMMING = 12
+    private const val MAX_CANDIDATES = 20
     private const val MIN_FILE_BYTES = 1024L
     private const val MAX_FILE_BYTES = 12 * 1024 * 1024L
     private const val SCAN_TIMEOUT_SEC = 4L
@@ -145,13 +150,51 @@ object QqWeChatCacheGifResolver {
         var bestDist = maxHamming + 1
         for (cand in candidates) {
             if (!isAspectRatioCompatible(targetW, targetH, cand.width, cand.height)) continue
-            val dist = ImageDeduplicator.hammingDistance(targetDHash, cand.dHash)
+            val hashes = if (cand.dHashes.isNotEmpty()) cand.dHashes else listOf(cand.dHash)
+            val dist = hashes.minOf { ImageDeduplicator.hammingDistance(targetDHash, it) }
             if (dist < bestDist || (dist == bestDist && best != null && cand.mtimeSec > best.mtimeSec)) {
                 best = cand
                 bestDist = dist
             }
         }
         return if (bestDist <= maxHamming) best else null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun computeCandidateDHashes(file: File, ext: String): List<Long> {
+        val out = ArrayList<Long>(5)
+        ImageDeduplicator.computeDHash(file)?.let { out += it }
+        if (ext == "gif" || ext == "webp") {
+            runCatching {
+                val movie = Movie.decodeFile(file.absolutePath) ?: return@runCatching
+                val durMs = movie.duration()
+                val mw = movie.width()
+                val mh = movie.height()
+                if (durMs <= 0 || mw <= 0 || mh <= 0) return@runCatching
+                val scale = minOf(1f, 96f / max(mw, mh).toFloat())
+                val bw = (mw * scale).toInt().coerceIn(9, 96)
+                val bh = (mh * scale).toInt().coerceIn(8, 96)
+                val scratch = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(scratch)
+                try {
+                    val sx = bw.toFloat() / mw.toFloat()
+                    val sy = bh.toFloat() / mh.toFloat()
+                    for (pct in intArrayOf(0, 25, 50, 75)) {
+                        val tMs = ((durMs.toLong() * pct) / 100L).toInt().coerceIn(0, max(0, durMs - 1))
+                        movie.setTime(tMs)
+                        scratch.eraseColor(Color.WHITE)
+                        canvas.save()
+                        canvas.scale(sx, sy)
+                        movie.draw(canvas, 0f, 0f)
+                        canvas.restore()
+                        ImageDeduplicator.computeDHash(scratch)?.let { out += it }
+                    }
+                } finally {
+                    if (!scratch.isRecycled) scratch.recycle()
+                }
+            }
+        }
+        return out.distinct()
     }
 
     suspend fun findMatchingAnimatedFile(
@@ -171,7 +214,10 @@ object QqWeChatCacheGifResolver {
         val targetDHash = ImageDeduplicator.computeDHash(capturedStaticFile) ?: return@withContext null
 
         val listed = listRecentAnimatedCacheFiles(sourcePkg)
-        if (listed.isEmpty()) return@withContext null
+        if (listed.isEmpty()) {
+            DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg listed=0 (no animated cache files found)")
+            return@withContext null
+        }
 
         val probeDir = File(context.cacheDir, "qq_gif_probe").apply { mkdirs() }
         val tempFiles = ArrayList<File>(listed.size)
@@ -205,19 +251,27 @@ object QqWeChatCacheGifResolver {
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
                 if (!isAspectRatioCompatible(targetW, targetH, bounds.outWidth, bounds.outHeight)) continue
 
-                val dHash = ImageDeduplicator.computeDHash(activeFile) ?: continue
+                val dHashes = computeCandidateDHashes(activeFile, ext)
+                if (dHashes.isEmpty()) continue
                 matchedCandidates += CandidateInfo(
                     path = entry.path,
                     width = bounds.outWidth,
                     height = bounds.outHeight,
-                    dHash = dHash,
-                    mtimeSec = entry.mtimeSec
+                    dHash = dHashes.first(),
+                    mtimeSec = entry.mtimeSec,
+                    dHashes = dHashes
                 )
                 resolvedMap[entry.path] = activeFile to ext
             }
 
             val winner = selectBestDHashCandidate(targetDHash, targetW, targetH, matchedCandidates)
-                ?: return@withContext null
+            if (winner == null) {
+                DiagnosticLogger.i(
+                    "QqCacheGif",
+                    "pkg=$sourcePkg listed=${listed.size} compatible=${matchedCandidates.size} match=none"
+                )
+                return@withContext null
+            }
             val (winnerFile, winnerExt) = resolvedMap[winner.path] ?: return@withContext null
             if (!winnerFile.isFile || winnerFile.length() <= 0L) return@withContext null
 
@@ -225,8 +279,13 @@ object QqWeChatCacheGifResolver {
             PortalBridgeProvider.pruneOldCaptures(outDir)
             val outFile = File(outDir, "qq_gif_${System.currentTimeMillis()}.$winnerExt")
             winnerFile.copyTo(outFile, overwrite = true)
+            DiagnosticLogger.i(
+                "QqCacheGif",
+                "pkg=$sourcePkg listed=${listed.size} compatible=${matchedCandidates.size} match=$winnerExt bytes=${outFile.length()}"
+            )
             if (outFile.isFile && outFile.length() > 0L) outFile else null
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            DiagnosticLogger.w("QqCacheGif", "pkg=$sourcePkg match error: ${t.message}")
             null
         } finally {
             for (f in tempFiles) {
@@ -238,30 +297,51 @@ object QqWeChatCacheGifResolver {
     private data class ListedEntry(val mtimeSec: Long, val sizeBytes: Long, val path: String)
 
     private fun listRecentAnimatedCacheFiles(pkg: String): List<ListedEntry> {
-        val base = "/sdcard/Android/data/$pkg/Tencent"
+        val allowedPrefixes = listOf(
+            "/data/media/0/Android/data/$pkg/",
+            "/sdcard/Android/data/$pkg/",
+            "/data/user/0/$pkg/"
+        )
         val script = buildString {
+            append("ext=/data/media/0/Android/data/$pkg/Tencent; ")
+            append("[ -d \"\$ext\" ] || ext=/sdcard/Android/data/$pkg/Tencent; ")
+            append("intl=/data/user/0/$pkg; ")
             append("count=0; ")
-            append("find ")
-            append("$base/QQfile_recv/nt_data/nt_qq_*/Emoji/emoji-recv/Ori ")
-            append("$base/QQfile_recv/nt_data/nt_qq_*/Pic/Ori ")
-            append("$base/QQfile_recv/nt_qq_*/Pic/Ori ")
-            append("$base/QQ_Favorite ")
-            append("$base/MobileQQ/diskcache ")
-            append("$base/MobileQQ/chatpic/chatimg ")
-            append("$base/MobileQQ/.emotionsm ")
-            append("-maxdepth 2 -type f -size +1023c -size -12M ")
-            append("-exec stat -c '%Y %s %n' {} + 2>/dev/null ")
-            append("| sort -rn | head -n 32 ")
+            append("scan_group() { ")
+            append("depth=\$1; shift; ")
+            append("find \"\$@\" -maxdepth \"\$depth\" -type f -size +1023c -size -12M ")
+            append("-exec stat -c '%X %Y %s %n' {} + 2>/dev/null ")
+            append("| awk '{t=(\$1>\$2)?\$1:\$2; \$1=\"\"; \$2=\"\"; sz=\$3; \$3=\"\"; sub(/^ +/,\"\"); print t, sz, \$0}' ")
+            append("| sort -rn | head -n 120 ")
             append("| while read -r mt sz p; do ")
-            append("hdr=\$(head -c 16 \"\$p\" 2>/dev/null | od -An -tx1 | tr -d ' \\n'); ")
+            append("[ -n \"\$p\" ] || continue; ")
+            append("hdr=\$(head -c 64 \"\$p\" 2>/dev/null | od -An -tx1 | tr -d ' \\n'); ")
             append("case \"\$hdr\" in ")
-            append("47494638*|52494646*|89504e47*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
+            append("47494638*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
+            append("52494646*57454250*414e494d*|52494646*5745425056503858*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
+            append("89504e47*6163544c*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; ")
             append("*) case \"\$p\" in */.emotionsm/*) echo \"\$mt \$sz \$p\"; count=\$((count+1));; esac;; ")
             append("esac; ")
             append("[ \"\$count\" -ge $MAX_CANDIDATES ] && break; ")
-            append("done")
+            append("done; ")
+            append("}; ")
+            append("scan_group 5 ")
+            append("\$ext/MobileQQ/*/nt_qq/nt_data/Emoji ")
+            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Emoji ")
+            append("\$ext/MobileQQ/QQ_Favorite ")
+            append("\$ext/QQ_Favorite ")
+            append("\$ext/MobileQQ/.emotionsm ")
+            append("\$intl/files/nt_qq; ")
+            append("scan_group 4 ")
+            append("\$ext/MobileQQ/*/nt_qq/nt_data/Pic ")
+            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Pic ")
+            append("\$ext/nt_qq_*/Pic ")
+            append("\$ext/MobileQQ/diskcache ")
+            append("\$ext/MobileQQ/chatpic/chatimg ")
+            append("\$intl/cache/image_manager_disk_cache")
         }
-        val stdout = runSuReadText(script, SCAN_TIMEOUT_SEC, 16 * 1024) ?: return emptyList()
+        val stdout = runSuReadText(script, SCAN_TIMEOUT_SEC, 32 * 1024) ?: return emptyList()
+        val seen = HashSet<String>(MAX_CANDIDATES)
         val entries = ArrayList<ListedEntry>(MAX_CANDIDATES)
         for (line in stdout.lineSequence()) {
             val trimmed = line.trim()
@@ -274,7 +354,8 @@ object QqWeChatCacheGifResolver {
             val sz = trimmed.substring(firstSpace + 1, secondSpace).toLongOrNull() ?: continue
             val path = trimmed.substring(secondSpace + 1).trim()
             if (sz !in MIN_FILE_BYTES..MAX_FILE_BYTES) continue
-            if (!path.startsWith(base)) continue
+            if (allowedPrefixes.none { path.startsWith(it) }) continue
+            if (!seen.add(path)) continue
             entries += ListedEntry(mt, sz, path)
             if (entries.size >= MAX_CANDIDATES) break
         }

@@ -5,6 +5,8 @@ import android.graphics.BitmapFactory
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -99,6 +101,83 @@ object ImageDeduplicator {
             }
         }
         return hash
+    }
+
+    fun computeDHash(bitmap: Bitmap): Long? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        return runCatching {
+            val sw = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
+            } else {
+                bitmap
+            }
+            val scaled = if (sw.width == 9 && sw.height == 8) {
+                sw
+            } else {
+                Bitmap.createScaledBitmap(sw, 9, 8, true)
+            }
+            try {
+                val pixels = IntArray(72)
+                scaled.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+                val luma = IntArray(72) { i ->
+                    val c = pixels[i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    (0.299f * r + 0.587f * g + 0.114f * b).roundToInt()
+                }
+                computeDHashFromLuma(luma)
+            } finally {
+                if (scaled !== sw && !scaled.isRecycled) scaled.recycle()
+                if (sw !== bitmap && !sw.isRecycled) sw.recycle()
+            }
+        }.getOrNull()
+    }
+
+    fun computeDHash(bytes: ByteArray): Long? {
+        if (bytes.isEmpty()) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return@runCatching null
+            var sample = 1
+            val maxDim = maxOf(srcW, srcH)
+            while (maxDim / sample > 144) sample *= 2
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@runCatching null
+            try {
+                computeDHash(decoded)
+            } finally {
+                if (!decoded.isRecycled) decoded.recycle()
+            }
+        }.getOrNull()
+    }
+
+    fun isVisuallyConsistentImageUpgrade(
+        existingW: Int,
+        existingH: Int,
+        existingDHash: Long?,
+        candidateW: Int,
+        candidateH: Int,
+        candidateDHash: Long?,
+        maxRatioDiff: Float = 0.22f,
+        maxHamming: Int = 18
+    ): Boolean {
+        if (existingW > 0 && existingH > 0 && candidateW > 0 && candidateH > 0) {
+            val r1 = existingW.toFloat() / existingH.toFloat()
+            val r2 = candidateW.toFloat() / candidateH.toFloat()
+            val denom = max(r1, r2).coerceAtLeast(1e-4f)
+            if (abs(r1 - r2) / denom > maxRatioDiff) return false
+        }
+        if (existingDHash != null && candidateDHash != null) {
+            if (hammingDistance(existingDHash, candidateDHash) > maxHamming) return false
+        }
+        return true
     }
 
     fun computeDHash(file: File): Long? {

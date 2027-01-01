@@ -175,6 +175,20 @@ class LightweightGifCaptureTest {
         )
         val winner = QqWeChatCacheGifResolver.selectBestDHashCandidate(targetHash, 200, 200, candidates)
         assertEquals("exact", winner?.path)
+
+        // Multi-keyframe match: frame 0 far, frame 2 close -> matches mid-animation frame!
+        val multiFrame = listOf(
+            QqWeChatCacheGifResolver.CandidateInfo(
+                path = "mid_anim.gif",
+                width = 200,
+                height = 200,
+                dHash = targetHash.inv(),
+                mtimeSec = 10,
+                dHashes = listOf(targetHash.inv(), targetHash xor 0b1010L, targetHash xor 0b1L)
+            )
+        )
+        val multiWinner = QqWeChatCacheGifResolver.selectBestDHashCandidate(targetHash, 200, 200, multiFrame)
+        assertEquals("mid_anim.gif", multiWinner?.path)
     }
 
     @Test
