@@ -31,6 +31,9 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.view.InputDevice
 import android.view.InputEvent
@@ -281,6 +284,10 @@ object SystemServerHook {
     private var cachedBarometerSensor: Sensor? = null
     @Volatile
     private var cachedBarometerSensorResolved: Boolean = false
+    @Volatile
+    private var cachedVibratorResolved: Boolean = false
+    @Volatile
+    private var cachedVibrator: Vibrator? = null
 
     private val pointerSessionSeq = AtomicLong(0L)
     private val activePointerSessionRef = AtomicReference<PointerSession?>(null)
@@ -513,6 +520,37 @@ object SystemServerHook {
     private var barometerRepressArmRunnable: Runnable? = null
     @Volatile
     private var barometerSensorManagerRef: WeakReference<SensorManager>? = null
+    private fun performBarometerPressHaptic(ctx: Context, heavy: Boolean) {
+        val vibrator = if (cachedVibratorResolved) {
+            cachedVibrator
+        } else {
+            val resolved = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+            }.getOrNull()
+            cachedVibrator = resolved
+            cachedVibratorResolved = true
+            resolved
+        } ?: return
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                VibrationEffect.createPredefined(
+                    if (heavy) VibrationEffect.EFFECT_HEAVY_CLICK else VibrationEffect.EFFECT_CLICK
+                )
+            } else {
+                VibrationEffect.createOneShot(if (heavy) 20L else 12L, if (heavy) 210 else 150)
+            }
+            runCatching { vibrator.vibrate(effect) }
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     private val barometerSensorListener = object : SensorEventListener {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
@@ -535,6 +573,9 @@ object SystemServerHook {
                         stopBarometerSampling()
                         val session = activePointerSessionRef.get()
                         if (session != null && session.messenger.binder?.isBinderAlive == true) {
+                            (wmsContext ?: resolveSystemContext())?.let { vibCtx ->
+                                performBarometerPressHaptic(vibCtx, heavy = true)
+                            }
                             val msgWhat = if (repressAction.isSecondary) {
                                 secondaryBarometerConsumed = true
                                 MSG_SECONDARY_TAP
@@ -593,6 +634,7 @@ object SystemServerHook {
                         return
                     }
                     gestureBarLastTriggerUptimeMs = nowMs
+                    performBarometerPressHaptic(curCtx, heavy = true)
                     val actionMode = barometerActionMode
                     xposedInstance?.let {
                         XposedReflect.logInfo(
