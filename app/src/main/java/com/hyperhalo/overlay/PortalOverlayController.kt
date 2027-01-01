@@ -3018,6 +3018,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         setPointerSessionActive(false)
         chargingAnimator?.cancel()
         chargingAnimator = null
+        qqCacheUpgradeJob?.cancel()
+        qqCacheUpgradeJob = null
+        qqCacheUpgradePath = null
         val view = chargingView
         chargingView = null
         if (dockDialog?.isShowing != true && !transferStationController.isPanelOpen) {
@@ -3061,12 +3064,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 sourcePkg = matchPkg
             )
             if (matchedGif != null && !dismissing) {
-                upgradeActivePayload(
+                val applied = upgradeActivePayload(
                     sourcePkg = matchPkg,
                     touchX = matchX,
                     touchY = matchY,
                     payloadType = PayloadType.GIF,
                     imagePath = matchedGif.absolutePath
+                )
+                DiagnosticLogger.i(
+                    "PortalOverlay",
+                    "qqCacheUpgrade applied=$applied dismissing=$dismissing isCharging=$isCharging"
                 )
             }
         }

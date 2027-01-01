@@ -380,4 +380,71 @@ class LightweightGifCaptureTest {
             ordered.map { it.path }
         )
     }
+
+    @Test
+    fun qqCacheGifResolver_rescuesHorizontalTearBandCapture() {
+        // Clean original sticker: warm yellow face on white background with red cheeks and dark brows
+        val cleanPx = IntArray(256) { 0xFFFFFFFF.toInt() }
+        for (y in 2..13) {
+            for (x in 3..12) {
+                cleanPx[y * 16 + x] = when {
+                    y in 2..3 && (x in 4..6 || x in 9..11) -> 0xFF443322.toInt() // brows
+                    y in 11..12 && (x in 3..5 || x in 10..12) -> 0xFFE8D050.toInt() // cheeks
+                    y in 10..12 && x in 6..9 -> 0xFFCC6655.toInt() // mouth
+                    else -> 0xFFF0E0A8.toInt() // face
+                }
+            }
+        }
+        // Torn Taplus capture: solid brown (#733408) horizontal band across rows 5..10
+        val tornPx = cleanPx.copyOf()
+        for (y in 5..10) {
+            for (x in 0 until 16) {
+                tornPx[y * 16 + x] = 0xFF733408.toInt()
+            }
+        }
+        // Unrelated blue square sticker
+        val unrelatedPx = IntArray(256) { 0xFFFFFFFF.toInt() }
+        for (y in 2..13) {
+            for (x in 3..12) {
+                unrelatedPx[y * 16 + x] = 0xFF2050E0.toInt()
+            }
+        }
+
+        val tornSig = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(tornPx)
+        val tearRows = QqWeChatCacheGifResolver.detectHorizontalTearRows(tornSig.rgb16x16)
+        assertEquals(6, tearRows.count { it })
+        for (y in 5..10) assertTrue("row $y should be marked torn", tearRows[y])
+
+        val cleanSig = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(cleanPx)
+        val unrelatedSig = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(unrelatedPx)
+
+        val rescuedScore = QqWeChatCacheGifResolver.compareVisualFrames(tornSig, cleanSig)
+        val unrelatedScore = QqWeChatCacheGifResolver.compareVisualFrames(tornSig, unrelatedSig)
+        assertTrue("Expected rescued strong match, got $rescuedScore", QqWeChatCacheGifResolver.isStrongVisualMatch(rescuedScore))
+        assertEquals(false, QqWeChatCacheGifResolver.isStrongVisualMatch(unrelatedScore))
+    }
+
+    @Test
+    fun qqCacheGifResolver_visualIndexRoundTripsOnDisk() {
+        val tmp = java.io.File.createTempFile("qq_vis_idx_test", ".bin")
+        try {
+            val px = IntArray(256) { i -> (0xFF shl 24) or ((i * 3 and 0xFF) shl 16) or ((i * 5 and 0xFF) shl 8) or (i and 0xFF) }
+            val sig = QqWeChatCacheGifResolver.computeVisualSignatureFromPixels(px)
+            val entries = linkedMapOf(
+                "/data/media/0/a.gif|15790320" to QqWeChatCacheGifResolver.CachedVisualEntry("gif", 300, 300, sig)
+            )
+            QqWeChatCacheGifResolver.saveVisualIndexToFile(tmp, entries)
+            val loaded = QqWeChatCacheGifResolver.loadVisualIndexFromFile(tmp)
+            assertEquals(1, loaded.size)
+            val item = loaded["/data/media/0/a.gif|15790320"]
+            assertNotNull(item)
+            assertEquals("gif", item!!.resolvedExt)
+            assertEquals(300, item.width)
+            assertEquals(300, item.height)
+            val score = QqWeChatCacheGifResolver.compareVisualFrames(sig, item.frame0Sig)
+            assertTrue(score.ncc >= 0.999f && score.meanRgbDiff <= 0.01f && score.histSim >= 0.999f)
+        } finally {
+            tmp.delete()
+        }
+    }
 }

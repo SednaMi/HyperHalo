@@ -14,8 +14,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.Locale
@@ -23,6 +27,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
@@ -30,9 +35,9 @@ import kotlin.math.sqrt
 
 /**
  * Zero-hook, out-of-process animated media matcher for QQ/TIM external caches.
- * Uses a single-pass `find -exec head -v -c 64 {} +` header scan (cached for 15s),
- * low-priority background decoding, 16x16 RGB zero-mean normalized cross-correlation (NCC)
- * with color histogram intersection, and a two-pass frame-0 / top-5 Movie pipeline.
+ * Uses a single-pass `mtime`-sorted `head -v -c 64` header scan across all sticker/chatpic caches,
+ * 128 KB frame-0 prefix streaming, persistent disk visual index, horizontal tear-band rescue for
+ * mid-blit Taplus `viewBitmap` captures, and 16x16 RGB NCC + color histogram verification.
  */
 object QqWeChatCacheGifResolver {
 
@@ -63,7 +68,7 @@ object QqWeChatCacheGifResolver {
         val histSim: Float      // 0f..1f (Histogram intersection)
     )
 
-    private data class CachedVisualEntry(
+    internal data class CachedVisualEntry(
         val resolvedExt: String,
         val width: Int,
         val height: Int,
@@ -80,10 +85,11 @@ object QqWeChatCacheGifResolver {
     )
 
     const val MAX_CACHE_MATCH_HAMMING = 15
-    private const val MAX_BATCH_DECODE_CANDIDATES = 120
+    private const val MAX_BATCH_DECODE_CANDIDATES = 200
     private const val MAX_BATCH_FILE_BYTES = 4 * 1024 * 1024L
+    private const val MAX_FRAME0_PREFIX_BYTES = 131_072L // 128 KB frame-0 prefix
     private const val MIN_DISKCACHE_APNG_BYTES = 8192L
-    private val PROGRESSIVE_CHUNK_SIZES = intArrayOf(24, 36, 60)
+    private val PROGRESSIVE_CHUNK_SIZES = intArrayOf(24, 36, 60, 80)
     private const val PASS2_SHORTLIST_MAX = 5
     private const val PASS2_HIST_THRESHOLD = 0.55f
     private const val HEADER_PROBE_BYTES = 64
@@ -95,6 +101,8 @@ object QqWeChatCacheGifResolver {
     private const val READ_TIMEOUT_SEC = 4L
     private const val VISUAL_CACHE_MAX_ENTRIES = 512
     private const val MAX_HEAD_OUTPUT_BYTES = 2 * 1024 * 1024
+    private const val VISUAL_INDEX_MAGIC = 0x48485131 // "HHQ1"
+    private const val VISUAL_INDEX_FILE_NAME = "qq_visual_index_v1.bin"
 
     private val GIF_MASK = byteArrayOf(0, 1, 0, 1)
     private val SAFE_PKG_REGEX = Regex("""^[A-Za-z0-9._]+$""")
@@ -110,7 +118,7 @@ object QqWeChatCacheGifResolver {
         "other"
     )
 
-    private val workerDispatcher = Executors.newSingleThreadExecutor { r ->
+    private val workerDispatcher = Executors.newFixedThreadPool(2) { r ->
         Thread({
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_BACKGROUND) }
             r.run()
@@ -121,12 +129,16 @@ object QqWeChatCacheGifResolver {
         Thread(r, "HyperHalo-QqCacheWatchdog").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
 
+    private val activeSearchGen = AtomicLong(0L)
+    private val globalActiveProcess = AtomicReference<Process?>(null)
+
     private val scanCacheLock = Any()
     private var cachedScanPkg: String = ""
     private var cachedScanAtMs: Long = 0L
     private var cachedScanHeaders: List<HeaderCandidate> = emptyList()
 
     private val visualCacheLock = Any()
+    private var visualCacheDiskLoaded = false
     private val visualCache = object : LinkedHashMap<String, CachedVisualEntry>(
         VISUAL_CACHE_MAX_ENTRIES,
         0.75f,
@@ -175,6 +187,78 @@ object QqWeChatCacheGifResolver {
         return VisualFrameSignature(rgb, hist)
     }
 
+    /**
+     * Detects horizontal solid-color tear bands (3..9 contiguous flat non-background rows)
+     * caused by MIUI Taplus `viewBitmap` capturing QQ's `GifDrawable` mid-blit.
+     */
+    internal fun detectHorizontalTearRows(rgb16x16: IntArray): BooleanArray {
+        val tear = BooleanArray(16)
+        if (rgb16x16.size < 256) return tear
+        val corners = intArrayOf(rgb16x16[0], rgb16x16[15], rgb16x16[240], rgb16x16[255])
+        var bgR = 0f
+        var bgG = 0f
+        var bgB = 0f
+        for (c in corners) {
+            bgR += (c ushr 16) and 0xFF
+            bgG += (c ushr 8) and 0xFF
+            bgB += c and 0xFF
+        }
+        bgR *= 0.25f
+        bgG *= 0.25f
+        bgB *= 0.25f
+
+        val flatNonBg = BooleanArray(16)
+        for (y in 0 until 16) {
+            val rowOff = y * 16
+            var rMin = 255
+            var rMax = 0
+            var gMin = 255
+            var gMax = 0
+            var bMin = 255
+            var bMax = 0
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (x in 0 until 16) {
+                val p = rgb16x16[rowOff + x]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                if (r < rMin) rMin = r
+                if (r > rMax) rMax = r
+                if (g < gMin) gMin = g
+                if (g > gMax) gMax = g
+                if (b < bMin) bMin = b
+                if (b > bMax) bMax = b
+                rSum += r
+                gSum += g
+                bSum += b
+            }
+            val spread = maxOf(rMax - rMin, gMax - gMin, bMax - bMin)
+            val bgDiff = (abs(rSum / 16f - bgR) + abs(gSum / 16f - bgG) + abs(bSum / 16f - bgB)) / 3f
+            flatNonBg[y] = spread <= 18 && bgDiff >= 35f
+        }
+
+        var totalMarked = 0
+        var y = 0
+        while (y < 16) {
+            if (flatNonBg[y]) {
+                var end = y
+                while (end < 16 && flatNonBg[end]) end++
+                if (end - y >= 3) {
+                    for (k in y until end) {
+                        tear[k] = true
+                        totalMarked++
+                    }
+                }
+                y = end
+            } else {
+                y++
+            }
+        }
+        return if (totalMarked in 3..9) tear else BooleanArray(16)
+    }
+
     internal fun compareVisualFrames(
         target: VisualFrameSignature,
         candidate: VisualFrameSignature
@@ -192,7 +276,86 @@ object QqWeChatCacheGifResolver {
         for (i in 0 until 64) {
             histSim += minOf(th[i], ch[i])
         }
-        return FrameMatchScore(ncc = bestNcc, meanRgbDiff = bestDiff, histSim = histSim)
+        val normal = FrameMatchScore(ncc = bestNcc, meanRgbDiff = bestDiff, histSim = histSim)
+
+        val tearRows = detectHorizontalTearRows(target.rgb16x16)
+        if (tearRows.any { it }) {
+            val masked = computeMaskedRowsScore(target.rgb16x16, candidate.rgb16x16, tearRows)
+            if (isBetterScore(masked, normal)) {
+                return masked
+            }
+        }
+        return normal
+    }
+
+    private fun computeMaskedRowsScore(
+        a: IntArray,
+        b: IntArray,
+        tearRows: BooleanArray
+    ): FrameMatchScore {
+        if (a.size < 256 || b.size < 256) return FrameMatchScore(0f, 255f, 0f)
+        var nPixels = 0
+        var sumA = 0.0
+        var sumB = 0.0
+        var absDiffSum = 0.0
+        val histA = FloatArray(64)
+        val histB = FloatArray(64)
+        for (y in 0 until 16) {
+            if (tearRows[y]) continue
+            val row = y * 16
+            for (x in 0 until 16) {
+                val pa = a[row + x]
+                val pb = b[row + x]
+                val ar = (pa ushr 16) and 0xFF
+                val ag = (pa ushr 8) and 0xFF
+                val ab = pa and 0xFF
+                val br = (pb ushr 16) and 0xFF
+                val bg = (pb ushr 8) and 0xFF
+                val bb = pb and 0xFF
+                sumA += ar + ag + ab
+                sumB += br + bg + bb
+                absDiffSum += abs(ar - br) + abs(ag - bg) + abs(ab - bb)
+                histA[((ar ushr 6) shl 4) or ((ag ushr 6) shl 2) or (ab ushr 6)] += 1f
+                histB[((br ushr 6) shl 4) or ((bg ushr 6) shl 2) or (bb ushr 6)] += 1f
+                nPixels++
+            }
+        }
+        val nChan = nPixels * 3
+        if (nChan <= 0) return FrameMatchScore(0f, 255f, 0f)
+        val meanA = sumA / nChan
+        val meanB = sumB / nChan
+        val meanDiff = (absDiffSum / nChan).toFloat()
+        var num = 0.0
+        var denA = 0.0
+        var denB = 0.0
+        for (y in 0 until 16) {
+            if (tearRows[y]) continue
+            val row = y * 16
+            for (x in 0 until 16) {
+                val pa = a[row + x]
+                val pb = b[row + x]
+                val dar = ((pa ushr 16) and 0xFF) - meanA
+                val dag = ((pa ushr 8) and 0xFF) - meanA
+                val dab = (pa and 0xFF) - meanA
+                val dbr = ((pb ushr 16) and 0xFF) - meanB
+                val dbg = ((pb ushr 8) and 0xFF) - meanB
+                val dbb = (pb and 0xFF) - meanB
+                num += dar * dbr + dag * dbg + dab * dbb
+                denA += dar * dar + dag * dag + dab * dab
+                denB += dbr * dbr + dbg * dbg + dbb * dbb
+            }
+        }
+        val ncc = when {
+            denA < 1e-3 && denB < 1e-3 -> if (meanDiff < 12f) 1f else 0f
+            denA < 1e-3 || denB < 1e-3 -> 0f
+            else -> (num / sqrt(denA * denB)).toFloat().coerceIn(-1f, 1f)
+        }
+        val inv = 1f / nPixels.toFloat()
+        var histSim = 0f
+        for (i in 0 until 64) {
+            histSim += minOf(histA[i] * inv, histB[i] * inv)
+        }
+        return FrameMatchScore(ncc = ncc, meanRgbDiff = meanDiff, histSim = histSim)
     }
 
     private fun computeRegionNccAndDiff(
@@ -262,12 +425,94 @@ object QqWeChatCacheGifResolver {
             )
 
     internal fun isExactEarlyStopMatch(score: FrameMatchScore): Boolean =
-        score.ncc >= 0.96f && score.meanRgbDiff <= 11f
+        score.ncc >= 0.96f && score.meanRgbDiff <= 11f && score.histSim >= 0.65f
 
     private fun isBetterScore(candidate: FrameMatchScore, current: FrameMatchScore?): Boolean {
         if (current == null) return true
         if (candidate.ncc != current.ncc) return candidate.ncc > current.ncc
         return candidate.meanRgbDiff < current.meanRgbDiff
+    }
+
+    internal fun saveVisualIndexToFile(file: File, entries: Map<String, CachedVisualEntry>) {
+        val parent = file.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        runCatching {
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 16 * 1024)).use { dos ->
+                dos.writeInt(VISUAL_INDEX_MAGIC)
+                val list = entries.entries.toList().takeLast(VISUAL_CACHE_MAX_ENTRIES)
+                dos.writeInt(list.size)
+                val rgbBuf = ByteArray(768)
+                for ((key, entry) in list) {
+                    dos.writeUTF(key)
+                    dos.writeUTF(entry.resolvedExt)
+                    dos.writeInt(entry.width)
+                    dos.writeInt(entry.height)
+                    val pixels = entry.frame0Sig.rgb16x16
+                    for (i in 0 until 256) {
+                        val px = if (i < pixels.size) pixels[i] else 0
+                        rgbBuf[i * 3] = ((px ushr 16) and 0xFF).toByte()
+                        rgbBuf[i * 3 + 1] = ((px ushr 8) and 0xFF).toByte()
+                        rgbBuf[i * 3 + 2] = (px and 0xFF).toByte()
+                    }
+                    dos.write(rgbBuf)
+                }
+            }
+            if (file.exists()) file.delete()
+            tmp.renameTo(file)
+        }.onFailure {
+            runCatching { tmp.delete() }
+        }
+    }
+
+    internal fun loadVisualIndexFromFile(file: File): LinkedHashMap<String, CachedVisualEntry> {
+        val out = LinkedHashMap<String, CachedVisualEntry>()
+        if (!file.isFile || file.length() < 8L) return out
+        runCatching {
+            DataInputStream(BufferedInputStream(FileInputStream(file), 16 * 1024)).use { dis ->
+                val magic = dis.readInt()
+                if (magic != VISUAL_INDEX_MAGIC) return out
+                val count = dis.readInt().coerceIn(0, VISUAL_CACHE_MAX_ENTRIES)
+                val rgbBuf = ByteArray(768)
+                for (n in 0 until count) {
+                    val key = dis.readUTF()
+                    val ext = dis.readUTF()
+                    val w = dis.readInt()
+                    val h = dis.readInt()
+                    dis.readFully(rgbBuf)
+                    val pixels = IntArray(256) { i ->
+                        val r = rgbBuf[i * 3].toInt() and 0xFF
+                        val g = rgbBuf[i * 3 + 1].toInt() and 0xFF
+                        val b = rgbBuf[i * 3 + 2].toInt() and 0xFF
+                        (r shl 16) or (g shl 8) or b
+                    }
+                    out[key] = CachedVisualEntry(ext, w, h, computeVisualSignatureFromPixels(pixels))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun ensureVisualCacheLoaded(context: Context) {
+        synchronized(visualCacheLock) {
+            if (visualCacheDiskLoaded) return
+            visualCacheDiskLoaded = true
+        }
+        val indexFile = File(context.cacheDir, VISUAL_INDEX_FILE_NAME)
+        val loaded = loadVisualIndexFromFile(indexFile)
+        if (loaded.isNotEmpty()) {
+            synchronized(visualCacheLock) {
+                for ((k, v) in loaded) {
+                    visualCache.putIfAbsent(k, v)
+                }
+            }
+        }
+    }
+
+    private fun persistVisualCacheSnapshot(context: Context) {
+        val snapshot = synchronized(visualCacheLock) { LinkedHashMap(visualCache) }
+        if (snapshot.isEmpty()) return
+        saveVisualIndexToFile(File(context.cacheDir, VISUAL_INDEX_FILE_NAME), snapshot)
     }
 
     internal fun directoryBucket(path: String): String {
@@ -521,223 +766,241 @@ object QqWeChatCacheGifResolver {
         context: Context,
         capturedStaticFile: File,
         sourcePkg: String
-    ): File? = withContext(workerDispatcher) {
-        if (!isQqFamilyPackage(sourcePkg) || !SAFE_PKG_REGEX.matches(sourcePkg)) return@withContext null
-        if (!capturedStaticFile.isFile || capturedStaticFile.length() <= 0L) return@withContext null
+    ): File? {
+        if (!isQqFamilyPackage(sourcePkg) || !SAFE_PKG_REGEX.matches(sourcePkg)) return null
+        if (!capturedStaticFile.isFile || capturedStaticFile.length() <= 0L) return null
 
-        val cancelled = AtomicBoolean(false)
-        val activeProcessRef = AtomicReference<Process?>(null)
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
-            cancelled.set(true)
-            runCatching { activeProcessRef.get()?.destroyForcibly() }
-        }
-        try {
-            val targetInfo = decodeTargetSignature(capturedStaticFile) ?: return@withContext null
-            val targetW = targetInfo.width
-            val targetH = targetInfo.height
-            val targetBgColor = targetInfo.bgColor
-            val targetSig = targetInfo.signature
-            val bgKey = targetBgColor and 0xF0F0F0
+        // Preempt any stale scan immediately before switching onto worker pool.
+        val myGen = activeSearchGen.incrementAndGet()
+        runCatching { globalActiveProcess.get()?.destroyForcibly() }
 
-            if (cancelled.get()) return@withContext null
-            val scanned = scanAnimatedHeadersCached(sourcePkg, cancelled, activeProcessRef)
-            if (cancelled.get()) return@withContext null
-            if (scanned.isEmpty()) {
-                DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=0")
-                return@withContext null
+        return withContext(workerDispatcher) {
+            val cancelled = AtomicBoolean(false)
+            val isAborted: () -> Boolean = { cancelled.get() || activeSearchGen.get() != myGen }
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+                cancelled.set(true)
+                if (activeSearchGen.get() == myGen) {
+                    runCatching { globalActiveProcess.get()?.destroyForcibly() }
+                }
             }
-
-            val compatibleHeaders = scanned.filter { cand ->
-                cand.headerWidth <= 0 ||
-                    cand.headerHeight <= 0 ||
-                    isAspectRatioCompatible(targetW, targetH, cand.headerWidth, cand.headerHeight)
-            }
-            if (compatibleHeaders.isEmpty()) {
-                DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=${scanned.size} ratioOk=0")
-                return@withContext null
-            }
-
-            val ordered = orderCandidatesRecentFirst(compatibleHeaders, MAX_BATCH_DECODE_CANDIDATES * 2)
-            val probeDir = File(context.cacheDir, "qq_gif_probe").apply { mkdirs() }
-            val cleanupFiles = HashSet<File>()
+            var cacheDirty = false
             try {
-                var bestPath: String? = null
-                var bestExt: String? = null
-                var bestScore: FrameMatchScore? = null
-                var bestStrongScore: FrameMatchScore? = null
-                var bestStrongPath: String? = null
-                var bestStrongExt: String? = null
-                var bestLocalFile: File? = null
-                var scoredCount = 0
-                val shortlist = ArrayList<ShortlistCandidate>(PASS2_SHORTLIST_MAX + 1)
+                ensureVisualCacheLoaded(context)
+                if (isAborted()) return@withContext null
 
-                fun considerShortlist(entry: ShortlistCandidate) {
-                    shortlist += entry
-                    shortlist.sortByDescending { it.rank }
-                    while (shortlist.size > PASS2_SHORTLIST_MAX) {
-                        val evicted = shortlist.removeAt(shortlist.lastIndex)
-                        val ef = evicted.localFile
-                        if (ef != null && ef != bestLocalFile) {
-                            cleanupFiles += ef
-                        }
-                    }
-                }
+                val targetInfo = decodeTargetSignature(capturedStaticFile) ?: return@withContext null
+                val targetW = targetInfo.width
+                val targetH = targetInfo.height
+                val targetBgColor = targetInfo.bgColor
+                val targetSig = targetInfo.signature
+                val bgKey = targetBgColor and 0xF0F0F0
 
-                // Pass 1a: check in-memory visual cache first (0 disk/su I/O).
-                val uncached = ArrayList<HeaderCandidate>(MAX_BATCH_DECODE_CANDIDATES)
-                for (cand in ordered) {
-                    val cacheKey = "${cand.path}|$bgKey"
-                    val cached = synchronized(visualCacheLock) { visualCache[cacheKey] }
-                    if (cached != null) {
-                        if (!isAspectRatioCompatible(targetW, targetH, cached.width, cached.height)) continue
-                        scoredCount++
-                        val score = compareVisualFrames(targetSig, cached.frame0Sig)
-                        if (isBetterScore(score, bestScore)) {
-                            bestScore = score
-                            bestPath = cand.path
-                            bestExt = cached.resolvedExt
-                        }
-                        if (isStrongVisualMatch(score) && isBetterScore(score, bestStrongScore)) {
-                            bestStrongScore = score
-                            bestStrongPath = cand.path
-                            bestStrongExt = cached.resolvedExt
-                            bestLocalFile = null
-                        }
-                        if (isExactEarlyStopMatch(score)) {
-                            break
-                        }
-                        if (cached.resolvedExt == "gif" && score.histSim >= PASS2_HIST_THRESHOLD) {
-                            val rank = 0.5f * max(0f, score.ncc) + 0.5f * score.histSim
-                            considerShortlist(ShortlistCandidate(cand, cached.resolvedExt, cached.width, cached.height, rank, null))
-                        }
-                    } else if (uncached.size < MAX_BATCH_DECODE_CANDIDATES) {
-                        uncached += cand
-                    }
-                }
-
-                // Pass 1b: progressive chunked streaming (newest 24 -> next 36 -> next 60).
-                // Stops immediately after any chunk that yields a strong visual match.
-                var hitExact = bestStrongScore?.let { isExactEarlyStopMatch(it) } == true
-                if (!hitExact && bestStrongScore == null && uncached.isNotEmpty() && !cancelled.get()) {
-                    var offset = 0
-                    for (chunkSize in PROGRESSIVE_CHUNK_SIZES) {
-                        if (cancelled.get() || offset >= uncached.size) break
-                        val end = minOf(offset + chunkSize, uncached.size)
-                        val chunk = uncached.subList(offset, end)
-                        offset = end
-                        val streamResult = batchStreamAndScoreFrame0(
-                            candidates = chunk,
-                            probeDir = probeDir,
-                            targetSig = targetSig,
-                            targetW = targetW,
-                            targetH = targetH,
-                            targetBgColor = targetBgColor,
-                            bgKey = bgKey,
-                            initialBestScore = bestScore,
-                            initialBestStrongScore = bestStrongScore,
-                            shortlist = shortlist,
-                            cleanupFiles = cleanupFiles,
-                            cancelled = cancelled,
-                            activeProcessRef = activeProcessRef
-                        )
-                        scoredCount += streamResult.scoredCount
-                        if (streamResult.bestScore != null && isBetterScore(streamResult.bestScore, bestScore)) {
-                            bestScore = streamResult.bestScore
-                            bestPath = streamResult.bestPath
-                            bestExt = streamResult.bestExt
-                        }
-                        if (streamResult.bestStrongScore != null && isBetterScore(streamResult.bestStrongScore, bestStrongScore)) {
-                            bestLocalFile?.let { f -> if (shortlist.none { it.localFile == f }) cleanupFiles += f }
-                            bestStrongScore = streamResult.bestStrongScore
-                            bestStrongPath = streamResult.bestStrongPath
-                            bestStrongExt = streamResult.bestStrongExt
-                            bestLocalFile = streamResult.bestStrongFile
-                        } else {
-                            streamResult.bestStrongFile?.let { f -> if (shortlist.none { it.localFile == f }) cleanupFiles += f }
-                        }
-                        hitExact = bestStrongScore?.let { isExactEarlyStopMatch(it) } == true
-                        if (bestStrongScore != null) break
-                    }
-                }
-
-                // Pass 2: run Movie multi-frame check ONLY on top <= 5 palette-compatible GIFs.
-                if (!hitExact && bestStrongScore == null && shortlist.isNotEmpty() && !cancelled.get()) {
-                    for (entry in shortlist.toList()) {
-                        if (cancelled.get()) break
-                        var activeFile = entry.localFile
-                        if (activeFile == null || !activeFile.isFile) {
-                            val fetched = File(probeDir, "p2_${System.nanoTime()}.bin")
-                            cleanupFiles += fetched
-                            if (!streamFileViaSu(entry.candidate.path, fetched, MAX_BATCH_FILE_BYTES, cancelled, activeProcessRef)) continue
-                            activeFile = unmaskIfNeeded(fetched, probeDir, cleanupFiles) ?: continue
-                        }
-                        val frameScore = scoreMovieKeyframes(activeFile, targetSig, targetBgColor) ?: continue
-                        if (isBetterScore(frameScore, bestScore)) {
-                            bestScore = frameScore
-                            bestPath = entry.candidate.path
-                            bestExt = entry.resolvedExt
-                        }
-                        if (isStrongVisualMatch(frameScore) && isBetterScore(frameScore, bestStrongScore)) {
-                            bestStrongScore = frameScore
-                            bestStrongPath = entry.candidate.path
-                            bestStrongExt = entry.resolvedExt
-                            bestLocalFile = activeFile
-                            if (isExactEarlyStopMatch(frameScore)) break
-                        }
-                    }
-                }
-
-                if (cancelled.get()) return@withContext null
-
-                // Release non-winning shortlist temp files.
-                for (entry in shortlist) {
-                    val f = entry.localFile
-                    if (f != null && f != bestLocalFile) cleanupFiles += f
-                }
-
-                val logNcc = String.format(Locale.US, "%.3f", bestScore?.ncc ?: -1f)
-                val logDiff = String.format(Locale.US, "%.1f", bestScore?.meanRgbDiff ?: -1f)
-                if (bestStrongPath == null || bestStrongExt == null || bestStrongScore == null) {
-                    DiagnosticLogger.i(
-                        "QqCacheGif",
-                        "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestNcc=$logNcc rgbDiff=$logDiff match=none"
-                    )
+                if (isAborted()) return@withContext null
+                val scanned = scanAnimatedHeadersCached(sourcePkg, isAborted)
+                if (isAborted()) return@withContext null
+                if (scanned.isEmpty()) {
+                    DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=0")
                     return@withContext null
                 }
 
-                val winnerFile = if (bestLocalFile != null && bestLocalFile!!.isFile) {
-                    cleanupFiles += bestLocalFile!!
-                    bestLocalFile!!
-                } else {
-                    val fetched = File(probeDir, "win_${System.nanoTime()}.bin")
-                    cleanupFiles += fetched
-                    if (!streamFileViaSu(bestStrongPath, fetched, MAX_FILE_BYTES, cancelled, activeProcessRef)) return@withContext null
-                    unmaskIfNeeded(fetched, probeDir, cleanupFiles) ?: return@withContext null
+                val compatibleHeaders = scanned.filter { cand ->
+                    cand.headerWidth <= 0 ||
+                        cand.headerHeight <= 0 ||
+                        isAspectRatioCompatible(targetW, targetH, cand.headerWidth, cand.headerHeight)
+                }
+                if (compatibleHeaders.isEmpty()) {
+                    DiagnosticLogger.i("QqCacheGif", "pkg=$sourcePkg scanned=${scanned.size} ratioOk=0")
+                    return@withContext null
                 }
 
-                if (!winnerFile.isFile || winnerFile.length() <= 0L) return@withContext null
-                val outDir = PortalBridgeProvider.captureDir(context)
-                PortalBridgeProvider.pruneOldCaptures(outDir)
-                val outFile = File(outDir, "qq_gif_${System.currentTimeMillis()}.$bestStrongExt")
-                winnerFile.copyTo(outFile, overwrite = true)
-                val winNcc = String.format(Locale.US, "%.3f", bestStrongScore.ncc)
-                val winDiff = String.format(Locale.US, "%.1f", bestStrongScore.meanRgbDiff)
-                DiagnosticLogger.i(
-                    "QqCacheGif",
-                    "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestNcc=$winNcc rgbDiff=$winDiff match=$bestStrongExt bytes=${outFile.length()}"
-                )
-                if (outFile.isFile && outFile.length() > 0L) outFile else null
-            } catch (t: Throwable) {
-                DiagnosticLogger.w("QqCacheGif", "pkg=$sourcePkg match error: ${t.message}")
-                null
-            } finally {
-                for (f in cleanupFiles) {
-                    runCatching { f.delete() }
+                val ordered = orderCandidatesRecentFirst(compatibleHeaders, VISUAL_CACHE_MAX_ENTRIES)
+                val probeDir = File(context.cacheDir, "qq_gif_probe").apply { mkdirs() }
+                val cleanupFiles = HashSet<File>()
+                try {
+                    var bestPath: String? = null
+                    var bestExt: String? = null
+                    var bestScore: FrameMatchScore? = null
+                    var bestStrongScore: FrameMatchScore? = null
+                    var bestStrongPath: String? = null
+                    var bestStrongExt: String? = null
+                    var bestLocalFile: File? = null
+                    var scoredCount = 0
+                    val shortlist = ArrayList<ShortlistCandidate>(PASS2_SHORTLIST_MAX + 1)
+
+                    fun considerShortlist(entry: ShortlistCandidate) {
+                        shortlist += entry
+                        shortlist.sortByDescending { it.rank }
+                        while (shortlist.size > PASS2_SHORTLIST_MAX) {
+                            val evicted = shortlist.removeAt(shortlist.lastIndex)
+                            val ef = evicted.localFile
+                            if (ef != null && ef != bestLocalFile) {
+                                cleanupFiles += ef
+                            }
+                        }
+                    }
+
+                    // Pass 1a: check persistent + in-memory visual cache first (0 disk/su I/O).
+                    val uncached = ArrayList<HeaderCandidate>(MAX_BATCH_DECODE_CANDIDATES)
+                    for (cand in ordered) {
+                        val cacheKey = "${cand.path}|$bgKey"
+                        val cached = synchronized(visualCacheLock) { visualCache[cacheKey] }
+                        if (cached != null) {
+                            if (!isAspectRatioCompatible(targetW, targetH, cached.width, cached.height)) continue
+                            scoredCount++
+                            val score = compareVisualFrames(targetSig, cached.frame0Sig)
+                            if (isBetterScore(score, bestScore)) {
+                                bestScore = score
+                                bestPath = cand.path
+                                bestExt = cached.resolvedExt
+                            }
+                            if (isStrongVisualMatch(score) && isBetterScore(score, bestStrongScore)) {
+                                bestStrongScore = score
+                                bestStrongPath = cand.path
+                                bestStrongExt = cached.resolvedExt
+                                bestLocalFile = null
+                            }
+                            if (isExactEarlyStopMatch(score)) {
+                                break
+                            }
+                            if (cached.resolvedExt == "gif" && score.histSim >= PASS2_HIST_THRESHOLD) {
+                                val rank = 0.5f * max(0f, score.ncc) + 0.5f * score.histSim
+                                considerShortlist(ShortlistCandidate(cand, cached.resolvedExt, cached.width, cached.height, rank, null))
+                            }
+                        } else if (uncached.size < MAX_BATCH_DECODE_CANDIDATES) {
+                            uncached += cand
+                        }
+                    }
+
+                    // Pass 1b: progressive 128KB prefix streaming (newest 24 -> 36 -> 60 -> 80).
+                    var hitExact = bestStrongScore?.let { isExactEarlyStopMatch(it) } == true
+                    if (!hitExact && bestStrongScore == null && uncached.isNotEmpty() && !isAborted()) {
+                        var offset = 0
+                        for (chunkSize in PROGRESSIVE_CHUNK_SIZES) {
+                            if (isAborted() || offset >= uncached.size) break
+                            val end = minOf(offset + chunkSize, uncached.size)
+                            val chunk = uncached.subList(offset, end)
+                            offset = end
+                            val streamResult = batchStreamAndScoreFrame0(
+                                candidates = chunk,
+                                probeDir = probeDir,
+                                targetSig = targetSig,
+                                targetW = targetW,
+                                targetH = targetH,
+                                targetBgColor = targetBgColor,
+                                bgKey = bgKey,
+                                initialBestScore = bestScore,
+                                initialBestStrongScore = bestStrongScore,
+                                shortlist = shortlist,
+                                cleanupFiles = cleanupFiles,
+                                isAborted = isAborted
+                            )
+                            scoredCount += streamResult.scoredCount
+                            if (streamResult.addedToCache > 0) cacheDirty = true
+                            if (streamResult.bestScore != null && isBetterScore(streamResult.bestScore, bestScore)) {
+                                bestScore = streamResult.bestScore
+                                bestPath = streamResult.bestPath
+                                bestExt = streamResult.bestExt
+                            }
+                            if (streamResult.bestStrongScore != null && isBetterScore(streamResult.bestStrongScore, bestStrongScore)) {
+                                bestLocalFile?.let { f -> if (shortlist.none { it.localFile == f }) cleanupFiles += f }
+                                bestStrongScore = streamResult.bestStrongScore
+                                bestStrongPath = streamResult.bestStrongPath
+                                bestStrongExt = streamResult.bestStrongExt
+                                bestLocalFile = streamResult.bestStrongFile
+                            } else {
+                                streamResult.bestStrongFile?.let { f -> if (shortlist.none { it.localFile == f }) cleanupFiles += f }
+                            }
+                            hitExact = bestStrongScore?.let { isExactEarlyStopMatch(it) } == true
+                            if (bestStrongScore != null) break
+                        }
+                    }
+
+                    // Pass 2: run Movie multi-frame check ONLY on top <= 5 palette-compatible GIFs.
+                    if (!hitExact && bestStrongScore == null && shortlist.isNotEmpty() && !isAborted()) {
+                        for (entry in shortlist.toList()) {
+                            if (isAborted()) break
+                            var activeFile = entry.localFile
+                            if (activeFile == null || !activeFile.isFile) {
+                                val fetched = File(probeDir, "p2_${System.nanoTime()}.bin")
+                                cleanupFiles += fetched
+                                if (!streamFileViaSu(entry.candidate.path, fetched, MAX_BATCH_FILE_BYTES, isAborted)) continue
+                                activeFile = unmaskIfNeeded(fetched, probeDir, cleanupFiles) ?: continue
+                            }
+                            val frameScore = scoreMovieKeyframes(activeFile, targetSig, targetBgColor) ?: continue
+                            if (isBetterScore(frameScore, bestScore)) {
+                                bestScore = frameScore
+                                bestPath = entry.candidate.path
+                                bestExt = entry.resolvedExt
+                            }
+                            if (isStrongVisualMatch(frameScore) && isBetterScore(frameScore, bestStrongScore)) {
+                                bestStrongScore = frameScore
+                                bestStrongPath = entry.candidate.path
+                                bestStrongExt = entry.resolvedExt
+                                bestLocalFile = activeFile
+                                if (isExactEarlyStopMatch(frameScore)) break
+                            }
+                        }
+                    }
+
+                    if (cacheDirty) {
+                        persistVisualCacheSnapshot(context)
+                        cacheDirty = false
+                    }
+
+                    if (isAborted()) return@withContext null
+
+                    for (entry in shortlist) {
+                        val f = entry.localFile
+                        if (f != null && f != bestLocalFile) cleanupFiles += f
+                    }
+
+                    val logNcc = String.format(Locale.US, "%.3f", bestScore?.ncc ?: -1f)
+                    val logDiff = String.format(Locale.US, "%.1f", bestScore?.meanRgbDiff ?: -1f)
+                    if (bestStrongPath == null || bestStrongExt == null || bestStrongScore == null) {
+                        DiagnosticLogger.i(
+                            "QqCacheGif",
+                            "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestNcc=$logNcc rgbDiff=$logDiff match=none"
+                        )
+                        return@withContext null
+                    }
+
+                    val existingLocal = bestLocalFile
+                    val winnerFile = if (existingLocal != null && existingLocal.isFile) {
+                        cleanupFiles += existingLocal
+                        existingLocal
+                    } else {
+                        val fetched = File(probeDir, "win_${System.nanoTime()}.bin")
+                        cleanupFiles += fetched
+                        if (!streamFileViaSu(bestStrongPath, fetched, MAX_FILE_BYTES, isAborted)) return@withContext null
+                        unmaskIfNeeded(fetched, probeDir, cleanupFiles) ?: return@withContext null
+                    }
+
+                    if (!winnerFile.isFile || winnerFile.length() <= 0L) return@withContext null
+                    val outDir = PortalBridgeProvider.captureDir(context)
+                    PortalBridgeProvider.pruneOldCaptures(outDir)
+                    val outFile = File(outDir, "qq_gif_${System.currentTimeMillis()}.$bestStrongExt")
+                    winnerFile.copyTo(outFile, overwrite = true)
+                    val winNcc = String.format(Locale.US, "%.3f", bestStrongScore.ncc)
+                    val winDiff = String.format(Locale.US, "%.1f", bestStrongScore.meanRgbDiff)
+                    DiagnosticLogger.i(
+                        "QqCacheGif",
+                        "pkg=$sourcePkg scanned=${scanned.size} ratioOk=${compatibleHeaders.size} scored=$scoredCount bestNcc=$winNcc rgbDiff=$winDiff match=$bestStrongExt bytes=${outFile.length()}"
+                    )
+                    if (outFile.isFile && outFile.length() > 0L) outFile else null
+                } catch (t: Throwable) {
+                    DiagnosticLogger.w("QqCacheGif", "pkg=$sourcePkg match error: ${t.message}")
+                    null
+                } finally {
+                    for (f in cleanupFiles) {
+                        runCatching { f.delete() }
+                    }
                 }
+            } finally {
+                if (cacheDirty) {
+                    runCatching { persistVisualCacheSnapshot(context) }
+                }
+                cancelHandle?.dispose()
             }
-        } finally {
-            cancelHandle?.dispose()
-            activeProcessRef.set(null)
         }
     }
 
@@ -894,6 +1157,7 @@ object QqWeChatCacheGifResolver {
 
     private data class BatchFrame0Result(
         val scoredCount: Int,
+        val addedToCache: Int,
         val bestScore: FrameMatchScore?,
         val bestPath: String?,
         val bestExt: String?,
@@ -915,8 +1179,7 @@ object QqWeChatCacheGifResolver {
         initialBestStrongScore: FrameMatchScore?,
         shortlist: MutableList<ShortlistCandidate>,
         cleanupFiles: MutableSet<File>,
-        cancelled: AtomicBoolean,
-        activeProcessRef: AtomicReference<Process?>
+        isAborted: () -> Boolean
     ): BatchFrame0Result {
         val streamScript = buildString {
             append("i=0; ")
@@ -924,8 +1187,13 @@ object QqWeChatCacheGifResolver {
             append("if [ -f \"\$p\" ] && [ -r \"\$p\" ]; then ")
             append("sz=\$(stat -c '%s' \"\$p\" 2>/dev/null); ")
             append("if [ -n \"\$sz\" ] && [ \"\$sz\" -ge $MIN_FILE_BYTES ] && [ \"\$sz\" -le $MAX_BATCH_FILE_BYTES ]; then ")
-            append("printf '===%d %s\\n' \"\$i\" \"\$sz\"; ")
+            append("if [ \"\$sz\" -le $MAX_FRAME0_PREFIX_BYTES ]; then ")
+            append("printf '===%d %s %s\\n' \"\$i\" \"\$sz\" \"\$sz\"; ")
             append("cat \"\$p\" 2>/dev/null; ")
+            append("else ")
+            append("printf '===%d %s $MAX_FRAME0_PREFIX_BYTES\\n' \"\$i\" \"\$sz\"; ")
+            append("head -c $MAX_FRAME0_PREFIX_BYTES \"\$p\" 2>/dev/null; ")
+            append("fi; ")
             append("fi; ")
             append("fi; ")
             append("i=\$((i+1)); ")
@@ -941,17 +1209,18 @@ object QqWeChatCacheGifResolver {
         var bestStrongExt: String? = null
         var bestStrongFile: File? = null
         var scored = 0
+        var added = 0
 
         try {
-            if (cancelled.get()) return BatchFrame0Result(0, bestScore, null, null, bestStrongScore, null, null, null)
+            if (isAborted()) return BatchFrame0Result(0, 0, bestScore, null, null, bestStrongScore, null, null, null)
             val proc = ProcessBuilder("su", "-c", streamScript)
                 .redirectErrorStream(false)
                 .start()
             process = proc
-            activeProcessRef.set(proc)
-            if (cancelled.get()) {
+            globalActiveProcess.set(proc)
+            if (isAborted()) {
                 runCatching { proc.destroyForcibly() }
-                return BatchFrame0Result(0, bestScore, null, null, bestStrongScore, null, null, null)
+                return BatchFrame0Result(0, 0, bestScore, null, null, bestStrongScore, null, null, null)
             }
             val timedOut = AtomicBoolean(false)
             val killTask = watchdogExecutor.schedule({
@@ -970,17 +1239,19 @@ object QqWeChatCacheGifResolver {
 
                 val bis = BufferedInputStream(proc.inputStream, 16 * 1024)
                 val copyBuf = ByteArray(16 * 1024)
-                while (!timedOut.get() && !cancelled.get()) {
+                while (!timedOut.get() && !isAborted()) {
                     val headerLine = readAsciiLine(bis) ?: break
                     if (!headerLine.startsWith("===")) continue
-                    val spaceIdx = headerLine.indexOf(' ', 3)
-                    if (spaceIdx <= 3) continue
-                    val idx = headerLine.substring(3, spaceIdx).toIntOrNull() ?: continue
-                    val expectedSize = headerLine.substring(spaceIdx + 1).trim().toLongOrNull() ?: continue
-                    if (expectedSize < MIN_FILE_BYTES || expectedSize > MAX_BATCH_FILE_BYTES) break
+                    val parts = headerLine.substring(3).trim().split(' ')
+                    if (parts.size < 3) continue
+                    val idx = parts[0].toIntOrNull() ?: continue
+                    val origSize = parts[1].toLongOrNull() ?: continue
+                    val readSize = parts[2].toLongOrNull() ?: continue
+                    if (readSize < MIN_FILE_BYTES || readSize > MAX_FRAME0_PREFIX_BYTES) break
+                    val isCompleteFile = readSize == origSize
 
                     val rawScratch = File(probeDir, "b_${idx}_${System.nanoTime()}.bin")
-                    val copiedOk = copyExactBytes(bis, rawScratch, expectedSize, copyBuf, timedOut, cancelled)
+                    val copiedOk = copyExactBytes(bis, rawScratch, readSize, copyBuf, timedOut, isAborted)
                     if (!copiedOk) {
                         runCatching { rawScratch.delete() }
                         break
@@ -1008,7 +1279,7 @@ object QqWeChatCacheGifResolver {
                         runCatching { activeFile.delete() }
                         continue
                     }
-                    if (ext == "apng" && directoryBucket(cand.path) == "diskcache" && expectedSize < MIN_DISKCACHE_APNG_BYTES) {
+                    if (ext == "apng" && directoryBucket(cand.path) == "diskcache" && origSize < MIN_DISKCACHE_APNG_BYTES) {
                         runCatching { activeFile.delete() }
                         continue
                     }
@@ -1023,6 +1294,7 @@ object QqWeChatCacheGifResolver {
                     synchronized(visualCacheLock) {
                         visualCache["${cand.path}|$bgKey"] = CachedVisualEntry(ext, w, h, sig)
                     }
+                    added++
                     if (!isAspectRatioCompatible(targetW, targetH, w, h)) {
                         runCatching { activeFile.delete() }
                         continue
@@ -1045,8 +1317,8 @@ object QqWeChatCacheGifResolver {
                         bestStrongScore = score
                         bestStrongPath = cand.path
                         bestStrongExt = ext
-                        bestStrongFile = activeFile
-                        kept = true
+                        bestStrongFile = if (isCompleteFile) activeFile else null
+                        if (isCompleteFile) kept = true
                         if (isExactEarlyStopMatch(score)) {
                             runCatching { proc.destroyForcibly() }
                             break
@@ -1057,9 +1329,10 @@ object QqWeChatCacheGifResolver {
                         val qualifies = shortlist.size < PASS2_SHORTLIST_MAX ||
                             rank > shortlist.minOf { it.rank }
                         if (qualifies) {
-                            shortlist += ShortlistCandidate(cand, ext, w, h, rank, activeFile)
+                            val shortlistLocal = if (isCompleteFile) activeFile else null
+                            shortlist += ShortlistCandidate(cand, ext, w, h, rank, shortlistLocal)
                             shortlist.sortByDescending { it.rank }
-                            kept = true
+                            if (shortlistLocal != null) kept = true
                             while (shortlist.size > PASS2_SHORTLIST_MAX) {
                                 val evicted = shortlist.removeAt(shortlist.lastIndex)
                                 val ef = evicted.localFile
@@ -1080,11 +1353,12 @@ object QqWeChatCacheGifResolver {
         } catch (_: Throwable) {
             // Return best candidate found so far.
         } finally {
-            activeProcessRef.compareAndSet(process, null)
+            globalActiveProcess.compareAndSet(process, null)
             runCatching { process?.destroyForcibly() }
         }
         return BatchFrame0Result(
             scoredCount = scored,
+            addedToCache = added,
             bestScore = bestScore,
             bestPath = bestPath,
             bestExt = bestExt,
@@ -1097,8 +1371,7 @@ object QqWeChatCacheGifResolver {
 
     private fun scanAnimatedHeadersCached(
         pkg: String,
-        cancelled: AtomicBoolean,
-        activeProcessRef: AtomicReference<Process?>
+        isAborted: () -> Boolean
     ): List<HeaderCandidate> {
         val now = SystemClock.uptimeMillis()
         synchronized(scanCacheLock) {
@@ -1109,7 +1382,7 @@ object QqWeChatCacheGifResolver {
                 return cachedScanHeaders
             }
         }
-        val scanned = scanAnimatedHeadersViaSu(pkg, cancelled, activeProcessRef)
+        val scanned = scanAnimatedHeadersViaSu(pkg, isAborted)
         synchronized(scanCacheLock) {
             if (scanned.isNotEmpty()) {
                 cachedScanPkg = pkg
@@ -1122,8 +1395,7 @@ object QqWeChatCacheGifResolver {
 
     private fun scanAnimatedHeadersViaSu(
         pkg: String,
-        cancelled: AtomicBoolean,
-        activeProcessRef: AtomicReference<Process?>
+        isAborted: () -> Boolean
     ): List<HeaderCandidate> {
         val allowedPrefixes = listOf(
             "/data/media/0/Android/data/$pkg/",
@@ -1134,7 +1406,7 @@ object QqWeChatCacheGifResolver {
             append("ext=/data/media/0/Android/data/$pkg/Tencent; ")
             append("[ -d \"\$ext\" ] || ext=/sdcard/Android/data/$pkg/Tencent; ")
             append("intl=/data/user/0/$pkg; ")
-            append("scan_recent() { ")
+            append("scan_all() { ")
             append("set -- \"\$@\" __END__; ")
             append("while [ \"\$1\" != \"__END__\" ]; do ")
             append("d=\$1; shift; ")
@@ -1147,21 +1419,10 @@ object QqWeChatCacheGifResolver {
             append("! -name '*.log' ! -name '*.crc' ! -name '*_thu.png' ! -name '*_aio.png' ")
             append("! -path '*/pngframe/*' ! -path '*/sbig/*' ! -path '*/mmkv/*' ")
             append("-exec stat -c '%Y %n' {} + 2>/dev/null ")
-            append("| sort -rn | head -n 300 | cut -d' ' -f2- | tr '\\n' '\\0' ")
+            append("| sort -rn | cut -d' ' -f2- | tr '\\n' '\\0' ")
             append("| xargs -0 head -v -c $HEADER_PROBE_BYTES 2>/dev/null; ")
             append("}; ")
-            append("scan_favs() { ")
-            append("set -- \"\$@\" __END__; ")
-            append("while [ \"\$1\" != \"__END__\" ]; do ")
-            append("d=\$1; shift; ")
-            append("[ -d \"\$d\" ] && set -- \"\$@\" \"\$d\"; ")
-            append("done; ")
-            append("shift; ")
-            append("[ \"\$#\" -gt 0 ] || return 0; ")
-            append("find \"\$@\" -maxdepth 6 -type f -size +511c -size -6M ")
-            append("-exec head -v -c $HEADER_PROBE_BYTES {} + 2>/dev/null; ")
-            append("}; ")
-            append("scan_recent ")
+            append("scan_all ")
             append("\$ext/MobileQQ/hotpic ")
             append("\$ext/MobileQQ/chatpic/chatraw ")
             append("\$ext/MobileQQ/chatpic/chatimg ")
@@ -1182,13 +1443,9 @@ object QqWeChatCacheGifResolver {
             append("\$ext/MobileQQ/diskcache ")
             append("\$intl/files/QQEmoticon ")
             append("\$intl/files/nt_qq ")
-            append("\$intl/cache/image_manager_disk_cache; ")
-            append("scan_favs ")
-            append("\$ext/QQ_Favorite ")
-            append("\$ext/MobileQQ/QQ_Favorite ")
-            append("\$ext/QQfile_recv/nt_data/nt_qq_*/Emoji")
+            append("\$intl/cache/image_manager_disk_cache")
         }
-        val raw = runSuReadBytes(scanScript, SCAN_TIMEOUT_SEC, MAX_HEAD_OUTPUT_BYTES, cancelled, activeProcessRef)
+        val raw = runSuReadBytes(scanScript, SCAN_TIMEOUT_SEC, MAX_HEAD_OUTPUT_BYTES, isAborted)
             ?: return emptyList()
         return parseHeadOutput(raw, allowedPrefixes, HEADER_PROBE_BYTES)
     }
@@ -1218,11 +1475,11 @@ object QqWeChatCacheGifResolver {
         expectedSize: Long,
         buf: ByteArray,
         timedOut: AtomicBoolean,
-        cancelled: AtomicBoolean
+        isAborted: () -> Boolean
     ): Boolean {
         var remaining = expectedSize
         FileOutputStream(dest).use { fos ->
-            while (remaining > 0L && !timedOut.get() && !cancelled.get()) {
+            while (remaining > 0L && !timedOut.get() && !isAborted()) {
                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
                 val n = input.read(buf, 0, toRead)
                 if (n <= 0) return false
@@ -1230,17 +1487,16 @@ object QqWeChatCacheGifResolver {
                 remaining -= n
             }
         }
-        return remaining == 0L && !timedOut.get() && !cancelled.get()
+        return remaining == 0L && !timedOut.get() && !isAborted()
     }
 
     private fun streamFileViaSu(
         remotePath: String,
         dest: File,
         maxBytes: Long,
-        cancelled: AtomicBoolean,
-        activeProcessRef: AtomicReference<Process?>
+        isAborted: () -> Boolean
     ): Boolean {
-        if (cancelled.get()) return false
+        if (isAborted()) return false
         val escaped = remotePath.replace("'", "'\\''")
         var process: Process? = null
         return try {
@@ -1248,8 +1504,8 @@ object QqWeChatCacheGifResolver {
                 .redirectErrorStream(false)
                 .start()
             process = proc
-            activeProcessRef.set(proc)
-            if (cancelled.get()) {
+            globalActiveProcess.set(proc)
+            if (isAborted()) {
                 runCatching { proc.destroyForcibly() }
                 return false
             }
@@ -1263,7 +1519,7 @@ object QqWeChatCacheGifResolver {
                 val buf = ByteArray(16 * 1024)
                 FileOutputStream(dest).use { fos ->
                     proc.inputStream.use { input ->
-                        while (!timedOut.get() && !cancelled.get()) {
+                        while (!timedOut.get() && !isAborted()) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             total += n
@@ -1273,14 +1529,14 @@ object QqWeChatCacheGifResolver {
                     }
                 }
                 val finished = proc.waitFor(500, TimeUnit.MILLISECONDS)
-                !timedOut.get() && !cancelled.get() && finished && proc.exitValue() == 0 && total > 0L
+                !timedOut.get() && !isAborted() && finished && proc.exitValue() == 0 && total > 0L
             } finally {
                 killTask.cancel(false)
             }
         } catch (_: Throwable) {
             false
         } finally {
-            activeProcessRef.compareAndSet(process, null)
+            globalActiveProcess.compareAndSet(process, null)
             runCatching { process?.destroyForcibly() }
         }
     }
@@ -1289,18 +1545,17 @@ object QqWeChatCacheGifResolver {
         cmd: String,
         timeoutSec: Long,
         maxBytes: Int,
-        cancelled: AtomicBoolean,
-        activeProcessRef: AtomicReference<Process?>
+        isAborted: () -> Boolean
     ): ByteArray? {
-        if (cancelled.get()) return null
+        if (isAborted()) return null
         var process: Process? = null
         return try {
             val proc = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(false)
                 .start()
             process = proc
-            activeProcessRef.set(proc)
-            if (cancelled.get()) {
+            globalActiveProcess.set(proc)
+            if (isAborted()) {
                 runCatching { proc.destroyForcibly() }
                 return null
             }
@@ -1313,7 +1568,7 @@ object QqWeChatCacheGifResolver {
                 runCatching { proc.outputStream.close() }
                 val out = readBounded(proc.inputStream, maxBytes)
                 val finished = proc.waitFor(500, TimeUnit.MILLISECONDS)
-                if (timedOut.get() || cancelled.get() || !finished) return null
+                if (timedOut.get() || isAborted() || !finished) return null
                 out
             } finally {
                 killTask.cancel(false)
@@ -1321,7 +1576,7 @@ object QqWeChatCacheGifResolver {
         } catch (_: Throwable) {
             null
         } finally {
-            activeProcessRef.compareAndSet(process, null)
+            globalActiveProcess.compareAndSet(process, null)
             runCatching { process?.destroyForcibly() }
         }
     }
