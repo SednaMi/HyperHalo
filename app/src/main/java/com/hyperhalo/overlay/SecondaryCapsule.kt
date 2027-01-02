@@ -524,6 +524,13 @@ internal class SecondaryCapsule(
             isFocusable = false
         }
 
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension(
+                resolveSize(0, widthMeasureSpec),
+                resolveSize(0, heightMeasureSpec)
+            )
+        }
+
         fun setPillBounds(left: Float, top: Float, right: Float, bottom: Float) {
             rect.set(left, top, right, bottom)
             invalidate()
@@ -660,6 +667,7 @@ internal class SecondaryCapsule(
         val cellGapPx = dp(SecondaryCapsuleLayout.GAP_DP)
         val innerRadiusPx = dp(SecondaryCapsuleLayout.INNER_RADIUS_DP).toFloat()
         val outerRadiusPx = dp(SecondaryCapsuleLayout.OUTER_RADIUS_DP).toFloat()
+        val outerSafeMarginPx = if (capsuleOnLeft) leftSafePx else rightSafePx
         val availableSideSpacePx = if (capsuleOnLeft) dockLeft else (metrics.width - dockRight)
         val maxSafeHeightPx = (metrics.height - topSafePx - bottomSafePx)
             .coerceAtLeast(paddingPx * 2 + dp(SecondaryCapsuleLayout.SINGLE_BANNER_HEIGHT_DP))
@@ -672,7 +680,7 @@ internal class SecondaryCapsule(
             maxWidthPx = dp(SecondaryCapsuleLayout.MAX_WIDTH_DP),
             minWidthPx = dp(SecondaryCapsuleLayout.MIN_WIDTH_DP),
             sidebarGapPx = sidebarGapPx,
-            screenMarginPx = screenMarginPx,
+            screenMarginPx = outerSafeMarginPx,
             paddingPx = paddingPx,
             cellGapPx = cellGapPx,
             singleBannerHeightPx = dp(SecondaryCapsuleLayout.SINGLE_BANNER_HEIGHT_DP),
@@ -899,6 +907,10 @@ internal class SecondaryCapsule(
         activeBubbleFrame = bubbleFrame
 
         dlg.window?.let { win ->
+            // Always detach any previous PassBlur surface before resizing/reopening mid-dismiss
+            // so HyperOS PassBlur never stretches or squishes across old window dimensions.
+            val targetView = win.findViewById<View>(android.R.id.content) ?: win.decorView
+            runCatching { HyperLightSoftGlassClient.clearSystemGlass(targetView) }
             win.setLayout(spec.widthPx, spec.windowHeightPx)
             val lp = win.attributes
             lp.width = spec.widthPx
@@ -917,7 +929,7 @@ internal class SecondaryCapsule(
                 return@waitForMeasuredSizeAndMaterialReady
             }
             val win = dlg.window ?: return@waitForMeasuredSizeAndMaterialReady
-            // Apply hardware frosted glass ONCE at final attached size (zero double-apply hitch).
+            // Apply hardware frosted glass ONCE at final attached size BEFORE revealing alpha.
             runCatching {
                 HyperMaterialHelper.applyWindowGlassBlur(
                     context = context,
@@ -927,6 +939,9 @@ internal class SecondaryCapsule(
                     surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
                 )
             }
+            val contentView = win.findViewById<View>(android.R.id.content) ?: win.decorView
+            contentView.invalidateOutline()
+            contentView.invalidate()
             // Refresh rects from actual laid-out views in case font metrics shifted anything.
             newChips.forEach { chip ->
                 val rp = chip.rowView
@@ -938,6 +953,13 @@ internal class SecondaryCapsule(
                         rp.left + cv.right,
                         rp.top + cv.bottom
                     )
+                }
+            }
+            if (keepDefaultSelected) {
+                highlightedChip?.localRect?.let { r ->
+                    if (!r.isEmpty) {
+                        applyHighlightPillRect(r.left.toFloat(), r.top.toFloat(), r.width().toFloat(), r.height().toFloat())
+                    }
                 }
             }
             onRevealed?.invoke()
@@ -1386,13 +1408,15 @@ internal class SecondaryCapsule(
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
                 override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
                     if (windowAnimator === animation) windowAnimator = null
                 }
 
                 override fun onAnimationEnd(animation: Animator) {
                     if (windowAnimator === animation) windowAnimator = null
-                    if (gen == showGeneration && slotDialog === dlg) {
+                    if (!cancelled && gen == showGeneration && slotDialog === dlg) {
                         parkStandbyOffscreen(dlg)
                     }
                 }

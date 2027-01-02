@@ -477,8 +477,7 @@ class TransferStationStackGeometryTest {
     }
 
     @Test
-    fun stashDragFingerClearanceLiftMatchesMainPortalCurveAndSafeTopTaper() {
-        // Zero lift before active drag starts (preserves anchor on initial press/lift)
+    fun stashDragFingerClearanceLiftIsDisabledToKeepCardCenteredUnderFinger() {
         assertEquals(
             0f,
             TransferStationController.computeStashDragFingerClearanceLiftPx(
@@ -490,49 +489,35 @@ class TransferStationStackGeometryTest {
             ),
             0.001f
         )
-
-        // Compact card mid-screen gets full 26dp clearance lift
-        val compactLift = TransferStationController.computeStashDragFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = 900f,
-            cardHeightPx = 80f * density,
-            topSafeInsetPx = 44f * density,
-            density = density
-        )
-        assertEquals(26f * density, compactLift, 0.01f)
-
-        // Tall card scales lift gently down (~55% at >=240dp)
-        val tallLift = TransferStationController.computeStashDragFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = 900f,
-            cardHeightPx = 260f * density,
-            topSafeInsetPx = 44f * density,
-            density = density
-        )
-        assertEquals(26f * 0.55f * density, tallLift, 0.01f)
-
-        // Near top safe inset: smoothly tapers and never pushes card above topSafeInsetPx
-        val topSafe = 44f * density
-        val nearTopBaseY = topSafe + 10f * density
-        val nearTopLift = TransferStationController.computeStashDragFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = nearTopBaseY,
-            cardHeightPx = 80f * density,
-            topSafeInsetPx = topSafe,
-            density = density
-        )
-        assertTrue("Expected positive tapered lift near top, got $nearTopLift", nearTopLift > 0f)
-        assertTrue("Expected lift < full 26dp near top, got $nearTopLift", nearTopLift < compactLift)
-        assertTrue("Expected card top after lift >= topSafeInset", nearTopBaseY - nearTopLift >= topSafe - 0.01f)
-
-        // At or above top safe inset: clamps cleanly to 0f
         assertEquals(
             0f,
             TransferStationController.computeStashDragFingerClearanceLiftPx(
                 isDragging = true,
-                baseCardTopY = topSafe,
+                baseCardTopY = 900f,
                 cardHeightPx = 80f * density,
-                topSafeInsetPx = topSafe,
+                topSafeInsetPx = 44f * density,
+                density = density
+            ),
+            0.001f
+        )
+        assertEquals(
+            0f,
+            TransferStationController.computeStashDragFingerClearanceLiftPx(
+                isDragging = true,
+                baseCardTopY = 900f,
+                cardHeightPx = 260f * density,
+                topSafeInsetPx = 44f * density,
+                density = density
+            ),
+            0.001f
+        )
+        assertEquals(
+            0f,
+            TransferStationController.computeStashDragFingerClearanceLiftPx(
+                isDragging = true,
+                baseCardTopY = 50f * density,
+                cardHeightPx = 80f * density,
+                topSafeInsetPx = 44f * density,
                 density = density
             ),
             0.001f

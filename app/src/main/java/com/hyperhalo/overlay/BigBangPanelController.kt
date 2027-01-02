@@ -26,6 +26,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
@@ -123,6 +124,8 @@ internal class BigBangPanelController(
     private var tempDragExiting: Boolean = false
     private var tempDragRoot: View? = null
 
+    private var pendingTopGlassBlurRunnable: Runnable? = null
+    private var pendingBottomGlassBlurRunnable: Runnable? = null
     private var topRootLayout: LinearLayout? = null
     private var modeHeaderView: LinearLayout? = null
     private var modeSegmentedTrack: FrameLayout? = null
@@ -751,7 +754,8 @@ internal class BigBangPanelController(
             context = appContext,
             watchId = LiveBackdropLumaClient.WATCH_BIGBANG_TOP,
             rect = Rect(x, y, x + w, y + h),
-            stopWindowTitle = "HyperHaloBackdrop"
+            stopWindowTitle = "HyperHaloBackdrop",
+            minIntervalMs = 120L
         ) { luma ->
             if (dismissed) return@watch
             val surface = HyperMaterialHelper.resolveSurfaceContrastMetrics(
@@ -852,6 +856,13 @@ internal class BigBangPanelController(
             setWillNotDraw(false)
             isClickable = false
             isFocusable = false
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension(
+                resolveSize(0, widthMeasureSpec),
+                resolveSize(0, heightMeasureSpec)
+            )
         }
 
         fun updateStyle(fillColor: Int, strokeColor: Int, strokeWidthPx: Float) {
@@ -956,6 +967,7 @@ internal class BigBangPanelController(
         val topMetrics = measureTopCardSize()
         val newTopW = topMetrics.width
         val newTopH = topMetrics.height
+        val topSizeChanged = newTopW != topCardW || newTopH != topCardH
         topCardW = newTopW
         topCardH = newTopH
         topCardX = computeTopX(newTopW)
@@ -993,18 +1005,8 @@ internal class BigBangPanelController(
                 }.onFailure {
                     win.setLayout(newTopW, newTopH)
                 }
-                win.decorView.post {
-                    if (!dismissed && topDialog === dlg && dlg.isShowing) {
-                        runCatching {
-                            HyperMaterialHelper.applyWindowGlassBlur(
-                                appContext,
-                                win,
-                                dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
-                                isDark,
-                                HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-                            )
-                        }
-                    }
+                if (topSizeChanged) {
+                    scheduleTopGlassBlurRefresh(dlg, win)
                 }
                 if (startY != newTopY || startAlpha < 0.99f || prevTopY != newTopY) {
                     animateDialogWindow(
@@ -1107,7 +1109,7 @@ internal class BigBangPanelController(
         topRootLayout?.animate()?.cancel()
         bottomContainerView?.animate()?.cancel()
         dismissTempDragCardImmediate()
-
+        cancelPendingGlassBlurRefreshes()
         val tDlg = topDialog?.takeIf { it.isShowing }
         val bDlg = bottomDialog?.takeIf { it.isShowing }
         val shift = if (activeSide == PortalSide.RIGHT) dp(14) else -dp(14)
@@ -1224,6 +1226,7 @@ internal class BigBangPanelController(
         runningAnimators.toList().forEach { it.cancel() }
         runningAnimators.clear()
         dismissTempDragCardImmediate()
+        cancelPendingGlassBlurRefreshes()
         topDialog?.let { runCatching { it.dismiss() } }
         bottomDialog?.let { runCatching { it.dismiss() } }
         topDialog = null
@@ -2161,19 +2164,7 @@ internal class BigBangPanelController(
                     )
                 }
                 if (sizeChanged) {
-                    win.decorView.post {
-                        if (!dismissed && bottomVisible && bottomDialog === bDlg && bDlg.isShowing) {
-                            runCatching {
-                                HyperMaterialHelper.applyWindowGlassBlur(
-                                    appContext,
-                                    win,
-                                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
-                                    isDark,
-                                    HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-                                )
-                            }
-                        }
-                    }
+                    scheduleBottomGlassBlurRefresh(bDlg, win)
                 }
             }
         }
@@ -2539,13 +2530,65 @@ internal class BigBangPanelController(
         }
     }
 
+    private fun cancelPendingGlassBlurRefreshes() {
+        pendingTopGlassBlurRunnable?.let { r ->
+            topDialog?.window?.decorView?.removeCallbacks(r)
+            pendingTopGlassBlurRunnable = null
+        }
+        pendingBottomGlassBlurRunnable?.let { r ->
+            bottomDialog?.window?.decorView?.removeCallbacks(r)
+            pendingBottomGlassBlurRunnable = null
+        }
+    }
+
+    private fun scheduleTopGlassBlurRefresh(dlg: Dialog, win: Window) {
+        pendingTopGlassBlurRunnable?.let { win.decorView.removeCallbacks(it) }
+        val task = Runnable {
+            pendingTopGlassBlurRunnable = null
+            if (!dismissed && topDialog === dlg && dlg.isShowing) {
+                runCatching {
+                    HyperMaterialHelper.applyWindowGlassBlur(
+                        appContext,
+                        win,
+                        dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
+                        isDark,
+                        HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                    )
+                }
+            }
+        }
+        pendingTopGlassBlurRunnable = task
+        win.decorView.postDelayed(task, GLASS_BLUR_COALESCE_MS)
+    }
+
+    private fun scheduleBottomGlassBlurRefresh(dlg: Dialog, win: Window) {
+        pendingBottomGlassBlurRunnable?.let { win.decorView.removeCallbacks(it) }
+        val task = Runnable {
+            pendingBottomGlassBlurRunnable = null
+            if (!dismissed && bottomVisible && bottomDialog === dlg && dlg.isShowing) {
+                runCatching {
+                    HyperMaterialHelper.applyWindowGlassBlur(
+                        appContext,
+                        win,
+                        dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
+                        isDark,
+                        HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                    )
+                }
+            }
+        }
+        pendingBottomGlassBlurRunnable = task
+        win.decorView.postDelayed(task, GLASS_BLUR_COALESCE_MS)
+    }
+
     private fun startTempDragLumaWatch(x: Int, y: Int, w: Int, h: Int) {
         val tv = tempDragTextView ?: return
         LiveBackdropLumaClient.watch(
             context = appContext,
             watchId = LiveBackdropLumaClient.WATCH_DRAG_CARD,
             rect = Rect(x, y, x + w, y + h),
-            stopWindowTitle = "HyperHaloBackdrop"
+            stopWindowTitle = "HyperHaloBackdrop",
+            minIntervalMs = 120L
         ) { luma ->
             if (tempDragExiting || tempDragTextView !== tv) return@watch
             val surface = HyperMaterialHelper.resolveSurfaceContrastMetrics(
@@ -3628,6 +3671,7 @@ internal class BigBangPanelController(
     companion object {
         private const val MAX_BIGBANG_CHARS = 4000
         private const val SWEEP_HAPTIC_DEBOUNCE_MS = 48L
+        private const val GLASS_BLUR_COALESCE_MS = 64L
 
         // Pre-parsed chip color constants (eliminates Color.parseColor per chip toggle at 120Hz)
         private const val CHIP_URL_SEL_BG_LIGHT_INK = 0x5238BDF8

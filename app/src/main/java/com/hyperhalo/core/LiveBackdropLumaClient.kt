@@ -30,7 +30,7 @@ object LiveBackdropLumaClient {
     const val WATCH_DOCK_STASH = 7
     const val WATCH_BIGBANG_TOP = 8
 
-    private const val MOVE_THRESHOLD_PX = 8
+    private const val MOVE_THRESHOLD_PX = 20
     private const val MAX_UNACKED_PROBES = 3
     private const val NO_HOOK_PROBE_WINDOW_MS = 1_200L
     private const val NO_HOOK_BACKOFF_MS = 60_000L
@@ -94,7 +94,7 @@ object LiveBackdropLumaClient {
         watchId: Int,
         rect: Rect,
         stopWindowTitle: String,
-        minIntervalMs: Long = 35L,
+        minIntervalMs: Long = 90L,
         onLuma: (Float) -> Unit
     ) {
         if (rect.width() <= 0 || rect.height() <= 0) return

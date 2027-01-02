@@ -150,6 +150,8 @@ internal class TransferStationController(
     private var clearConfirmRevertRunnable: Runnable? = null
     private var panelScrollView: ScrollView? = null
     private var panelWindowAnimator: ValueAnimator? = null
+    private var pendingPanelGlassBlurRunnable: Runnable? = null
+    private var pendingPrestageRunnable: Runnable? = null
     private var clearInProgress: Boolean = false
     private var panelIsDark: Boolean = false
     private var panelSide: PortalSide = PortalSide.RIGHT
@@ -197,8 +199,6 @@ internal class TransferStationController(
     private var stashDragStartRawX: Float = Float.NaN
     private var stashDragStartRawY: Float = Float.NaN
     private var stashDragMovedPastSlop: Boolean = false
-    private var stashDragCurrentLiftPx: Float = 0f
-    private var stashDragTargetLiftPx: Float = 0f
     private var stashDragCurrentPullX: Float = 0f
     private var stashDragCurrentPullY: Float = 0f
     private var stashDragTargetPullX: Float = 0f
@@ -539,10 +539,9 @@ internal class TransferStationController(
                         val scaleTarget = HyperMaterialHelper.resolveScaleTargetView(win)
                         if (wasExiting) {
                             // Smoothly spring back from live mid-exit presentation state (zero blink/stall).
+                            // Apply final window size ONCE (never resize PassBlur frame-by-frame!).
                             val startX = win.attributes.x
                             val startY = win.attributes.y
-                            val startW = win.attributes.width.takeIf { it > 0 } ?: placement.width
-                            val startH = win.attributes.height.takeIf { it > 0 } ?: placement.height
                             val startAlpha = win.attributes.alpha.coerceIn(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f)
                             triggerAnimTargetX = placement.x
                             triggerAnimTargetY = placement.y
@@ -568,6 +567,16 @@ internal class TransferStationController(
                                 }
                                 triggerEntranceCompleted = true
                             } else {
+                                if (sizeChanged) {
+                                    val lp = win.attributes
+                                    configureEdgeToEdgeOverlay(lp)
+                                    lp.width = placement.width
+                                    lp.height = placement.height
+                                    runCatching {
+                                        windowManager?.updateViewLayout(win.decorView, lp)
+                                        win.decorView.invalidateOutline()
+                                    }
+                                }
                                 val springInterp = OverlayDesignTokens.spatialSnappySpring()
                                 val alphaInterp = OverlayDesignTokens.effectsEnterInterpolator()
                                 applyEdgeHingePivot(scaleTarget, placement.side, placement.width, placement.height)
@@ -597,13 +606,8 @@ internal class TransferStationController(
                                         configureEdgeToEdgeOverlay(lp)
                                         lp.x = (startX + (triggerAnimTargetX - startX) * f).roundToInt()
                                         lp.y = (startY + (triggerAnimTargetY - startY) * f).roundToInt()
-                                        lp.width = (startW + (triggerAnimTargetW - startW) * f).roundToInt().coerceAtLeast(dp(40))
-                                        lp.height = (startH + (triggerAnimTargetH - startH) * f).roundToInt().coerceAtLeast(dp(40))
                                         lp.alpha = (startAlpha + (1f - startAlpha) * alphaFrac).coerceIn(0f, 1f)
-                                        runCatching {
-                                            windowManager?.updateViewLayout(win.decorView, lp)
-                                            if (sizeChanged) win.decorView.invalidateOutline()
-                                        }
+                                        runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
                                     }
                                     addListener(object : AnimatorListenerAdapter() {
                                         override fun onAnimationCancel(animation: Animator) {
@@ -648,7 +652,8 @@ internal class TransferStationController(
                                 }
                             }
                         } else {
-                            // Settled: smoothly spring-glide position AND size (e.g. collapsed toolbox <-> expanded sidebar).
+                            // Settled: commit size change ONCE immediately (never animate lp.width/height on PassBlur!),
+                            // then smoothly spring-glide position + subtle GPU scale.
                             triggerAnimator?.cancel()
                             triggerAnimator = null
                             val startX = win.attributes.x
@@ -659,11 +664,9 @@ internal class TransferStationController(
                             triggerAnimTargetY = placement.y
                             triggerAnimTargetW = placement.width
                             triggerAnimTargetH = placement.height
-                            val needsMoveOrResize = startX != placement.x ||
-                                startY != placement.y ||
-                                startW != placement.width ||
-                                startH != placement.height
-                            if (needsMoveOrResize) {
+                            val needsResize = startW != placement.width || startH != placement.height
+                            val needsMove = startX != placement.x || startY != placement.y
+                            if (needsResize || needsMove) {
                                 if (OverlayDesignTokens.isReducedMotion()) {
                                     val lp = win.attributes
                                     configureEdgeToEdgeOverlay(lp)
@@ -677,25 +680,51 @@ internal class TransferStationController(
                                         win.decorView.invalidateOutline()
                                     }
                                 } else {
-                                    triggerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                                        duration = OverlayDesignTokens.DOCK_EXPAND_MS
-                                        interpolator = OverlayDesignTokens.spatialSnappySpring()
-                                        addUpdateListener { anim ->
-                                            if (triggerDialog !== existing || !existing.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
-                                            val f = anim.animatedValue as Float
-                                            val lp = win.attributes
-                                            configureEdgeToEdgeOverlay(lp)
-                                            lp.x = (startX + (triggerAnimTargetX - startX) * f).roundToInt()
-                                            lp.y = (startY + (triggerAnimTargetY - startY) * f).roundToInt()
-                                            lp.width = (startW + (triggerAnimTargetW - startW) * f).roundToInt().coerceAtLeast(dp(40))
-                                            lp.height = (startH + (triggerAnimTargetH - startH) * f).roundToInt().coerceAtLeast(dp(40))
-                                            lp.alpha = 1f
-                                            runCatching {
-                                                windowManager?.updateViewLayout(win.decorView, lp)
-                                                if (sizeChanged) win.decorView.invalidateOutline()
-                                            }
+                                    if (needsResize) {
+                                        val lp = win.attributes
+                                        configureEdgeToEdgeOverlay(lp)
+                                        lp.width = placement.width
+                                        lp.height = placement.height
+                                        lp.alpha = 1f
+                                        runCatching {
+                                            windowManager?.updateViewLayout(win.decorView, lp)
+                                            win.decorView.invalidateOutline()
                                         }
-                                        start()
+                                        val initScaleX = (startW.toFloat() / placement.width.coerceAtLeast(1)).coerceIn(0.82f, 1.18f)
+                                        val initScaleY = (startH.toFloat() / placement.height.coerceAtLeast(1)).coerceIn(0.82f, 1.18f)
+                                        applyEdgeHingePivot(scaleTarget, placement.side, placement.width, placement.height)
+                                        scaleTarget.animate().cancel()
+                                        scaleTarget.scaleX = initScaleX
+                                        scaleTarget.scaleY = initScaleY
+                                        scaleTarget.animate()
+                                            .setStartDelay(0L)
+                                            .scaleX(1f)
+                                            .scaleY(1f)
+                                            .setDuration(OverlayDesignTokens.DOCK_EXPAND_MS)
+                                            .setInterpolator(OverlayDesignTokens.spatialSnappySpring())
+                                            .withEndAction {
+                                                if (triggerDialog === existing && !triggerExiting) {
+                                                    scaleTarget.resetPivot()
+                                                }
+                                            }
+                                            .start()
+                                    }
+                                    if (needsMove) {
+                                        triggerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                                            duration = OverlayDesignTokens.DOCK_EXPAND_MS
+                                            interpolator = OverlayDesignTokens.spatialSnappySpring()
+                                            addUpdateListener { anim ->
+                                                if (triggerDialog !== existing || !existing.isShowing || !win.decorView.isAttachedToWindow) return@addUpdateListener
+                                                val f = anim.animatedValue as Float
+                                                val lp = win.attributes
+                                                configureEdgeToEdgeOverlay(lp)
+                                                lp.x = (startX + (triggerAnimTargetX - startX) * f).roundToInt()
+                                                lp.y = (startY + (triggerAnimTargetY - startY) * f).roundToInt()
+                                                lp.alpha = 1f
+                                                runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
+                                            }
+                                            start()
+                                        }
                                     }
                                 }
                             }
@@ -1578,8 +1607,21 @@ internal class TransferStationController(
         } else {
             populateItems(items)
         }
-        prestageImagesAsync(items)
+        schedulePrestageImagesDebounced(items)
         relayoutOpenPanel(animate = true)
+    }
+
+    private fun schedulePrestageImagesDebounced(items: List<StashItem>) {
+        pendingPrestageRunnable?.let { mainHandler.removeCallbacks(it) }
+        val snapshot = items.toList()
+        val task = Runnable {
+            pendingPrestageRunnable = null
+            if (panelOpen && !nativeDragInFlight) {
+                prestageImagesAsync(snapshot)
+            }
+        }
+        pendingPrestageRunnable = task
+        mainHandler.postDelayed(task, 250L)
     }
 
     fun animatePanelOut(durationMs: Long = OverlayDesignTokens.PANEL_EXIT_MS, onEnd: (() -> Unit)? = null) {
@@ -1595,6 +1637,10 @@ internal class TransferStationController(
         panelOpen = false
         panelWindowAnimator?.cancel()
         panelWindowAnimator = null
+        pendingPanelGlassBlurRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPanelGlassBlurRunnable = null
+        pendingPrestageRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPrestageRunnable = null
         val dlg = panelDialog
         val win = dlg?.window
         if (dlg == null || win == null || !dlg.isShowing || OverlayDesignTokens.isReducedMotion()) {
@@ -1656,6 +1702,10 @@ internal class TransferStationController(
         releaseActiveDragPinnedPaths()
         pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingClearRunnable = null
+        pendingPrestageRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPrestageRunnable = null
+        pendingPanelGlassBlurRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPanelGlassBlurRunnable = null
         clearInProgress = false
         dismissLiveGlassDragCard()
         panelOpen = false
@@ -2134,7 +2184,7 @@ internal class TransferStationController(
         val startAlpha = row.alpha.coerceIn(0.05f, 1f)
         val minEndX = swipeDir * max(dp(96).toFloat(), abs(startTransX) + dp(56).toFloat())
         itemRowRemoveAnims[itemId] = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = OverlayDesignTokens.CARD_EXIT_MS
+            duration = 110L
             interpolator = OverlayDesignTokens.effectsExitInterpolator()
             addUpdateListener { anim ->
                 val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
@@ -2532,6 +2582,10 @@ internal class TransferStationController(
         armNativeDragWatchdog()
 
         // Shrink the panel host to 1x1 off-screen while keeping it attached as the ACTION_DRAG_ENDED receiver.
+        pendingPanelGlassBlurRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPanelGlassBlurRunnable = null
+        pendingPrestageRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPrestageRunnable = null
         panelDialog?.window?.let { win ->
             val lp = win.attributes
             lp.width = 1
@@ -2564,8 +2618,6 @@ internal class TransferStationController(
         stashDragStartRawX = rawX
         stashDragStartRawY = rawY
         stashDragMovedPastSlop = false
-        stashDragCurrentLiftPx = 0f
-        stashDragTargetLiftPx = 0f
         stashDragCurrentPullX = 0f
         stashDragCurrentPullY = 0f
         stashDragTargetPullX = 0f
@@ -4460,7 +4512,7 @@ internal class TransferStationController(
             watchId = LiveBackdropLumaClient.WATCH_STASH_DRAG_CARD,
             rect = Rect(cardX, cardY, cardX + cardW, cardY + cardH),
             stopWindowTitle = "HyperHaloStashDragCard",
-            minIntervalMs = 80L
+            minIntervalMs = 120L
         ) { luma ->
             val tv = stashDragTextView ?: return@watch
             val useLight = BackdropContrastResolver.resolveUseLightText(
@@ -4571,7 +4623,6 @@ internal class TransferStationController(
         stashDragW = w
         stashDragH = h
 
-        val density = appContext.resources.displayMetrics.density
         val pad = if (stashDragIsWindowGlass) 0 else dp(18)
         val visW = (w - pad * 2).coerceAtLeast(dp(56))
         val visH = (h - pad * 2).coerceAtLeast(dp(44))
@@ -4590,23 +4641,16 @@ internal class TransferStationController(
 
         val baseX = rawX - w / 2f
         val baseY = rawY - h / 2f
-        val safeMetrics = OverlayDesignTokens.getSafeScreenMetrics(windowManager, appContext.resources)
-        stashDragTargetLiftPx = computeStashDragFingerClearanceLiftPx(
-            isDragging = stashDragMovedPastSlop,
-            baseCardTopY = baseY + pad,
-            cardHeightPx = visH.toFloat(),
-            topSafeInsetPx = (safeMetrics.topInset + dp(8)).toFloat(),
-            density = density
-        )
-        stashDragTargetPullX = if (stashDragMovedPastSlop) magneticPullX else 0f
-        stashDragTargetPullY = if (stashDragMovedPastSlop) magneticPullY else 0f
+        stashDragTargetPullX = if (stashDragMovedPastSlop && hoveringDock) magneticPullX else 0f
+        stashDragTargetPullY = if (stashDragMovedPastSlop && hoveringDock) magneticPullY else 0f
 
         var offsetsAnimating = false
-        if (OverlayDesignTokens.isReducedMotion()) {
-            stashDragCurrentLiftPx = stashDragTargetLiftPx
+        val pullDeltaX = abs(stashDragTargetPullX - stashDragCurrentPullX)
+        val pullDeltaY = abs(stashDragTargetPullY - stashDragCurrentPullY)
+        if (OverlayDesignTokens.isReducedMotion() || (pullDeltaX <= 0.5f && pullDeltaY <= 0.5f)) {
             stashDragCurrentPullX = stashDragTargetPullX
             stashDragCurrentPullY = stashDragTargetPullY
-            stashDragMotionLastFrameNanos = frameTimeNanos
+            stashDragMotionLastFrameNanos = 0L
         } else {
             val dtSec = if (stashDragMotionLastFrameNanos <= 0L || frameTimeNanos <= stashDragMotionLastFrameNanos) {
                 1f / 120f
@@ -4614,23 +4658,23 @@ internal class TransferStationController(
                 ((frameTimeNanos - stashDragMotionLastFrameNanos).coerceIn(1_000_000L, 40_000_000L)) / 1_000_000_000f
             }
             stashDragMotionLastFrameNanos = frameTimeNanos
-            val liftBlend = OverlayDesignTokens.dampFactor(18f, dtSec)
             val pullBlend = OverlayDesignTokens.dampFactor(22f, dtSec)
             fun chase(cur: Float, target: Float, blend: Float): Pair<Float, Boolean> {
                 val diff = target - cur
-                return if (abs(diff) <= 0.35f) target to false else (cur + diff * blend) to true
+                return if (abs(diff) <= 0.5f) target to false else (cur + diff * blend) to true
             }
-            val (nextLift, liftMoving) = chase(stashDragCurrentLiftPx, stashDragTargetLiftPx, liftBlend)
             val (nextPullX, pullXMoving) = chase(stashDragCurrentPullX, stashDragTargetPullX, pullBlend)
             val (nextPullY, pullYMoving) = chase(stashDragCurrentPullY, stashDragTargetPullY, pullBlend)
-            stashDragCurrentLiftPx = nextLift
             stashDragCurrentPullX = nextPullX
             stashDragCurrentPullY = nextPullY
-            offsetsAnimating = liftMoving || pullXMoving || pullYMoving
+            offsetsAnimating = pullXMoving || pullYMoving
+            if (!offsetsAnimating) {
+                stashDragMotionLastFrameNanos = 0L
+            }
         }
 
         val nx = (baseX + stashDragCurrentPullX).roundToInt()
-        val ny = (baseY - stashDragCurrentLiftPx + stashDragCurrentPullY).roundToInt()
+        val ny = (baseY + stashDragCurrentPullY).roundToInt()
         val lp = win.attributes
         if (lp.x != nx || lp.y != ny) {
             val prevX = lp.x
@@ -4989,8 +5033,6 @@ internal class TransferStationController(
         stashDragStartRawX = Float.NaN
         stashDragStartRawY = Float.NaN
         stashDragMovedPastSlop = false
-        stashDragCurrentLiftPx = 0f
-        stashDragTargetLiftPx = 0f
         stashDragCurrentPullX = 0f
         stashDragCurrentPullY = 0f
         stashDragTargetPullX = 0f
@@ -5258,75 +5300,63 @@ internal class TransferStationController(
         if (lp.x == targetX && lp.y == targetY && !sizeChanged) {
             return
         }
-        if (sizeChanged || (animate && (lp.y != targetY || lp.x != targetX))) {
-            val startX = lp.x
-            val startY = lp.y
-            val startW = lp.width
-            val startH = lp.height
-            if (animate) {
-                panelWindowAnimator?.cancel()
-                panelWindowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = OverlayDesignTokens.PANEL_ENTER_MS
-                    interpolator = OverlayDesignTokens.spatialStandardSpring()
-                    addUpdateListener { anim ->
-                        if (!panelOpen || panelDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
-                            return@addUpdateListener
-                        }
-                        val f = anim.animatedValue as Float
-                        val cur = win.attributes
-                        cur.x = (startX + (targetX - startX) * f).roundToInt()
-                        cur.y = (startY + (targetY - startY) * f).roundToInt()
-                        cur.width = (startW + (panelW - startW) * f).roundToInt().coerceAtLeast(dp(120))
-                        cur.height = (startH + (panelH - startH) * f).roundToInt().coerceAtLeast(dp(100))
-                        runCatching {
-                            windowManager?.updateViewLayout(win.decorView, cur)
-                            win.decorView.invalidateOutline()
-                        }
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: Animator) {
-                            if (sizeChanged && panelOpen && panelDialog === dlg && dlg.isShowing) {
-                                runCatching {
-                                    HyperMaterialHelper.applyWindowGlassBlur(
-                                        appContext,
-                                        win,
-                                        dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
-                                        panelIsDark,
-                                        HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-                                    )
-                                }
-                            }
-                        }
-                    })
-                    start()
-                }
-            } else {
-                lp.x = targetX
-                lp.y = targetY
-                lp.width = panelW
-                lp.height = panelH
-                runCatching {
-                    windowManager?.updateViewLayout(win.decorView, lp)
-                    win.decorView.invalidateOutline()
-                }.onFailure {
-                    win.setLayout(panelW, panelH)
-                }
-                if (sizeChanged) {
-                    win.decorView.post {
-                        if (panelOpen && panelDialog === dlg && dlg.isShowing) {
-                            runCatching {
-                                HyperMaterialHelper.applyWindowGlassBlur(
-                                    appContext,
-                                    win,
-                                    dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
-                                    panelIsDark,
-                                    HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
-                                )
-                            }
-                        }
+        panelWindowAnimator?.cancel()
+        panelWindowAnimator = null
+        if (sizeChanged) {
+            // NEVER animate lp.width/lp.height frame-by-frame on a HyperOS PassBlur glass window!
+            // Commit final size+position in ONE atomic updateViewLayout so BufferQueue/PassBlur
+            // does not tear down every frame; surviving rows get buttery 120Hz GPU FLIP reflow.
+            lp.x = targetX
+            lp.y = targetY
+            lp.width = panelW
+            lp.height = panelH
+            runCatching {
+                windowManager?.updateViewLayout(win.decorView, lp)
+                win.decorView.invalidateOutline()
+            }.onFailure {
+                win.setLayout(panelW, panelH)
+            }
+            // Coalesce PassBlur re-application so rapid consecutive deletes only refresh glass ONCE.
+            pendingPanelGlassBlurRunnable?.let { mainHandler.removeCallbacks(it) }
+            val blurTask = Runnable {
+                pendingPanelGlassBlurRunnable = null
+                if (panelOpen && panelDialog === dlg && dlg.isShowing) {
+                    runCatching {
+                        HyperMaterialHelper.applyWindowGlassBlur(
+                            appContext,
+                            win,
+                            dp(OverlayDesignTokens.PANEL_RADIUS_DP).toFloat(),
+                            panelIsDark,
+                            HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                        )
                     }
                 }
             }
+            pendingPanelGlassBlurRunnable = blurTask
+            mainHandler.postDelayed(blurTask, 120L)
+        } else if (animate && !OverlayDesignTokens.isReducedMotion()) {
+            // Position-only slide (same width/height) does not reallocate PassBlur buffers.
+            val startX = lp.x
+            val startY = lp.y
+            panelWindowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = OverlayDesignTokens.REFLOW_MS
+                interpolator = OverlayDesignTokens.spatialStandardSpring()
+                addUpdateListener { anim ->
+                    if (!panelOpen || panelDialog !== dlg || !dlg.isShowing || !win.decorView.isAttachedToWindow) {
+                        return@addUpdateListener
+                    }
+                    val f = anim.animatedValue as Float
+                    val cur = win.attributes
+                    cur.x = (startX + (targetX - startX) * f).roundToInt()
+                    cur.y = (startY + (targetY - startY) * f).roundToInt()
+                    runCatching { windowManager?.updateViewLayout(win.decorView, cur) }
+                }
+                start()
+            }
+        } else {
+            lp.x = targetX
+            lp.y = targetY
+            runCatching { windowManager?.updateViewLayout(win.decorView, lp) }
         }
     }
 
@@ -5879,10 +5909,8 @@ internal class TransferStationController(
         }
 
         /**
-         * Upward vertical finger-clearance offset (non-negative px) for Transfer Station live
-         * drag cards, mirroring `PortalOverlayController.computeFingerClearanceLiftPx`:
-         * `0f` before active drag begins, `~26dp` for compact/medium cards, gently scaled down
-         * for tall cards, and smoothly tapered to `0` near the top safe inset.
+         * Kept for binary/test compatibility; upward finger-clearance lift is intentionally
+         * disabled (`0f`) so Transfer Station drag cards stay centered directly under the finger.
          */
         internal fun computeStashDragFingerClearanceLiftPx(
             isDragging: Boolean,
@@ -5890,27 +5918,7 @@ internal class TransferStationController(
             cardHeightPx: Float,
             topSafeInsetPx: Float,
             density: Float
-        ): Float {
-            if (!isDragging || density <= 0f) return 0f
-            val baseLiftPx = 26f * density
-            val cardHeightDp = (cardHeightPx.coerceAtLeast(0f)) / density
-            val heightScale = when {
-                cardHeightDp <= 120f -> 1f
-                cardHeightDp >= 240f -> 0.55f
-                else -> {
-                    val f = (cardHeightDp - 120f) / 120f
-                    1f - 0.45f * f
-                }
-            }
-            val desiredLift = baseLiftPx * heightScale
-            val availableTopSpace = (baseCardTopY - topSafeInsetPx).coerceAtLeast(0f)
-            if (availableTopSpace <= 0f) return 0f
-            val taperZone = (desiredLift * 1.5f).coerceAtLeast(1f)
-            if (availableTopSpace >= taperZone) return desiredLift
-            val t = (availableTopSpace / taperZone).coerceIn(0f, 1f)
-            val smooth = t * t * (3f - 2f * t)
-            return (desiredLift * smooth).coerceIn(0f, availableTopSpace)
-        }
+        ): Float = 0f
 
         internal data class DragStackLayerSpec(
             val depthIndex: Int,

@@ -201,52 +201,80 @@ class SecondaryCapsuleLayoutTest {
     }
 
     @Test
-    fun capsuleAndDockTooltip_shareSameInnerAnchorGapAndConcentricCorners() {
-        assertEquals(10, SecondaryCapsuleLayout.SIDEBAR_GAP_DP)
-        assertEquals(
-            SecondaryCapsuleLayout.OUTER_RADIUS_DP - SecondaryCapsuleLayout.PADDING_DP,
-            SecondaryCapsuleLayout.INNER_RADIUS_DP
-        )
-        assertTrue(OverlayDesignTokens.CAPSULE_ENTER_MS in 120L..220L)
-        assertTrue(OverlayDesignTokens.CAPSULE_EXIT_MS in 90L..180L)
-
-        // Right dock: both capsule and dock tooltip align flush at dockLeft - gap
-        val gapPx = 30
-        val dockLeft = 900
-        val dockRight = 1098
-        val (capX, _) = SecondaryCapsuleLayout.computeWindowPosition(
-            bubbleWidthPx = 528,
-            bubbleHeightPx = 420,
-            row0HeightPx = 138,
+    fun resolveLayoutSpec_neverOverlapsDockUnderWideDisplayCutout() {
+        // Right dock at dockLeft=900, large left landscape cutout=160, gap=30:
+        // availableSideSpacePx=900, outerSafeMarginPx=160 -> hardCap = min(552, 900-30-160=710) = 552
+        val normal = SecondaryCapsuleLayout.resolveLayoutSpec(
+            actionCount = 5,
+            availableSideSpacePx = 900,
+            maxSafeHeightPx = 1200,
+            defaultWidthPx = 528,
+            maxWidthPx = 552,
+            minWidthPx = 372,
+            sidebarGapPx = 30,
+            screenMarginPx = 160,
             paddingPx = 24,
-            slotCenterY = 800,
-            dockLeft = dockLeft,
-            dockRight = dockRight,
+            cellGapPx = 18,
+            singleBannerHeightPx = 144,
+            topBannerHeightPx = 138,
+            gridCellHeightPx = 192
+        )
+        val (nx, _) = SecondaryCapsuleLayout.computeWindowPosition(
+            bubbleWidthPx = normal.widthPx,
+            bubbleHeightPx = normal.windowHeightPx,
+            row0HeightPx = normal.rows.first().heightPx,
+            paddingPx = 24,
+            slotCenterY = 600,
+            dockLeft = 900,
+            dockRight = 1098,
             capsuleOnLeft = true,
             screenWidth = 1120,
-            screenHeight = 2436,
-            leftSafePx = 48,
+            screenHeight = 1400,
+            leftSafePx = 160,
             rightSafePx = 48,
-            topSafePx = 120,
-            bottomSafePx = 96,
-            sidebarGapPx = gapPx
+            topSafePx = 80,
+            bottomSafePx = 80,
+            sidebarGapPx = 30
         )
-        val (tipX, _) = PortalOverlayController.computeDockTooltipPosition(
-            pillW = 300,
-            pillH = 90,
-            slotCenterY = 800,
-            dockLeft = dockLeft,
-            dockRight = dockRight,
-            dockOnRight = true,
-            screenW = 1120,
-            screenH = 2436,
-            leftSafePx = 48,
+        assertTrue("Capsule right edge (${nx + normal.widthPx}) must stay <= dockLeft - gap (870)", nx + normal.widthPx <= 870)
+
+        // Tighter screen with wide left cutout=260 and dockLeft=680 -> hardCap = 680 - 30 - 260 = 390
+        val tight = SecondaryCapsuleLayout.resolveLayoutSpec(
+            actionCount = 4,
+            availableSideSpacePx = 680,
+            maxSafeHeightPx = 1200,
+            defaultWidthPx = 528,
+            maxWidthPx = 552,
+            minWidthPx = 372,
+            sidebarGapPx = 30,
+            screenMarginPx = 260,
+            paddingPx = 24,
+            cellGapPx = 18,
+            singleBannerHeightPx = 144,
+            topBannerHeightPx = 138,
+            gridCellHeightPx = 192
+        )
+        assertEquals(390, tight.widthPx)
+        val (tx, _) = SecondaryCapsuleLayout.computeWindowPosition(
+            bubbleWidthPx = tight.widthPx,
+            bubbleHeightPx = tight.windowHeightPx,
+            row0HeightPx = tight.rows.first().heightPx,
+            paddingPx = 24,
+            slotCenterY = 600,
+            dockLeft = 680,
+            dockRight = 878,
+            capsuleOnLeft = true,
+            screenWidth = 900,
+            screenHeight = 1400,
+            leftSafePx = 260,
             rightSafePx = 48,
-            topSafePx = 120,
-            bottomSafePx = 96,
-            gapPx = gapPx
+            topSafePx = 80,
+            bottomSafePx = 80,
+            sidebarGapPx = 30
         )
-        assertEquals(dockLeft - gapPx, capX + 528)
-        assertEquals(dockLeft - gapPx, tipX + 300)
+        assertEquals(260, tx)
+        assertEquals(650, tx + tight.widthPx)
+        assertTrue(OverlayDesignTokens.CAPSULE_ENTER_MS in 120L..220L)
+        assertTrue(OverlayDesignTokens.CAPSULE_EXIT_MS in 90L..180L)
     }
 }

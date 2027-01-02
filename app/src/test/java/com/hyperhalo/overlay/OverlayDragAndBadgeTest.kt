@@ -1,13 +1,9 @@
 package com.hyperhalo.overlay
 
-import com.hyperhalo.core.IntentCategory
 import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PayloadType
-import com.hyperhalo.core.RouteRule
-import com.hyperhalo.core.SecondaryActions
 import com.hyperhalo.core.StashItem
 import com.hyperhalo.core.StashItemKind
-import com.hyperhalo.core.TargetKind
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -822,154 +818,12 @@ class OverlayDragAndBadgeTest {
     }
 
     @Test
-    fun `computeFingerClearanceLiftPx stays zero before drag scales for tall cards and tapers near top`() {
-        val density = 3f
-        val topSafe = 120f
-
-        // Before dragging starts -> strictly 0 so barometer repress / multi-capture stays under finger
-        assertEquals(
-            0f,
-            PortalOverlayController.computeFingerClearanceLiftPx(
-                isDragging = false,
-                baseCardTopY = 900f,
-                cardHeightPx = 240f,
-                topSafeInsetPx = topSafe,
-                density = density
-            ),
-            1e-4f
-        )
-
-        // Compact card (80dp) in middle of screen -> full 26dp lift (78px @ 3x)
-        val compactLift = PortalOverlayController.computeFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = 900f,
-            cardHeightPx = 80f * density,
-            topSafeInsetPx = topSafe,
-            density = density
-        )
-        assertEquals(26f * density, compactLift, 0.01f)
-
-        // Tall card (240dp+) -> gently scaled down to 55% of base lift
-        val tallLift = PortalOverlayController.computeFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = 900f,
-            cardHeightPx = 260f * density,
-            topSafeInsetPx = topSafe,
-            density = density
-        )
-        assertEquals(26f * density * 0.55f, tallLift, 0.01f)
-        assertTrue(tallLift < compactLift)
-
-        // Mid-tall card (180dp) -> strictly between tall and compact
-        val midTallLift = PortalOverlayController.computeFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = 900f,
-            cardHeightPx = 180f * density,
-            topSafeInsetPx = topSafe,
-            density = density
-        )
-        assertTrue(midTallLift > tallLift && midTallLift < compactLift)
-
-        // Smooth taper near top safe inset -> never clips under status bar
-        val nearTopBaseY = topSafe + 45f
-        val nearTopLift = PortalOverlayController.computeFingerClearanceLiftPx(
-            isDragging = true,
-            baseCardTopY = nearTopBaseY,
-            cardHeightPx = 80f * density,
-            topSafeInsetPx = topSafe,
-            density = density
-        )
-        assertTrue("Expected positive tapered lift near top, got $nearTopLift", nearTopLift > 0f && nearTopLift < compactLift)
-        assertTrue("Card top after lift must stay >= topSafeInset", nearTopBaseY - nearTopLift >= topSafe - 1e-3f)
-
-        // At or above top safe inset -> 0f
-        assertEquals(
-            0f,
-            PortalOverlayController.computeFingerClearanceLiftPx(
-                isDragging = true,
-                baseCardTopY = topSafe,
-                cardHeightPx = 80f * density,
-                topSafeInsetPx = topSafe,
-                density = density
-            ),
-            1e-4f
-        )
-    }
-
-    @Test
-    fun `formatDockTooltipLabel produces concise action and dwell-hint labels`() {
-        val wechat = RouteRule("wechat", "微信", "com.tencent.mm", IntentCategory.SOCIAL, "action://share", supportsImage = true)
-        val amap = RouteRule("amap", "高德地图", "com.autonavi.minimap", IntentCategory.NAVIGATION, "androidamap://...")
-        val bigbang = RouteRule("bigbang", "大爆炸", "", IntentCategory.SEARCH, "action://big_bang")
-        val copy = RouteRule("copy", "复制", "", IntentCategory.SOCIAL, "action://copy_text")
-        val stash = RouteRule("stash", "中转站", "", IntentCategory.SOCIAL, SecondaryActions.SCHEME_STASH_TRANSFER)
-        val gallery = RouteRule("gallery", "相册", "", IntentCategory.MEDIA, "action://save_gallery", supportsImage = true)
-        val gemini = RouteRule("gemini", "Gemini", "com.google.android.apps.bard", IntentCategory.AI, "action://share", supportsImage = true)
-        val taobao = RouteRule("taobao", "淘宝", "com.taobao.taobao", IntentCategory.SHOPPING, "taobao://...", supportsImage = true)
-        val chrome = RouteRule("chrome", "Chrome", "com.android.chrome", IntentCategory.SEARCH, "https://...")
-
-        assertEquals("微信 · 发送图片", PortalOverlayController.formatDockTooltipLabel(wechat, isImagePayload = true))
-        assertEquals(
-            "微信 · 停顿展开更多",
-            PortalOverlayController.formatDockTooltipLabel(wechat, isImagePayload = true, willExpandSecondary = true)
-        )
-        assertEquals("高德地图 · 导航", PortalOverlayController.formatDockTooltipLabel(amap, isImagePayload = false))
-        assertEquals("大爆炸 · 识字分词", PortalOverlayController.formatDockTooltipLabel(bigbang, isImagePayload = false))
-        assertEquals("大爆炸 · 识图取字", PortalOverlayController.formatDockTooltipLabel(bigbang, isImagePayload = true))
-        assertEquals("暂存中转站", PortalOverlayController.formatDockTooltipLabel(stash, isImagePayload = false))
-        assertEquals("暂存中转站（3项）", PortalOverlayController.formatDockTooltipLabel(stash, isImagePayload = true, collectedCount = 3))
-        assertEquals("复制文字", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false))
-        assertEquals("复制 · 停顿暂存", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false, willMorphCopyToStash = true))
-        assertEquals("暂存中转站", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false, copyMorphedToStash = true))
-        assertEquals("存相册", PortalOverlayController.formatDockTooltipLabel(gallery, isImagePayload = true))
-        assertEquals("存相册（2张）", PortalOverlayController.formatDockTooltipLabel(gallery, isImagePayload = true, collectedCount = 2))
-        assertEquals("Gemini · 识图问答", PortalOverlayController.formatDockTooltipLabel(gemini, isImagePayload = true))
-        assertEquals("淘宝 · 搜同款", PortalOverlayController.formatDockTooltipLabel(taobao, isImagePayload = true))
-        assertEquals("Chrome · 打开链接", PortalOverlayController.formatDockTooltipLabel(chrome, isImagePayload = false, matchReason = "网页链接"))
-
-        val regexExpress = RouteRule("express", "菜鸟", "com.cainiao.wireless", IntentCategory.SEARCH, "cainiao://{1}", kind = TargetKind.REGEX)
-        assertEquals("菜鸟 · 查快递", PortalOverlayController.formatDockTooltipLabel(regexExpress, isImagePayload = false, matchReason = "查快递"))
-    }
-
-    @Test
-    fun `computeDockTooltipPosition anchors on inner side and clamps inside safe bounds`() {
-        // Right dock -> tooltip opens to the left of dock
-        val (rx, ry) = PortalOverlayController.computeDockTooltipPosition(
-            pillW = 300,
-            pillH = 96,
-            slotCenterY = 900,
-            dockLeft = 880,
-            dockRight = 1078,
-            dockOnRight = true,
-            screenW = 1080,
-            screenH = 2400,
-            leftSafePx = 36,
-            rightSafePx = 36,
-            topSafePx = 120,
-            bottomSafePx = 96,
-            gapPx = 30
-        )
-        assertEquals(880 - 30 - 300, rx)
-        assertEquals(900 - 48, ry)
-
-        // Left dock near bottom edge -> tooltip opens to the right and clamps within bottom safe area
-        val (lx, ly) = PortalOverlayController.computeDockTooltipPosition(
-            pillW = 300,
-            pillH = 96,
-            slotCenterY = 2380,
-            dockLeft = 22,
-            dockRight = 220,
-            dockOnRight = false,
-            screenW = 1080,
-            screenH = 2400,
-            leftSafePx = 36,
-            rightSafePx = 36,
-            topSafePx = 120,
-            bottomSafePx = 96,
-            gapPx = 30
-        )
-        assertEquals(220 + 30, lx)
-        assertEquals(2400 - 96 - 96, ly)
+    fun `computeDwellRingSweepDurationMs delays ring start to prevent fast-swipe flicker`() {
+        assertEquals(110L, PortalOverlayController.DWELL_RING_SHOW_DELAY_MS)
+        assertEquals(390L, PortalOverlayController.computeDwellRingSweepDurationMs(500L))
+        // Clamps cleanly to >= 100ms for short durations
+        assertEquals(100L, PortalOverlayController.computeDwellRingSweepDurationMs(150L))
+        assertEquals(100L, PortalOverlayController.computeDwellRingSweepDurationMs(0L))
     }
 
     @Test
@@ -1077,34 +931,6 @@ class OverlayDragAndBadgeTest {
         assertEquals(
             "com.tencent.mm",
             PortalOverlayController.resolveTransferPrimarySourcePackage(itemsWithoutPkg, "com.tencent.mm")
-        )
-    }
-
-    @Test
-    fun `formatDockTooltipLabel covers Transfer Station multi-item drag labels`() {
-        val wechat = RouteRule("wechat", "微信", "com.tencent.mm", IntentCategory.SOCIAL, "action://share", supportsImage = true)
-        val copy = RouteRule("copy", "复制", "", IntentCategory.SOCIAL, "action://copy_text")
-        assertEquals(
-            "微信 · 发送 3 张图",
-            PortalOverlayController.formatDockTooltipLabel(
-                rule = wechat,
-                isImagePayload = true,
-                collectedCount = 3,
-                copyMorphedToStash = false,
-                willMorphCopyToStash = false,
-                willExpandSecondary = false
-            )
-        )
-        assertEquals(
-            "合并复制（2条）",
-            PortalOverlayController.formatDockTooltipLabel(
-                rule = copy,
-                isImagePayload = false,
-                collectedCount = 2,
-                copyMorphedToStash = false,
-                willMorphCopyToStash = false,
-                willExpandSecondary = false
-            )
         )
     }
 }
