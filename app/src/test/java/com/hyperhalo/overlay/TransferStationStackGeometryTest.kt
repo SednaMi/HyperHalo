@@ -392,6 +392,33 @@ class TransferStationStackGeometryTest {
             "image/png",
             PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.IMAGE, "/cache/cap_3.png")
         )
+        assertEquals(
+            "image/heic",
+            PortalOverlayController.inferMimeTypeWithoutIo(com.hyperhalo.core.PayloadType.IMAGE, "/cache/cap_4.heic")
+        )
+
+        // Un-transcoded animated WebP keeps webp container info until transcoded
+        val animWebpItem = com.hyperhalo.core.StashItem(
+            id = 3L,
+            kind = com.hyperhalo.core.StashItemKind.IMAGE,
+            imagePath = "/cache/stash_3.webp",
+            payloadType = com.hyperhalo.core.PayloadType.GIF,
+            mimeType = "image/webp"
+        )
+        val animWebpFmt = TransferStationController.inferFormatWithoutDiskIo(animWebpItem, java.io.File(animWebpItem.imagePath!!))
+        assertTrue(animWebpFmt.isAnimated)
+        assertEquals("webp", animWebpFmt.ext)
+        assertEquals("image/webp", animWebpFmt.mimeType)
+
+        // After prewarm transcodes WebP -> GIF, resolved format switches cleanly to image/gif
+        val preparedGif = com.hyperhalo.core.AnimatedMediaConverter.PreparedMedia(
+            file = java.io.File("/cache/portal_images/cap_100.gif"),
+            mimeType = "image/gif"
+        )
+        val resolvedFmt = TransferStationController.resolvePreparedImageFormat(animWebpFmt, preparedGif)
+        assertTrue(resolvedFmt.isAnimated)
+        assertEquals("gif", resolvedFmt.ext)
+        assertEquals("image/gif", resolvedFmt.mimeType)
     }
 
     @Test

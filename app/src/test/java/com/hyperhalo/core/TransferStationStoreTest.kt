@@ -277,4 +277,86 @@ class TransferStationStoreTest {
         assertFalse(newer1.exists())
         assertFalse(newer2.exists())
     }
+
+    @Test
+    fun decideImageDedup_upgradesStaticToAnimatedOrLiveAndNeverCollapsesTwoAnimatedMedia() {
+        val fpA = ImageDeduplicator.ImageFingerprint(byteHashHex = "aaaa", dHash = 0x12345678L)
+        val fpB = ImageDeduplicator.ImageFingerprint(byteHashHex = "bbbb", dHash = 0x12345678L) // same frame-0 dHash, different bytes
+        val fpFar = ImageDeduplicator.ImageFingerprint(byteHashHex = "cccc", dHash = 0x7FFF_0000_FFFFL)
+
+        // Exact same bytes -> always DUPLICATE
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.DUPLICATE,
+            TransferStationStore.decideImageDedup(PayloadType.GIF, PayloadType.GIF, fpA, fpA)
+        )
+        // Static -> GIF / LIVE_PHOTO with matching frame-0 -> UPGRADE_EXISTING
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.UPGRADE_EXISTING,
+            TransferStationStore.decideImageDedup(PayloadType.IMAGE, PayloadType.GIF, fpA, fpB)
+        )
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.UPGRADE_EXISTING,
+            TransferStationStore.decideImageDedup(PayloadType.IMAGE, PayloadType.LIVE_PHOTO, fpA, fpB)
+        )
+        // Two different GIFs or Live Photos sharing a frame-0 -> DISTINCT (do not drop)
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.DISTINCT,
+            TransferStationStore.decideImageDedup(PayloadType.GIF, PayloadType.GIF, fpA, fpB)
+        )
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.DISTINCT,
+            TransferStationStore.decideImageDedup(PayloadType.LIVE_PHOTO, PayloadType.LIVE_PHOTO, fpA, fpB)
+        )
+        // Thumbnail -> sharper original static (>= 1.35x size) -> UPGRADE_EXISTING
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.UPGRADE_EXISTING,
+            TransferStationStore.decideImageDedup(
+                PayloadType.IMAGE,
+                PayloadType.IMAGE,
+                fpA,
+                fpB,
+                existingBytes = 50_000L,
+                incomingBytes = 120_000L
+            )
+        )
+        // Comparable static image -> DUPLICATE
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.DUPLICATE,
+            TransferStationStore.decideImageDedup(
+                PayloadType.IMAGE,
+                PayloadType.IMAGE,
+                fpA,
+                fpB,
+                existingBytes = 100_000L,
+                incomingBytes = 105_000L
+            )
+        )
+        // Unrelated image -> DISTINCT
+        assertEquals(
+            TransferStationStore.ImageDedupDecision.DISTINCT,
+            TransferStationStore.decideImageDedup(PayloadType.IMAGE, PayloadType.IMAGE, fpA, fpFar)
+        )
+    }
+
+    @Test
+    fun addTextWithStatus_preservesLinkPayloadTypeAndReportsRapidDuplicate() {
+        val (first, firstDup) = TransferStationStore.addTextWithStatus(
+            text = "https://github.com/SednaMi/HyperHalo",
+            sourcePackage = "com.android.chrome",
+            nowMs = 1_000L,
+            payloadType = PayloadType.LINK
+        )
+        assertNotNull(first)
+        assertFalse(firstDup)
+        assertEquals(PayloadType.LINK, first!!.payloadType)
+
+        val (second, secondDup) = TransferStationStore.addTextWithStatus(
+            text = "https://github.com/SednaMi/HyperHalo",
+            sourcePackage = "com.android.chrome",
+            nowMs = 1_200L,
+            payloadType = PayloadType.LINK
+        )
+        assertEquals(first.id, second?.id)
+        assertTrue(secondDup)
+    }
 }

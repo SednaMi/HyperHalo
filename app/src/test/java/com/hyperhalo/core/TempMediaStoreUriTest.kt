@@ -99,4 +99,38 @@ class TempMediaStoreUriTest {
         )
         assertNull(pickPrimaryShareActivity("com.empty", emptyList()))
     }
+
+    @Test
+    fun buildMediaStoreShareDisplayNamePreservesMvimgPrefixForLivePhotos() {
+        assertEquals(
+            "MVIMG_share_1700000000_5.jpg",
+            HyperFreeformLauncher.buildMediaStoreShareDisplayName(1700000000L, 5L, "jpg", isLivePhoto = true)
+        )
+        assertEquals(
+            "HyperHalo_share_1700000000_6.gif",
+            HyperFreeformLauncher.buildMediaStoreShareDisplayName(1700000000L, 6L, "GIF", isLivePhoto = false)
+        )
+    }
+
+    @Test
+    fun shouldForceStaticJpegForShareProtectsLiveAndGifWhileConvertingIncompatibleStatics() {
+        val staticWebp = GallerySaver.ImageFormat("webp", "image/webp", isAnimated = false)
+        val animWebp = GallerySaver.ImageFormat("webp", "image/webp", isAnimated = true)
+        val heic = GallerySaver.ImageFormat("heic", "image/heic", isAnimated = false)
+        val liveJpg = GallerySaver.ImageFormat("jpg", "image/jpeg", isAnimated = false, isLivePhoto = true)
+        val staticPng = GallerySaver.ImageFormat("png", "image/png", isAnimated = false)
+
+        // Single & multi incompatible statics to WeChat/QQ/TIM transcode to JPEG
+        assertTrue(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.mm", staticWebp, PayloadType.IMAGE, isMultiImage = false))
+        assertTrue(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.mobileqq", heic, PayloadType.IMAGE, isMultiImage = false))
+        assertTrue(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.tim", heic, PayloadType.IMAGE, isMultiImage = true))
+
+        // Animated WebP, GIF, and Live Photos are NEVER flattened to static JPEG
+        assertFalse(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.mm", animWebp, PayloadType.GIF, isMultiImage = true))
+        assertFalse(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.mm", liveJpg, PayloadType.LIVE_PHOTO, isMultiImage = true))
+        assertFalse(HyperFreeformLauncher.shouldForceStaticJpegForShare("com.tencent.mobileqq", staticPng, PayloadType.IMAGE, isMultiImage = true))
+
+        // Non-strict targets keep original format
+        assertFalse(HyperFreeformLauncher.shouldForceStaticJpegForShare("org.telegram.messenger", staticWebp, PayloadType.IMAGE, isMultiImage = false))
+    }
 }

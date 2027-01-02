@@ -104,4 +104,78 @@ class GallerySaverTest {
             plainFile.delete()
         }
     }
+
+    @Test
+    fun `detects HEIC AVIF BMP and APNG formats and ignores VVC`() {
+        fun ftypHeader(brand: String): ByteArray {
+            val out = ByteArray(24)
+            out[3] = 24
+            "ftyp$brand\u0000\u0000\u0000\u0000$brand".toByteArray(Charsets.US_ASCII).copyInto(out, 4)
+            return out
+        }
+
+        val heic = GallerySaver.detectImageFormat(ftypHeader("heic"))
+        assertEquals("heic", heic.ext)
+        assertEquals("image/heic", heic.mimeType)
+        assertFalse(heic.isAnimated)
+
+        val avif = GallerySaver.detectImageFormat(ftypHeader("avif"))
+        assertEquals("avif", avif.ext)
+        assertEquals("image/avif", avif.mimeType)
+        assertFalse(avif.isAnimated)
+
+        val avis = GallerySaver.detectImageFormat(ftypHeader("avis"))
+        assertEquals("avif", avis.ext)
+        assertEquals("image/avif", avis.mimeType)
+        assertTrue(avis.isAnimated)
+
+        val msf1 = GallerySaver.detectImageFormat(ftypHeader("msf1"))
+        assertEquals("heic", msf1.ext)
+        assertEquals("image/heif", msf1.mimeType)
+        assertTrue(msf1.isAnimated)
+
+        val vvcFallback = GallerySaver.detectImageFormat(ftypHeader("vvic"), fallbackExt = "jpg")
+        assertEquals("jpg", vvcFallback.ext)
+        assertFalse(vvcFallback.isAnimated)
+
+        val bmp = GallerySaver.detectImageFormat(byteArrayOf('B'.code.toByte(), 'M'.code.toByte(), 0, 0))
+        assertEquals("bmp", bmp.ext)
+        assertEquals("image/bmp", bmp.mimeType)
+        assertFalse(bmp.isAnimated)
+
+        // APNG with >512B leading iCCP chunk still detected by detectFileFormat
+        val apngOut = java.io.ByteArrayOutputStream()
+        apngOut.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        ApngFrameExtractor.writeChunk(apngOut, "IHDR", ByteArray(13), 0, 13)
+        ApngFrameExtractor.writeChunk(apngOut, "iCCP", ByteArray(1024) { 1 }, 0, 1024)
+        ApngFrameExtractor.writeChunk(apngOut, "acTL", byteArrayOf(0, 0, 0, 2, 0, 0, 0, 0), 0, 8)
+        ApngFrameExtractor.writeChunk(apngOut, "IDAT", byteArrayOf(1, 2), 0, 2)
+        ApngFrameExtractor.writeChunk(apngOut, "IEND", ByteArray(0), 0, 0)
+        val apngFile = File.createTempFile("apng_test_", ".png")
+        try {
+            apngFile.writeBytes(apngOut.toByteArray())
+            val fmt = GallerySaver.detectFileFormat(apngFile)
+            assertEquals("png", fmt.ext)
+            assertEquals("image/png", fmt.mimeType)
+            assertTrue(fmt.isAnimated)
+        } finally {
+            apngFile.delete()
+        }
+    }
+
+    @Test
+    fun `formatBatchSaveToast summarizes single batch and partial failures cleanly`() {
+        assertEquals("实况图已保存到相册", GallerySaver.formatBatchSaveToast(1, 1, 1, 0, 0))
+        assertEquals("动图已保存到相册", GallerySaver.formatBatchSaveToast(1, 1, 0, 1, 0))
+        assertEquals("图片已保存到相册", GallerySaver.formatBatchSaveToast(1, 1, 0, 0, 0))
+        assertEquals("已保存 3 张图片到相册", GallerySaver.formatBatchSaveToast(3, 3, 0, 0, 0))
+        assertEquals("已保存 2 张实况图到相册", GallerySaver.formatBatchSaveToast(2, 2, 2, 0, 0))
+        assertEquals("已保存 2 张动图到相册", GallerySaver.formatBatchSaveToast(2, 2, 0, 2, 0))
+        assertEquals(
+            "已保存 4 张图片到相册（含 1 张实况图、1 张动图）",
+            GallerySaver.formatBatchSaveToast(4, 4, 1, 1, 0)
+        )
+        assertEquals("已保存 2 张到相册，1 张失败", GallerySaver.formatBatchSaveToast(3, 2, 0, 0, 1))
+        assertEquals("保存相册失败：IO", GallerySaver.formatBatchSaveToast(2, 0, 0, 0, 2, "IO"))
+    }
 }

@@ -2,10 +2,15 @@ package com.hyperhalo.core
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Movie
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -173,7 +178,14 @@ object AnimatedMediaConverter {
             return PreparedMedia(file = targetFile, mimeType = "image/gif")
         }
 
-        val needsGifTranscode = format.isAnimated &&
+        val effectiveAnimated = format.isAnimated || (
+            !onMainThread &&
+                allowBlockingTranscode &&
+                format.ext == "png" &&
+                (payloadType == PayloadType.GIF || targetPkg in GIF_STRICT_PACKAGES) &&
+                ApngFrameExtractor.isApngFile(sourceFile)
+            )
+        val needsGifTranscode = effectiveAnimated &&
             (format.ext == "webp" || format.ext == "apng" || format.ext == "png") &&
             (targetPkg in GIF_STRICT_PACKAGES || payloadType == PayloadType.GIF)
 
@@ -193,7 +205,7 @@ object AnimatedMediaConverter {
                     null
                 }
             }.onFailure { err ->
-                Log.w(TAG, "Animated WebP -> GIF transcode failed: ${err.message}")
+                Log.w(TAG, "Animated media -> GIF transcode failed: ${err.message}")
             }.getOrNull()
 
             if (transcoded != null) {
@@ -255,6 +267,10 @@ object AnimatedMediaConverter {
 
     private fun transcodeAnimatedWebpToGif(sourceFile: File): ByteArray? {
         if (!sourceFile.exists() || sourceFile.length() < 16L) return null
+        // 0. Deterministic APNG chunk decoder (Android Movie & ImageDecoder do not animate APNG files)
+        if (ApngFrameExtractor.isApngFile(sourceFile)) {
+            decodeViaApng(sourceFile)?.let { return it }
+        }
         // 1. Try Movie frame sampling first (deterministic timestamps, zero wall-clock wait)
         decodeViaMovie(sourceFile)?.let { return it }
         // 2. Fallback to API 28+ ImageDecoder AnimatedImageDrawable frame sampling
@@ -262,6 +278,86 @@ object AnimatedMediaConverter {
             decodeViaAnimatedImageDrawable(sourceFile)?.let { return it }
         }
         return null
+    }
+
+    private fun decodeViaApng(sourceFile: File): ByteArray? {
+        val rawBytes = runCatching { sourceFile.readBytes() }.getOrNull() ?: return null
+        val parsed = ApngFrameExtractor.parseFrames(rawBytes, maxFrames = MAX_TRANSCODE_FRAMES) ?: return null
+        val canvasW = parsed.canvasWidth
+        val canvasH = parsed.canvasHeight
+        val (outW, outH) = computeScaledDimensions(canvasW, canvasH, MAX_TRANSCODE_SIDE)
+        val scaleNeeded = outW != canvasW || outH != canvasH
+        val pixelCount = outW * outH
+
+        val compositeBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        val compositeCanvas = Canvas(compositeBmp)
+        val scaledBmp = if (scaleNeeded) Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888) else null
+        val scaledCanvas = scaledBmp?.let { Canvas(it) }
+        val scaledDstRect = Rect(0, 0, outW, outH)
+        val srcPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+        val clearPaint = Paint().apply {
+            color = Color.TRANSPARENT
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        }
+        val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val frames = ArrayList<Gif89Encoder.Frame>(parsed.frames.size)
+        var prevSnapshot: IntArray? = null
+
+        try {
+            for (spec in parsed.frames) {
+                val frameBmp = BitmapFactory.decodeByteArray(spec.pngBytes, 0, spec.pngBytes.size)
+                    ?: continue
+                val restoreRect = Rect(
+                    spec.xOffset,
+                    spec.yOffset,
+                    spec.xOffset + spec.width,
+                    spec.yOffset + spec.height
+                )
+                val savedBeforeDraw: IntArray? = if (spec.disposeOp == ApngFrameExtractor.DISPOSE_OP_PREVIOUS) {
+                    val buf = prevSnapshot ?: IntArray(canvasW * canvasH).also { prevSnapshot = it }
+                    compositeBmp.getPixels(buf, 0, canvasW, 0, 0, canvasW, canvasH)
+                    buf.copyOf()
+                } else {
+                    null
+                }
+                try {
+                    if (spec.blendOp == ApngFrameExtractor.BLEND_OP_SOURCE) {
+                        compositeCanvas.drawBitmap(frameBmp, spec.xOffset.toFloat(), spec.yOffset.toFloat(), srcPaint)
+                    } else {
+                        compositeCanvas.drawBitmap(frameBmp, spec.xOffset.toFloat(), spec.yOffset.toFloat(), null)
+                    }
+                } finally {
+                    if (!frameBmp.isRecycled) frameBmp.recycle()
+                }
+
+                val pixels = IntArray(pixelCount)
+                if (scaledBmp != null && scaledCanvas != null) {
+                    scaledBmp.eraseColor(Color.TRANSPARENT)
+                    scaledCanvas.drawBitmap(compositeBmp, null, scaledDstRect, filterPaint)
+                    scaledBmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                } else {
+                    compositeBmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                }
+                frames += Gif89Encoder.Frame(pixels, outW, outH, spec.delayMs)
+
+                when (spec.disposeOp) {
+                    ApngFrameExtractor.DISPOSE_OP_BACKGROUND -> {
+                        compositeCanvas.drawRect(restoreRect, clearPaint)
+                    }
+                    ApngFrameExtractor.DISPOSE_OP_PREVIOUS -> {
+                        if (savedBeforeDraw != null) {
+                            compositeBmp.setPixels(savedBeforeDraw, 0, canvasW, 0, 0, canvasW, canvasH)
+                        }
+                    }
+                }
+            }
+            if (frames.size < 2) return null
+            val encoded = Gif89Encoder.encode(frames, loopCount = parsed.loopCount)
+            return encoded.takeIf { it.size >= 32 }
+        } finally {
+            if (!compositeBmp.isRecycled) compositeBmp.recycle()
+            if (scaledBmp != null && !scaledBmp.isRecycled) scaledBmp.recycle()
+        }
     }
 
     @Suppress("DEPRECATION")

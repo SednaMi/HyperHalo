@@ -588,4 +588,64 @@ class IntentRouterTest {
         assertTrue("Expected sf_express rule, got $ids", "sf_express" in ids)
         assertTrue("Expected wechat rule for mini-program, got $ids", "wechat" in ids)
     }
+
+    @Test
+    fun payloadTypeLink_keepsPinnedUtilitiesAndRoutesLikeText() {
+        val linkPayload = PortalPayload(type = PayloadType.LINK, text = "https://youtu.be/dQw4w9WgXcQ")
+        assertTrue(linkPayload.isTextLike)
+        assertFalse(linkPayload.isMediaType)
+        assertEquals(listOf("bigbang", "copy"), IntentRouter.pinnedUtilityMatches(linkPayload).map { it.rule.id })
+
+        val matches = IntentRouter.matchLocal(linkPayload)
+        assertEquals("browser", matches.first().rule.id)
+        assertEquals("https://youtu.be/dQw4w9WgXcQ", UrlExtractor.extractFirstUrl("看看这个 youtu.be/dQw4w9WgXcQ"))
+        assertEquals("https://bit.ly/3abcXYZ", UrlExtractor.extractFirstUrl("短链 bit.ly/3abcXYZ"))
+    }
+
+    @Test
+    fun matchBatch_mixedMiniProgramAndImagePreservesWeChatTopPriority() {
+        val installed = setOf("com.tencent.mm", "com.miui.notes", "com.google.android.apps.bard")
+        val items = listOf(
+            StashItem(
+                id = 1L,
+                kind = StashItemKind.TEXT,
+                text = "#小程序://滴滴出行/30CaSJ3X8Lnz4Db",
+                payloadType = PayloadType.TEXT
+            ),
+            StashItem(
+                id = 2L,
+                kind = StashItemKind.IMAGE,
+                imagePath = "/tmp/pic.jpg",
+                payloadType = PayloadType.IMAGE,
+                mimeType = "image/jpeg"
+            )
+        )
+        val matches = IntentRouter.matchBatch(items, installedPackages = installed, onlyInstalled = true)
+        assertEquals("wechat", matches.first().rule.id)
+        assertTrue(matches.any { it.rule.id == "gallery" })
+    }
+
+    @Test
+    fun shareReceiveActivityHelpersResolveFallbackTextAndLinkType() {
+        assertEquals(
+            "主正文",
+            com.hyperhalo.ui.ShareReceiveActivity.resolveSharedText("主正文", "标题", "剪贴板")
+        )
+        assertEquals(
+            "剪贴板文本",
+            com.hyperhalo.ui.ShareReceiveActivity.resolveSharedText("  ", "标题", "剪贴板文本")
+        )
+        assertEquals(
+            "仅标题",
+            com.hyperhalo.ui.ShareReceiveActivity.resolveSharedText(null, "仅标题", null)
+        )
+        assertEquals(
+            PayloadType.LINK,
+            com.hyperhalo.ui.ShareReceiveActivity.resolveTextPayloadType("https://github.com/SednaMi/HyperHalo")
+        )
+        assertEquals(
+            PayloadType.TEXT,
+            com.hyperhalo.ui.ShareReceiveActivity.resolveTextPayloadType("这是一段带链接的说明 https://github.com")
+        )
+    }
 }

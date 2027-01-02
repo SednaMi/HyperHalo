@@ -13,6 +13,7 @@ import com.hyperhalo.core.PortalPrefs
 import com.hyperhalo.core.PortalSide
 import com.hyperhalo.core.TransferStationStore
 import com.hyperhalo.core.SystemToastHelper
+import com.hyperhalo.core.UrlExtractor
 import com.hyperhalo.overlay.PortalOverlayService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,24 @@ class ShareReceiveActivity : Activity() {
     companion object {
         private const val MAX_SHARED_FILE_BYTES = 32L * 1024L * 1024L
         private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        internal fun resolveSharedText(
+            extraText: String?,
+            extraSubject: String?,
+            clipText: String?
+        ): String {
+            val primary = extraText?.trim().orEmpty()
+            if (primary.isNotEmpty()) return primary
+            val fromClip = clipText?.trim().orEmpty()
+            if (fromClip.isNotEmpty()) return fromClip
+            return extraSubject?.trim().orEmpty()
+        }
+
+        internal fun resolveTextPayloadType(text: String): PayloadType {
+            val clean = text.trim()
+            if (clean.isEmpty()) return PayloadType.TEXT
+            return if (UrlExtractor.resolveDirectUrl(clean) != null) PayloadType.LINK else PayloadType.TEXT
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,6 +59,7 @@ class ShareReceiveActivity : Activity() {
         val settings = PortalPrefs.settings.value
         val incoming = intent
 
+        var keepAliveForAsyncRead = false
         if (incoming != null && settings.moduleEnabled) {
             val action = incoming.action
             val mimeType = incoming.type.orEmpty().lowercase()
@@ -50,39 +70,54 @@ class ShareReceiveActivity : Activity() {
                 "LEFT" -> PortalSide.LEFT
                 else -> PortalSide.RIGHT
             }
+            val clipText = runCatching {
+                incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+            }.getOrNull()
+            val sharedText = resolveSharedText(
+                extraText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+                extraSubject = incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString(),
+                clipText = clipText
+            )
 
             when (action) {
                 Intent.ACTION_SEND -> {
                     val streamUri = readSingleStreamUri(incoming)
-                    val sharedText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                     if (streamUri != null && (mimeType.startsWith("image/") || mimeType == "*/*" || mimeType.isBlank())) {
+                        // Hold the Activity alive until URI stream copy completes so Android 14+
+                        // does not revoke temporary FLAG_GRANT_READ_URI_PERMISSION mid-read.
+                        keepAliveForAsyncRead = true
                         ioScope.launch {
-                            val copied = copyUriToCaptureFile(appCtx, streamUri)
-                            withContext(Dispatchers.Main) {
-                                if (copied != null) {
-                                    val (file, payloadType) = copied
-                                    PortalOverlayService.openFromBridge(
-                                        appCtx,
-                                        PortalPayload(
-                                            type = payloadType,
-                                            text = sharedText.take(8192),
-                                            imagePath = file.absolutePath,
-                                            sourcePackage = callerPkg,
-                                            preferredSide = preferredSide,
-                                            requireCharge = false
+                            try {
+                                val copied = copyUriToCaptureFile(appCtx, streamUri, deferPrune = false)
+                                withContext(Dispatchers.Main) {
+                                    if (copied != null) {
+                                        val (file, payloadType) = copied
+                                        PortalOverlayService.openFromBridge(
+                                            appCtx,
+                                            PortalPayload(
+                                                type = payloadType,
+                                                text = sharedText.take(8192),
+                                                imagePath = file.absolutePath,
+                                                sourcePackage = callerPkg,
+                                                preferredSide = preferredSide,
+                                                requireCharge = false
+                                            )
                                         )
-                                    )
-                                } else {
-                                    SystemToastHelper.show(appCtx, "无法读取分享的图片")
+                                    } else {
+                                        SystemToastHelper.show(appCtx, "无法读取分享的图片")
+                                    }
                                 }
+                            } finally {
+                                withContext(Dispatchers.Main) { finishSilently() }
                             }
                         }
                     } else if (sharedText.isNotBlank()) {
+                        val trimmedText = sharedText.take(8192)
                         PortalOverlayService.openFromBridge(
                             appCtx,
                             PortalPayload(
-                                type = PayloadType.TEXT,
-                                text = sharedText.take(8192),
+                                type = resolveTextPayloadType(trimmedText),
+                                text = trimmedText,
                                 sourcePackage = callerPkg,
                                 preferredSide = preferredSide,
                                 requireCharge = false
@@ -93,48 +128,127 @@ class ShareReceiveActivity : Activity() {
 
                 Intent.ACTION_SEND_MULTIPLE -> {
                     val uris = readMultipleStreamUris(incoming)
+                    val extraTexts = readMultipleTexts(incoming)
                     if (uris.isNotEmpty()) {
+                        keepAliveForAsyncRead = true
                         ioScope.launch {
-                            var addedCount = 0
-                            var dupCount = 0
-                            for (uri in uris.take(20)) {
-                                val copied = copyUriToCaptureFile(appCtx, uri) ?: continue
-                                val (file, payloadType) = copied
-                                val (item, isDup) = TransferStationStore.addFromPayloadWithStatus(
-                                    appCtx,
-                                    PortalPayload(
-                                        type = payloadType,
-                                        text = "",
-                                        imagePath = file.absolutePath,
-                                        sourcePackage = callerPkg,
-                                        preferredSide = preferredSide
-                                    )
-                                )
-                                if (isDup) {
-                                    dupCount++
-                                } else if (item != null) {
-                                    addedCount++
+                            val pinnedPaths = ArrayList<String>(uris.size.coerceAtMost(20))
+                            try {
+                                val limited = uris.take(20)
+                                if (limited.size == 1) {
+                                    val copied = copyUriToCaptureFile(appCtx, limited[0], deferPrune = false)
+                                    withContext(Dispatchers.Main) {
+                                        if (copied != null) {
+                                            val (file, payloadType) = copied
+                                            PortalOverlayService.openFromBridge(
+                                                appCtx,
+                                                PortalPayload(
+                                                    type = payloadType,
+                                                    text = sharedText.take(8192),
+                                                    imagePath = file.absolutePath,
+                                                    sourcePackage = callerPkg,
+                                                    preferredSide = preferredSide,
+                                                    requireCharge = false
+                                                )
+                                            )
+                                        } else {
+                                            SystemToastHelper.show(appCtx, "无法读取分享的图片")
+                                        }
+                                    }
+                                } else {
+                                    var addedCount = 0
+                                    var dupCount = 0
+                                    for (uri in limited) {
+                                        val copied = copyUriToCaptureFile(appCtx, uri, deferPrune = true) ?: continue
+                                        val (file, payloadType) = copied
+                                        pinnedPaths += file.absolutePath
+                                        PortalBridgeProvider.retainActiveCapturePaths(listOf(file.absolutePath))
+                                        val (item, isDup) = TransferStationStore.addFromPayloadWithStatus(
+                                            appCtx,
+                                            PortalPayload(
+                                                type = payloadType,
+                                                text = "",
+                                                imagePath = file.absolutePath,
+                                                sourcePackage = callerPkg,
+                                                preferredSide = preferredSide
+                                            )
+                                        )
+                                        if (isDup) {
+                                            dupCount++
+                                        } else if (item != null) {
+                                            addedCount++
+                                        }
+                                    }
+                                    if (sharedText.isNotBlank()) {
+                                        val trimmedText = sharedText.take(8192)
+                                        val (textItem, textDup) = TransferStationStore.addTextWithStatus(
+                                            text = trimmedText,
+                                            sourcePackage = callerPkg,
+                                            payloadType = resolveTextPayloadType(trimmedText)
+                                        )
+                                        if (textDup) dupCount++ else if (textItem != null) addedCount++
+                                    }
+                                    PortalBridgeProvider.pruneOldCapturesAsync(PortalBridgeProvider.captureDir(appCtx))
+                                    withContext(Dispatchers.Main) {
+                                        when {
+                                            addedCount > 0 -> SystemToastHelper.show(appCtx, "已存入中转站（新增 $addedCount 项）")
+                                            dupCount > 0 -> SystemToastHelper.show(appCtx, "中转站已存在相同内容")
+                                            else -> SystemToastHelper.show(appCtx, "无法读取分享的图片")
+                                        }
+                                    }
                                 }
-                            }
-                            withContext(Dispatchers.Main) {
-                                when {
-                                    addedCount > 0 -> SystemToastHelper.show(appCtx, "已存入中转站（新增 $addedCount 项）")
-                                    dupCount > 0 -> SystemToastHelper.show(appCtx, "已在缓存中")
-                                    else -> SystemToastHelper.show(appCtx, "无法读取分享的图片")
+                            } finally {
+                                if (pinnedPaths.isNotEmpty()) {
+                                    PortalBridgeProvider.releaseActiveCapturePaths(pinnedPaths)
                                 }
+                                withContext(Dispatchers.Main) { finishSilently() }
                             }
+                        }
+                    } else if (extraTexts.isNotEmpty()) {
+                        var addedCount = 0
+                        for (entry in extraTexts.take(20)) {
+                            val trimmed = entry.trim().take(8192)
+                            if (trimmed.isEmpty()) continue
+                            val (item, isDup) = TransferStationStore.addTextWithStatus(
+                                text = trimmed,
+                                sourcePackage = callerPkg,
+                                payloadType = resolveTextPayloadType(trimmed)
+                            )
+                            if (item != null && !isDup) addedCount++
+                        }
+                        if (addedCount > 0) {
+                            SystemToastHelper.show(appCtx, "已存入中转站（新增 $addedCount 项）")
                         }
                     }
                 }
             }
         }
 
+        if (!keepAliveForAsyncRead) {
+            finishSilently()
+        }
+    }
+
+    private fun finishSilently() {
+        if (isFinishing || isDestroyed) return
         finish()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
         } else {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
+        }
+    }
+
+    private fun readMultipleTexts(intent: Intent): List<String> {
+        val list = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+        if (!list.isNullOrEmpty()) return list
+        val clip = intent.clipData ?: return emptyList()
+        return buildList {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.text?.toString()?.trim()?.takeIf(String::isNotEmpty)?.let { add(it) }
+            }
         }
     }
 
@@ -163,10 +277,16 @@ class ShareReceiveActivity : Activity() {
         }
     }
 
-    private fun copyUriToCaptureFile(appCtx: android.content.Context, uri: Uri): Pair<File, PayloadType>? {
+    private fun copyUriToCaptureFile(
+        appCtx: android.content.Context,
+        uri: Uri,
+        deferPrune: Boolean = false
+    ): Pair<File, PayloadType>? {
         return runCatching {
             val dir = PortalBridgeProvider.captureDir(appCtx)
-            PortalBridgeProvider.pruneOldCaptures(dir)
+            if (!deferPrune) {
+                PortalBridgeProvider.pruneOldCaptures(dir)
+            }
             val stamp = System.currentTimeMillis()
             val tempFile = File(dir, "share_tmp_${stamp}_${System.nanoTime()}.bin")
             var total = 0L

@@ -39,6 +39,11 @@ data class PortalPayload(
     val hasText: Boolean get() = text.isNotBlank()
     val hasImage: Boolean get() = !imagePath.isNullOrBlank()
     val isMixed: Boolean get() = hasText && hasImage
+    val isTextLike: Boolean get() = type == PayloadType.TEXT || type == PayloadType.LINK
+    val isMediaType: Boolean get() = type == PayloadType.IMAGE ||
+        type == PayloadType.SCREENSHOT ||
+        type == PayloadType.GIF ||
+        type == PayloadType.LIVE_PHOTO
 }
 
 @Serializable

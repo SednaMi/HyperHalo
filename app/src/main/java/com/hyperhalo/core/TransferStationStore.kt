@@ -366,21 +366,85 @@ object TransferStationStore {
         }
     }
 
-    fun findDuplicateImage(imagePath: String): StashItem? {
+    internal enum class ImageDedupDecision {
+        DISTINCT,
+        DUPLICATE,
+        UPGRADE_EXISTING
+    }
+
+    private fun mediaRichnessRank(type: PayloadType): Int = when (type) {
+        PayloadType.LIVE_PHOTO -> 3
+        PayloadType.GIF -> 2
+        else -> 1
+    }
+
+    internal fun decideImageDedup(
+        existingType: PayloadType,
+        incomingType: PayloadType,
+        existingFp: ImageDeduplicator.ImageFingerprint,
+        incomingFp: ImageDeduplicator.ImageFingerprint,
+        existingBytes: Long = 0L,
+        incomingBytes: Long = 0L
+    ): ImageDedupDecision {
+        if (!existingFp.byteHashHex.isNullOrBlank() && existingFp.byteHashHex == incomingFp.byteHashHex) {
+            return ImageDedupDecision.DUPLICATE
+        }
+        val ha = existingFp.dHash
+        val hb = incomingFp.dHash
+        if (ha == null || hb == null || ImageDeduplicator.hammingDistance(ha, hb) > ImageDeduplicator.DEFAULT_MAX_HAMMING_DISTANCE) {
+            return ImageDedupDecision.DISTINCT
+        }
+        val existingRank = mediaRichnessRank(existingType)
+        val incomingRank = mediaRichnessRank(incomingType)
+        // Two different GIFs or Live Photos that happen to share an identical first frame must not collapse.
+        if (existingRank >= 2 && incomingRank >= 2) {
+            return ImageDedupDecision.DISTINCT
+        }
+        if (incomingRank > existingRank) {
+            return ImageDedupDecision.UPGRADE_EXISTING
+        }
+        // Static thumbnail -> much sharper original upgrade.
+        if (existingRank == 1 && incomingRank == 1 &&
+            existingBytes > 0L && incomingBytes > 0L &&
+            incomingBytes >= (existingBytes * 1.35).toLong()
+        ) {
+            return ImageDedupDecision.UPGRADE_EXISTING
+        }
+        return ImageDedupDecision.DUPLICATE
+    }
+
+    internal fun findMatchingImage(
+        imagePath: String,
+        incomingType: PayloadType
+    ): Pair<StashItem, ImageDedupDecision>? {
         val src = File(imagePath)
         if (!src.isFile || src.length() <= 0L) return null
         val incomingFp = ImageDeduplicator.computeForFile(src)
         if (incomingFp.byteHashHex == null && incomingFp.dHash == null) return null
+        val incomingLen = src.length()
         val snapshot = synchronized(lock) { backing.filter { it.kind == StashItemKind.IMAGE && !it.imagePath.isNullOrBlank() } }
         for (existing in snapshot) {
             val existingFile = File(existing.imagePath ?: continue)
             if (!existingFile.isFile || existingFile.length() <= 0L) continue
             val existingFp = ImageDeduplicator.computeForFile(existingFile)
-            if (ImageDeduplicator.isDuplicate(incomingFp, existingFp)) {
-                return existing
+            val decision = decideImageDedup(
+                existingType = existing.payloadType,
+                incomingType = incomingType,
+                existingFp = existingFp,
+                incomingFp = incomingFp,
+                existingBytes = existingFile.length(),
+                incomingBytes = incomingLen
+            )
+            if (decision != ImageDedupDecision.DISTINCT) {
+                return existing to decision
             }
         }
         return null
+    }
+
+    fun findDuplicateImage(imagePath: String): StashItem? {
+        val match = findMatchingImage(imagePath, PayloadType.IMAGE) ?: return null
+        return if (match.second == ImageDedupDecision.DUPLICATE) match.first else null
     }
 
     fun addFromPayload(context: Context, payload: PortalPayload): StashItem? =
@@ -400,34 +464,125 @@ object TransferStationStore {
         if (isImage) {
             val src = File(payload.imagePath!!)
             if (!src.exists() || src.length() <= 0L) return null to false
-            findDuplicateImage(src.absolutePath)?.let { existing ->
-                return existing to true
-            }
             val onMainThread = isMainThread()
             val format = if (onMainThread) {
                 inferInitialImageFormat(payload.type, src.name, src.extension)
             } else {
                 GallerySaver.detectFileFormat(src)
             }
-            val id = seq.getAndIncrement()
-            val nowMs = System.currentTimeMillis()
             val effectiveType = when {
                 format.isAnimated -> PayloadType.GIF
                 format.isLivePhoto -> PayloadType.LIVE_PHOTO
                 else -> payload.type
             }
-            val alreadyInStash = src.absolutePath.contains(STASH_DIR_NAME)
+            val incomingCaption = payload.text.trim()
+            val appCtx = context.applicationContext ?: context
+            findMatchingImage(src.absolutePath, effectiveType)?.let { (existing, decision) ->
+                if (decision == ImageDedupDecision.DUPLICATE) {
+                    if (incomingCaption.isNotBlank() && existing.text.isBlank()) {
+                        var updatedItem = existing
+                        var updatedSnapshot: List<StashItem>? = null
+                        synchronized(lock) {
+                            val idx = backing.indexOfFirst { it.id == existing.id }
+                            if (idx >= 0) {
+                                updatedItem = backing[idx].copy(text = incomingCaption)
+                                backing[idx] = updatedItem
+                                val nextSnapshot = backing.toList()
+                                updatedSnapshot = nextSnapshot
+                                enqueuePersistLocked(appCtx, nextSnapshot)
+                            }
+                        }
+                        updatedSnapshot?.let { notifyListeners(it) }
+                        return updatedItem to true
+                    }
+                    return existing to true
+                }
+                // Upgrade existing lower-quality / static stash item in-place.
+                val nowMs = System.currentTimeMillis()
+                val oldPath = existing.imagePath
+                val mergedCaption = incomingCaption.ifBlank { existing.text }
+                var upgradedItem = existing.copy(
+                    text = mergedCaption,
+                    imagePath = src.absolutePath,
+                    payloadType = effectiveType,
+                    mimeType = format.mimeType,
+                    sourcePackage = payload.sourcePackage.ifBlank { existing.sourcePackage }
+                )
+                var immediateSnapshot: List<StashItem>? = null
+                synchronized(lock) {
+                    val idx = backing.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) {
+                        backing[idx] = upgradedItem
+                        val nextSnapshot = backing.toList()
+                        immediateSnapshot = nextSnapshot
+                        enqueuePersistLocked(appCtx, nextSnapshot)
+                    }
+                }
+                val alreadyUnaliasedInStash = src.absolutePath.contains(STASH_DIR_NAME) &&
+                    synchronized(lock) { backing.count { it.imagePath == src.absolutePath } <= 1 }
+                if (!alreadyUnaliasedInStash) {
+                    runIoAsync {
+                        val detectedFormat = if (onMainThread) GallerySaver.detectFileFormat(src) else format
+                        val refinedType = when {
+                            detectedFormat.isAnimated -> PayloadType.GIF
+                            detectedFormat.isLivePhoto -> PayloadType.LIVE_PHOTO
+                            else -> effectiveType
+                        }
+                        val isLive = refinedType == PayloadType.LIVE_PHOTO ||
+                            detectedFormat.isLivePhoto ||
+                            src.name.startsWith("MVIMG_", ignoreCase = true)
+                        val dir = stashDir(appCtx)
+                        val dest = File(dir, buildStashImageFileName(existing.id, nowMs, detectedFormat.ext, isLive))
+                        if (!linkOrCopyFile(src, dest)) {
+                            runCatching { dest.delete() }
+                            return@runIoAsync
+                        }
+                        var updatedSnapshot: List<StashItem>? = null
+                        var keepDest = false
+                        synchronized(lock) {
+                            val idx = backing.indexOfFirst { it.id == existing.id }
+                            if (idx >= 0) {
+                                backing[idx] = backing[idx].copy(
+                                    imagePath = dest.absolutePath,
+                                    payloadType = refinedType,
+                                    mimeType = detectedFormat.mimeType
+                                )
+                                val nextSnapshot = backing.toList()
+                                updatedSnapshot = nextSnapshot
+                                enqueuePersistLocked(appCtx, nextSnapshot)
+                                keepDest = true
+                            }
+                        }
+                        if (!keepDest) {
+                            runCatching { dest.delete() }
+                        } else {
+                            if (!oldPath.isNullOrBlank() && oldPath != dest.absolutePath && oldPath.contains(STASH_DIR_NAME)) {
+                                runCatching { File(oldPath).delete() }
+                            }
+                            updatedSnapshot?.let { notifyListeners(it) }
+                        }
+                    }
+                } else if (!oldPath.isNullOrBlank() && oldPath != src.absolutePath && oldPath.contains(STASH_DIR_NAME)) {
+                    runIoAsync { runCatching { File(oldPath).delete() } }
+                }
+                immediateSnapshot?.let { notifyListeners(it) }
+                return upgradedItem to false
+            }
+
+            val id = seq.getAndIncrement()
+            val nowMs = System.currentTimeMillis()
+            val alreadyInStash = src.absolutePath.contains(STASH_DIR_NAME) &&
+                synchronized(lock) { backing.none { it.imagePath == src.absolutePath } }
             val item = StashItem(
                 id = id,
                 kind = StashItemKind.IMAGE,
-                text = payload.text.trim(),
+                text = incomingCaption,
                 imagePath = src.absolutePath,
                 payloadType = effectiveType,
                 mimeType = format.mimeType,
                 sourcePackage = payload.sourcePackage,
                 createdAtMs = nowMs
             )
-            val appCtx = context.applicationContext ?: context
             val snapshot: List<StashItem>
             synchronized(lock) {
                 backing.add(item)
@@ -509,16 +664,37 @@ object TransferStationStore {
             return item to false
         }
 
-        return addText(payload.text, payload.sourcePackage) to false
+        val textType = if (payload.type == PayloadType.LINK) PayloadType.LINK else PayloadType.TEXT
+        return addTextWithStatus(
+            text = payload.text,
+            sourcePackage = payload.sourcePackage,
+            payloadType = textType
+        )
     }
 
     fun addText(
         text: String,
         sourcePackage: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        payloadType: PayloadType = PayloadType.TEXT
     ): StashItem? {
+        val (item, isDup) = addTextWithStatus(
+            text = text,
+            sourcePackage = sourcePackage,
+            nowMs = nowMs,
+            payloadType = payloadType
+        )
+        return if (isDup) null else item
+    }
+
+    fun addTextWithStatus(
+        text: String,
+        sourcePackage: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        payloadType: PayloadType = PayloadType.TEXT
+    ): Pair<StashItem?, Boolean> {
         val clean = text.trim()
-        if (clean.isEmpty()) return null
+        if (clean.isEmpty()) return null to false
 
         val added: StashItem
         val snapshot: List<StashItem>
@@ -529,14 +705,15 @@ object TransferStationStore {
                 last.text == clean &&
                 (nowMs - last.createdAtMs) in 0L..DEDUP_WINDOW_MS
             ) {
-                return null
+                return last to true
             }
+            val effectiveType = if (payloadType == PayloadType.LINK) PayloadType.LINK else PayloadType.TEXT
             added = StashItem(
                 id = seq.getAndIncrement(),
                 kind = StashItemKind.TEXT,
                 text = clean,
                 imagePath = null,
-                payloadType = PayloadType.TEXT,
+                payloadType = effectiveType,
                 mimeType = "text/plain",
                 sourcePackage = sourcePackage,
                 createdAtMs = nowMs
@@ -550,7 +727,7 @@ object TransferStationStore {
             enqueuePersistLocked(appContextRef, snapshot, evicted)
         }
         notifyListeners(snapshot)
-        return added
+        return added to false
     }
 
     fun removeByIds(context: Context?, ids: Set<Long>) {
