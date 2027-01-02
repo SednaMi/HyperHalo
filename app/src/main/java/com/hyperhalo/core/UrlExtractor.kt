@@ -19,7 +19,7 @@ object UrlExtractor {
     )
 
     private const val TLD_ALTERNATION =
-        "com|cn|net|org|io|dev|app|me|tv|cc|co|ai|gg|top|xyz|vip|icu|info|edu|gov|hk|tw|jp|uk|de|fr|ru|kr"
+        "com|cn|net|org|io|dev|app|me|tv|cc|co|ai|gg|top|xyz|vip|icu|info|edu|gov|hk|tw|jp|uk|de|fr|ru|kr|be|ly|to|la|im|site|online|tech|cloud|pro|link|gl|page|wiki|blog|shop|store"
 
     private val URL_REGEX = Regex(
         """(?i)(https?:?//[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)|((?<![A-Za-z0-9_@/.])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:$TLD_ALTERNATION)(?::\d+)?(?:[/?#][A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))"""

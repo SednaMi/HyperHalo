@@ -76,7 +76,7 @@ class PortalBridgeProvider : ContentProvider() {
                 val requested = arg?.lowercase()
                 val isMvimg = requested == "mvimg"
                 val ext = when (requested) {
-                    "jpg", "png", "gif", "webp", "heic", "heif" -> requested
+                    "jpg", "png", "gif", "webp", "heic", "heif", "avif" -> requested
                     "mvimg" -> "jpg"
                     else -> "jpg"
                 }
@@ -805,7 +805,7 @@ class PortalBridgeProvider : ContentProvider() {
             incomingToken: String
         ): Boolean = !(pendingToken != null && incomingToken.isNotBlank() && pendingToken != incomingToken)
         private val TRUSTED_BRIDGE_PKGS = setOf("com.miui.contentextension", NativeSidebarGeometry.SECURITY_CENTER_PKG)
-        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr|capture|crop|mvimg|MVIMG)_\d+(?:_\d+)?\.(jpg|png|gif|webp|heic|heif)$""")
+        private val CAPTURE_NAME_REGEX = Regex("""^(cap|scr|capture|crop|mvimg|MVIMG)_\d+(?:_\d+)?\.(jpg|png|gif|webp|heic|heif|avif)$""")
         private val ALLOWED_WRITE_MODES = setOf("w", "wt")
         private val ALLOWED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heif", "heic", "avif")
         private val SHARED_MEDIA_PATH_REGEX = Regex(
@@ -825,6 +825,34 @@ class PortalBridgeProvider : ContentProvider() {
             }
         }
         private val captureOwners = ConcurrentHashMap<String, CaptureOwner>()
+        private val pinnedCaptureNames = ConcurrentHashMap<String, AtomicInteger>()
+
+        fun retainActiveCapturePaths(paths: Collection<String>) {
+            for (raw in paths) {
+                val name = raw.trim().takeIf { it.isNotEmpty() }?.let { File(it).name } ?: continue
+                if (name.isEmpty()) continue
+                pinnedCaptureNames.compute(name) { _, prev ->
+                    (prev ?: AtomicInteger(0)).apply { incrementAndGet() }
+                }
+            }
+        }
+
+        fun releaseActiveCapturePaths(paths: Collection<String>) {
+            for (raw in paths) {
+                val name = raw.trim().takeIf { it.isNotEmpty() }?.let { File(it).name } ?: continue
+                if (name.isEmpty()) continue
+                pinnedCaptureNames.computeIfPresent(name) { _, count ->
+                    if (count.decrementAndGet() <= 0) null else count
+                }
+            }
+        }
+
+        internal fun isCaptureFilePinned(filename: String): Boolean =
+            (pinnedCaptureNames[filename]?.get() ?: 0) > 0
+
+        internal fun clearPinnedCapturePathsForTest() {
+            pinnedCaptureNames.clear()
+        }
 
         private val hostMessengers = ConcurrentHashMap<String, Messenger>()
         @Volatile
@@ -1114,6 +1142,7 @@ class PortalBridgeProvider : ContentProvider() {
                 if (files.size > maxFiles) {
                     val now = System.currentTimeMillis()
                     files.drop(maxFiles).forEach { file ->
+                        if (isCaptureFilePinned(file.name)) return@forEach
                         if (now - file.lastModified() >= 10_000L) {
                             if (runCatching { file.delete() }.getOrDefault(false)) {
                                 captureOwners.remove(file.name)

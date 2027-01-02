@@ -272,7 +272,7 @@ object HyperFreeformLauncher {
             match.rule.packageName
         }
 
-        if (match.rule.id == "baidunetdisk" && payload.type == PayloadType.TEXT) {
+        if (match.rule.id == "baidunetdisk" && payload.isTextLike) {
             val cleanRules = PortalPrefs.getUrlCleanRules()
             val cleanUrl = UrlExtractor.extractFirstUrl(match.queryText, cleanRules)
                 ?: UrlExtractor.extractFirstUrl(payload.text, cleanRules)
@@ -316,6 +316,19 @@ object HyperFreeformLauncher {
             intent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
         }
 
+        val isImageSend = payload.hasImage && payload.isMediaType && match.rule.supportsImage
+        val fallbackImagePath = if (isImageSend) payload.imagePath else null
+        val fallbackImageType = payload.type
+        val fallbackCopyForAppLaunch = if (!skipAutoCopy && !isImageSend && textToCopy.isNotBlank()) {
+            if (shareCode != null && !intent.dataString.isNullOrBlank()) {
+                "${intent.dataString} 提取码：$shareCode"
+            } else {
+                intent.dataString?.takeIf { it.startsWith("http", ignoreCase = true) } ?: textToCopy
+            }
+        } else {
+            null
+        }
+
         val textToWrite = when {
             skipAutoCopy -> null
             shareCode != null -> shareCode
@@ -326,7 +339,16 @@ object HyperFreeformLauncher {
 
         if (textToWrite != null) {
             copyTextReliably(context, textToWrite) {
-                val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+                val launched = startWithFreeform(
+                    context = context,
+                    intent = intent,
+                    targetPackage = resolvedPackage,
+                    fallbackQuery = match.queryText,
+                    freeform = freeform,
+                    fallbackImagePath = fallbackImagePath,
+                    fallbackImageType = fallbackImageType,
+                    fallbackCopyText = fallbackCopyForAppLaunch
+                )
                 if (launched && shareCode != null) {
                     SystemToastHelper.show(context, "已打开链接，自动复制提取码：$shareCode")
                 }
@@ -335,7 +357,16 @@ object HyperFreeformLauncher {
             return true
         }
 
-        val launched = startWithFreeform(context, intent, resolvedPackage, match.queryText, freeform)
+        val launched = startWithFreeform(
+            context = context,
+            intent = intent,
+            targetPackage = resolvedPackage,
+            fallbackQuery = match.queryText,
+            freeform = freeform,
+            fallbackImagePath = fallbackImagePath,
+            fallbackImageType = fallbackImageType,
+            fallbackCopyText = fallbackCopyForAppLaunch
+        )
         onResult?.invoke(launched)
         return launched
     }
@@ -483,10 +514,7 @@ object HyperFreeformLauncher {
         val file = File(imagePath)
         if (!file.exists() || file.length() <= 0L) return false
         val appCtx = context.applicationContext ?: context
-        val format = GallerySaver.detectImageFormat(
-            GallerySaver.readFileHeader(file),
-            file.extension
-        )
+        val format = GallerySaver.detectFileFormat(file)
         val uriPair = prepareShareableUriWithLease(
             context = appCtx,
             file = file,
@@ -591,6 +619,43 @@ object HyperFreeformLauncher {
         return result.first to result.second
     }
 
+    private val COMPAT_STRICT_IMAGE_PACKAGES = setOf(
+        "com.tencent.mm",
+        "com.tencent.mobileqq",
+        "com.tencent.tim"
+    )
+    private val STATIC_INCOMPATIBLE_EXTS = setOf("webp", "heic", "heif", "avif")
+
+    internal fun shouldForceStaticJpegForShare(
+        targetPkg: String,
+        format: GallerySaver.ImageFormat,
+        payloadType: PayloadType,
+        isMultiImage: Boolean
+    ): Boolean {
+        if (payloadType == PayloadType.LIVE_PHOTO || format.isLivePhoto) return false
+        if (payloadType == PayloadType.GIF || format.isAnimated || format.ext.equals("gif", ignoreCase = true)) {
+            return false
+        }
+        if (targetPkg !in COMPAT_STRICT_IMAGE_PACKAGES) return false
+        val extLower = format.ext.lowercase()
+        if (extLower in STATIC_INCOMPATIBLE_EXTS) return true
+        return isMultiImage && extLower !in setOf("jpg", "jpeg", "png", "gif")
+    }
+
+    internal fun buildMediaStoreShareDisplayName(
+        nowMs: Long,
+        seq: Long,
+        ext: String,
+        isLivePhoto: Boolean
+    ): String {
+        return if (isLivePhoto) {
+            "MVIMG_share_${nowMs}_${seq}.jpg"
+        } else {
+            val safeExt = ext.lowercase().ifBlank { "jpg" }
+            "HyperHalo_share_${nowMs}_${seq}.$safeExt"
+        }
+    }
+
     fun prepareShareableUriWithLease(
         context: Context,
         file: File,
@@ -614,9 +679,16 @@ object HyperFreeformLauncher {
         var effectiveFile = prepared.file
         var effectiveMime = prepared.mimeType
         val extLower = effectiveFile.extension.lowercase()
-        val isStaticCompatExt = extLower in setOf("jpg", "jpeg", "png")
+        val isLiveFile = payloadType == PayloadType.LIVE_PHOTO ||
+            format.isLivePhoto ||
+            effectiveFile.name.startsWith("MVIMG_", ignoreCase = true)
+        val isAnimatedResult = format.isAnimated ||
+            payloadType == PayloadType.GIF ||
+            effectiveMime.equals("image/gif", ignoreCase = true) ||
+            extLower == "gif"
+        val isStaticCompatExt = extLower in setOf("jpg", "jpeg", "png", "gif")
 
-        if (forceJpegForCompatibility && !isStaticCompatExt && allowBlockingTranscode) {
+        if (forceJpegForCompatibility && !isStaticCompatExt && !isLiveFile && !isAnimatedResult && allowBlockingTranscode) {
             val jpegFile = transcodeToStaticJpeg(context, effectiveFile)
             if (jpegFile != null) {
                 effectiveFile = jpegFile
@@ -648,7 +720,8 @@ object HyperFreeformLauncher {
                 mimeType = effectiveMime,
                 ext = safeExt,
                 ttlMs = tempMediaTtlMs,
-                leasePurpose = leasePurpose
+                leasePurpose = leasePurpose,
+                isLivePhoto = isLiveFile
             )
             if (published != null) {
                 uri = published.first
@@ -659,9 +732,6 @@ object HyperFreeformLauncher {
             }
         }
         if (uri == null) {
-            val isLiveFile = payloadType == PayloadType.LIVE_PHOTO ||
-                format.isLivePhoto ||
-                effectiveFile.name.startsWith("MVIMG_", ignoreCase = true)
             // CRITICAL: Never expose a FileProvider URI backed directly by cacheDir/transfer_stash/
             // because TransferStationStore.removeByIds deletes stash_* files immediately after send/drop.
             if (effectiveFile.absolutePath.contains(TransferStationStore.STASH_DIR_NAME)) {
@@ -738,11 +808,13 @@ object HyperFreeformLauncher {
         mimeType: String,
         ext: String,
         ttlMs: Long,
-        leasePurpose: TempMediaLeaseManager.LeasePurpose = TempMediaLeaseManager.LeasePurpose.SHARE
+        leasePurpose: TempMediaLeaseManager.LeasePurpose = TempMediaLeaseManager.LeasePurpose.SHARE,
+        isLivePhoto: Boolean = false
     ): Pair<Uri, TempMediaLeaseManager.LeaseToken>? {
         val appCtx = context.applicationContext ?: context
         val resolver = appCtx.contentResolver
-        val cacheKey = computeFileFingerprint(file, mimeType)
+        val baseKey = computeFileFingerprint(file, mimeType)
+        val cacheKey = if (isLivePhoto) "$baseKey|mvimg" else baseKey
         val cachedHit = leaseManager.lookupCachedAndAcquire(
             cacheKey = cacheKey,
             purpose = leasePurpose,
@@ -758,7 +830,12 @@ object HyperFreeformLauncher {
         }
         val safeExt = ext.lowercase().ifBlank { "jpg" }
         val relPath = "${Environment.DIRECTORY_PICTURES}/$SHARED_MEDIA_SUBDIR"
-        val displayName = "HyperHalo_share_${System.currentTimeMillis()}_${shareStageSeq.incrementAndGet()}.$safeExt"
+        val displayName = buildMediaStoreShareDisplayName(
+            nowMs = System.currentTimeMillis(),
+            seq = shareStageSeq.incrementAndGet(),
+            ext = safeExt,
+            isLivePhoto = isLivePhoto
+        )
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, mimeType)
@@ -1275,19 +1352,13 @@ object HyperFreeformLauncher {
                 onComplete?.invoke(emptySet())
                 return false
             }
-            val remaining = java.util.concurrent.atomic.AtomicInteger(imageItems.size)
-            val savedIds = Collections.synchronizedSet(HashSet<Long>())
-            var startedAny = false
-            for (img in imageItems) {
-                val started = GallerySaver.saveToGallery(context, img.imagePath) { ok ->
-                    if (ok) savedIds.add(img.id)
-                    if (remaining.decrementAndGet() == 0) {
-                        onComplete?.invoke(savedIds.toSet())
-                    }
-                }
-                if (started) startedAny = true
+            return GallerySaver.saveBatchToGallery(
+                context = context,
+                imagePaths = imageItems.map { it.imagePath }
+            ) { savedIndices ->
+                val savedIds = savedIndices.mapNotNull { idx -> imageItems.getOrNull(idx)?.id }.toSet()
+                onComplete?.invoke(savedIds)
             }
-            return startedAny
         }
 
         if (match.rule.schemeTemplate == "action://copy_text" || match.rule.id == "copy") {
@@ -1681,7 +1752,7 @@ object HyperFreeformLauncher {
                 if (mergedText.isNotBlank()) {
                     val file = File(firstImg.imagePath!!)
                     val uriPair = if (file.exists() && file.length() > 0L) {
-                        val fmt = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+                        val fmt = GallerySaver.detectFileFormat(file)
                         prepareShareableUriWithLease(
                             context = context,
                             file = file,
@@ -1767,21 +1838,26 @@ object HyperFreeformLauncher {
         extraText: String,
         explicitActivityName: String? = null
     ): MultiImageShareResult? {
-        val needsStaticJpegMulti = imageItems.size > 1 &&
-            targetPkg in setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim")
+        val isMultiImage = imageItems.size > 1
         val uris = ArrayList<Uri>(imageItems.size)
         val includedIds = ArrayList<Long>(imageItems.size)
         val mimeTypes = mutableSetOf<String>()
         for (item in imageItems) {
             val file = item.imagePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L } ?: continue
-            val format = GallerySaver.detectImageFormat(GallerySaver.readFileHeader(file), file.extension)
+            val format = GallerySaver.detectFileFormat(file)
+            val forceCompat = shouldForceStaticJpegForShare(
+                targetPkg = targetPkg,
+                format = format,
+                payloadType = item.payloadType,
+                isMultiImage = isMultiImage
+            )
             val pair = prepareShareableUri(
                 context = context,
                 file = file,
                 format = format,
                 targetPkg = targetPkg,
                 payloadType = item.payloadType,
-                forceJpegForCompatibility = needsStaticJpegMulti
+                forceJpegForCompatibility = forceCompat
             ) ?: continue
             uris += pair.first
             includedIds += item.id
@@ -1812,11 +1888,12 @@ object HyperFreeformLauncher {
                 targetPkg.isNotBlank() &&
                 targetPkg != context.packageName
             if (useExplicit && applyExplicitOrPrimaryShareComponent(context, this, targetPkg, explicitActivityName)) {
-                if (targetPkg == "com.tencent.mm" &&
-                    explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI" &&
-                    extraText.isNotBlank()
-                ) {
-                    putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                if (targetPkg == "com.tencent.mm" && extraText.isNotBlank()) {
+                    if (explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI") {
+                        putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                    } else if (explicitActivityName == "com.tencent.mm.ui.tools.ShareToTimeLineUI") {
+                        putExtra("Kdescription", extraText)
+                    }
                 }
             } else if (targetPkg == "com.tencent.mm") {
                 if (extraText.isNotBlank()) {
@@ -1853,9 +1930,11 @@ object HyperFreeformLauncher {
                     targetPkg != context.packageName
                 if (useExplicit) {
                     type = if (targetPkg == "com.tencent.mm") "image/*" else mime
-                    if (targetPkg == "com.tencent.mm") {
-                        if (explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI" && extraText.isNotBlank()) {
+                    if (targetPkg == "com.tencent.mm" && extraText.isNotBlank()) {
+                        if (explicitActivityName == "com.tencent.mm.ui.tools.ShareImgUI") {
                             putExtra(EXTRA_WECHAT_SHARE_CAPTION, extraText)
+                        } else if (explicitActivityName == "com.tencent.mm.ui.tools.ShareToTimeLineUI") {
+                            putExtra("Kdescription", extraText)
                         }
                     } else if (extraText.isNotBlank() && !isQqFamily) {
                         putExtra(Intent.EXTRA_TEXT, extraText)
@@ -1988,7 +2067,10 @@ object HyperFreeformLauncher {
         intent: Intent,
         targetPackage: String,
         fallbackQuery: String,
-        freeform: Boolean
+        freeform: Boolean,
+        fallbackImagePath: String? = null,
+        fallbackImageType: PayloadType = PayloadType.IMAGE,
+        fallbackCopyText: String? = null
     ): Boolean {
         val streamAuthority = runCatching {
             @Suppress("DEPRECATION")
@@ -2049,18 +2131,29 @@ object HyperFreeformLauncher {
                 false
             }
             if (launchedNormal) return true
-            // Fallback 1: launch target app main activity directly (text is already in clipboard)
+            // Fallback 1: launch target app main activity directly (prepare clipboard so the app can still receive the content)
             val launchedMain = if (targetPackage.isNotBlank()) {
                 runCatching {
                     val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPackage)
                         ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     if (launchIntent != null) {
+                        val copiedImage = if (!fallbackImagePath.isNullOrBlank()) {
+                            copyImageReliably(context, fallbackImagePath, fallbackImageType)
+                        } else {
+                            false
+                        }
+                        if (!copiedImage && !fallbackCopyText.isNullOrBlank()) {
+                            copyTextReliably(context, fallbackCopyText)
+                        }
                         if (freeform) launchIntent.putExtra(EXTRA_HYPER_HALO_FREEFORM, true)
                         val options = if (freeform) createFreeformOptions(context, targetPackage) else null
                         if (options != null) {
                             context.startActivity(launchIntent, options.toBundle())
                         } else {
                             context.startActivity(launchIntent)
+                        }
+                        if (copiedImage) {
+                            SystemToastHelper.show(context, "该应用不支持直接发图，已复制图片并打开应用")
                         }
                         true
                     } else {
@@ -2130,16 +2223,20 @@ object HyperFreeformLauncher {
             val file = File(imagePath)
             if (file.exists()) {
                 val targetPkg = resolvedPackage
-                val format = GallerySaver.detectImageFormat(
-                    GallerySaver.readFileHeader(file),
-                    file.extension
+                val format = GallerySaver.detectFileFormat(file)
+                val forceCompat = shouldForceStaticJpegForShare(
+                    targetPkg = targetPkg,
+                    format = format,
+                    payloadType = payload.type,
+                    isMultiImage = false
                 )
                 val pair = prepareShareableUri(
                     context = context,
                     file = file,
                     format = format,
                     targetPkg = targetPkg,
-                    payloadType = payload.type
+                    payloadType = payload.type,
+                    forceJpegForCompatibility = forceCompat
                 )
                 if (pair != null) {
                     val (uri, mimeType) = pair
@@ -2157,11 +2254,12 @@ object HyperFreeformLauncher {
                             targetPkg.isNotBlank() &&
                             targetPkg != context.packageName
                         if (useExplicit && applyExplicitOrPrimaryShareComponent(context, this, targetPkg, explicitAct)) {
-                            if (targetPkg == "com.tencent.mm" &&
-                                explicitAct == "com.tencent.mm.ui.tools.ShareImgUI" &&
-                                captionText.isNotBlank()
-                            ) {
-                                putExtra(EXTRA_WECHAT_SHARE_CAPTION, captionText)
+                            if (targetPkg == "com.tencent.mm" && captionText.isNotBlank()) {
+                                if (explicitAct == "com.tencent.mm.ui.tools.ShareImgUI") {
+                                    putExtra(EXTRA_WECHAT_SHARE_CAPTION, captionText)
+                                } else if (explicitAct == "com.tencent.mm.ui.tools.ShareToTimeLineUI") {
+                                    putExtra("Kdescription", captionText)
+                                }
                             }
                         } else if (targetPkg == "com.tencent.mm") {
                             if (captionText.isNotBlank()) {
@@ -2182,7 +2280,7 @@ object HyperFreeformLauncher {
             }
         }
 
-        if (payload.type == PayloadType.TEXT &&
+        if (payload.isTextLike &&
             match.rule.activityName.isNullOrBlank() &&
             (match.rule.id == "wechat" || resolvedPackage == "com.tencent.mm")
         ) {

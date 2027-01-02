@@ -568,7 +568,9 @@ object IntentRouter {
      * Fixed bottom utility slots for both text and image ("bigbang", "copy").
      */
     fun pinnedUtilityMatches(payload: PortalPayload): List<RouteMatch> {
-        if (payload.type == PayloadType.TEXT) return pinnedTextMatches(payload)
+        if (payload.type == PayloadType.TEXT || (payload.type == PayloadType.LINK && !payload.hasImage)) {
+            return pinnedTextMatches(payload)
+        }
         if (!payload.hasImage) return emptyList()
         val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val byId = allRules().filter { it.enabled }.associateBy { it.id }
@@ -937,9 +939,14 @@ object IntentRouter {
         val firstSourcePkg = items.firstOrNull { it.sourcePackage.isNotBlank() }?.sourcePackage.orEmpty()
 
         if (!hasImage) {
+            val singleLinkType = if (items.size == 1 && items[0].payloadType == PayloadType.LINK) {
+                PayloadType.LINK
+            } else {
+                PayloadType.TEXT
+            }
             return matchLocal(
                 payload = PortalPayload(
-                    type = PayloadType.TEXT,
+                    type = singleLinkType,
                     text = mergedText,
                     sourcePackage = firstSourcePkg
                 ),
@@ -991,7 +998,8 @@ object IntentRouter {
 
         val highSignalTextReasons = setOf(
             "正则直达", "拨打电话", "存入通讯录", "网盘直达", "支付宝查快递",
-            "查快递", "识别到淘口令", "识别到京东口令", "打开网盘链接", "打开链接", "创建日程"
+            "查快递", "识别到淘口令", "识别到京东口令", "打开网盘链接", "打开链接",
+            "创建日程", "打开微信小程序"
         )
 
         data class BatchCandidate(
@@ -1016,7 +1024,9 @@ object IntentRouter {
 
         for (m in textMatches) {
             val isUninstalled = m.reason.endsWith("（未安装）")
-            val isHighSignal = !isUninstalled && m.reason in highSignalTextReasons
+            val isHighSignal = !isUninstalled && (
+                m.reason in highSignalTextReasons || m.reason.startsWith("打开小程序「")
+                )
             val isMultimodal = !isUninstalled && m.rule.supportsText && m.rule.supportsImage
             val tier = when {
                 isHighSignal -> 3

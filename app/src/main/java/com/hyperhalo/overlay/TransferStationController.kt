@@ -66,6 +66,7 @@ import com.hyperhalo.core.HyperMaterialHelper
 import com.hyperhalo.core.LiveBackdropLumaClient
 import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PayloadType
+import com.hyperhalo.core.PortalBridgeProvider
 import com.hyperhalo.core.PortalSide
 import com.hyperhalo.core.StashItem
 import com.hyperhalo.core.StashItemKind
@@ -155,6 +156,15 @@ internal class TransferStationController(
     private var dropConsumedByDock: Boolean = false
     private var activeDragSession: NativeDragSession? = null
     private var activeDragLeaseTokens: List<TempMediaLeaseManager.LeaseToken> = emptyList()
+    private var activeDragPinnedPaths: List<String> = emptyList()
+
+    private fun releaseActiveDragPinnedPaths() {
+        val pinned = activeDragPinnedPaths
+        if (pinned.isNotEmpty()) {
+            activeDragPinnedPaths = emptyList()
+            PortalBridgeProvider.releaseActiveCapturePaths(pinned)
+        }
+    }
     private var activeDragForegroundPkg: String = ""
     private var onPanelDismissAll: (() -> Unit)? = null
     private var onPrepareBeforeDrag: (() -> Unit)? = null
@@ -1380,6 +1390,7 @@ internal class TransferStationController(
 
     fun dismissPanelImmediate() {
         cancelNativeDragWatchdog()
+        releaseActiveDragPinnedPaths()
         pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingClearRunnable = null
         clearInProgress = false
@@ -1952,6 +1963,7 @@ internal class TransferStationController(
             cancelNativeDragWatchdog()
             nativeDragInFlight = false
             activeDragSession = null
+            releaseActiveDragPinnedPaths()
             if (activeDragLeaseTokens.isNotEmpty()) {
                 HyperFreeformLauncher.releaseTempMediaLeases(
                     appContext,
@@ -3938,6 +3950,7 @@ internal class TransferStationController(
 
     private fun handleNativeDragEnded(nativeResultAccepted: Boolean) {
         cancelNativeDragWatchdog()
+        releaseActiveDragPinnedPaths()
         val session = activeDragSession
         val consumedByDock = dropConsumedByDock
         val completeCallback = onNativeDragComplete
@@ -4022,6 +4035,7 @@ internal class TransferStationController(
 
         val uris = mutableListOf<Pair<Uri, String>>()
         val tokens = mutableListOf<TempMediaLeaseManager.LeaseToken>()
+        val pinnedFiles = mutableListOf<String>()
         for (img in imageItems) {
             val originalPath = img.imagePath!!
             val staged = stagedDragFiles[originalPath]?.takeIf { it.exists() && it.length() > 0L }
@@ -4042,9 +4056,16 @@ internal class TransferStationController(
             ) ?: continue
             uris += (triple.first to triple.second)
             triple.third?.let { tokens += it }
+            pinnedFiles += file.absolutePath
+            triple.first.lastPathSegment?.takeIf { it.isNotBlank() }?.let { pinnedFiles += it }
         }
         if (uris.isEmpty()) {
             return if (mergedText.isNotBlank()) ClipData.newPlainText("HyperHaloStash", mergedText) else null
+        }
+        releaseActiveDragPinnedPaths()
+        if (pinnedFiles.isNotEmpty()) {
+            activeDragPinnedPaths = pinnedFiles
+            PortalBridgeProvider.retainActiveCapturePaths(pinnedFiles)
         }
 
         val grantPkgs = resolveDragGrantPackages(targetPkg)
@@ -4397,9 +4418,10 @@ internal class TransferStationController(
                                 payloadType = payloadType
                             )
                             val finalFile = prepared.file.takeIf { it.exists() && it.length() > 0L } ?: effectiveFile
+                            val preparedFmt = resolvePreparedImageFormat(effectiveFmt, prepared)
                             stagedDragFiles[path] = finalFile
                             cachedFileFormats[path] = effectiveFmt
-                            cachedFileFormats[finalFile.absolutePath] = effectiveFmt
+                            cachedFileFormats[finalFile.absolutePath] = preparedFmt
                         }
 
                         val thumbBmp = lookupCachedThumbnail(path, targetBucketPx)
@@ -4586,6 +4608,34 @@ internal class TransferStationController(
         internal fun buildRowContentSignature(item: StashItem): String =
             "${item.kind}:${item.payloadType}:${item.mimeType}:${item.imagePath.orEmpty()}:${item.text.hashCode()}"
 
+        internal fun resolvePreparedImageFormat(
+            originalFormat: GallerySaver.ImageFormat,
+            prepared: AnimatedMediaConverter.PreparedMedia
+        ): GallerySaver.ImageFormat {
+            if (prepared.mimeType.equals("image/gif", ignoreCase = true) ||
+                prepared.file.extension.equals("gif", ignoreCase = true)
+            ) {
+                return GallerySaver.ImageFormat(
+                    ext = "gif",
+                    mimeType = "image/gif",
+                    isAnimated = true,
+                    isLivePhoto = false
+                )
+            }
+            if (originalFormat.isLivePhoto || prepared.file.name.startsWith("MVIMG_", ignoreCase = true)) {
+                return GallerySaver.ImageFormat(
+                    ext = "jpg",
+                    mimeType = "image/jpeg",
+                    isAnimated = false,
+                    isLivePhoto = true
+                )
+            }
+            val safeMime = prepared.mimeType.takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: originalFormat.mimeType
+            val safeExt = prepared.file.extension.lowercase().ifBlank { originalFormat.ext }
+            return originalFormat.copy(ext = safeExt, mimeType = safeMime)
+        }
+
         internal fun inferFormatWithoutDiskIo(
             item: StashItem,
             file: File
@@ -4602,9 +4652,18 @@ internal class TransferStationController(
                 )
             }
             if (item.payloadType == PayloadType.GIF || ext == "gif" || item.mimeType == "image/gif") {
+                val animExt = when (ext) {
+                    "webp", "png", "apng", "gif" -> if (ext == "apng") "png" else ext
+                    else -> "gif"
+                }
+                val animMime = when (animExt) {
+                    "webp" -> "image/webp"
+                    "png" -> "image/png"
+                    else -> "image/gif"
+                }
                 return GallerySaver.ImageFormat(
-                    ext = "gif",
-                    mimeType = "image/gif",
+                    ext = animExt,
+                    mimeType = animMime,
                     isAnimated = true
                 )
             }
@@ -4612,6 +4671,10 @@ internal class TransferStationController(
             return when (ext) {
                 "png" -> GallerySaver.ImageFormat("png", mime ?: "image/png", false)
                 "webp" -> GallerySaver.ImageFormat("webp", mime ?: "image/webp", false)
+                "heic" -> GallerySaver.ImageFormat("heic", mime ?: "image/heic", false)
+                "heif" -> GallerySaver.ImageFormat("heif", mime ?: "image/heif", false)
+                "avif" -> GallerySaver.ImageFormat("avif", mime ?: "image/avif", false)
+                "bmp" -> GallerySaver.ImageFormat("bmp", mime ?: "image/bmp", false)
                 else -> GallerySaver.ImageFormat("jpg", mime ?: "image/jpeg", false)
             }
         }

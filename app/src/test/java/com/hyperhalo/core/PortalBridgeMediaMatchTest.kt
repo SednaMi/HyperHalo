@@ -357,4 +357,35 @@ class PortalBridgeMediaMatchTest {
         // Different active pending gesture -> reject stale token!
         assertFalse(PortalBridgeProvider.shouldAcceptCacheRecentMedia(pendingToken = "xhs:99", incomingToken = "xhs:42"))
     }
+
+    @Test
+    fun retainActiveCapturePaths_preventsPruneUntilAllReferencesReleased() {
+        val dir = tempFolder.newFolder("pinned_prune")
+        val staleTime = System.currentTimeMillis() - 60_000L
+        val pinned = File(dir, "cap_pinned.jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(staleTime - 10_000L)
+        }
+        val newer = File(dir, "cap_newer.jpg").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+            setLastModified(staleTime)
+        }
+        try {
+            PortalBridgeProvider.retainActiveCapturePaths(listOf(pinned.absolutePath))
+            PortalBridgeProvider.retainActiveCapturePaths(listOf(pinned.absolutePath))
+            PortalBridgeProvider.pruneOldCapturesSync(dir, maxFiles = 1)
+            assertTrue("Pinned file must survive prune", pinned.exists())
+            assertTrue(newer.exists())
+
+            PortalBridgeProvider.releaseActiveCapturePaths(listOf(pinned.absolutePath))
+            PortalBridgeProvider.pruneOldCapturesSync(dir, maxFiles = 1)
+            assertTrue("Pinned file with refCount=1 must still survive prune", pinned.exists())
+
+            PortalBridgeProvider.releaseActiveCapturePaths(listOf(pinned.absolutePath))
+            PortalBridgeProvider.pruneOldCapturesSync(dir, maxFiles = 1)
+            assertFalse("Unpinned stale file should be pruned", pinned.exists())
+        } finally {
+            PortalBridgeProvider.clearPinnedCapturePathsForTest()
+        }
+    }
 }
