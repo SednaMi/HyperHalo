@@ -166,6 +166,21 @@ class SecondaryCapsuleLayoutTest {
             SecondaryCapsuleLayout.PointerZone.IN_BRIDGE,
             SecondaryCapsuleLayout.classifyPointer(235f, 700f, bubbleLeftDock, triggerLeftDock, false, 42, 36)
         )
+
+        // Exact seam & diagonal safe-corridor from dock icon toward lower row of a tall bubble
+        assertEquals(
+            SecondaryCapsuleLayout.PointerZone.IN_BRIDGE,
+            SecondaryCapsuleLayout.classifyPointer(900f, 1020f, bubbleRightDock, triggerRightDock, true, 42, 36)
+        )
+        assertEquals(
+            SecondaryCapsuleLayout.PointerZone.IN_BRIDGE,
+            SecondaryCapsuleLayout.classifyPointer(920f, 1020f, bubbleRightDock, triggerRightDock, true, 42, 36)
+        )
+        // Center of an adjacent dock icon below trigger stays OUTSIDE so dock-slot switching stays crisp
+        assertEquals(
+            SecondaryCapsuleLayout.PointerZone.OUTSIDE,
+            SecondaryCapsuleLayout.classifyPointer(990f, 1020f, bubbleRightDock, triggerRightDock, true, 42, 36)
+        )
     }
 
     @Test
@@ -183,5 +198,55 @@ class SecondaryCapsuleLayoutTest {
         assertEquals(2, SecondaryCapsuleLayout.findNearestChipIndex(450f, 300f, rects))
         // Gap between row 1 cols, closer to col 1
         assertEquals(2, SecondaryCapsuleLayout.findNearestChipIndex(268f, 260f, rects))
+    }
+
+    @Test
+    fun capsuleAndDockTooltip_shareSameInnerAnchorGapAndConcentricCorners() {
+        assertEquals(10, SecondaryCapsuleLayout.SIDEBAR_GAP_DP)
+        assertEquals(
+            SecondaryCapsuleLayout.OUTER_RADIUS_DP - SecondaryCapsuleLayout.PADDING_DP,
+            SecondaryCapsuleLayout.INNER_RADIUS_DP
+        )
+        assertTrue(OverlayDesignTokens.CAPSULE_ENTER_MS in 120L..220L)
+        assertTrue(OverlayDesignTokens.CAPSULE_EXIT_MS in 90L..180L)
+
+        // Right dock: both capsule and dock tooltip align flush at dockLeft - gap
+        val gapPx = 30
+        val dockLeft = 900
+        val dockRight = 1098
+        val (capX, _) = SecondaryCapsuleLayout.computeWindowPosition(
+            bubbleWidthPx = 528,
+            bubbleHeightPx = 420,
+            row0HeightPx = 138,
+            paddingPx = 24,
+            slotCenterY = 800,
+            dockLeft = dockLeft,
+            dockRight = dockRight,
+            capsuleOnLeft = true,
+            screenWidth = 1120,
+            screenHeight = 2436,
+            leftSafePx = 48,
+            rightSafePx = 48,
+            topSafePx = 120,
+            bottomSafePx = 96,
+            sidebarGapPx = gapPx
+        )
+        val (tipX, _) = PortalOverlayController.computeDockTooltipPosition(
+            pillW = 300,
+            pillH = 90,
+            slotCenterY = 800,
+            dockLeft = dockLeft,
+            dockRight = dockRight,
+            dockOnRight = true,
+            screenW = 1120,
+            screenH = 2436,
+            leftSafePx = 48,
+            rightSafePx = 48,
+            topSafePx = 120,
+            bottomSafePx = 96,
+            gapPx = gapPx
+        )
+        assertEquals(dockLeft - gapPx, capX + 528)
+        assertEquals(dockLeft - gapPx, tipX + 300)
     }
 }

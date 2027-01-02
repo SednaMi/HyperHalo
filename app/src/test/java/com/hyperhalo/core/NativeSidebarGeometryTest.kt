@@ -611,4 +611,44 @@ class NativeSidebarGeometryTest {
         assertFalse(NativeSidebarGeometry.isCollapsedToolboxButtonRect(centeredIcon, screenW, screenH, density))
         assertFalse(NativeSidebarGeometry.isCollapsedToolboxButtonRect(compactBtn, 2436, 1120, density))
     }
+
+    @Test
+    fun resolveTriggerButtonVisualSpec_matchesSquircleProportionAndCornerRadiusBounds() {
+        val density = 3.0f
+        // Expanded HyperOS sidebar (~69dp wide) clamps cleanly to max 64dp squircle companion tile
+        val expanded = NativeSidebarGeometry.resolveTriggerButtonVisualSpec(
+            sidebarWidthPx = (69f * density).toInt(),
+            density = density
+        )
+        assertEquals((64f * density).toInt(), expanded.widthPx)
+        assertTrue("Expected slightly compact squircle height <= width, got ${expanded.heightPx} vs ${expanded.widthPx}", expanded.heightPx in (48f * density).toInt()..(58f * density).toInt())
+        assertTrue("Expected squircle corner radius in 16..22dp (not a full circle), got ${expanded.cornerRadiusPx / density}dp",
+            expanded.cornerRadiusPx >= 16f * density && expanded.cornerRadiusPx <= 22f * density && expanded.cornerRadiusPx < minOf(expanded.widthPx, expanded.heightPx) * 0.48f)
+        assertTrue("Expected balanced icon size 26..28dp, got ${expanded.iconSizePx / density}dp",
+            expanded.iconSizePx in (26f * density).toInt()..(28f * density).toInt())
+        assertEquals((6f * density).toInt(), expanded.gapBelowPx)
+        assertEquals((8f * density).toInt(), expanded.gapAbovePx)
+
+        // Collapsed toolbox button (~48dp wide) clamps cleanly to min 50dp width
+        val collapsed = NativeSidebarGeometry.resolveTriggerButtonVisualSpec(
+            sidebarWidthPx = (48f * density).toInt(),
+            density = density
+        )
+        assertEquals((50f * density).toInt(), collapsed.widthPx)
+        assertEquals((48f * density).toInt(), collapsed.heightPx)
+        assertTrue(collapsed.cornerRadiusPx in (16f * density)..(22f * density))
+        assertTrue(collapsed.widthPx < expanded.widthPx)
+
+        // Mid-sized sidebar (~58dp wide) tracks sidebar width directly
+        val mid = NativeSidebarGeometry.resolveTriggerButtonVisualSpec(
+            sidebarWidthPx = (58f * density).toInt(),
+            density = density
+        )
+        assertEquals((58f * density).toInt(), mid.widthPx)
+        assertEquals(
+            NativeSidebarGeometry.computeTriggerCornerRadiusPx(mid.widthPx, mid.heightPx, density),
+            mid.cornerRadiusPx,
+            0.01f
+        )
+    }
 }

@@ -8,6 +8,7 @@ import java.time.ZoneId
  */
 enum class TopHintKind(val priority: Int) {
     OTP_OR_PICKUP_CODE(400),
+    QR_CODE(380),
     WECHAT_MINIPROGRAM(350),
     QUICK_CONVERSION(300),
     QUICK_TRANSLATION(200),
@@ -18,7 +19,8 @@ data class CardTopHint(
     val kind: TopHintKind,
     val displayLine: String,
     val copyValue: String,
-    val copyToast: String
+    val copyToast: String,
+    val actionUrl: String? = null
 )
 
 object CardTopHintResolver {
@@ -83,6 +85,45 @@ object CardTopHintResolver {
             displayLine = "译 · $clean",
             copyValue = clean,
             copyToast = "已复制译文"
+        )
+    }
+
+    private val whitespaceCollapseRegex = Regex("""\s+""")
+
+    fun fromQrCode(
+        rawQr: String,
+        customCleanRules: List<UrlCleanRule> = emptyList()
+    ): CardTopHint? {
+        val trimmed = rawQr.trim()
+        if (trimmed.isEmpty()) return null
+        val cleanedUrl = UrlExtractor.resolveDirectUrl(trimmed, customCleanRules)
+            ?: UrlExtractor.extractFirstUrl(trimmed, customCleanRules)
+        if (cleanedUrl != null) {
+            val withoutScheme = cleanedUrl
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .removePrefix("HTTPS://")
+                .removePrefix("HTTP://")
+            val compactUrlLabel = if (withoutScheme.length > 26) {
+                withoutScheme.take(25) + "…"
+            } else {
+                withoutScheme
+            }
+            return CardTopHint(
+                kind = TopHintKind.QR_CODE,
+                displayLine = "二维码 · $compactUrlLabel",
+                copyValue = cleanedUrl,
+                copyToast = "已复制二维码链接",
+                actionUrl = cleanedUrl
+            )
+        }
+        val singleLine = trimmed.replace(whitespaceCollapseRegex, " ")
+        return CardTopHint(
+            kind = TopHintKind.QR_CODE,
+            displayLine = "二维码 · ${singleLine.take(24)}",
+            copyValue = trimmed,
+            copyToast = "已复制二维码内容",
+            actionUrl = if (trimmed.startsWith("weixin://", ignoreCase = true)) trimmed else null
         )
     }
 

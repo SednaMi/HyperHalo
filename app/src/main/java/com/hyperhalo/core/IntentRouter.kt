@@ -602,11 +602,29 @@ object IntentRouter {
         installedPackages: Set<String>? = null,
         onlyInstalled: Boolean = false,
         customOrderOverride: List<String>? = null,
-        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList()
+        discoveredShareApps: List<ShareTargetScanner.DiscoveredShareApp> = emptyList(),
+        boostedRuleIds: List<String> = emptyList()
     ): List<RouteMatch> {
         val effectiveOrder = customOrderOverride ?: PortalPrefs.settings.value.ruleOrderIds
         val activeRules = orderedRules(effectiveOrder, discoveredShareApps).filter { it.enabled }
         val customCleanRules = PortalPrefs.getUrlCleanRules()
+        val habitBoostPriorities: Map<String, Int> = if (boostedRuleIds.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = LinkedHashMap<String, Int>(2)
+            boostedRuleIds
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it !in pinnedTextActionIds && it !in PortalUsageMemory.IGNORED_RULE_IDS }
+                .distinct()
+                .take(PortalUsageMemory.DEFAULT_MAX_BOOST)
+                .forEachIndexed { idx, id ->
+                    // Gentle habit boost: strictly below all strong intent pins (90..112),
+                    // strictly above ordinary unpinned apps (0), preserving #1 > #2 order.
+                    map[id] = 20 - idx
+                }
+            map
+        }
         val text = payload.text.trim().take(MAX_LOCAL_MATCH_CHARS)
         val isImage = payload.type in setOf(
             PayloadType.IMAGE,
@@ -873,6 +891,12 @@ object IntentRouter {
                         pinPriority = 90
                         reason = "看视频 / 听歌 / 阅读"
                     }
+                }
+            }
+
+            if (pinPriority == 0 && !uninstalled) {
+                habitBoostPriorities[rule.id]?.let { boost ->
+                    pinPriority = boost
                 }
             }
 

@@ -191,7 +191,7 @@ object QqWeChatCacheGifResolver {
     }
 
     internal fun isQqFamilyPackage(pkg: String): Boolean =
-        pkg == "com.tencent.mobileqq" || pkg == "com.tencent.tim"
+        pkg == "com.tencent.mobileqq"
 
     internal fun inferCornerBackgroundColor(pixels: IntArray, width: Int, height: Int): Int {
         if (width <= 0 || height <= 0 || pixels.size < width * height) {

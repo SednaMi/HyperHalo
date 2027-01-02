@@ -29,17 +29,17 @@ class ProcessFilterTest {
     }
 
     @Test
-    fun zeroHookPackages_blockAllQqAndTimProcesses() {
+    fun zeroHookPackages_blockAllQqProcessesWhileAllowingTimMainProcess() {
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq"))
-        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:msf"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:qsec"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", "com.tencent.mobileqq:tool"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", null))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.mobileqq", ""))
+        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim"))
         assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", "com.tencent.tim:msf"))
-        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", null))
-        assertFalse(ProcessFilter.shouldHookProcess("com.tencent.tim", ""))
+        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.tim", null))
+        assertTrue(ProcessFilter.shouldHookProcess("com.tencent.tim", ""))
     }
 
     @Test

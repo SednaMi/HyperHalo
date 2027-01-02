@@ -27,6 +27,36 @@ object UrlExtractor {
 
     private val TRAILING_ASCII_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '}')
 
+    private val UNIVERSAL_TRACKING_PARAMS = setOf(
+        "spm", "spm_id_from", "from_spmid", "vd_source",
+        "share_source", "share_medium", "share_plat", "share_session_id",
+        "share_tag", "share_from", "share_from_user_hidden", "share_token",
+        "xhsshare", "appuid", "apptime", "xsec_source", "author_share",
+        "buvid", "bbid", "fbclid", "gclid", "yclid", "mc_cid", "mc_eid",
+        "igshid", "tt_from", "u_code", "iid", "did", "enter_from",
+        "previous_page", "ut_sk", "suid", "bxsign", "sourcetype",
+        "share_crt_v", "un_site", "sp_tk", "plat_id", "unique_k",
+        "is_story_h5", "ref_src", "ref_url", "feature", "pp"
+    )
+
+    private val YOUTUBE_SPOTIFY_STRIP_PARAMS = setOf("si")
+    private val X_TWITTER_STRIP_PARAMS = setOf("s", "t")
+    private val BILIBILI_STRIP_PARAMS = setOf("ts", "mid", "msource", "from_source")
+    private val XHS_STRIP_PARAMS = setOf(
+        "xhsshare", "appuid", "apptime", "xsec_source",
+        "share_from_user_hidden", "author_share", "type", "shareredid"
+    )
+    private val WECHAT_MP_STRIP_PARAMS = setOf(
+        "scene", "subscene", "clicktime", "enterid",
+        "sessionid", "srcid", "poc_token", "wx_header"
+    )
+
+    // Critical functional params that must NEVER be stripped for specific hosts.
+    private val XHS_KEEP_PARAMS = setOf("xsec_token")
+    private val WECHAT_MP_KEEP_PARAMS = setOf("__biz", "mid", "idx", "sn", "chksm")
+    private val BILIBILI_KEEP_PARAMS = setOf("p", "t", "bvid", "aid", "page", "keyword")
+    private val COMMERCE_KEEP_PARAMS = setOf("id", "itemid", "skuid", "goods_id", "q", "keyword")
+
     private const val MAX_SCAN_CHARS = 16_384
     private const val MAX_CLEAN_REGEX_CACHE = 64
     private val cleanRegexCacheLock = Any()
@@ -378,9 +408,7 @@ object UrlExtractor {
         }
     }
 
-    fun normalizeUrl(raw: String): String {
-        val trimmed = repairMissingSchemeColon(raw.trim())
-        if (trimmed.isEmpty()) return ""
+    private fun ensureHttpScheme(trimmed: String): String {
         return if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
         ) {
@@ -388,6 +416,166 @@ object UrlExtractor {
         } else {
             "https://$trimmed"
         }
+    }
+
+    private fun hostMatches(host: String, domain: String): Boolean =
+        host == domain || host.endsWith(".$domain")
+
+    /**
+     * Strips known pure-tracking query parameters while preserving URL scheme, path,
+     * fragment, functional parameters (per-host allowlists), and exact original encoding
+     * of kept parameters. Returns [url] unchanged if parsing fails or nothing needs stripping.
+     */
+    fun stripTrackingParams(url: String): String {
+        if (url.isBlank()) return url
+        return runCatching {
+            if (url.any { it <= ' ' }) return@runCatching url
+            val schemeEnd = url.indexOf("://")
+            if (schemeEnd <= 0) return@runCatching url
+            val scheme = url.substring(0, schemeEnd).lowercase()
+            if (scheme != "http" && scheme != "https") return@runCatching url
+
+            val hashIdx = url.indexOf('#')
+            val withoutHash = if (hashIdx >= 0) url.substring(0, hashIdx) else url
+            val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
+
+            val queryIdx = withoutHash.indexOf('?')
+            if (queryIdx < 0) return@runCatching url
+
+            val beforeQuery = withoutHash.substring(0, queryIdx)
+            val queryString = withoutHash.substring(queryIdx + 1)
+
+            val afterScheme = beforeQuery.substring(schemeEnd + 3)
+            val authority = afterScheme.substringBefore('/')
+            val host = extractAuthorityHost(authority).lowercase().trimEnd('.')
+            if (host.isEmpty() || !host.any { it.isLetterOrDigit() }) return@runCatching url
+
+            if (queryString.isEmpty()) return@runCatching beforeQuery + fragment
+
+            val isXhs = hostMatches(host, "xiaohongshu.com") || hostMatches(host, "xhslink.com")
+            val isWeChatMp = hostMatches(host, "mp.weixin.qq.com")
+            val isBilibili = hostMatches(host, "bilibili.com")
+            val isYoutubeOrSpotify = hostMatches(host, "youtube.com") ||
+                hostMatches(host, "youtu.be") ||
+                hostMatches(host, "open.spotify.com")
+            val isXTwitter = hostMatches(host, "x.com") || hostMatches(host, "twitter.com")
+            val isCommerce = hostMatches(host, "taobao.com") ||
+                hostMatches(host, "tmall.com") ||
+                hostMatches(host, "m.tb.cn") ||
+                hostMatches(host, "tb.cn") ||
+                hostMatches(host, "jd.com") ||
+                hostMatches(host, "yangkeduo.com") ||
+                hostMatches(host, "pinduoduo.com")
+
+            val parts = queryString.split('&')
+            val kept = ArrayList<String>(parts.size)
+            var changed = false
+
+            for (part in parts) {
+                if (part.isEmpty()) {
+                    changed = true
+                    continue
+                }
+                val eqIdx = part.indexOf('=')
+                val keyLower = (if (eqIdx >= 0) part.substring(0, eqIdx) else part).lowercase()
+
+                val mustKeep = (isXhs && keyLower in XHS_KEEP_PARAMS) ||
+                    (isWeChatMp && keyLower in WECHAT_MP_KEEP_PARAMS) ||
+                    (isBilibili && keyLower in BILIBILI_KEEP_PARAMS) ||
+                    (isCommerce && keyLower in COMMERCE_KEEP_PARAMS)
+
+                val shouldStrip = !mustKeep && (
+                    keyLower.startsWith("utm_") ||
+                        keyLower in UNIVERSAL_TRACKING_PARAMS ||
+                        (isYoutubeOrSpotify && keyLower in YOUTUBE_SPOTIFY_STRIP_PARAMS) ||
+                        (isXTwitter && keyLower in X_TWITTER_STRIP_PARAMS) ||
+                        (isBilibili && keyLower in BILIBILI_STRIP_PARAMS) ||
+                        (isXhs && keyLower in XHS_STRIP_PARAMS) ||
+                        (isWeChatMp && keyLower in WECHAT_MP_STRIP_PARAMS)
+                    )
+
+                if (shouldStrip) {
+                    changed = true
+                } else {
+                    kept += part
+                }
+            }
+
+            if (!changed) return@runCatching url
+            if (kept.isEmpty()) {
+                beforeQuery + fragment
+            } else {
+                "$beforeQuery?${kept.joinToString("&")}$fragment"
+            }
+        }.getOrDefault(url)
+    }
+
+    /**
+     * Replaces URLs found inside [text] with their tracking-stripped equivalents while leaving
+     * all surrounding non-URL text completely untouched.
+     */
+    fun cleanTextUrls(
+        text: String,
+        customCleanRules: List<UrlCleanRule> = emptyList()
+    ): String {
+        if (text.isBlank()) return text
+        val spans = findUrlSpans(text, customCleanRules)
+        if (spans.isEmpty()) return text
+
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        var modified = false
+
+        for (span in spans) {
+            if (span.start < cursor || span.start > text.length || span.end > text.length) continue
+            sb.append(text, cursor, span.start)
+
+            val originalSlice = text.substring(span.start, span.end)
+            val hadExplicitScheme = originalSlice.startsWith("http://", ignoreCase = true) ||
+                originalSlice.startsWith("https://", ignoreCase = true)
+            val spanHasScheme = span.rawText.startsWith("http://", ignoreCase = true) ||
+                span.rawText.startsWith("https://", ignoreCase = true)
+
+            val replacement = if (hadExplicitScheme || spanHasScheme) {
+                val repairedOriginal = repairMissingSchemeColon(originalSlice)
+                if (repairedOriginal.startsWith("http://", ignoreCase = true) ||
+                    repairedOriginal.startsWith("https://", ignoreCase = true)
+                ) {
+                    if (span.normalizedUrl != originalSlice) span.normalizedUrl else originalSlice
+                } else {
+                    span.normalizedUrl
+                }
+            } else {
+                val originalWithScheme = ensureHttpScheme(repairMissingSchemeColon(originalSlice))
+                if (span.normalizedUrl != originalWithScheme) {
+                    if (span.normalizedUrl.startsWith("https://", ignoreCase = true)) {
+                        span.normalizedUrl.substring(8)
+                    } else {
+                        span.normalizedUrl
+                    }
+                } else {
+                    originalSlice
+                }
+            }
+
+            if (replacement != originalSlice) {
+                modified = true
+            }
+            sb.append(replacement)
+            cursor = span.end
+        }
+
+        if (!modified) return text
+        if (cursor < text.length) {
+            sb.append(text, cursor, text.length)
+        }
+        return sb.toString()
+    }
+
+    fun normalizeUrl(raw: String): String {
+        val trimmed = repairMissingSchemeColon(raw.trim())
+        if (trimmed.isEmpty()) return ""
+        return stripTrackingParams(ensureHttpScheme(trimmed))
     }
 
     fun resolveDefaultBrowserPackage(context: Context): String? {

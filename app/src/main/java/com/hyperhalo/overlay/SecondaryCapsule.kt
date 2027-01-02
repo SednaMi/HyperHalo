@@ -19,7 +19,6 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -188,22 +187,39 @@ internal object SecondaryCapsuleLayout {
             rawY >= bubbleRect.top - bubblePadPx && rawY <= bubbleRect.bottom + bubblePadPx
         if (inBubble) return PointerZone.INSIDE_BUBBLE
 
-        val bridgeTop = minOf(triggerRect.top, bubbleRect.top) - triggerPadPx
-        val bridgeBottom = maxOf(triggerRect.bottom, bubbleRect.bottom) + triggerPadPx
-        val inBridge = if (capsuleOnLeft) {
-            rawX > bubbleRect.right && rawX < triggerRect.left &&
-                rawY >= bridgeTop && rawY <= bridgeBottom
-        } else {
-            rawX > triggerRect.right && rawX < bubbleRect.left &&
-                rawY >= bridgeTop && rawY <= bridgeBottom
-        }
-        if (inBridge) return PointerZone.IN_BRIDGE
-
         val inTrigger = rawX >= triggerRect.left - triggerPadPx &&
             rawX <= triggerRect.right + triggerPadPx &&
             rawY >= triggerRect.top - triggerPadPx &&
             rawY <= triggerRect.bottom + triggerPadPx
+
+        val verticalPad = maxOf(bubblePadPx, triggerPadPx)
+        val bridgeTop = minOf(triggerRect.top, bubbleRect.top) - verticalPad
+        val bridgeBottom = maxOf(triggerRect.bottom, bubbleRect.bottom) + verticalPad
+        val inDirectBridge = if (capsuleOnLeft) {
+            rawX >= bubbleRect.right && rawX <= triggerRect.left &&
+                rawY >= bridgeTop && rawY <= bridgeBottom
+        } else {
+            rawX >= triggerRect.right && rawX <= bubbleRect.left &&
+                rawY >= bridgeTop && rawY <= bridgeBottom
+        }
+        if (inDirectBridge) return PointerZone.IN_BRIDGE
         if (inTrigger) return PointerZone.ON_TRIGGER
+
+        // Forgiving diagonal safe-corridor on the bubble-facing edge of the trigger icon:
+        // prevents accidental dismissal when gliding diagonally from the dock icon toward a lower
+        // or upper row of a tall bubble, without swallowing the center of adjacent dock icons.
+        val triggerW = (triggerRect.right - triggerRect.left).coerceAtLeast(0)
+        val diagonalInset = minOf(triggerPadPx.toFloat(), triggerW * 0.28f)
+        val inDiagonalCorridor = if (diagonalInset > 0f && rawY >= bridgeTop && rawY <= bridgeBottom) {
+            if (capsuleOnLeft) {
+                rawX > triggerRect.left && rawX <= triggerRect.left + diagonalInset
+            } else {
+                rawX < triggerRect.right && rawX >= triggerRect.right - diagonalInset
+            }
+        } else {
+            false
+        }
+        if (inDiagonalCorridor) return PointerZone.IN_BRIDGE
 
         return PointerZone.OUTSIDE
     }
@@ -477,16 +493,67 @@ internal class SecondaryCapsule(
     private val chipColorAnimators = WeakHashMap<View, ValueAnimator>()
     private val bubbleScreenBounds = Rect()
     private var activeBubbleFrame: View? = null
-    private var highlightPillView: View? = null
+    private var highlightPillView: HighlightPillView? = null
     private var highlightPillAnimator: ValueAnimator? = null
     private val highlightPillRect = RectF()
     private var highlightPillVisible: Boolean = false
+
+    private class HighlightPillView(
+        context: Context,
+        fillColor: Int,
+        strokeColor: Int,
+        strokeWidthPx: Float,
+        private val cornerRadiusPx: Float
+    ) : View(context) {
+        private val rect = RectF()
+        private val strokeRect = RectF()
+        private val halfStroke = strokeWidthPx * 0.5f
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            color = strokeColor
+        }
+
+        init {
+            setWillNotDraw(false)
+            isClickable = false
+            isFocusable = false
+        }
+
+        fun setPillBounds(left: Float, top: Float, right: Float, bottom: Float) {
+            rect.set(left, top, right, bottom)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (rect.width() <= 0.5f || rect.height() <= 0.5f) return
+            val r = cornerRadiusPx.coerceAtMost(minOf(rect.width(), rect.height()) * 0.5f)
+            canvas.drawRoundRect(rect, r, r, fillPaint)
+            if (Color.alpha(strokePaint.color) > 0 &&
+                rect.width() > strokePaint.strokeWidth &&
+                rect.height() > strokePaint.strokeWidth
+            ) {
+                strokeRect.set(
+                    rect.left + halfStroke,
+                    rect.top + halfStroke,
+                    rect.right - halfStroke,
+                    rect.bottom - halfStroke
+                )
+                val sr = (r - halfStroke).coerceAtLeast(0f)
+                canvas.drawRoundRect(strokeRect, sr, sr, strokePaint)
+            }
+        }
+    }
     private var activeTriggerBounds: SecondaryCapsuleLayout.RectBounds =
         SecondaryCapsuleLayout.RectBounds(0, 0, 0, 0)
     private var activeCapsuleOnLeft: Boolean = true
     private var highlightedChip: Chip? = null
     private var keepDefaultSelected: Boolean = false
-    private var lastHapticMs: Long = 0L
+    private var lastEdgeScrollMs: Long = 0L
     private var isScrollable: Boolean = false
     private var currentWindowX: Int = 0
     private var currentWindowY: Int = 0
@@ -746,18 +813,19 @@ internal class SecondaryCapsule(
         }
 
         val bubbleFrame = FrameLayout(context)
-        val pillView = View(context).apply {
+        val pillView = HighlightPillView(
+            context = context,
+            fillColor = activeFill,
+            strokeColor = activeStroke,
+            strokeWidthPx = (0.75f * density).coerceAtLeast(1f),
+            cornerRadiusPx = innerRadiusPx
+        ).apply {
             alpha = 0f
-            background = GradientDrawable().apply {
-                setColor(activeFill)
-                cornerRadius = innerRadiusPx
-                setStroke((0.75f * density).roundToInt().coerceAtLeast(1), activeStroke)
-            }
         }
         val listLayer = FrameLayout(context).apply {
             clipChildren = false
             clipToPadding = false
-            addView(pillView, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+            addView(pillView, FrameLayout.LayoutParams(spec.widthPx, spec.contentHeightPx, Gravity.TOP or Gravity.START))
             addView(
                 innerList,
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -856,7 +924,7 @@ internal class SecondaryCapsule(
                     window = win,
                     cornerRadiusPx = outerRadiusPx,
                     isDark = isDark,
-                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.READABLE_PANEL
+                    surfaceStyle = HyperMaterialHelper.GlassSurfaceStyle.DEFAULT
                 )
             }
             // Refresh rects from actual laid-out views in case font metrics shifted anything.
@@ -875,43 +943,61 @@ internal class SecondaryCapsule(
             onRevealed?.invoke()
 
             val frame = activeBubbleFrame
-            if (frame != null) {
-                val pivotXVal = if (capsuleOnLeft) spec.widthPx.toFloat() else 0f
-                val pivotYVal = (((triggerRect.top + triggerRect.bottom) * 0.5f) - finalY)
-                    .coerceIn(dp(16).toFloat(), (spec.windowHeightPx - dp(16)).coerceAtLeast(dp(16)).toFloat())
-                frame.pivotX = pivotXVal
-                frame.pivotY = pivotYVal
-                frame.animate().cancel()
-                frame.alpha = 0f
-                frame.scaleX = 0.86f
-                frame.scaleY = 0.86f
-                frame.translationX = if (capsuleOnLeft) dp(7).toFloat() else -dp(7).toFloat()
-                frame.animate()
-                    .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .translationX(0f)
-                    .setDuration(175L)
-                    .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.82f, 10f))
-                    .start()
-            }
-            windowAnimator?.cancel()
-            windowAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
-                duration = 130L
-                interpolator = OverlayDesignTokens.enterInterpolator()
-                addUpdateListener { anim ->
-                    if (gen != showGeneration || !activeBubbleShowing || slotDialog !== dlg || !dlg.isShowing) {
-                        anim.cancel()
-                        return@addUpdateListener
-                    }
-                    updateWindowFrame(dlg, finalX, finalY, anim.animatedValue as Float)
+            if (OverlayDesignTokens.isReducedMotion()) {
+                frame?.let {
+                    it.animate().cancel()
+                    it.alpha = 1f
+                    it.scaleX = 1f
+                    it.scaleY = 1f
+                    it.translationX = 0f
                 }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (windowAnimator === animation) windowAnimator = null
+                windowAnimator?.cancel()
+                windowAnimator = null
+                updateWindowFrame(dlg, finalX, finalY, 1f)
+            } else {
+                if (frame != null) {
+                    val pivotXVal = if (capsuleOnLeft) spec.widthPx.toFloat() else 0f
+                    val pivotYVal = (((triggerRect.top + triggerRect.bottom) * 0.5f) - finalY)
+                        .coerceIn(dp(16).toFloat(), (spec.windowHeightPx - dp(16)).coerceAtLeast(dp(16)).toFloat())
+                    frame.pivotX = pivotXVal
+                    frame.pivotY = pivotYVal
+                    frame.animate().cancel()
+                    frame.alpha = 0f
+                    frame.scaleX = 0.90f
+                    frame.scaleY = 0.90f
+                    frame.translationX = if (capsuleOnLeft) dp(6).toFloat() else -dp(6).toFloat()
+                    frame.animate()
+                        .setStartDelay(0L)
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .translationX(0f)
+                        .setDuration(OverlayDesignTokens.CAPSULE_ENTER_MS)
+                        .setInterpolator(OverlayDesignTokens.spatialSnappySpring())
+                        .start()
+                }
+                windowAnimator?.cancel()
+                windowAnimator = ValueAnimator.ofFloat(HyperMaterialHelper.WARMUP_HIDDEN_ALPHA, 1f).apply {
+                    duration = OverlayDesignTokens.CAPSULE_ENTER_MS
+                    interpolator = OverlayDesignTokens.effectsEnterInterpolator()
+                    addUpdateListener { anim ->
+                        if (gen != showGeneration || !activeBubbleShowing || slotDialog !== dlg || !dlg.isShowing) {
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
+                        updateWindowFrame(dlg, finalX, finalY, anim.animatedValue as Float)
                     }
-                })
-                start()
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            if (windowAnimator === animation) windowAnimator = null
+                        }
+
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (windowAnimator === animation) windowAnimator = null
+                        }
+                    })
+                    start()
+                }
             }
         }
     }
@@ -1022,11 +1108,17 @@ internal class SecondaryCapsule(
         if (isScrollable) {
             scrollView?.let { sv ->
                 val edgeBand = dp(24)
-                val step = dp(4)
+                val nowMs = SystemClock.uptimeMillis()
+                val dtMs = if (lastEdgeScrollMs > 0L) (nowMs - lastEdgeScrollMs).coerceIn(4L, 32L) else 12L
+                val step = ((260f * density) * (dtMs / 1000f)).roundToInt().coerceAtLeast(1)
                 if (rawY < bubbleScreenBounds.top + edgeBand && sv.canScrollVertically(-1)) {
+                    lastEdgeScrollMs = nowMs
                     sv.scrollBy(0, -step)
                 } else if (rawY > bubbleScreenBounds.bottom - edgeBand && sv.canScrollVertically(1)) {
+                    lastEdgeScrollMs = nowMs
                     sv.scrollBy(0, step)
+                } else {
+                    lastEdgeScrollMs = 0L
                 }
             }
         }
@@ -1051,18 +1143,32 @@ internal class SecondaryCapsule(
 
     private fun animateChipColors(chip: Chip, targetColor: Int, animate: Boolean) {
         chipColorAnimators.remove(chip.container)?.cancel()
-        if (!animate || chip.labelView.currentTextColor == targetColor) {
+        if (!animate || OverlayDesignTokens.isReducedMotion() || chip.labelView.currentTextColor == targetColor) {
             chip.labelView.setTextColor(targetColor)
             chip.iconView.tintColor = targetColor
             return
         }
         val anim = ValueAnimator.ofArgb(chip.labelView.currentTextColor, targetColor).apply {
-            duration = 90L
+            duration = OverlayDesignTokens.HOVER_MS
+            interpolator = OverlayDesignTokens.effectsHoverInterpolator()
             addUpdateListener { a ->
                 val c = a.animatedValue as Int
                 chip.labelView.setTextColor(c)
                 chip.iconView.tintColor = c
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    if (chipColorAnimators[chip.container] === animation) {
+                        chipColorAnimators.remove(chip.container)
+                    }
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (chipColorAnimators[chip.container] === animation) {
+                        chipColorAnimators.remove(chip.container)
+                    }
+                }
+            })
             start()
         }
         chipColorAnimators[chip.container] = anim
@@ -1070,14 +1176,7 @@ internal class SecondaryCapsule(
 
     private fun applyHighlightPillRect(left: Float, top: Float, width: Float, height: Float) {
         val pill = highlightPillView ?: return
-        val w = width.roundToInt().coerceAtLeast(1)
-        val h = height.roundToInt().coerceAtLeast(1)
-        val lp = pill.layoutParams
-        if (lp == null || lp.width != w || lp.height != h) {
-            pill.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.START)
-        }
-        pill.translationX = left
-        pill.translationY = top
+        pill.setPillBounds(left, top, left + width, top + height)
         highlightPillRect.set(left, top, left + width, top + height)
     }
 
@@ -1086,16 +1185,19 @@ internal class SecondaryCapsule(
         highlightPillAnimator?.cancel()
         highlightPillAnimator = null
         pill.animate().cancel()
+        val reducedMotion = OverlayDesignTokens.isReducedMotion()
         if (target == null || target.isEmpty) {
             if (highlightPillVisible) {
                 highlightPillVisible = false
-                if (animate) {
+                if (animate && !reducedMotion) {
+                    pill.pivotX = highlightPillRect.centerX()
+                    pill.pivotY = highlightPillRect.centerY()
                     pill.animate()
                         .alpha(0f)
                         .scaleX(0.92f)
                         .scaleY(0.92f)
-                        .setDuration(105L)
-                        .setInterpolator(OverlayDesignTokens.exitInterpolator())
+                        .setDuration(OverlayDesignTokens.CAPSULE_EXIT_MS)
+                        .setInterpolator(OverlayDesignTokens.effectsExitInterpolator())
                         .start()
                 } else {
                     pill.alpha = 0f
@@ -1107,19 +1209,21 @@ internal class SecondaryCapsule(
         val dstT = target.top.toFloat()
         val dstW = target.width().toFloat().coerceAtLeast(1f)
         val dstH = target.height().toFloat().coerceAtLeast(1f)
-        if (!highlightPillVisible || !animate) {
+        if (!highlightPillVisible || !animate || reducedMotion) {
             highlightPillVisible = true
             applyHighlightPillRect(dstL, dstT, dstW, dstH)
-            if (animate) {
+            if (animate && !reducedMotion) {
+                pill.pivotX = dstL + dstW * 0.5f
+                pill.pivotY = dstT + dstH * 0.5f
                 pill.alpha = 0f
-                pill.scaleX = 0.90f
-                pill.scaleY = 0.90f
+                pill.scaleX = 0.92f
+                pill.scaleY = 0.92f
                 pill.animate()
                     .alpha(1f)
                     .scaleX(1f)
                     .scaleY(1f)
-                    .setDuration(145L)
-                    .setInterpolator(OverlayDesignTokens.appleSpringInterpolator(0.80f, 10.5f))
+                    .setDuration(OverlayDesignTokens.CAPSULE_ENTER_MS)
+                    .setInterpolator(OverlayDesignTokens.spatialSnappySpring())
                     .start()
             } else {
                 pill.alpha = 1f
@@ -1136,8 +1240,8 @@ internal class SecondaryCapsule(
         pill.scaleX = 1f
         pill.scaleY = 1f
         highlightPillAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 155L
-            interpolator = OverlayDesignTokens.appleSpringInterpolator(0.84f, 10f)
+            duration = OverlayDesignTokens.CAPSULE_ENTER_MS
+            interpolator = OverlayDesignTokens.spatialSnappySpring()
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
                 applyHighlightPillRect(
@@ -1148,6 +1252,10 @@ internal class SecondaryCapsule(
                 )
             }
             addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    if (highlightPillAnimator === animation) highlightPillAnimator = null
+                }
+
                 override fun onAnimationEnd(animation: Animator) {
                     if (highlightPillAnimator === animation) highlightPillAnimator = null
                 }
@@ -1162,36 +1270,63 @@ internal class SecondaryCapsule(
         animateColor: Boolean = true
     ) {
         if (chip === highlightedChip) return
-        val hoverInterp = OverlayDesignTokens.appleSpringInterpolator(0.82f, 10.5f)
+        val reducedMotion = OverlayDesignTokens.isReducedMotion()
+        val hoverInterp = OverlayDesignTokens.spatialSnappySpring()
         highlightedChip?.let { prev ->
             animateChipColors(prev, idleInkColor, animateColor)
             prev.container.animate().cancel()
-            prev.container.animate()
-                .setStartDelay(0L)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(110L)
-                .setInterpolator(hoverInterp)
-                .start()
+            prev.iconView.animate().cancel()
+            if (reducedMotion) {
+                prev.container.scaleX = 1f
+                prev.container.scaleY = 1f
+                prev.iconView.scaleX = 1f
+                prev.iconView.scaleY = 1f
+            } else {
+                prev.container.animate()
+                    .setStartDelay(0L)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(OverlayDesignTokens.HOVER_MS)
+                    .setInterpolator(hoverInterp)
+                    .start()
+                prev.iconView.animate()
+                    .setStartDelay(0L)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(OverlayDesignTokens.HOVER_MS)
+                    .setInterpolator(hoverInterp)
+                    .start()
+            }
         }
         highlightedChip = chip
         animateHighlightPillTo(chip?.localRect, animate = animateColor)
         chip?.let { cur ->
             animateChipColors(cur, activeInkColor, animateColor)
             cur.container.animate().cancel()
-            cur.container.animate()
-                .setStartDelay(0L)
-                .scaleX(1.035f)
-                .scaleY(1.035f)
-                .setDuration(125L)
-                .setInterpolator(hoverInterp)
-                .start()
+            cur.iconView.animate().cancel()
+            if (reducedMotion) {
+                cur.container.scaleX = 1f
+                cur.container.scaleY = 1f
+                cur.iconView.scaleX = 1f
+                cur.iconView.scaleY = 1f
+            } else {
+                cur.container.animate()
+                    .setStartDelay(0L)
+                    .scaleX(1.035f)
+                    .scaleY(1.035f)
+                    .setDuration(OverlayDesignTokens.HOVER_MS)
+                    .setInterpolator(hoverInterp)
+                    .start()
+                cur.iconView.animate()
+                    .setStartDelay(0L)
+                    .scaleX(1.06f)
+                    .scaleY(1.06f)
+                    .setDuration(OverlayDesignTokens.HOVER_MS)
+                    .setInterpolator(OverlayDesignTokens.spatialEmphasisSpring())
+                    .start()
+            }
             if (playHaptic) {
-                val nowMs = SystemClock.uptimeMillis()
-                if (nowMs - lastHapticMs >= 55L) {
-                    lastHapticMs = nowMs
-                    cur.container.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                }
+                OverlayDesignTokens.performHaptic(cur.container, OverlayDesignTokens.HapticTier.TICK)
             }
         }
     }
@@ -1207,16 +1342,24 @@ internal class SecondaryCapsule(
         keepDefaultSelected = false
         chips.forEach {
             chipColorAnimators.remove(it.container)?.cancel()
-            runCatching { it.container.animate().cancel() }
+            runCatching {
+                it.container.animate().cancel()
+                it.iconView.animate().cancel()
+            }
         }
         chips.clear()
+        highlightPillAnimator?.cancel()
+        highlightPillAnimator = null
+        highlightPillView?.animate()?.cancel()
+        highlightPillVisible = false
+        lastEdgeScrollMs = 0L
         windowAnimator?.cancel()
         windowAnimator = null
         activeBubbleShowing = false
 
         val dlg = slotDialog ?: return
         val frame = activeBubbleFrame
-        if (!animate || !dlg.isShowing || frame == null) {
+        if (!animate || OverlayDesignTokens.isReducedMotion() || !dlg.isShowing || frame == null) {
             parkStandbyOffscreen(dlg)
             return
         }
@@ -1228,21 +1371,25 @@ internal class SecondaryCapsule(
         frame.animate().cancel()
         frame.animate()
             .alpha(0f)
-            .scaleX(0.88f)
-            .scaleY(0.88f)
+            .scaleX(0.90f)
+            .scaleY(0.90f)
             .translationX(slideEndX)
-            .setDuration(110L)
-            .setInterpolator(OverlayDesignTokens.exitInterpolator())
+            .setDuration(OverlayDesignTokens.CAPSULE_EXIT_MS)
+            .setInterpolator(OverlayDesignTokens.effectsExitInterpolator())
             .start()
         windowAnimator = ValueAnimator.ofFloat(startWinAlpha, 0f).apply {
-            duration = 110L
-            interpolator = OverlayDesignTokens.exitInterpolator()
+            duration = OverlayDesignTokens.CAPSULE_EXIT_MS
+            interpolator = OverlayDesignTokens.effectsExitInterpolator()
             addUpdateListener { anim ->
                 if (gen == showGeneration && slotDialog === dlg && dlg.isShowing) {
                     updateWindowFrame(dlg, endX, endY, anim.animatedValue as Float)
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    if (windowAnimator === animation) windowAnimator = null
+                }
+
                 override fun onAnimationEnd(animation: Animator) {
                     if (windowAnimator === animation) windowAnimator = null
                     if (gen == showGeneration && slotDialog === dlg) {
@@ -1276,9 +1423,13 @@ internal class SecondaryCapsule(
         keepDefaultSelected = false
         chips.forEach {
             chipColorAnimators.remove(it.container)?.cancel()
-            runCatching { it.container.animate().cancel() }
+            runCatching {
+                it.container.animate().cancel()
+                it.iconView.animate().cancel()
+            }
         }
         chips.clear()
+        lastEdgeScrollMs = 0L
         windowAnimator?.cancel()
         windowAnimator = null
         highlightPillAnimator?.cancel()

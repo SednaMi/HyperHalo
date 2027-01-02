@@ -1,5 +1,7 @@
 package com.hyperhalo.core
 
+import kotlin.math.roundToInt
+
 /**
  * Pure Kotlin geometry and identification helpers for HyperOS 4 native sidebars / toolboxes.
  */
@@ -44,6 +46,68 @@ object NativeSidebarGeometry {
         val side: PortalSide,
         val placedAbove: Boolean
     )
+
+    data class TriggerVisualSpec(
+        val widthPx: Int,
+        val heightPx: Int,
+        val cornerRadiusPx: Float,
+        val iconSizePx: Int,
+        val badgeInsetTopPx: Int,
+        val badgeInsetEndPx: Int,
+        val gapBelowPx: Int,
+        val gapAbovePx: Int
+    )
+
+    /**
+     * Resolves sleek squircle/rounded-square companion dimensions matching HyperOS native sidebar
+     * visual rhythm (both expanded sidebar pill and collapsed toolbox button).
+     */
+    fun resolveTriggerButtonVisualSpec(
+        sidebarWidthPx: Int,
+        density: Float
+    ): TriggerVisualSpec {
+        val safeDensity = density.takeIf { it > 0f } ?: 1f
+        val minW = (50f * safeDensity).roundToInt()
+        val maxW = (64f * safeDensity).roundToInt()
+        val rawW = if (sidebarWidthPx > 0) sidebarWidthPx else (58f * safeDensity).roundToInt()
+        val widthPx = rawW.coerceIn(minW, maxW)
+        val minH = (48f * safeDensity).roundToInt()
+        val maxH = (58f * safeDensity).roundToInt()
+        val heightPx = (widthPx * 0.90f).roundToInt().coerceIn(minH, maxH)
+        val cornerRadiusPx = computeTriggerCornerRadiusPx(widthPx, heightPx, safeDensity)
+        val iconSizePx = (minOf(widthPx, heightPx) * 0.50f).roundToInt()
+            .coerceIn((26f * safeDensity).roundToInt(), (28f * safeDensity).roundToInt())
+        val badgeInsetTopPx = (5f * safeDensity).roundToInt().coerceAtLeast(2)
+        val badgeInsetEndPx = (5f * safeDensity).roundToInt().coerceAtLeast(2)
+        val gapBelowPx = (6f * safeDensity).roundToInt().coerceAtLeast(1)
+        val gapAbovePx = (8f * safeDensity).roundToInt().coerceAtLeast(1)
+        return TriggerVisualSpec(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            cornerRadiusPx = cornerRadiusPx,
+            iconSizePx = iconSizePx,
+            badgeInsetTopPx = badgeInsetTopPx,
+            badgeInsetEndPx = badgeInsetEndPx,
+            gapBelowPx = gapBelowPx,
+            gapAbovePx = gapAbovePx
+        )
+    }
+
+    /**
+     * Continuous squircle corner radius (`min(width, height) * 0.34f`, clamped to `16..22dp`
+     * matching `OverlayDesignTokens.PANEL_RADIUS_DP` aesthetics, never a full circle).
+     */
+    fun computeTriggerCornerRadiusPx(
+        widthPx: Int,
+        heightPx: Int,
+        density: Float
+    ): Float {
+        val safeDensity = density.takeIf { it > 0f } ?: 1f
+        val minSide = minOf(widthPx, heightPx).coerceAtLeast(1).toFloat()
+        val minR = 16f * safeDensity
+        val maxR = 22f * safeDensity
+        return (minSide * 0.34f).coerceIn(minR, maxR).coerceAtMost(minSide * 0.46f)
+    }
 
     fun isNativeSidebarWindow(
         packageName: String?,

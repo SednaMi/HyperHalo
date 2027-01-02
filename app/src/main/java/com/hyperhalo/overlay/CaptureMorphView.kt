@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -35,15 +36,22 @@ internal class CaptureMorphView(
     private val density = context.resources.displayMetrics.density
     private val curRect = RectF()
     private val rimRect = RectF()
+    private val contourRect = RectF()
     private val drawRect = RectF()
     private val clipPath = Path()
     private val shaderMatrix = Matrix()
+    private val rimShaderMatrix = Matrix()
+    private val sheenShaderMatrix = Matrix()
 
     private var curRadiusPx: Float = 0f
     private var surfaceAlpha: Float = 0f
     private var rimAlpha: Float = 0f
     private var contentAlpha: Float = 1f
     private var released: Boolean = false
+
+    val isReleased: Boolean get() = released
+    val currentWidth: Float get() = curRect.width()
+    val currentHeight: Float get() = curRect.height()
 
     private var imageShader: BitmapShader? = imageBitmap?.takeIf { !it.isRecycled }?.let {
         BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
@@ -53,21 +61,56 @@ internal class CaptureMorphView(
         shader = imageShader
     }
 
-    private val fillColor = Color.parseColor(if (isDark) "#EB20242E" else "#F2FFFFFF")
+    private val fillColor = Color.parseColor(if (isDark) "#ED222631" else "#F5F4F6FA")
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = fillColor
     }
 
+    // Subtle top-down glass catchlight sheen mapped into unit coordinates (zero per-frame allocs).
+    private val sheenGradient = LinearGradient(
+        0f, 0f, 0f, 1f,
+        intArrayOf(
+            if (isDark) 0x20FFFFFF else 0x52FFFFFF,
+            0x00FFFFFF,
+            if (isDark) 0x10000000 else 0x0B0F172A
+        ),
+        floatArrayOf(0f, 0.45f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        shader = sheenGradient
+    }
+
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-    private val rimColor = Color.parseColor(if (isDark) "#52FFFFFF" else "#2E0F172A")
-    private val rimStrokePx = 1f * density
-    private val rimInsetPx = 0.5f * density
+    // Directional optical specular rim matching HyperMaterialHelper.OpticalCardRimDrawable.
+    private val rimGradient = LinearGradient(
+        0f, 0f, 1f, 1f,
+        intArrayOf(
+            if (isDark) 0x8CFFFFFF.toInt() else 0xC8FFFFFF.toInt(),
+            if (isDark) 0x34FFFFFF else 0x52FFFFFF,
+            if (isDark) 0x5EFFFFFF else 0x8AFFFFFF.toInt()
+        ),
+        floatArrayOf(0f, 0.5f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    private val rimStrokePx = (1.0f * density).coerceAtLeast(1.5f)
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = rimStrokePx
-        color = rimColor
+        shader = rimGradient
+    }
+
+    // Hairline outer contour keeps the morphing card crisp on pure-white and busy backdrops.
+    private val contourColor = Color.parseColor(if (isDark) "#2B000000" else "#2A0F172A")
+    private val contourStrokePx = (0.75f * density).coerceAtLeast(1f)
+    private val contourInsetPx = contourStrokePx * 0.5f
+    private val contourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = contourStrokePx
+        color = contourColor
     }
 
     init {
@@ -99,8 +142,9 @@ internal class CaptureMorphView(
         if (released) return
         val w = curRect.width()
         val h = curRect.height()
-        if (w <= 1f || h <= 1f || surfaceAlpha <= 0.005f) return
-        val r = curRadiusPx.coerceIn(0f, minOf(w, h) * 0.5f)
+        if (w <= 1f || h <= 1f || surfaceAlpha <= 0.002f) return
+        val minSide = minOf(w, h)
+        val r = curRadiusPx.coerceIn(0f, minSide * 0.5f)
         val bmp = imageBitmap
         if (bmp != null && !bmp.isRecycled && imageShader != null) {
             val bw = bmp.width.toFloat().coerceAtLeast(1f)
@@ -118,11 +162,17 @@ internal class CaptureMorphView(
             fillPaint.alpha = (baseFillA * surfaceAlpha).roundToInt().coerceIn(0, 255)
             canvas.drawRoundRect(curRect, r, r, fillPaint)
 
+            sheenShaderMatrix.setScale(w, h)
+            sheenShaderMatrix.postTranslate(curRect.left, curRect.top)
+            sheenGradient.setLocalMatrix(sheenShaderMatrix)
+            sheenPaint.alpha = (surfaceAlpha * 255f).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(curRect, r, r, sheenPaint)
+
             val snap = textSnapshot
-            if (snap != null && !snap.isRecycled && contentAlpha > 0.01f) {
+            if (snap != null && !snap.isRecycled && contentAlpha > 0.005f) {
                 val sw = snap.width.toFloat().coerceAtLeast(1f)
                 val sh = snap.height.toFloat().coerceAtLeast(1f)
-                val fitScale = minOf(w / sw, h / sh).coerceAtMost(1.08f)
+                val fitScale = minOf(w / sw, h / sh).coerceIn(0.65f, 1.12f)
                 val drawW = sw * fitScale
                 val drawH = sh * fitScale
                 val cx = curRect.centerX()
@@ -143,17 +193,36 @@ internal class CaptureMorphView(
             }
         }
 
-        if (rimAlpha > 0.01f && w > rimStrokePx * 2f && h > rimStrokePx * 2f) {
+        if (rimAlpha > 0.005f && minSide > rimStrokePx * 2.5f) {
+            val effectiveRimAlpha = (rimAlpha * surfaceAlpha).coerceIn(0f, 1f)
+            val rimScale = (minSide / (24f * density)).coerceIn(0.55f, 1f)
+            val activeRimStroke = rimStrokePx * rimScale
+            val activeRimInset = activeRimStroke * 0.5f
+            rimPaint.strokeWidth = activeRimStroke
             rimRect.set(
-                curRect.left + rimInsetPx,
-                curRect.top + rimInsetPx,
-                curRect.right - rimInsetPx,
-                curRect.bottom - rimInsetPx
+                curRect.left + activeRimInset,
+                curRect.top + activeRimInset,
+                curRect.right - activeRimInset,
+                curRect.bottom - activeRimInset
             )
-            val rimR = (r - rimInsetPx).coerceIn(0f, minOf(rimRect.width(), rimRect.height()) * 0.5f)
-            val baseRimA = Color.alpha(rimColor)
-            rimPaint.alpha = (baseRimA * rimAlpha * surfaceAlpha).roundToInt().coerceIn(0, 255)
+            val rimW = rimRect.width().coerceAtLeast(1f)
+            val rimH = rimRect.height().coerceAtLeast(1f)
+            rimShaderMatrix.setScale(rimW, rimH)
+            rimShaderMatrix.postTranslate(rimRect.left, rimRect.top)
+            rimGradient.setLocalMatrix(rimShaderMatrix)
+            val rimR = (r - activeRimInset).coerceIn(0f, minOf(rimW, rimH) * 0.5f)
+            rimPaint.alpha = (255f * effectiveRimAlpha).roundToInt().coerceIn(0, 255)
             canvas.drawRoundRect(rimRect, rimR, rimR, rimPaint)
+
+            contourRect.set(
+                curRect.left + contourInsetPx,
+                curRect.top + contourInsetPx,
+                curRect.right - contourInsetPx,
+                curRect.bottom - contourInsetPx
+            )
+            val contourR = (r - contourInsetPx).coerceIn(0f, minOf(contourRect.width(), contourRect.height()) * 0.5f)
+            contourPaint.alpha = (Color.alpha(contourColor) * effectiveRimAlpha).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(contourRect, contourR, contourR, contourPaint)
         }
     }
 

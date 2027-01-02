@@ -221,6 +221,52 @@ class PortalOverlayService : Service() {
             }
         }
 
+        fun updateBarometerPressFeedbackFromBridge(
+            context: Context,
+            progress: Float,
+            touchX: Float,
+            touchY: Float,
+            generation: Int = 0,
+            isRepress: Boolean = false
+        ) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx)
+                    .updateBarometerPressFeedback(
+                        progress = progress,
+                        touchX = touchX,
+                        touchY = touchY,
+                        generation = generation,
+                        isRepress = isRepress
+                    )
+            }
+        }
+
+        fun cancelBarometerPressFeedbackFromBridge(
+            context: Context,
+            generation: Int = -1,
+            animate: Boolean = true
+        ) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx)
+                    .cancelBarometerPressFeedback(generation = generation, animate = animate)
+            }
+        }
+
+        fun notifyBarometerDirectCaptureMissFromBridge(
+            context: Context,
+            sourcePkg: String,
+            touchX: Float = -1f,
+            touchY: Float = -1f
+        ) {
+            val appCtx = context.applicationContext ?: context
+            mainHandler.post {
+                PortalOverlayController.getInstance(appCtx)
+                    .onBarometerDirectCaptureMiss(sourcePkg = sourcePkg, touchX = touchX, touchY = touchY)
+            }
+        }
+
         fun openDemo(
             context: Context,
             sampleText: String,

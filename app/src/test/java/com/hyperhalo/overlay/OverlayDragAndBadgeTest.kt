@@ -1,11 +1,19 @@
 package com.hyperhalo.overlay
 
+import com.hyperhalo.core.IntentCategory
+import com.hyperhalo.core.NativeSidebarGeometry
 import com.hyperhalo.core.PayloadType
+import com.hyperhalo.core.RouteRule
+import com.hyperhalo.core.SecondaryActions
+import com.hyperhalo.core.StashItem
+import com.hyperhalo.core.StashItemKind
+import com.hyperhalo.core.TargetKind
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.hypot
 
 class OverlayDragAndBadgeTest {
 
@@ -380,7 +388,7 @@ class OverlayDragAndBadgeTest {
         )
         assertTrue(PortalOverlayController.shouldPreResolveQqBeforeReveal(qqImg, openBigBangDirectly = false))
         assertTrue(
-            PortalOverlayController.shouldPreResolveQqBeforeReveal(
+            !PortalOverlayController.shouldPreResolveQqBeforeReveal(
                 qqImg.copy(sourcePackage = "com.tencent.tim", type = PayloadType.SCREENSHOT),
                 openBigBangDirectly = false
             )
@@ -580,6 +588,522 @@ class OverlayDragAndBadgeTest {
             BigBangPanelController.computeSweepAutoScrollStepPx(
                 touchRawY = 1090f, viewTopOnScreen = top, viewHeight = height,
                 edgeZonePx = edge, canScrollUp = true, canScrollDown = false, density = density
+            )
+        )
+    }
+
+    @Test
+    fun `shouldAcceptBarometerPressFeedback guards stale cancelled generations and overlay blocking`() {
+        // Fresh initial press accepted
+        assertTrue(
+            PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 3,
+                incomingIsRepress = false,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = -1,
+                lastCancelledIsRepress = false,
+                overlayBlocking = false
+            )
+        )
+        // Blocked when overlay is blocking
+        assertTrue(
+            !PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 3,
+                incomingIsRepress = false,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = -1,
+                lastCancelledIsRepress = false,
+                overlayBlocking = true
+            )
+        )
+        // Late IPC for an already-cancelled generation in the SAME namespace is rejected
+        assertTrue(
+            !PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 3,
+                incomingIsRepress = false,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = 3,
+                lastCancelledIsRepress = false,
+                overlayBlocking = false
+            )
+        )
+        // Same numeric generation in a DIFFERENT namespace (initial vs repress) is accepted
+        assertTrue(
+            PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 3,
+                incomingIsRepress = true,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = 3,
+                lastCancelledIsRepress = false,
+                overlayBlocking = false
+            )
+        )
+        // Older generation while a newer generation is active in the same namespace is rejected
+        assertTrue(
+            !PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 4,
+                incomingIsRepress = true,
+                activeGen = 5,
+                activeIsRepress = true,
+                hasActiveView = true,
+                lastCancelledGen = -1,
+                lastCancelledIsRepress = false,
+                overlayBlocking = false
+            )
+        )
+    }
+
+    @Test
+    fun `isCrossHookSameGesturePortalDuplicate detects cross-hook races without false positives`() {
+        // Long-press requireCharge=true racing barometer direct capture within 2.5s
+        assertTrue(
+            PortalOverlayController.isCrossHookSameGesturePortalDuplicate(
+                elapsedSinceShownMs = 350L,
+                activeSourcePkg = "com.tencent.mm",
+                activeTouchX = 500f,
+                activeTouchY = 900f,
+                incomingSourcePkg = "com.tencent.mm",
+                incomingTouchX = 504f,
+                incomingTouchY = 906f,
+                incomingRequireCharge = true,
+                maxDistancePx = 144f
+            )
+        )
+        // Taplus async open_portal (requireCharge=false) at same anchor within 1200ms
+        assertTrue(
+            PortalOverlayController.isCrossHookSameGesturePortalDuplicate(
+                elapsedSinceShownMs = 420L,
+                activeSourcePkg = "com.tencent.mm",
+                activeTouchX = 500f,
+                activeTouchY = 900f,
+                incomingSourcePkg = "com.tencent.mm",
+                incomingTouchX = 520f,
+                incomingTouchY = 910f,
+                incomingRequireCharge = false,
+                maxDistancePx = 144f
+            )
+        )
+        // Distant anchor after non-charge open is NOT treated as same-gesture race
+        assertTrue(
+            !PortalOverlayController.isCrossHookSameGesturePortalDuplicate(
+                elapsedSinceShownMs = 420L,
+                activeSourcePkg = "com.tencent.mm",
+                activeTouchX = 200f,
+                activeTouchY = 300f,
+                incomingSourcePkg = "com.tencent.mm",
+                incomingTouchX = 800f,
+                incomingTouchY = 1400f,
+                incomingRequireCharge = false,
+                maxDistancePx = 144f
+            )
+        )
+        // Different package or expired window is NOT a race
+        assertTrue(
+            !PortalOverlayController.isCrossHookSameGesturePortalDuplicate(
+                elapsedSinceShownMs = 300L,
+                activeSourcePkg = "com.tencent.mm",
+                activeTouchX = 500f,
+                activeTouchY = 900f,
+                incomingSourcePkg = "com.ss.android.ugc.aweme",
+                incomingTouchX = 500f,
+                incomingTouchY = 900f,
+                incomingRequireCharge = true,
+                maxDistancePx = 144f
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.isCrossHookSameGesturePortalDuplicate(
+                elapsedSinceShownMs = 2600L,
+                activeSourcePkg = "com.tencent.mm",
+                activeTouchX = 500f,
+                activeTouchY = 900f,
+                incomingSourcePkg = "com.tencent.mm",
+                incomingTouchX = 500f,
+                incomingTouchY = 900f,
+                incomingRequireCharge = true,
+                maxDistancePx = 144f
+            )
+        )
+    }
+
+    @Test
+    fun `isHigherPriorityMediaUpgrade and shouldShowDuplicateCollectToast enforce silent race guard`() {
+        assertTrue(PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.IMAGE, PayloadType.GIF))
+        assertTrue(PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.IMAGE, PayloadType.LIVE_PHOTO))
+        assertTrue(PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.GIF, PayloadType.LIVE_PHOTO))
+        assertTrue(!PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.GIF, PayloadType.IMAGE))
+        assertTrue(!PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.LIVE_PHOTO, PayloadType.GIF))
+        assertTrue(!PortalOverlayController.isHigherPriorityMediaUpgrade(PayloadType.IMAGE, PayloadType.IMAGE))
+
+        // Immediate same-anchor duplicate on single-item grab MUST stay silent
+        assertTrue(
+            !PortalOverlayController.shouldShowDuplicateCollectToast(
+                elapsedSinceShownMs = 450L,
+                sameAnchorAsInitialGrab = true,
+                collectedCount = 1,
+                sinceLastDuplicateToastMs = 5000L
+            )
+        )
+        // Deliberate user re-collect after silent window shows toast
+        assertTrue(
+            PortalOverlayController.shouldShowDuplicateCollectToast(
+                elapsedSinceShownMs = 1100L,
+                sameAnchorAsInitialGrab = true,
+                collectedCount = 1,
+                sinceLastDuplicateToastMs = 5000L
+            )
+        )
+        // Deliberate secondary tap at a distinct anchor shows toast even early
+        assertTrue(
+            PortalOverlayController.shouldShowDuplicateCollectToast(
+                elapsedSinceShownMs = 350L,
+                sameAnchorAsInitialGrab = false,
+                collectedCount = 1,
+                sinceLastDuplicateToastMs = 5000L
+            )
+        )
+        // Cooldown prevents rapid duplicate toast spam
+        assertTrue(
+            !PortalOverlayController.shouldShowDuplicateCollectToast(
+                elapsedSinceShownMs = 2000L,
+                sameAnchorAsInitialGrab = false,
+                collectedCount = 2,
+                sinceLastDuplicateToastMs = 600L
+            )
+        )
+    }
+
+    @Test
+    fun `computeMagneticPullOffset smoothly attracts toward target within strict bounds`() {
+        val maxPull = 30f // 10dp @ 3x
+        val radius = 360f // 120dp @ 3x
+
+        // At exact center -> zero pull
+        val atCenter = PortalOverlayController.computeMagneticPullOffset(500f, 800f, 500f, 800f, maxPull, radius)
+        assertEquals(0f, atCenter.x, 1e-4f)
+        assertEquals(0f, atCenter.y, 1e-4f)
+
+        // Outside influence radius -> zero pull
+        val far = PortalOverlayController.computeMagneticPullOffset(100f, 800f, 500f, 800f, maxPull, radius)
+        assertEquals(0f, far.x, 1e-4f)
+        assertEquals(0f, far.y, 1e-4f)
+
+        // Invalid bounds -> zero pull
+        val invalid = PortalOverlayController.computeMagneticPullOffset(450f, 800f, 500f, 800f, 0f, radius)
+        assertEquals(0f, invalid.x, 1e-4f)
+        assertEquals(0f, invalid.y, 1e-4f)
+
+        // Inside active zone: pulls toward target, never exceeds maxPull or 0.35*dist
+        val mid = PortalOverlayController.computeMagneticPullOffset(420f, 740f, 500f, 800f, maxPull, radius)
+        assertTrue("Expected positive X pull toward 500, got ${mid.x}", mid.x > 0f)
+        assertTrue("Expected positive Y pull toward 800, got ${mid.y}", mid.y > 0f)
+        val midDist = hypot(80f, 60f)
+        val midMag = hypot(mid.x, mid.y)
+        assertTrue("Pull magnitude $midMag must be strictly bounded by maxPull=$maxPull", midMag > 0f && midMag <= maxPull)
+        assertTrue("Pull magnitude $midMag must stay <= 0.35 * dist ($midDist)", midMag <= midDist * 0.35f + 1e-4f)
+
+        // Symmetry in negative direction
+        val neg = PortalOverlayController.computeMagneticPullOffset(580f, 860f, 500f, 800f, maxPull, radius)
+        assertEquals(-mid.x, neg.x, 1e-3f)
+        assertEquals(-mid.y, neg.y, 1e-3f)
+
+        // Outer fade zone (u > 0.72) tapers smoothly downward toward 0 near boundary
+        val innerEdge = PortalOverlayController.computeMagneticPullOffset(500f - 240f, 800f, 500f, 800f, maxPull, radius)
+        val nearBoundary = PortalOverlayController.computeMagneticPullOffset(500f - 340f, 800f, 500f, 800f, maxPull, radius)
+        assertTrue("Expected outer fade (${nearBoundary.x} < ${innerEdge.x})", nearBoundary.x in 0f..innerEdge.x)
+    }
+
+    @Test
+    fun `computeFingerClearanceLiftPx stays zero before drag scales for tall cards and tapers near top`() {
+        val density = 3f
+        val topSafe = 120f
+
+        // Before dragging starts -> strictly 0 so barometer repress / multi-capture stays under finger
+        assertEquals(
+            0f,
+            PortalOverlayController.computeFingerClearanceLiftPx(
+                isDragging = false,
+                baseCardTopY = 900f,
+                cardHeightPx = 240f,
+                topSafeInsetPx = topSafe,
+                density = density
+            ),
+            1e-4f
+        )
+
+        // Compact card (80dp) in middle of screen -> full 26dp lift (78px @ 3x)
+        val compactLift = PortalOverlayController.computeFingerClearanceLiftPx(
+            isDragging = true,
+            baseCardTopY = 900f,
+            cardHeightPx = 80f * density,
+            topSafeInsetPx = topSafe,
+            density = density
+        )
+        assertEquals(26f * density, compactLift, 0.01f)
+
+        // Tall card (240dp+) -> gently scaled down to 55% of base lift
+        val tallLift = PortalOverlayController.computeFingerClearanceLiftPx(
+            isDragging = true,
+            baseCardTopY = 900f,
+            cardHeightPx = 260f * density,
+            topSafeInsetPx = topSafe,
+            density = density
+        )
+        assertEquals(26f * density * 0.55f, tallLift, 0.01f)
+        assertTrue(tallLift < compactLift)
+
+        // Mid-tall card (180dp) -> strictly between tall and compact
+        val midTallLift = PortalOverlayController.computeFingerClearanceLiftPx(
+            isDragging = true,
+            baseCardTopY = 900f,
+            cardHeightPx = 180f * density,
+            topSafeInsetPx = topSafe,
+            density = density
+        )
+        assertTrue(midTallLift > tallLift && midTallLift < compactLift)
+
+        // Smooth taper near top safe inset -> never clips under status bar
+        val nearTopBaseY = topSafe + 45f
+        val nearTopLift = PortalOverlayController.computeFingerClearanceLiftPx(
+            isDragging = true,
+            baseCardTopY = nearTopBaseY,
+            cardHeightPx = 80f * density,
+            topSafeInsetPx = topSafe,
+            density = density
+        )
+        assertTrue("Expected positive tapered lift near top, got $nearTopLift", nearTopLift > 0f && nearTopLift < compactLift)
+        assertTrue("Card top after lift must stay >= topSafeInset", nearTopBaseY - nearTopLift >= topSafe - 1e-3f)
+
+        // At or above top safe inset -> 0f
+        assertEquals(
+            0f,
+            PortalOverlayController.computeFingerClearanceLiftPx(
+                isDragging = true,
+                baseCardTopY = topSafe,
+                cardHeightPx = 80f * density,
+                topSafeInsetPx = topSafe,
+                density = density
+            ),
+            1e-4f
+        )
+    }
+
+    @Test
+    fun `formatDockTooltipLabel produces concise action and dwell-hint labels`() {
+        val wechat = RouteRule("wechat", "微信", "com.tencent.mm", IntentCategory.SOCIAL, "action://share", supportsImage = true)
+        val amap = RouteRule("amap", "高德地图", "com.autonavi.minimap", IntentCategory.NAVIGATION, "androidamap://...")
+        val bigbang = RouteRule("bigbang", "大爆炸", "", IntentCategory.SEARCH, "action://big_bang")
+        val copy = RouteRule("copy", "复制", "", IntentCategory.SOCIAL, "action://copy_text")
+        val stash = RouteRule("stash", "中转站", "", IntentCategory.SOCIAL, SecondaryActions.SCHEME_STASH_TRANSFER)
+        val gallery = RouteRule("gallery", "相册", "", IntentCategory.MEDIA, "action://save_gallery", supportsImage = true)
+        val gemini = RouteRule("gemini", "Gemini", "com.google.android.apps.bard", IntentCategory.AI, "action://share", supportsImage = true)
+        val taobao = RouteRule("taobao", "淘宝", "com.taobao.taobao", IntentCategory.SHOPPING, "taobao://...", supportsImage = true)
+        val chrome = RouteRule("chrome", "Chrome", "com.android.chrome", IntentCategory.SEARCH, "https://...")
+
+        assertEquals("微信 · 发送图片", PortalOverlayController.formatDockTooltipLabel(wechat, isImagePayload = true))
+        assertEquals(
+            "微信 · 停顿展开更多",
+            PortalOverlayController.formatDockTooltipLabel(wechat, isImagePayload = true, willExpandSecondary = true)
+        )
+        assertEquals("高德地图 · 导航", PortalOverlayController.formatDockTooltipLabel(amap, isImagePayload = false))
+        assertEquals("大爆炸 · 识字分词", PortalOverlayController.formatDockTooltipLabel(bigbang, isImagePayload = false))
+        assertEquals("大爆炸 · 识图取字", PortalOverlayController.formatDockTooltipLabel(bigbang, isImagePayload = true))
+        assertEquals("暂存中转站", PortalOverlayController.formatDockTooltipLabel(stash, isImagePayload = false))
+        assertEquals("暂存中转站（3项）", PortalOverlayController.formatDockTooltipLabel(stash, isImagePayload = true, collectedCount = 3))
+        assertEquals("复制文字", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false))
+        assertEquals("复制 · 停顿暂存", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false, willMorphCopyToStash = true))
+        assertEquals("暂存中转站", PortalOverlayController.formatDockTooltipLabel(copy, isImagePayload = false, copyMorphedToStash = true))
+        assertEquals("存相册", PortalOverlayController.formatDockTooltipLabel(gallery, isImagePayload = true))
+        assertEquals("存相册（2张）", PortalOverlayController.formatDockTooltipLabel(gallery, isImagePayload = true, collectedCount = 2))
+        assertEquals("Gemini · 识图问答", PortalOverlayController.formatDockTooltipLabel(gemini, isImagePayload = true))
+        assertEquals("淘宝 · 搜同款", PortalOverlayController.formatDockTooltipLabel(taobao, isImagePayload = true))
+        assertEquals("Chrome · 打开链接", PortalOverlayController.formatDockTooltipLabel(chrome, isImagePayload = false, matchReason = "网页链接"))
+
+        val regexExpress = RouteRule("express", "菜鸟", "com.cainiao.wireless", IntentCategory.SEARCH, "cainiao://{1}", kind = TargetKind.REGEX)
+        assertEquals("菜鸟 · 查快递", PortalOverlayController.formatDockTooltipLabel(regexExpress, isImagePayload = false, matchReason = "查快递"))
+    }
+
+    @Test
+    fun `computeDockTooltipPosition anchors on inner side and clamps inside safe bounds`() {
+        // Right dock -> tooltip opens to the left of dock
+        val (rx, ry) = PortalOverlayController.computeDockTooltipPosition(
+            pillW = 300,
+            pillH = 96,
+            slotCenterY = 900,
+            dockLeft = 880,
+            dockRight = 1078,
+            dockOnRight = true,
+            screenW = 1080,
+            screenH = 2400,
+            leftSafePx = 36,
+            rightSafePx = 36,
+            topSafePx = 120,
+            bottomSafePx = 96,
+            gapPx = 30
+        )
+        assertEquals(880 - 30 - 300, rx)
+        assertEquals(900 - 48, ry)
+
+        // Left dock near bottom edge -> tooltip opens to the right and clamps within bottom safe area
+        val (lx, ly) = PortalOverlayController.computeDockTooltipPosition(
+            pillW = 300,
+            pillH = 96,
+            slotCenterY = 2380,
+            dockLeft = 22,
+            dockRight = 220,
+            dockOnRight = false,
+            screenW = 1080,
+            screenH = 2400,
+            leftSafePx = 36,
+            rightSafePx = 36,
+            topSafePx = 120,
+            bottomSafePx = 96,
+            gapPx = 30
+        )
+        assertEquals(220 + 30, lx)
+        assertEquals(2400 - 96 - 96, ly)
+    }
+
+    @Test
+    fun `OverlayDesignTokens dampFactor and dwell timing constants are valid`() {
+        assertEquals(0f, OverlayDesignTokens.dampFactor(18f, 0f), 1e-5f)
+        val f120 = OverlayDesignTokens.dampFactor(20f, 1f / 120f)
+        val f60 = OverlayDesignTokens.dampFactor(20f, 1f / 60f)
+        assertTrue("Expected 0 < f120 < f60 < 1, got f120=$f120 f60=$f60", f120 > 0f && f60 > f120 && f60 < 1f)
+        assertTrue(OverlayDesignTokens.DWELL_RING_FADE_OUT_MS in 60L..150L)
+        assertTrue(OverlayDesignTokens.STACK_KICK_OUT_MS > 0L && OverlayDesignTokens.STACK_KICK_SETTLE_MS > 0L)
+    }
+
+    @Test
+    fun `shouldSkipRedundantTriggerUpdate dedups identical updates but allows bounds count theme or recovery`() {
+        val expanded = NativeSidebarGeometry.ScreenRect(920, 600, 1080, 1500)
+        val collapsed = NativeSidebarGeometry.ScreenRect(940, 900, 1080, 1060)
+
+        // Identical active trigger -> skip redundant update
+        assertTrue(
+            PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = true,
+                lastRect = expanded,
+                lastCount = 3,
+                lastDark = false,
+                nextRect = expanded,
+                nextCount = 3,
+                nextDark = false
+            )
+        )
+        // Collapsed <-> expanded bounds change -> MUST update smoothly
+        assertTrue(
+            !PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = true,
+                lastRect = expanded,
+                lastCount = 3,
+                lastDark = false,
+                nextRect = collapsed,
+                nextCount = 3,
+                nextDark = false
+            )
+        )
+        // After hide cleared cache (lastRect == null) -> MUST recover even if isTriggerShowing is still true mid-hide
+        assertTrue(
+            !PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = true,
+                lastRect = null,
+                lastCount = 0,
+                lastDark = null,
+                nextRect = expanded,
+                nextCount = 3,
+                nextDark = false
+            )
+        )
+        // Count or dark-mode change -> MUST update
+        assertTrue(
+            !PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = true,
+                lastRect = expanded,
+                lastCount = 3,
+                lastDark = false,
+                nextRect = expanded,
+                nextCount = 4,
+                nextDark = false
+            )
+        )
+        assertTrue(
+            !PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = true,
+                lastRect = expanded,
+                lastCount = 3,
+                lastDark = false,
+                nextRect = expanded,
+                nextCount = 3,
+                nextDark = true
+            )
+        )
+        // Not showing -> MUST show
+        assertTrue(
+            !PortalOverlayController.shouldSkipRedundantTriggerUpdate(
+                isTriggerShowing = false,
+                lastRect = expanded,
+                lastCount = 3,
+                lastDark = false,
+                nextRect = expanded,
+                nextCount = 3,
+                nextDark = false
+            )
+        )
+    }
+
+    @Test
+    fun `resolveTransferPrimarySourcePackage prefers item source package and falls back to foreground`() {
+        val itemsWithPkg = listOf(
+            StashItem(id = 1L, kind = StashItemKind.TEXT, text = "a", sourcePackage = ""),
+            StashItem(id = 2L, kind = StashItemKind.IMAGE, imagePath = "/tmp/1.jpg", sourcePackage = "com.xingin.xhs")
+        )
+        assertEquals(
+            "com.xingin.xhs",
+            PortalOverlayController.resolveTransferPrimarySourcePackage(itemsWithPkg, "com.tencent.mm")
+        )
+
+        val itemsWithoutPkg = listOf(
+            StashItem(id = 3L, kind = StashItemKind.TEXT, text = "hello", sourcePackage = "  ")
+        )
+        assertEquals(
+            "com.tencent.mm",
+            PortalOverlayController.resolveTransferPrimarySourcePackage(itemsWithoutPkg, "com.tencent.mm")
+        )
+    }
+
+    @Test
+    fun `formatDockTooltipLabel covers Transfer Station multi-item drag labels`() {
+        val wechat = RouteRule("wechat", "微信", "com.tencent.mm", IntentCategory.SOCIAL, "action://share", supportsImage = true)
+        val copy = RouteRule("copy", "复制", "", IntentCategory.SOCIAL, "action://copy_text")
+        assertEquals(
+            "微信 · 发送 3 张图",
+            PortalOverlayController.formatDockTooltipLabel(
+                rule = wechat,
+                isImagePayload = true,
+                collectedCount = 3,
+                copyMorphedToStash = false,
+                willMorphCopyToStash = false,
+                willExpandSecondary = false
+            )
+        )
+        assertEquals(
+            "合并复制（2条）",
+            PortalOverlayController.formatDockTooltipLabel(
+                rule = copy,
+                isImagePayload = false,
+                collectedCount = 2,
+                copyMorphedToStash = false,
+                willMorphCopyToStash = false,
+                willExpandSecondary = false
             )
         )
     }

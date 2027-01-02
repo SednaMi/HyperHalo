@@ -28,15 +28,12 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.RoundedCorner
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
-import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.window.OnBackInvokedCallback
@@ -355,6 +352,41 @@ internal class ScreenRegionCaptureController(
          * Builds a smooth tapered closed ribbon polygon (left edge forward, rounded head arc,
          * right edge backward) as a Pair of `(xs, ys)` arrays for single-pass GPU `drawPath` fill.
          */
+        internal const val CLAMP_LEFT = 1
+        internal const val CLAMP_TOP = 2
+        internal const val CLAMP_RIGHT = 4
+        internal const val CLAMP_BOTTOM = 8
+        internal const val CLAMP_MIN_WIDTH = 16
+        internal const val CLAMP_MIN_HEIGHT = 32
+
+        /**
+         * Returns a bitmask of which card edges or minimum dimensions the selection currently touches,
+         * enabling single-shot tactile boundary haptics during corner/edge resize and box translation.
+         */
+        internal fun computeSelectionClampMask(
+            selLeft: Float,
+            selTop: Float,
+            selRight: Float,
+            selBottom: Float,
+            boundsLeft: Float,
+            boundsTop: Float,
+            boundsRight: Float,
+            boundsBottom: Float,
+            minSizePx: Float = 0f,
+            eps: Float = 0.75f
+        ): Int {
+            var mask = 0
+            if (selLeft <= boundsLeft + eps) mask = mask or CLAMP_LEFT
+            if (selTop <= boundsTop + eps) mask = mask or CLAMP_TOP
+            if (selRight >= boundsRight - eps) mask = mask or CLAMP_RIGHT
+            if (selBottom >= boundsBottom - eps) mask = mask or CLAMP_BOTTOM
+            if (minSizePx > 0f) {
+                if ((selRight - selLeft) <= minSizePx + eps) mask = mask or CLAMP_MIN_WIDTH
+                if ((selBottom - selTop) <= minSizePx + eps) mask = mask or CLAMP_MIN_HEIGHT
+            }
+            return mask
+        }
+
         internal fun computeRecordGifPillRect(
             selLeft: Float,
             selTop: Float,
@@ -530,7 +562,7 @@ internal class ScreenRegionCaptureController(
     }
 
     private fun triggerStrongHaptic(view: View) {
-        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        OverlayDesignTokens.performHaptic(view, OverlayDesignTokens.HapticTier.CONFIRM, force = true)
         runCatching {
             val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
@@ -829,7 +861,7 @@ internal class ScreenRegionCaptureController(
     ) {
         if (dismissing) return
         dismissing = true
-        cropView?.stopInteractionTimers()
+        cropView?.stopAnimators()
         val bmp = sourceBitmap
         if (bmp == null || bmp.isRecycled) {
             dismissImmediate()
@@ -859,12 +891,13 @@ internal class ScreenRegionCaptureController(
                 val (croppedPath, screenRect) = result
                 onRegionCropped(croppedPath, screenRect, liveDrag, touchX, touchY)
                 val root = rootLayout
-                if (root != null) {
+                if (root != null && !OverlayDesignTokens.isReducedMotion()) {
                     root.animate().cancel()
                     root.animate()
+                        .setStartDelay(0L)
                         .alpha(0f)
-                        .setDuration(135L)
-                        .setInterpolator(DecelerateInterpolator(1.3f))
+                        .setDuration(OverlayDesignTokens.CARD_EXIT_MS)
+                        .setInterpolator(OverlayDesignTokens.effectsExitInterpolator())
                         .withEndAction { dismissImmediate() }
                         .start()
                 } else {
@@ -956,6 +989,30 @@ internal class ScreenRegionCaptureController(
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
+        private val sizeBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xC814171F.toInt()
+        }
+        private val sizeBadgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(0.75f)
+            color = 0x48FFFFFF
+        }
+        private val sizeBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xF5FFFFFF.toInt()
+            textSize = dpF(11f)
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
+        }
+        private val sizeBadgeRect = RectF()
+        private var sizeBadgeAlpha = 0f
+        private var sizeBadgeAnimator: ValueAnimator? = null
+        private var cachedSizeBadgeW = -1
+        private var cachedSizeBadgeH = -1
+        private var cachedSizeBadgeLabel = ""
+        private var cachedSizeBadgeTextW = 0f
+        private var lastBoundaryClampMask = 0
         private val recordGifPillRect = RectF()
         private var recordGifPillVisible = false
         private var recordGifPillDown = false
@@ -1156,49 +1213,45 @@ internal class ScreenRegionCaptureController(
         }
 
         fun startEntranceChoreography() {
+            if (OverlayDesignTokens.isReducedMotion()) {
+                stopAnimators()
+                rippleActive = false
+                rippleProgress = 1f
+                bezelAuraIntensity = 0f
+                floatProgress = 1f
+                updateDisplayCardRect()
+                invalidate()
+                return
+            }
             ensureAmbientClock()
 
             // 1. Water-ripple confirmation wave sweeping bottom-to-top across full screen
             rippleActive = true
             rippleProgress = 0f
             entranceRippleAnimator?.cancel()
-            if (ValueAnimator.areAnimatorsEnabled()) {
-                entranceRippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 640L
-                    interpolator = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
-                    addUpdateListener { a ->
-                        rippleProgress = a.animatedValue as Float
-                        invalidate()
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: Animator) {
-                            rippleActive = false
-                            rippleProgress = 1f
-                            invalidate()
-                            stopAmbientClockIfIdle()
-                        }
-                    })
-                    start()
+            entranceRippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 520L
+                interpolator = OverlayDesignTokens.effectsEnterInterpolator()
+                addUpdateListener { a ->
+                    rippleProgress = a.animatedValue as Float
+                    invalidate()
                 }
-            } else {
-                // Fallback monotonic ticker when system animator duration scale is 0.
-                val startMs = SystemClock.uptimeMillis()
-                val interp = PathInterpolator(0.18f, 0.88f, 0.28f, 1.0f)
-                val ticker = object : Runnable {
-                    override fun run() {
-                        if (!rippleActive || dismissing) return
-                        val t = ((SystemClock.uptimeMillis() - startMs) / 640f).coerceIn(0f, 1f)
-                        rippleProgress = interp.getInterpolation(t)
-                        invalidate()
-                        if (t < 1f) {
-                            postOnAnimation(this)
-                        } else {
-                            rippleActive = false
-                            stopAmbientClockIfIdle()
-                        }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (entranceRippleAnimator === animation) entranceRippleAnimator = null
                     }
-                }
-                postOnAnimation(ticker)
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (entranceRippleAnimator === animation) entranceRippleAnimator = null
+                        if (cancelled) return
+                        rippleActive = false
+                        rippleProgress = 1f
+                        invalidate()
+                        stopAmbientClockIfIdle()
+                    }
+                })
+                start()
             }
 
             // 2. Brief full-screen confirmation bezel flare -> soft dissolve
@@ -1206,7 +1259,7 @@ internal class ScreenRegionCaptureController(
                 bezelAuraIntensity = 0.62f
                 bezelFadeAnimator?.cancel()
                 bezelFadeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 780L
+                    duration = 660L
                     interpolator = LinearInterpolator()
                     addUpdateListener { a ->
                         val t = a.animatedValue as Float
@@ -1218,7 +1271,14 @@ internal class ScreenRegionCaptureController(
                         invalidate()
                     }
                     addListener(object : AnimatorListenerAdapter() {
+                        private var cancelled = false
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                            if (bezelFadeAnimator === animation) bezelFadeAnimator = null
+                        }
                         override fun onAnimationEnd(animation: Animator) {
+                            if (bezelFadeAnimator === animation) bezelFadeAnimator = null
+                            if (cancelled) return
                             bezelAuraIntensity = 0f
                             invalidate()
                             stopAmbientClockIfIdle()
@@ -1231,27 +1291,39 @@ internal class ScreenRegionCaptureController(
             // 3. Smooth float-back into the centered borderless giant card over blurred+dimmed backdrop
             entranceFloatAnimator?.cancel()
             entranceFloatAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                startDelay = 240L
-                duration = 390L
-                interpolator = PathInterpolator(0.16f, 1.0f, 0.30f, 1.0f)
+                startDelay = 130L
+                duration = 310L
+                interpolator = OverlayDesignTokens.spatialStandardSpring()
                 addUpdateListener { a ->
                     floatProgress = a.animatedValue as Float
                     updateDisplayCardRect()
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (entranceFloatAnimator === animation) entranceFloatAnimator = null
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (entranceFloatAnimator === animation) entranceFloatAnimator = null
+                    }
+                })
                 start()
             }
         }
 
         fun animateExitToFullscreen(onEnd: () -> Unit) {
             stopAnimators()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                onEnd()
+                return
+            }
             val startFloat = floatProgress
             val startSel = selectionAlpha
             val root = rootLayout
             exitAnimator?.cancel()
             exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 205L
-                interpolator = PathInterpolator(0.28f, 0f, 0.35f, 1f)
+                duration = OverlayDesignTokens.PANEL_EXIT_MS
+                interpolator = OverlayDesignTokens.effectsExitInterpolator()
                 addUpdateListener { a ->
                     val t = a.animatedValue as Float
                     floatProgress = lerp(startFloat, 0f, t)
@@ -1262,8 +1334,14 @@ internal class ScreenRegionCaptureController(
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (exitAnimator === animation) exitAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
-                        onEnd()
+                        if (exitAnimator === animation) exitAnimator = null
+                        if (!cancelled) onEnd()
                     }
                 })
                 start()
@@ -1307,10 +1385,16 @@ internal class ScreenRegionCaptureController(
             gifPillPressAnimator = null
             handleGrabAnimator?.cancel()
             handleGrabAnimator = null
+            sizeBadgeAnimator?.cancel()
+            sizeBadgeAnimator = null
+            sizeBadgeAlpha = 0f
+            lastBoundaryClampMask = 0
             tapPulseAnimator?.cancel()
             tapPulseAnimator = null
             idleTapPulseAnimator?.cancel()
             idleTapPulseAnimator = null
+            rippleActive = false
+            bezelAuraIntensity = 0f
         }
 
         override fun onDetachedFromWindow() {
@@ -1874,6 +1958,57 @@ internal class ScreenRegionCaptureController(
                 // Four clean white rounded corner L-brackets
                 drawXiaomiCornerBrackets(canvas, activeSelRect, r, selectionAlpha)
 
+                // Crisp transient pixel-dimension pill ONLY while actively resizing (zero resting clutter)
+                if (sizeBadgeAlpha > 0.02f && !bitmap.isRecycled) {
+                    val cropDims = computeCropBoundsFromCanvas(
+                        selLeft = activeSelRect.left,
+                        selTop = activeSelRect.top,
+                        selRight = activeSelRect.right,
+                        selBottom = activeSelRect.bottom,
+                        canvasRect = targetCanvasRect,
+                        bitmapWidth = bitmap.width,
+                        bitmapHeight = bitmap.height,
+                        minCropPx = 1
+                    )
+                    if (cropDims != null) {
+                        val bw = cropDims.right - cropDims.left
+                        val bh = cropDims.bottom - cropDims.top
+                        if (bw != cachedSizeBadgeW || bh != cachedSizeBadgeH) {
+                            cachedSizeBadgeW = bw
+                            cachedSizeBadgeH = bh
+                            cachedSizeBadgeLabel = "$bw × $bh"
+                            cachedSizeBadgeTextW = sizeBadgeTextPaint.measureText(cachedSizeBadgeLabel)
+                        }
+                        val badgeAlpha = (sizeBadgeAlpha * selectionAlpha).coerceIn(0f, 1f)
+                        val padH = dpF(9f)
+                        val badgeW = (cachedSizeBadgeTextW + padH * 2f).coerceAtLeast(dpF(58f))
+                        val badgeH = dpF(22f)
+                        val gap = dpF(8f)
+                        val badgeL = (activeSelRect.centerX() - badgeW * 0.5f).coerceIn(
+                            effectiveCardRect.left + dpF(6f),
+                            (effectiveCardRect.right - dpF(6f) - badgeW).coerceAtLeast(effectiveCardRect.left + dpF(6f))
+                        )
+                        val aboveTop = activeSelRect.top - gap - badgeH
+                        val badgeT = if (aboveTop >= effectiveCardRect.top + dpF(6f)) {
+                            aboveTop
+                        } else {
+                            (activeSelRect.top + dpF(8f)).coerceAtMost(
+                                (activeSelRect.bottom - badgeH - dpF(6f)).coerceAtLeast(effectiveCardRect.top + dpF(6f))
+                            )
+                        }
+                        sizeBadgeRect.set(badgeL, badgeT, badgeL + badgeW, badgeT + badgeH)
+                        val badgeR = badgeH * 0.5f
+                        sizeBadgeBgPaint.alpha = (200 * badgeAlpha).roundToInt().coerceIn(0, 255)
+                        sizeBadgeStrokePaint.alpha = (72 * badgeAlpha).roundToInt().coerceIn(0, 255)
+                        sizeBadgeTextPaint.alpha = (245 * badgeAlpha).roundToInt().coerceIn(0, 255)
+                        canvas.drawRoundRect(sizeBadgeRect, badgeR, badgeR, sizeBadgeBgPaint)
+                        canvas.drawRoundRect(sizeBadgeRect, badgeR, badgeR, sizeBadgeStrokePaint)
+                        val fm = sizeBadgeTextPaint.fontMetrics
+                        val ty = sizeBadgeRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                        canvas.drawText(cachedSizeBadgeLabel, sizeBadgeRect.centerX(), ty, sizeBadgeTextPaint)
+                    }
+                }
+
                 // Sleek "录为 GIF" action pill anchored outside selection cutout (never covers image interior)
                 if (onRecordRegionGif != null && selectionAlpha > 0.25f) {
                     if (activeSelRect.left != cachedPillSelL ||
@@ -1966,16 +2101,31 @@ internal class ScreenRegionCaptureController(
 
         private fun fadeOutMissedStroke() {
             missFadeAnimator?.cancel()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                missFadeAnimator = null
+                strokePoints.clear()
+                trailFadeAlpha = 1f
+                invalidate()
+                stopAmbientClockIfIdle()
+                return
+            }
             val startAlpha = trailFadeAlpha
             missFadeAnimator = ValueAnimator.ofFloat(startAlpha, 0f).apply {
-                duration = 160L
-                interpolator = DecelerateInterpolator(1.3f)
+                duration = OverlayDesignTokens.PANEL_EXIT_MS
+                interpolator = OverlayDesignTokens.effectsExitInterpolator()
                 addUpdateListener { a ->
                     trailFadeAlpha = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (missFadeAnimator === animation) missFadeAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (missFadeAnimator === animation) missFadeAnimator = null
+                        if (cancelled) return
                         strokePoints.clear()
                         trailFadeAlpha = 1f
                         invalidate()
@@ -1989,19 +2139,39 @@ internal class ScreenRegionCaptureController(
         private fun clearSelectionToIdle() {
             if (state != CanvasState.ADJUSTING) return
             stopInteractionTimers()
+            holdChargeAnimator?.cancel()
+            holdChargeAnimator = null
+            moveBoostAnimator?.cancel()
+            moveBoostAnimator = null
+            animateSizeBadgeVisible(false)
+            lastBoundaryClampMask = 0
             state = CanvasState.IDLE
             activeHandle = SelectionHandle.OUTSIDE
+            if (OverlayDesignTokens.isReducedMotion()) {
+                clearSelectionAnimator?.cancel()
+                selectionAlpha = 0f
+                invalidate()
+                stopAmbientClockIfIdle()
+                return
+            }
             val startA = selectionAlpha
             clearSelectionAnimator?.cancel()
             clearSelectionAnimator = ValueAnimator.ofFloat(startA, 0f).apply {
-                duration = 175L
-                interpolator = DecelerateInterpolator(1.3f)
+                duration = OverlayDesignTokens.PANEL_EXIT_MS
+                interpolator = OverlayDesignTokens.effectsExitInterpolator()
                 addUpdateListener { a ->
                     selectionAlpha = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (clearSelectionAnimator === animation) clearSelectionAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (clearSelectionAnimator === animation) clearSelectionAnimator = null
+                        if (cancelled) return
                         selectionAlpha = 0f
                         invalidate()
                         stopAmbientClockIfIdle()
@@ -2014,6 +2184,8 @@ internal class ScreenRegionCaptureController(
         private fun enterAdjustingState(snapped: RectF, fromBounds: RectF) {
             ensureAmbientClock()
             clearSelectionAnimator?.cancel()
+            missFadeAnimator?.cancel()
+            missFadeAnimator = null
             state = CanvasState.ADJUSTING
             morphStartRect.set(fromBounds)
             selectionRect.set(snapped)
@@ -2021,19 +2193,37 @@ internal class ScreenRegionCaptureController(
             selectionAlpha = 0f
             holdChargeFrac = 0f
             moveBoostFrac = 0f
-            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.CONFIRM, force = true)
+
+            if (OverlayDesignTokens.isReducedMotion()) {
+                trailFadeOutAnimator?.cancel()
+                morphAnimator?.cancel()
+                strokePoints.clear()
+                trailFadeAlpha = 1f
+                morphFrac = 1f
+                selectionAlpha = 1f
+                invalidate()
+                return
+            }
 
             trailFadeOutAnimator?.cancel()
             val startTrail = trailFadeAlpha
             trailFadeOutAnimator = ValueAnimator.ofFloat(startTrail, 0f).apply {
-                duration = 185L
-                interpolator = DecelerateInterpolator(1.3f)
+                duration = OverlayDesignTokens.CARD_EXIT_MS
+                interpolator = OverlayDesignTokens.effectsExitInterpolator()
                 addUpdateListener { a ->
                     trailFadeAlpha = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (trailFadeOutAnimator === animation) trailFadeOutAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (trailFadeOutAnimator === animation) trailFadeOutAnimator = null
+                        if (cancelled) return
                         strokePoints.clear()
                         trailFadeAlpha = 1f
                     }
@@ -2043,14 +2233,28 @@ internal class ScreenRegionCaptureController(
 
             morphAnimator?.cancel()
             morphAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 280L
-                interpolator = OverlayDesignTokens.appleSpringInterpolator(0.80f, 9.5f)
+                duration = 250L
+                interpolator = OverlayDesignTokens.spatialSnappySpring()
                 addUpdateListener { a ->
                     val f = a.animatedValue as Float
                     morphFrac = f
                     selectionAlpha = (a.animatedFraction * 1.30f).coerceIn(0f, 1f)
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (morphAnimator === animation) morphAnimator = null
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (morphAnimator === animation) morphAnimator = null
+                        if (cancelled) return
+                        morphFrac = 1f
+                        selectionAlpha = 1f
+                        invalidate()
+                    }
+                })
                 start()
             }
         }
@@ -2059,16 +2263,25 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             val visualRunnable = Runnable {
                 if (!trackingFreshDown || centerDraggingMove || centerLongPressFired || dismissing) return@Runnable
+                if (OverlayDesignTokens.isReducedMotion()) return@Runnable
                 ensureAmbientClock()
                 holdChargeAnimator?.cancel()
                 val remaining = (LONG_PRESS_LIFT_MS - HOLD_VISUAL_DELAY_MS).coerceAtLeast(120L)
                 holdChargeAnimator = ValueAnimator.ofFloat(holdChargeFrac, 1f).apply {
                     duration = remaining
-                    interpolator = PathInterpolator(0.25f, 0.85f, 0.35f, 1.0f)
+                    interpolator = OverlayDesignTokens.effectsEnterInterpolator()
                     addUpdateListener { a ->
                         holdChargeFrac = a.animatedValue as Float
                         invalidate()
                     }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            if (holdChargeAnimator === animation) holdChargeAnimator = null
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (holdChargeAnimator === animation) holdChargeAnimator = null
+                        }
+                    })
                     start()
                 }
             }
@@ -2097,13 +2310,32 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             if (holdChargeFrac > 0.005f) {
                 holdChargeAnimator?.cancel()
+                if (OverlayDesignTokens.isReducedMotion()) {
+                    holdChargeAnimator = null
+                    holdChargeFrac = 0f
+                    invalidate()
+                    return
+                }
                 holdChargeAnimator = ValueAnimator.ofFloat(holdChargeFrac, 0f).apply {
-                    duration = 120L
-                    interpolator = DecelerateInterpolator(1.4f)
+                    duration = OverlayDesignTokens.CARD_EXIT_MS
+                    interpolator = OverlayDesignTokens.effectsExitInterpolator()
                     addUpdateListener { a ->
                         holdChargeFrac = a.animatedValue as Float
                         invalidate()
                     }
+                    addListener(object : AnimatorListenerAdapter() {
+                        private var cancelled = false
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                            if (holdChargeAnimator === animation) holdChargeAnimator = null
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (holdChargeAnimator === animation) holdChargeAnimator = null
+                            if (cancelled) return
+                            holdChargeFrac = 0f
+                            invalidate()
+                        }
+                    })
                     start()
                 }
             }
@@ -2113,16 +2345,25 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             val visualRunnable = Runnable {
                 if (!trackingFreshDown || !idlePendingDraw || idleHoldFired || dismissing) return@Runnable
+                if (OverlayDesignTokens.isReducedMotion()) return@Runnable
                 ensureAmbientClock()
                 idleHoldChargeAnimator?.cancel()
                 val remaining = (LONG_PRESS_LIFT_MS - HOLD_VISUAL_DELAY_MS).coerceAtLeast(120L)
                 idleHoldChargeAnimator = ValueAnimator.ofFloat(idleHoldChargeFrac, 1f).apply {
                     duration = remaining
-                    interpolator = PathInterpolator(0.25f, 0.85f, 0.35f, 1.0f)
+                    interpolator = OverlayDesignTokens.effectsEnterInterpolator()
                     addUpdateListener { a ->
                         idleHoldChargeFrac = a.animatedValue as Float
                         invalidate()
                     }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            if (idleHoldChargeAnimator === animation) idleHoldChargeAnimator = null
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (idleHoldChargeAnimator === animation) idleHoldChargeAnimator = null
+                        }
+                    })
                     start()
                 }
             }
@@ -2157,15 +2398,29 @@ internal class ScreenRegionCaptureController(
             stopInteractionTimers()
             if (idleHoldChargeFrac > 0.005f) {
                 idleHoldChargeAnimator?.cancel()
+                if (OverlayDesignTokens.isReducedMotion()) {
+                    idleHoldChargeAnimator = null
+                    idleHoldChargeFrac = 0f
+                    invalidate()
+                    stopAmbientClockIfIdle()
+                    return
+                }
                 idleHoldChargeAnimator = ValueAnimator.ofFloat(idleHoldChargeFrac, 0f).apply {
-                    duration = 120L
-                    interpolator = DecelerateInterpolator(1.4f)
+                    duration = OverlayDesignTokens.CARD_EXIT_MS
+                    interpolator = OverlayDesignTokens.effectsExitInterpolator()
                     addUpdateListener { a ->
                         idleHoldChargeFrac = a.animatedValue as Float
                         invalidate()
                     }
                     addListener(object : AnimatorListenerAdapter() {
+                        private var cancelled = false
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                            if (idleHoldChargeAnimator === animation) idleHoldChargeAnimator = null
+                        }
                         override fun onAnimationEnd(animation: Animator) {
+                            if (idleHoldChargeAnimator === animation) idleHoldChargeAnimator = null
+                            if (cancelled) return
                             idleHoldChargeFrac = 0f
                             invalidate()
                             stopAmbientClockIfIdle()
@@ -2178,30 +2433,95 @@ internal class ScreenRegionCaptureController(
 
         private fun animateMoveBoost(active: Boolean) {
             moveBoostAnimator?.cancel()
-            moveBoostAnimator = ValueAnimator.ofFloat(moveBoostFrac, if (active) 1f else 0f).apply {
-                duration = if (active) 150L else 190L
-                interpolator = OverlayDesignTokens.appleSpringInterpolator(0.82f, 10.5f)
+            val target = if (active) 1f else 0f
+            if (OverlayDesignTokens.isReducedMotion()) {
+                moveBoostAnimator = null
+                moveBoostFrac = target
+                invalidate()
+                return
+            }
+            moveBoostAnimator = ValueAnimator.ofFloat(moveBoostFrac, target).apply {
+                duration = if (active) 150L else OverlayDesignTokens.PRESS_RELEASE_MS
+                interpolator = if (active) {
+                    OverlayDesignTokens.spatialStandardSpring()
+                } else {
+                    OverlayDesignTokens.spatialCriticallyDampedSpring()
+                }
                 addUpdateListener { a ->
                     moveBoostFrac = a.animatedValue as Float
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (moveBoostAnimator === animation) moveBoostAnimator = null
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (moveBoostAnimator === animation) moveBoostAnimator = null
+                    }
+                })
                 start()
             }
         }
 
         private fun animateGifPillPress(pressed: Boolean) {
             gifPillPressAnimator?.cancel()
-            gifPillPressAnimator = ValueAnimator.ofFloat(gifPillPressFrac, if (pressed) 1f else 0f).apply {
-                duration = if (pressed) 75L else 200L
+            val target = if (pressed) 1f else 0f
+            if (OverlayDesignTokens.isReducedMotion()) {
+                gifPillPressAnimator = null
+                gifPillPressFrac = target
+                invalidate()
+                return
+            }
+            gifPillPressAnimator = ValueAnimator.ofFloat(gifPillPressFrac, target).apply {
+                duration = if (pressed) OverlayDesignTokens.PRESS_DOWN_MS else OverlayDesignTokens.PRESS_RELEASE_MS
                 interpolator = if (pressed) {
-                    OverlayDesignTokens.appleSmoothInterpolator()
+                    OverlayDesignTokens.effectsPressDownInterpolator()
                 } else {
-                    OverlayDesignTokens.appleSpringInterpolator(0.72f, 12f)
+                    OverlayDesignTokens.spatialPressReleaseSpring()
                 }
                 addUpdateListener { a ->
                     gifPillPressFrac = a.animatedValue as Float
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (gifPillPressAnimator === animation) gifPillPressAnimator = null
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gifPillPressAnimator === animation) gifPillPressAnimator = null
+                    }
+                })
+                start()
+            }
+        }
+
+        private fun animateSizeBadgeVisible(visible: Boolean) {
+            val target = if (visible) 1f else 0f
+            sizeBadgeAnimator?.cancel()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                sizeBadgeAlpha = target
+                invalidate()
+                return
+            }
+            sizeBadgeAnimator = ValueAnimator.ofFloat(sizeBadgeAlpha, target).apply {
+                duration = if (visible) 130L else 155L
+                interpolator = if (visible) {
+                    OverlayDesignTokens.effectsEnterInterpolator()
+                } else {
+                    OverlayDesignTokens.effectsExitInterpolator()
+                }
+                addUpdateListener { a ->
+                    sizeBadgeAlpha = a.animatedValue as Float
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (sizeBadgeAnimator === animation) sizeBadgeAnimator = null
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (sizeBadgeAnimator === animation) sizeBadgeAnimator = null
+                    }
+                })
                 start()
             }
         }
@@ -2211,24 +2531,43 @@ internal class ScreenRegionCaptureController(
                 handle == SelectionHandle.TOP_RIGHT ||
                 handle == SelectionHandle.BOTTOM_LEFT ||
                 handle == SelectionHandle.BOTTOM_RIGHT
+            val isResizeHandle = isCorner ||
+                handle == SelectionHandle.LEFT ||
+                handle == SelectionHandle.RIGHT ||
+                handle == SelectionHandle.TOP ||
+                handle == SelectionHandle.BOTTOM
+            animateSizeBadgeVisible(isResizeHandle)
             if (isCorner) {
                 grabbedCornerHandle = handle
             }
             val target = if (isCorner) 1f else 0f
             handleGrabAnimator?.cancel()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                handleGrabFrac = target
+                if (!isCorner) grabbedCornerHandle = SelectionHandle.OUTSIDE
+                invalidate()
+                return
+            }
             handleGrabAnimator = ValueAnimator.ofFloat(handleGrabFrac, target).apply {
-                duration = if (isCorner) 130L else 165L
+                duration = if (isCorner) 135L else 165L
                 interpolator = if (isCorner) {
-                    OverlayDesignTokens.appleSpringInterpolator(0.78f, 11.5f)
+                    OverlayDesignTokens.spatialSnappySpring()
                 } else {
-                    OverlayDesignTokens.appleSmoothInterpolator()
+                    OverlayDesignTokens.spatialCriticallyDampedSpring()
                 }
                 addUpdateListener { a ->
                     handleGrabFrac = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (handleGrabAnimator === animation) handleGrabAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (handleGrabAnimator === animation) handleGrabAnimator = null
+                        if (cancelled) return
                         if (target <= 0.01f && handleGrabFrac <= 0.01f) {
                             grabbedCornerHandle = SelectionHandle.OUTSIDE
                         }
@@ -2239,17 +2578,29 @@ internal class ScreenRegionCaptureController(
         }
 
         private fun triggerTapDiscoveryPulse() {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK)
             tapPulseAnimator?.cancel()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                tapPulseAnimator = null
+                tapPulseFrac = 0f
+                return
+            }
             tapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 260L
-                interpolator = DecelerateInterpolator(1.2f)
+                duration = OverlayDesignTokens.EMPHASIS_POP_MS
+                interpolator = OverlayDesignTokens.effectsEnterInterpolator()
                 addUpdateListener { a ->
                     tapPulseFrac = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (tapPulseAnimator === animation) tapPulseAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (tapPulseAnimator === animation) tapPulseAnimator = null
+                        if (cancelled) return
                         tapPulseFrac = 0f
                         invalidate()
                     }
@@ -2259,17 +2610,29 @@ internal class ScreenRegionCaptureController(
         }
 
         private fun triggerIdleCardTapPulse() {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK)
             idleTapPulseAnimator?.cancel()
+            if (OverlayDesignTokens.isReducedMotion()) {
+                idleTapPulseAnimator = null
+                idleTapPulseFrac = 0f
+                return
+            }
             idleTapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 220L
-                interpolator = DecelerateInterpolator(1.3f)
+                duration = OverlayDesignTokens.EMPHASIS_POP_MS
+                interpolator = OverlayDesignTokens.effectsEnterInterpolator()
                 addUpdateListener { a ->
                     idleTapPulseFrac = a.animatedValue as Float
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        if (idleTapPulseAnimator === animation) idleTapPulseAnimator = null
+                    }
                     override fun onAnimationEnd(animation: Animator) {
+                        if (idleTapPulseAnimator === animation) idleTapPulseAnimator = null
+                        if (cancelled) return
                         idleTapPulseFrac = 0f
                         invalidate()
                     }
@@ -2332,6 +2695,21 @@ internal class ScreenRegionCaptureController(
                 }
                 else -> Unit
             }
+            val nextMask = computeSelectionClampMask(
+                selLeft = selectionRect.left,
+                selTop = selectionRect.top,
+                selRight = selectionRect.right,
+                selBottom = selectionRect.bottom,
+                boundsLeft = targetCanvasRect.left,
+                boundsTop = targetCanvasRect.top,
+                boundsRight = targetCanvasRect.right,
+                boundsBottom = targetCanvasRect.bottom,
+                minSizePx = minSz
+            )
+            if ((nextMask and lastBoundaryClampMask.inv()) != 0) {
+                OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK)
+            }
+            lastBoundaryClampMask = nextMask
             invalidate()
         }
 
@@ -2378,7 +2756,7 @@ internal class ScreenRegionCaptureController(
                         ) {
                             recordGifPillDown = true
                             activeHandle = SelectionHandle.OUTSIDE
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK, force = true)
                             animateGifPillPress(true)
                             return true
                         }
@@ -2407,7 +2785,18 @@ internal class ScreenRegionCaptureController(
                                 morphAnimator = null
                                 morphFrac = 1f
                                 selectionAlpha = 1f
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                lastBoundaryClampMask = computeSelectionClampMask(
+                                    selLeft = selectionRect.left,
+                                    selTop = selectionRect.top,
+                                    selRight = selectionRect.right,
+                                    selBottom = selectionRect.bottom,
+                                    boundsLeft = targetCanvasRect.left,
+                                    boundsTop = targetCanvasRect.top,
+                                    boundsRight = targetCanvasRect.right,
+                                    boundsBottom = targetCanvasRect.bottom,
+                                    minSizePx = dpF(MIN_SELECTION_DP)
+                                )
+                                OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK, force = true)
                                 animateCornerHandleGrab(activeHandle)
                                 invalidate()
                             }
@@ -2441,9 +2830,10 @@ internal class ScreenRegionCaptureController(
                         recordGifPillDown = false
                         animateGifPillPress(false)
                     }
-                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE) {
+                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE || sizeBadgeAlpha > 0.01f) {
                         animateCornerHandleGrab(SelectionHandle.OUTSIDE)
                     }
+                    lastBoundaryClampMask = 0
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE
                         strokePoints.clear()
@@ -2464,7 +2854,7 @@ internal class ScreenRegionCaptureController(
                             idlePendingDraw = false
                             cancelCenterLongPressTimers()
                             cancelIdleCardLongPressTimers()
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK)
                             if (state == CanvasState.DRAWING) {
                                 state = CanvasState.IDLE
                                 strokePoints.clear()
@@ -2499,8 +2889,18 @@ internal class ScreenRegionCaptureController(
                                     morphAnimator = null
                                     morphFrac = 1f
                                     selectionAlpha = 1f
+                                    lastBoundaryClampMask = computeSelectionClampMask(
+                                        selLeft = selectionRect.left,
+                                        selTop = selectionRect.top,
+                                        selRight = selectionRect.right,
+                                        selBottom = selectionRect.bottom,
+                                        boundsLeft = targetCanvasRect.left,
+                                        boundsTop = targetCanvasRect.top,
+                                        boundsRight = targetCanvasRect.right,
+                                        boundsBottom = targetCanvasRect.bottom
+                                    )
                                     cancelCenterLongPressTimers()
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK, force = true)
                                     animateMoveBoost(true)
                                 }
                                 if (centerDraggingMove) {
@@ -2519,6 +2919,20 @@ internal class ScreenRegionCaptureController(
                                         boundsBottom = targetCanvasRect.bottom
                                     )
                                     selectionRect.set(moved.left, moved.top, moved.right, moved.bottom)
+                                    val nextMask = computeSelectionClampMask(
+                                        selLeft = selectionRect.left,
+                                        selTop = selectionRect.top,
+                                        selRight = selectionRect.right,
+                                        selBottom = selectionRect.bottom,
+                                        boundsLeft = targetCanvasRect.left,
+                                        boundsTop = targetCanvasRect.top,
+                                        boundsRight = targetCanvasRect.right,
+                                        boundsBottom = targetCanvasRect.bottom
+                                    )
+                                    if ((nextMask and lastBoundaryClampMask.inv()) != 0) {
+                                        OverlayDesignTokens.performHaptic(this, OverlayDesignTokens.HapticTier.TICK)
+                                    }
+                                    lastBoundaryClampMask = nextMask
                                     invalidate()
                                 }
                             }
@@ -2530,6 +2944,10 @@ internal class ScreenRegionCaptureController(
                                     clearSelectionAnimator = null
                                     morphAnimator?.cancel()
                                     morphAnimator = null
+                                    missFadeAnimator?.cancel()
+                                    missFadeAnimator = null
+                                    trailFadeOutAnimator?.cancel()
+                                    trailFadeOutAnimator = null
                                     ensureAmbientClock()
                                     state = CanvasState.DRAWING
                                     selectionAlpha = 0f
@@ -2659,6 +3077,7 @@ internal class ScreenRegionCaptureController(
                             }
                             else -> {
                                 activeHandle = SelectionHandle.OUTSIDE
+                                lastBoundaryClampMask = 0
                                 animateCornerHandleGrab(SelectionHandle.OUTSIDE)
                                 invalidate()
                             }
@@ -2751,9 +3170,10 @@ internal class ScreenRegionCaptureController(
                         recordGifPillDown = false
                         animateGifPillPress(false)
                     }
-                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE) {
+                    if (grabbedCornerHandle != SelectionHandle.OUTSIDE || sizeBadgeAlpha > 0.01f) {
                         animateCornerHandleGrab(SelectionHandle.OUTSIDE)
                     }
+                    lastBoundaryClampMask = 0
                     if (state == CanvasState.DRAWING) {
                         state = CanvasState.IDLE
                         strokePoints.clear()

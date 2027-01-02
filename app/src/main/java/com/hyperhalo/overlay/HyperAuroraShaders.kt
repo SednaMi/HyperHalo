@@ -18,9 +18,7 @@ import android.os.Build
 import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
-import android.view.animation.PathInterpolator
 import androidx.annotation.RequiresApi
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -277,6 +275,8 @@ half4 main(float2 fragCoord) {
 
     private const val GIF_RECORD_AURORA_AGSL = """
 uniform float4 uRect;
+uniform float uCornerRadius;
+uniform float uRimWidth;
 uniform float uSpread;
 uniform float uTime;
 uniform float uIntensity;
@@ -286,35 +286,41 @@ half4 main(float2 fragCoord) {
     if (uIntensity <= 0.002) return half4(0.0);
     float2 center = (uRect.xy + uRect.zw) * 0.5;
     float2 halfSz = max((uRect.zw - uRect.xy) * 0.5, float2(1.0));
+    float r = clamp(uCornerRadius, 1.0, min(halfSz.x, halfSz.y) - 1.0);
+    float rimW = max(uRimWidth, 2.0);
     float2 p = fragCoord - center;
-    float2 q = max(abs(p) - halfSz, float2(0.0));
-    float d = length(q);
+    float2 q = abs(p) - (halfSz - float2(r));
+    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    if (sdf <= -rimW * 0.85) return half4(0.0);
 
-    // Zero pixels inside the recorded GIF rect; Euclidean distance outside naturally
-    // forms perfectly smooth circular corners at every falloff contour with zero corner notches.
-    if (d <= 0.001) return half4(0.0);
-
+    // 1. DPI-scaled luminous iridescent jewel rim centered on outerFrameRect (sdf == 0)
+    float rimSigma2 = max(rimW * rimW * 0.42, 2.5);
+    float rim = exp(-(sdf * sdf) / rimSigma2);
+    // 2. Vivid chromatic outer aura (strictly outside outerFrameRect)
+    float outD = max(sdf, 0.0);
     float spread = max(uSpread, 8.0);
-    float normY = clamp((fragCoord.y - uRect.y) / max(uRect.w - uRect.y, 1.0), 0.0, 1.0);
-    float bottomLift = 1.0 + 0.24 * smoothstep(0.65, 1.0, normY);
-    float localSpread = spread * bottomLift;
-
-    // Continuous single-field Gaussian falloff (zero stepped stroke borders)
-    float softCloud = exp(-(d * d) / (localSpread * localSpread * 0.34));
-    float innerSheen = exp(-(d * d) / (spread * spread * 0.032));
-    float aaEdge = smoothstep(0.0, 1.25, d);
-    float breathe = 0.90 + 0.10 * sin(uTime * 2.6);
-    float alpha = clamp((softCloud * 0.58 + innerSheen * 0.34) * aaEdge * breathe * uIntensity, 0.0, 0.88);
+    float tightGlow = exp(-outD / max(spread * 0.42, 4.0)) * smoothstep(-rimW * 0.55, rimW * 0.2, sdf);
+    // 3. Soft outer atmospheric halo
+    float softBloom = exp(-(outD * outD) / (spread * spread * 0.52)) * smoothstep(-rimW * 0.55, rimW * 0.4, sdf);
+    float breathe = 0.93 + 0.07 * sin(uTime * 2.4);
+    float alpha = clamp((rim * 1.0 + tightGlow * 0.65 + softBloom * 0.38) * breathe * uIntensity, 0.0, 1.0);
     if (alpha < 0.003) return half4(0.0);
 
     float angle = atan(p.y, p.x + 0.0001);
-    float drift = 0.05 * sin(angle * 2.0 - uTime * 1.4) + 0.025 * cos(angle * 3.0 + uTime * 0.95);
-    float phase = angle / 6.2831853 + 0.08 + uTime * 0.12 + drift;
+    float phase = angle / 6.2831853 + 0.08 + uTime * 0.16 + 0.045 * sin(angle * 2.0 - uTime * 1.3);
     half3 col = xiaomiAurora(phase);
 
-    // Subtle specular pearl lift right along the perimeter + gentle warm progress bloom
-    float pearl = clamp(innerSheen * 0.30 + smoothstep(0.75, 1.0, normY) * softCloud * 0.10 * uProgress, 0.0, 0.42);
-    col = mix(col, half3(1.0, 0.985, 0.97), half(pearl));
+    // Vivid clockwise progress trace + luminous comet head along the rounded frame
+    // Guarded by elapsedMask so low progress values never wrap a comet tail backward past 12 o'clock.
+    float cwT = fract(angle / 6.2831853 + 0.25);
+    float elapsedMask = step(0.005, uProgress) * step(cwT, uProgress);
+    float behindHead = max(uProgress - cwT, 0.0);
+    float cometHead = exp(-behindHead * 16.0) * elapsedMask;
+    float traceBoost = elapsedMask * 0.30 + cometHead * 0.48;
+
+    float specTop = 0.72 + 0.28 * clamp(-p.y / halfSz.y, 0.0, 1.0);
+    float pearl = clamp(rim * 0.38 * specTop + traceBoost * rim, 0.0, 0.78);
+    col = mix(col, half3(1.0, 0.99, 0.98), half(pearl));
     return half4(col * half(alpha), half(alpha));
 }
 """
@@ -433,7 +439,7 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         }
         chargeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = safeDur
-            interpolator = PathInterpolator(0.16f, 0.92f, 0.24f, 1.0f)
+            interpolator = OverlayDesignTokens.effectsEnterInterpolator()
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
                 chargeProgress = f
@@ -441,15 +447,17 @@ internal class GestureBarChargeView(context: Context) : View(context) {
             }
             start()
         }
-        shimmerAnimator = ValueAnimator.ofFloat(0f, 100f).apply {
-            duration = 100_000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener { anim ->
-                shaderTimeSec = anim.animatedValue as Float
-                invalidate()
+        if (!OverlayDesignTokens.isReducedMotion()) {
+            shimmerAnimator = ValueAnimator.ofFloat(0f, 100f).apply {
+                duration = 100_000L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    shaderTimeSec = anim.animatedValue as Float
+                    invalidate()
+                }
+                start()
             }
-            start()
         }
     }
 
@@ -458,7 +466,7 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         chargeAnimator = null
         val startIntensity = glowIntensity
         val startCharge = chargeProgress
-        if (startIntensity <= 0.02f) {
+        if (startIntensity <= 0.02f || OverlayDesignTokens.isReducedMotion()) {
             stopImmediate()
             onEnd()
             return
@@ -466,7 +474,8 @@ internal class GestureBarChargeView(context: Context) : View(context) {
         cancelAnimator?.cancel()
         cancelAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
             duration = 155L
-            interpolator = DecelerateInterpolator(1.4f)
+            interpolator = OverlayDesignTokens.effectsExitInterpolator()
+            var cancelled = false
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
                 glowIntensity = startIntensity * f
@@ -474,7 +483,12 @@ internal class GestureBarChargeView(context: Context) : View(context) {
                 invalidate()
             }
             addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
                 override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
                     stopImmediate()
                     onEnd()
                 }

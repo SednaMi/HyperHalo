@@ -244,7 +244,7 @@ object HyperFreeformLauncher {
                 PayloadType.GIF,
                 PayloadType.LIVE_PHOTO
             )
-            val textToCopy = match.queryText.ifBlank { payload.text }.trim()
+            val rawToCopy = match.queryText.ifBlank { payload.text }.trim()
             if (isImage && match.queryText.isBlank()) {
                 val ok = copyImageReliably(context, payload.imagePath!!, payload.type)
                 if (ok) {
@@ -253,12 +253,16 @@ object HyperFreeformLauncher {
                 onResult?.invoke(ok)
                 return ok
             }
-            if (textToCopy.isBlank()) {
+            if (rawToCopy.isBlank()) {
                 onResult?.invoke(false)
                 return false
             }
+            val cleanRules = PortalPrefs.getUrlCleanRules()
+            val textToCopy = UrlExtractor.cleanTextUrls(rawToCopy, cleanRules)
+            val urlCleaned = textToCopy != rawToCopy
+            val isPureUrl = urlCleaned && UrlExtractor.resolveDirectUrl(textToCopy, cleanRules) != null
             copyTextReliably(context, textToCopy)
-            SystemToastHelper.show(context, "已复制到剪贴板")
+            SystemToastHelper.show(context, if (isPureUrl) "已复制净链" else "已复制到剪贴板")
             onResult?.invoke(true)
             return true
         }
@@ -1294,8 +1298,17 @@ object HyperFreeformLauncher {
             val consumedCopyIds: Set<Long>
             val ok = when {
                 mergedText.isNotBlank() && imageItems.isEmpty() -> {
-                    copyTextReliably(context, mergedText)
-                    val msg = if (textItems.size > 1) "已合并复制 ${textItems.size} 条文字" else "已复制到剪贴板"
+                    val cleanRules = PortalPrefs.getUrlCleanRules()
+                    val cleanedText = UrlExtractor.cleanTextUrls(mergedText, cleanRules)
+                    val urlCleaned = cleanedText != mergedText
+                    val isPureUrl = textItems.size == 1 && urlCleaned &&
+                        UrlExtractor.resolveDirectUrl(cleanedText, cleanRules) != null
+                    copyTextReliably(context, cleanedText)
+                    val msg = when {
+                        isPureUrl -> "已复制净链"
+                        textItems.size > 1 -> "已合并复制 ${textItems.size} 条文字"
+                        else -> "已复制到剪贴板"
+                    }
                     SystemToastHelper.show(context, msg)
                     consumedCopyIds = allIds
                     true
@@ -1306,7 +1319,8 @@ object HyperFreeformLauncher {
                     false
                 }
                 else -> {
-                    copyTextReliably(context, mergedText)
+                    val cleanedText = UrlExtractor.cleanTextUrls(mergedText, PortalPrefs.getUrlCleanRules())
+                    copyTextReliably(context, cleanedText)
                     SystemToastHelper.show(context, "已合并复制文字内容，图片已保留")
                     consumedCopyIds = textItems.map { it.id }.toSet()
                     true

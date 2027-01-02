@@ -122,6 +122,54 @@ class PortalBridgeProvider : ContentProvider() {
                 Bundle().apply { putBoolean("ok", true) }
             }
 
+            METHOD_BAROMETER_PRESS_FEEDBACK -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                PortalPrefs.init(appCtx)
+                val settings = PortalPrefs.settings.value
+                val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
+                val isRepress = extras?.getBoolean(KEY_IS_REPRESS, false) ?: false
+                val allowed = settings.moduleEnabled &&
+                    settings.barometerPressScreenCapture &&
+                    (sourcePkg.isBlank() || sourcePkg !in settings.blacklistedPackages) &&
+                    (isRepress || !PortalOverlayController.isAnyOverlayActiveNonCreating())
+                if (allowed) {
+                    val progress = (extras?.getFloat(KEY_PRESS_PROGRESS, 0f) ?: 0f).coerceIn(0f, 1f)
+                    val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
+                    val touchY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
+                    val generation = extras?.getInt(KEY_PRESS_GENERATION, 0) ?: 0
+                    PortalOverlayService.updateBarometerPressFeedbackFromBridge(
+                        appCtx,
+                        progress = progress,
+                        touchX = touchX,
+                        touchY = touchY,
+                        generation = generation,
+                        isRepress = isRepress
+                    )
+                }
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putBoolean(KEY_ALLOWED, allowed)
+                }
+            }
+
+            METHOD_BAROMETER_PRESS_CANCEL -> {
+                if (!isPrivilegedUid()) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val appCtx = ctx.applicationContext ?: ctx
+                val generation = extras?.getInt(KEY_PRESS_GENERATION, -1) ?: -1
+                val animate = extras?.getBoolean(KEY_ANIMATE, true) ?: true
+                PortalOverlayService.cancelBarometerPressFeedbackFromBridge(
+                    appCtx,
+                    generation = generation,
+                    animate = animate
+                )
+                Bundle().apply { putBoolean("ok", true) }
+            }
+
             METHOD_BAROMETER_DIRECT_CAPTURE -> {
                 if (!isTrustedBridgeCaller(ctx)) {
                     return Bundle().apply { putBoolean("ok", false) }
@@ -129,11 +177,12 @@ class PortalBridgeProvider : ContentProvider() {
                 val appCtx = ctx.applicationContext ?: ctx
                 PortalPrefs.init(appCtx)
                 val settings = PortalPrefs.settings.value
+                val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                 val allowed = settings.moduleEnabled &&
                     settings.barometerPressScreenCapture &&
+                    (sourcePkg.isBlank() || sourcePkg !in settings.blacklistedPackages) &&
                     !PortalOverlayController.isAnyOverlayActiveNonCreating()
                 if (allowed) {
-                    val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
                     val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
                     val touchY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
                     PortalOverlayService.triggerBarometerDirectCaptureFromBridge(appCtx, sourcePkg, touchX, touchY)
@@ -142,6 +191,25 @@ class PortalBridgeProvider : ContentProvider() {
                     putBoolean("ok", true)
                     putBoolean(KEY_ALLOWED, allowed)
                 }
+            }
+
+            METHOD_BAROMETER_DIRECT_CAPTURE_MISS -> {
+                val appCtx = ctx.applicationContext ?: ctx
+                val sourcePkg = extras?.getString(PortalOverlayService.EXTRA_SOURCE_PKG).orEmpty()
+                if (!isTrustedBridgeCaller(ctx) &&
+                    (sourcePkg.isBlank() || sourcePkg !in getCallingPackages(ctx))
+                ) {
+                    return Bundle().apply { putBoolean("ok", false) }
+                }
+                val touchX = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_X, -1f) ?: -1f
+                val touchY = extras?.getFloat(PortalOverlayService.EXTRA_TOUCH_Y, -1f) ?: -1f
+                PortalOverlayService.notifyBarometerDirectCaptureMissFromBridge(
+                    appCtx,
+                    sourcePkg = sourcePkg,
+                    touchX = touchX,
+                    touchY = touchY
+                )
+                Bundle().apply { putBoolean("ok", true) }
             }
 
             METHOD_ALLOC_SCREEN_CAPTURE -> {
@@ -741,7 +809,10 @@ class PortalBridgeProvider : ContentProvider() {
 
         const val METHOD_ALLOC_CAPTURE = "alloc_capture"
         const val METHOD_GESTURE_BAR_CHARGE_START = "gesture_bar_charge_start"
+        const val METHOD_BAROMETER_PRESS_FEEDBACK = "barometer_press_feedback"
+        const val METHOD_BAROMETER_PRESS_CANCEL = "barometer_press_cancel"
         const val METHOD_BAROMETER_DIRECT_CAPTURE = "barometer_direct_capture"
+        const val METHOD_BAROMETER_DIRECT_CAPTURE_MISS = "barometer_direct_capture_miss"
         const val METHOD_GESTURE_BAR_CHARGE_CANCEL = "gesture_bar_charge_cancel"
         const val METHOD_ALLOC_SCREEN_CAPTURE = "alloc_screen_capture"
         const val METHOD_OPEN_SCREEN_CAPTURE = "open_screen_capture"
@@ -774,6 +845,11 @@ class PortalBridgeProvider : ContentProvider() {
         const val KEY_RESUMED = "resumed"
         const val KEY_REJECTED_BY_POLICY = "rejected_by_policy"
         const val KEY_CALLER_MAIN_THREAD = "caller_main_thread"
+        const val KEY_PRESS_PROGRESS = "press_progress"
+        const val KEY_PRESS_GENERATION = "press_generation"
+        const val KEY_IS_REPRESS = "is_repress"
+        const val KEY_IS_SECONDARY = "is_secondary"
+        const val KEY_ANIMATE = "animate"
 
         internal const val OWNER_BY_PACKAGE = -1
         private const val MAX_CAPTURE_OWNERS = 128
@@ -795,6 +871,7 @@ class PortalBridgeProvider : ContentProvider() {
             "com.ss.android.ugc.aweme.lite",
             "com.coolapk.market",
             "com.tencent.mm",
+            "com.tencent.tim",
             "com.twitter.android"
         )
 

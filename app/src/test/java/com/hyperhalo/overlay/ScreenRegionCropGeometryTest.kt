@@ -265,4 +265,71 @@ class ScreenRegionCropGeometryTest {
             ScreenRegionCaptureController.SELECTION_SCRIM_MAX_ALPHA in 0x38..0x60
         )
     }
+
+    @Test
+    fun `computeSelectionClampMask detects card edges and minimum dimension bounds`() {
+        // Interior selection well away from edges and above min size -> 0
+        assertEquals(
+            0,
+            ScreenRegionCaptureController.computeSelectionClampMask(
+                selLeft = 200f, selTop = 300f, selRight = 500f, selBottom = 600f,
+                boundsLeft = 80f, boundsTop = 120f, boundsRight = 1000f, boundsBottom = 2000f,
+                minSizePx = 132f
+            )
+        )
+        // Touching left + top edges
+        assertEquals(
+            ScreenRegionCaptureController.CLAMP_LEFT or ScreenRegionCaptureController.CLAMP_TOP,
+            ScreenRegionCaptureController.computeSelectionClampMask(
+                selLeft = 80f, selTop = 120.5f, selRight = 500f, selBottom = 600f,
+                boundsLeft = 80f, boundsTop = 120f, boundsRight = 1000f, boundsBottom = 2000f,
+                minSizePx = 132f
+            )
+        )
+        // Hitting right + bottom edges and minimum width
+        assertEquals(
+            ScreenRegionCaptureController.CLAMP_RIGHT or
+                ScreenRegionCaptureController.CLAMP_BOTTOM or
+                ScreenRegionCaptureController.CLAMP_MIN_WIDTH,
+            ScreenRegionCaptureController.computeSelectionClampMask(
+                selLeft = 868f, selTop = 1500f, selRight = 1000f, selBottom = 2000f,
+                boundsLeft = 80f, boundsTop = 120f, boundsRight = 1000f, boundsBottom = 2000f,
+                minSizePx = 132f
+            )
+        )
+    }
+
+    @Test
+    fun `computeRecordGifPillRect places pill below selection, flips above near bottom, and clamps horizontally`() {
+        val density = 3f
+        val below = ScreenRegionCaptureController.computeRecordGifPillRect(
+            selLeft = 300f, selTop = 400f, selRight = 700f, selBottom = 800f,
+            boundsTop = 100f, boundsBottom = 2200f, boundsLeft = 40f, boundsRight = 1040f,
+            density = density
+        )
+        org.junit.Assert.assertTrue("Expected pill below selection", below.top >= 800f + 12f * density - 0.5f)
+        assertEquals(500f, (below.left + below.right) * 0.5f, 0.5f)
+
+        val above = ScreenRegionCaptureController.computeRecordGifPillRect(
+            selLeft = 300f, selTop = 1500f, selRight = 700f, selBottom = 2160f,
+            boundsTop = 100f, boundsBottom = 2200f, boundsLeft = 40f, boundsRight = 1040f,
+            density = density
+        )
+        org.junit.Assert.assertTrue("Expected pill flipped above selection", above.bottom <= 1500f - 12f * density + 0.5f)
+        org.junit.Assert.assertTrue("Expected pill within top bound", above.top >= 100f + 8f * density - 0.5f)
+
+        val clampedLeft = ScreenRegionCaptureController.computeRecordGifPillRect(
+            selLeft = 40f, selTop = 400f, selRight = 120f, selBottom = 700f,
+            boundsTop = 100f, boundsBottom = 2200f, boundsLeft = 40f, boundsRight = 1040f,
+            density = density
+        )
+        org.junit.Assert.assertTrue("Expected pill clamped inside left bound", clampedLeft.left >= 40f + 8f * density - 0.5f)
+
+        val clampedRight = ScreenRegionCaptureController.computeRecordGifPillRect(
+            selLeft = 960f, selTop = 400f, selRight = 1040f, selBottom = 700f,
+            boundsTop = 100f, boundsBottom = 2200f, boundsLeft = 40f, boundsRight = 1040f,
+            density = density
+        )
+        org.junit.Assert.assertTrue("Expected pill clamped inside right bound", clampedRight.right <= 1040f - 8f * density + 0.5f)
+    }
 }
