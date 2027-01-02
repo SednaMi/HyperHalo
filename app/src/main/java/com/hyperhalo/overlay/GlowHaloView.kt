@@ -190,11 +190,11 @@ class GlowHaloView(context: Context) : View(context) {
 
     private fun applyStandardStrokeWidths(blend: Float) {
         val b = blend.coerceIn(0f, 1f)
-        wideBloomPaint.strokeWidth = dp(18.5f + (12.5f - 18.5f) * b)
-        outerBloomPaint.strokeWidth = dp(12.2f + (8.2f - 12.2f) * b)
-        softHaloPaint.strokeWidth = dp(7.6f + (4.8f - 7.6f) * b)
-        midGlowPaint.strokeWidth = dp(4.0f + (2.6f - 4.0f) * b)
-        crispRimPaint.strokeWidth = dp(1.8f + (1.4f - 1.8f) * b)
+        wideBloomPaint.strokeWidth = dp(18.5f + (16.5f - 18.5f) * b)
+        outerBloomPaint.strokeWidth = dp(12.2f + (10.8f - 12.2f) * b)
+        softHaloPaint.strokeWidth = dp(7.6f + (6.8f - 7.6f) * b)
+        midGlowPaint.strokeWidth = dp(4.0f + (3.6f - 4.0f) * b)
+        crispRimPaint.strokeWidth = dp(1.8f + (1.7f - 1.8f) * b)
         whiteCorePaint.strokeWidth = dp(1.2f)
     }
 
@@ -443,11 +443,11 @@ class GlowHaloView(context: Context) : View(context) {
             }
             else -> {
                 val b = ambientBlend.coerceIn(0f, 1f)
-                wideBloomPaint.alpha = (progress * (18f + (14f - 18f) * b)).toInt().coerceIn(0, 255)
-                outerBloomPaint.alpha = (progress * (44f + (34f - 44f) * b)).toInt().coerceIn(0, 255)
-                softHaloPaint.alpha = (progress * (92f + (72f - 92f) * b)).toInt().coerceIn(0, 255)
-                midGlowPaint.alpha = (progress * (168f + (145f - 168f) * b)).toInt().coerceIn(0, 255)
-                crispRimPaint.alpha = (progress * (244f + (228f - 244f) * b)).toInt().coerceIn(0, 255)
+                wideBloomPaint.alpha = (progress * (18f + (17f - 18f) * b)).toInt().coerceIn(0, 255)
+                outerBloomPaint.alpha = (progress * (44f + (42f - 44f) * b)).toInt().coerceIn(0, 255)
+                softHaloPaint.alpha = (progress * (92f + (88f - 92f) * b)).toInt().coerceIn(0, 255)
+                midGlowPaint.alpha = (progress * (168f + (162f - 168f) * b)).toInt().coerceIn(0, 255)
+                crispRimPaint.alpha = (progress * (244f + (240f - 244f) * b)).toInt().coerceIn(0, 255)
             }
         }
         val useDualStreamSurge = edgeMarquee && edgeRevealFraction < 0.999f
