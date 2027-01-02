@@ -151,7 +151,7 @@ object LivePhotoExtractor {
     private const val DL_CACHE_MAX_ENTRIES = 6
     private const val DL_CACHE_MAX_TOTAL_BYTES = 6 * 1024 * 1024
     private const val XHS_PREFETCH_MAX_BYTES = (2.5 * 1024 * 1024).toLong()
-    private const val DOUYIN_SAFE_FALLBACK_TTL_MS = 10_000L
+    private const val DOUYIN_SAFE_FALLBACK_TTL_MS = 3_000L
     private const val MIN_DURATION_MS = 300L
     private const val MAX_DURATION_MS = 12_000L
     private const val MAX_EXACT_BOUND_DURATION_MS = 15_000L
@@ -3404,13 +3404,18 @@ object LivePhotoExtractor {
         isSmallDouyinView: Boolean,
         douyinExactBound: Boolean,
         hasOwnCoverTokens: Boolean,
-        hasActivePlayerSurface: Boolean
+        hasActivePlayerSurface: Boolean,
+        hasSiblingCoverTokens: Boolean = false,
+        hasDouyinHookData: Boolean = false
     ): Boolean {
         if (!evidence || isDouyinComment || isSmallDouyinView || douyinExactBound) return false
-        // If the touched view has its own Fresco cover URI/token and neither cover-token hooks,
-        // slide/adapter ImageUrlStruct scan, nor active TTVideoEngine surface binding matched it,
-        // NEVER fall back to global 10s recent MDL / video cache (would bleed prev/preloaded slides!).
-        if (hasOwnCoverTokens) return false
+        // If the touched view or a visible sibling cover on this slide has its own Fresco URI
+        // and neither cover-token hooks, slide/adapter ImageUrlStruct scan, nor active
+        // TTVideoEngine surface binding matched it, NEVER fall back to global recent videos/MDLs!
+        if (hasOwnCoverTokens || hasSiblingCoverTokens) return false
+        // When Douyin runtime hooks are already populated, an unbound player surface without
+        // surface binding or slide struct match is a recycled/background ViewPager player.
+        if (hasDouyinHookData) return false
         return hasActivePlayerSurface
     }
 
@@ -4259,6 +4264,7 @@ object LivePhotoExtractor {
         var douyinExactBound = false
         var earlyIdentityKey = ""
         val douyinOwnCoverTokens = LinkedHashSet<String>(6)
+        var hasDouyinSiblingCoverTokens = false
         var dyFrescoUriCount = 0
         var dySurfHit = false
         var dySlideIusHit = false
@@ -4286,16 +4292,19 @@ object LivePhotoExtractor {
             // (overlappingPlayers / siblingCoverImages are already bounded by >=40% overlap & same item).
             val touchedIsPlayerSurface = view is TextureView || view is SurfaceView || isPlayerLikeView(view)
             val matchedTokens = LinkedHashSet<String>(douyinOwnCoverTokens)
-            if (bound == null && !isTouchedImageWithOwnUri && (touchedIsPlayerSurface || (!isDouyinComment && !isSmallDouyinView))) {
+            if (siblingCoverImages.isNotEmpty()) {
                 val siblingTokens = LinkedHashSet<String>(6)
                 for (cv in siblingCoverImages) {
                     for (u in extractFrescoSourceUrisFast(cv)) {
                         siblingTokens.addAll(extractDouyinCoverTokens(u))
                     }
                 }
-                bound = lookupDouyinBoundByCoverTokens(siblingTokens)
-                if (bound != null) {
-                    matchedTokens.addAll(siblingTokens)
+                hasDouyinSiblingCoverTokens = siblingTokens.isNotEmpty()
+                if (bound == null && !isTouchedImageWithOwnUri && (touchedIsPlayerSurface || (!isDouyinComment && !isSmallDouyinView))) {
+                    bound = lookupDouyinBoundByCoverTokens(siblingTokens)
+                    if (bound != null) {
+                        matchedTokens.addAll(siblingTokens)
+                    }
                 }
             }
             val matchedExactOwnToken = bound != null && douyinOwnCoverTokens.isNotEmpty() && isTouchedImageWithOwnUri
@@ -5101,6 +5110,13 @@ object LivePhotoExtractor {
                     p.visibility == View.VISIBLE && p.alpha > 0.05f &&
                         (p is TextureView || p is SurfaceView || isPlayerLikeView(p))
                 }
+            val hasDouyinHookData = if (isDouyinPkg) {
+                synchronized(douyinVidMapLock) {
+                    douyinCoverTokenMap.isNotEmpty() || douyinPlayableUrlsByVid.isNotEmpty()
+                }
+            } else {
+                false
+            }
             if (isDouyinPkg && mp4Candidates.isEmpty() && foundUrls.isEmpty() &&
                 shouldAllowDouyinGlobalSafeFallback(
                     evidence = evidence,
@@ -5108,7 +5124,9 @@ object LivePhotoExtractor {
                     isSmallDouyinView = isSmallDouyinView,
                     douyinExactBound = douyinExactBound,
                     hasOwnCoverTokens = douyinOwnCoverTokens.isNotEmpty(),
-                    hasActivePlayerSurface = hasActiveDouyinPlayerSurface
+                    hasActivePlayerSurface = hasActiveDouyinPlayerSurface,
+                    hasSiblingCoverTokens = hasDouyinSiblingCoverTokens,
+                    hasDouyinHookData = hasDouyinHookData
                 )
             ) {
                 val wallNow = System.currentTimeMillis()
@@ -5426,7 +5444,8 @@ object LivePhotoExtractor {
             mp4Bytes = matchedMp4Bytes,
             mp4File = matchedMp4File,
             mp4ValidLen = matchedMp4ValidLen,
-            allowMp4KeyframeFallback = shouldAllowMp4KeyframeFallback(isMp4ViewBound, hasMatchedMp4),
+            allowMp4KeyframeFallback = shouldAllowMp4KeyframeFallback(isMp4ViewBound, hasMatchedMp4) &&
+                !(isDouyinPkg && !isMp4ViewBound),
             isMp4ViewBound = isMp4ViewBound,
             isCancelled = isCancelled
         ) ?: run {

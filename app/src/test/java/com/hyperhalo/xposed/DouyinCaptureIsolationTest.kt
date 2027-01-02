@@ -303,7 +303,35 @@ class DouyinCaptureIsolationTest {
                 hasActivePlayerSurface = false
             )
         )
-        // Bare playing player surface with evidence & no own cover tokens -> allowed
+        // Visible sibling cover (e.g. AssembleScaleView on top of background TextureView) with
+        // unmatched Fresco URI -> NEVER pull global recent video!
+        assertFalse(
+            LivePhotoExtractor.shouldAllowDouyinGlobalSafeFallback(
+                evidence = true,
+                isDouyinComment = false,
+                isSmallDouyinView = false,
+                douyinExactBound = false,
+                hasOwnCoverTokens = false,
+                hasActivePlayerSurface = true,
+                hasSiblingCoverTokens = true,
+                hasDouyinHookData = false
+            )
+        )
+        // Douyin hooks already populated (cover map / vid map) yet no cover/surface/struct bound ->
+        // background/recycled ViewPager player -> NEVER pull unrelated recent video!
+        assertFalse(
+            LivePhotoExtractor.shouldAllowDouyinGlobalSafeFallback(
+                evidence = true,
+                isDouyinComment = false,
+                isSmallDouyinView = false,
+                douyinExactBound = false,
+                hasOwnCoverTokens = false,
+                hasActivePlayerSurface = true,
+                hasSiblingCoverTokens = false,
+                hasDouyinHookData = true
+            )
+        )
+        // Bare playing player surface with evidence, no cover tokens, and cold hooks -> allowed
         assertTrue(
             LivePhotoExtractor.shouldAllowDouyinGlobalSafeFallback(
                 evidence = true,
@@ -311,7 +339,9 @@ class DouyinCaptureIsolationTest {
                 isSmallDouyinView = false,
                 douyinExactBound = false,
                 hasOwnCoverTokens = false,
-                hasActivePlayerSurface = true
+                hasActivePlayerSurface = true,
+                hasSiblingCoverTokens = false,
+                hasDouyinHookData = false
             )
         )
     }

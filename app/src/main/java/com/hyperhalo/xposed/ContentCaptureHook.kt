@@ -2040,9 +2040,12 @@ object ContentCaptureHook {
                         }.getOrDefault(false)
                         if (idx == 0 && isLoadedStatic && hostPkg != "com.coolapk.market") {
                             val nextView = candidateRefs.getOrNull(idx + 1)?.get()
-                            val sameDouyinSlide = !isDouyinPackageName(hostPkg) ||
-                                (nextView != null && areViewsInSameSlideContainer(view, nextView))
-                            val hasNextLiveCandidate = isLivePkg && !blockDouyinIdx1 && sameDouyinSlide && nextView != null &&
+                            // In Douyin, LivePhotoExtractor.extractFromView(idx0) already inspects
+                            // overlappingPlayers, visible sibling surfaces, cover-token hooks, and
+                            // slide ImageUrlStruct. Falling through to idx1 after idx0 static miss
+                            // strips idx0's Fresco cover tokens and can bleed a background player.
+                            val hasNextLiveCandidate = !isDouyinPackageName(hostPkg) &&
+                                isLivePkg && !blockDouyinIdx1 && nextView != null &&
                                 runCatching { LivePhotoExtractor.isLikelyLivePhotoView(nextView, hostPkg) }.getOrDefault(false)
                             if (shouldBreakAfterIdx0StaticMiss(isLivePkg, idx, isLoadedStatic, hasNextLiveCandidate)) {
                                 break
