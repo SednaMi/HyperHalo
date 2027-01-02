@@ -150,4 +150,48 @@ object AppIcons {
             }
         }.build()
     }
+
+    val Search: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Search",
+            defaultWidth = 18.dp,
+            defaultHeight = 18.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(10.8f, 4.5f)
+                arcTo(6.3f, 6.3f, 0f, true, true, 10.8f, 17.1f)
+                arcTo(6.3f, 6.3f, 0f, true, true, 10.8f, 4.5f)
+                moveTo(15.6f, 15.6f)
+                lineTo(19.8f, 19.8f)
+            }
+        }.build()
+    }
+
+    val Clear: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Clear",
+            defaultWidth = 16.dp,
+            defaultHeight = 16.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.2f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(7.5f, 7.5f)
+                lineTo(16.5f, 16.5f)
+                moveTo(16.5f, 7.5f)
+                lineTo(7.5f, 16.5f)
+            }
+        }.build()
+    }
 }

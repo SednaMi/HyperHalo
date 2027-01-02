@@ -7,19 +7,21 @@ import android.content.pm.ApplicationInfo
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,6 +66,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -71,7 +74,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -85,6 +87,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.zIndex
@@ -98,11 +102,14 @@ import com.hyperhalo.core.RulesExportBundle
 import com.hyperhalo.core.ShareTargetScanner
 import com.hyperhalo.core.TargetKind
 import com.hyperhalo.ui.BuiltInRuleIcons
+import com.hyperhalo.ui.components.SearchClearButton
+import com.hyperhalo.ui.components.SearchLeadingIcon
 import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.SelectablePillChip
 import com.hyperhalo.ui.components.StatusBadgeChip
 import com.hyperhalo.ui.components.applePressScale
 import com.hyperhalo.ui.theme.AppIcons
+import com.hyperhalo.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -220,17 +227,46 @@ private const val HYPERHALO_AI_REGEX_RULE_GUIDE = """你是一个 Android 规则
 @Composable
 fun RoutesScreen(
     contentPadding: PaddingValues,
-    scrollBehavior: ScrollBehavior
+    scrollBehavior: ScrollBehavior,
+    isActive: Boolean = true,
+    scrollToTopTrigger: Int = 0
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val haptic = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val settings by PortalPrefs.settings.collectAsState()
     val customRules by PortalPrefs.customRules.collectAsState()
     val urlCleanRules by PortalPrefs.urlCleanRules.collectAsState()
+
+    val routesTabOptions = remember { RoutesTab.entries.map { it to it.label } }
+    val editorModeOptions = remember { CustomEditorMode.entries.map { it to it.label } }
+    val itemFadeInSpec = remember(reducedMotion) { if (reducedMotion) snap<Float>() else tween(180) }
+    val itemFadeOutSpec = remember(reducedMotion) { if (reducedMotion) snap<Float>() else tween(130) }
+    val itemPlaceSpec = remember(reducedMotion) {
+        if (reducedMotion) snap<IntOffset>() else spring(dampingRatio = 0.86f, stiffness = 650f)
+    }
+    val cardSizeSpec = remember(reducedMotion) {
+        if (reducedMotion) snap<IntSize>() else tween(180)
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            if (reducedMotion) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
+
+    var hasVisitedRoutes by remember { mutableStateOf(isActive) }
+    LaunchedEffect(isActive) {
+        if (isActive) hasVisitedRoutes = true
+    }
 
     var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var discoveredShareApps by remember {
@@ -238,7 +274,8 @@ fun RoutesScreen(
     }
     var pickerApps by remember { mutableStateOf<List<PickerAppItem>>(emptyList()) }
 
-    LaunchedEffect(context) {
+    LaunchedEffect(context, hasVisitedRoutes) {
+        if (!hasVisitedRoutes) return@LaunchedEffect
         val (pkgs, shareApps, appsForPicker) = withContext(Dispatchers.IO) {
             val pm = context.packageManager
             val appInfos = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
@@ -306,6 +343,16 @@ fun RoutesScreen(
 
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
+
+    LaunchedEffect(statusMessage, statusIsError) {
+        val current = statusMessage ?: return@LaunchedEffect
+        if (!statusIsError) {
+            delay(3600L)
+            if (statusMessage == current) {
+                statusMessage = null
+            }
+        }
+    }
 
     fun openNewCustomDialog(initialMode: CustomEditorMode = CustomEditorMode.WEB_SEARCH) {
         editingRuleId = null
@@ -509,6 +556,40 @@ fun RoutesScreen(
         }
     }
 
+    fun settleDraggedRow(ruleId: String, allRuleIds: List<String>, performHaptic: Boolean) {
+        if (draggingRuleId != ruleId) return
+        val fromY = dragOffsetY
+        dragSettling = true
+        dragPointerWindowY = -1f
+        if (performHaptic) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        PortalPrefs.updateRuleOrder(
+            localOrder.map { it.id },
+            allRuleIds
+        )
+        settleJobHolder[0]?.cancel()
+        settleJobHolder[0] = scope.launch {
+            if (reducedMotion) {
+                settleAnim.snapTo(0f)
+            } else {
+                settleAnim.snapTo(fromY)
+                settleAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = 0.86f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                )
+            }
+            if (draggingRuleId == ruleId && dragSettling) {
+                dragOffsetY = 0f
+                dragSettling = false
+                draggingRuleId = null
+            }
+        }
+    }
+
     LaunchedEffect(activeTab) {
         settleJobHolder[0]?.cancel()
         settleJobHolder[0] = null
@@ -529,15 +610,23 @@ fun RoutesScreen(
     }
 
     val edgeZonePx = with(density) { 64.dp.toPx() }
-    val autoScrollStepPx = with(density) { 9.dp.toPx() }
+    val autoScrollSpeedPxPerSec = with(density) { 540.dp.toPx() }
     LaunchedEffect(draggingRuleId, dragSettling) {
         if (draggingRuleId == null || dragSettling) return@LaunchedEffect
+        var lastFrameNanos = 0L
         while (draggingRuleId != null && !dragSettling) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) {
+                0f
+            } else {
+                ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            }
+            lastFrameNanos = frameNanos
             val py = dragPointerWindowY
-            if (py >= 0f && listBottomWindowY > listTopWindowY) {
+            if (dtSec > 0f && py >= 0f && listBottomWindowY > listTopWindowY) {
                 val delta = when {
-                    py < listTopWindowY + edgeZonePx -> -autoScrollStepPx
-                    py > listBottomWindowY - edgeZonePx -> autoScrollStepPx
+                    py < listTopWindowY + edgeZonePx -> -autoScrollSpeedPxPerSec * dtSec
+                    py > listBottomWindowY - edgeZonePx -> autoScrollSpeedPxPerSec * dtSec
                     else -> 0f
                 }
                 if (delta != 0f) {
@@ -548,7 +637,6 @@ fun RoutesScreen(
                     }
                 }
             }
-            delay(16L)
         }
     }
 
@@ -557,21 +645,21 @@ fun RoutesScreen(
     val iconRulesToLoad = remember(activeTab, visibleOrderedRules, filteredBuiltInApps) {
         if (activeTab == RoutesTab.SIDEBAR_ORDER) visibleOrderedRules else filteredBuiltInApps
     }
-    LaunchedEffect(iconRulesToLoad, iconSizePx) {
-        val existingKeys = iconBitmaps.keys.toHashSet()
+    LaunchedEffect(iconRulesToLoad, iconSizePx, hasVisitedRoutes) {
+        if (!hasVisitedRoutes) return@LaunchedEffect
+        val existingIds = iconBitmaps.keys.toHashSet()
         val loaded = withContext(Dispatchers.IO) {
             val out = LinkedHashMap<String, ImageBitmap>(iconRulesToLoad.size)
             for (rule in iconRulesToLoad) {
+                if (rule.id in existingIds) continue
                 val fastKey = BuiltInRuleIcons.fastCacheKey(rule)
                 val lruHit = BuiltInRuleIcons.getCachedImageBitmap(fastKey, iconSizePx)
                 if (lruHit != null) {
-                    if (fastKey !in existingKeys) out[fastKey] = lruHit
+                    out[rule.id] = lruHit
                     continue
                 }
-                val (k, img) = BuiltInRuleIcons.getOrLoadImageBitmap(context, rule, iconSizePx)
-                if (k !in existingKeys) {
-                    out[k] = img
-                }
+                val (_, img) = BuiltInRuleIcons.getOrLoadImageBitmap(context, rule, iconSizePx)
+                out[rule.id] = img
             }
             out
         }
@@ -587,7 +675,8 @@ fun RoutesScreen(
         }
     }
 
-    val latestAllRuleIds = rememberUpdatedState(orderedAllRules.map { it.id })
+    val orderedAllRuleIds = remember(orderedAllRules) { orderedAllRules.map { it.id } }
+    val latestAllRuleIds = rememberUpdatedState(orderedAllRuleIds)
     val dialogInsideMargin = remember { PaddingValues(horizontal = 0.dp, vertical = 10.dp) }
 
     // 1. Delete confirmation dialog
@@ -639,7 +728,7 @@ fun RoutesScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             SegmentedOptionRow(
-                options = CustomEditorMode.entries.map { it to it.label },
+                options = editorModeOptions,
                 selected = editorMode,
                 onSelect = { mode ->
                     editorMode = mode
@@ -716,6 +805,14 @@ fun RoutesScreen(
                         value = editorAppQuery,
                         onValueChange = { editorAppQuery = it },
                         label = "搜索应用名称",
+                        singleLine = true,
+                        leadingIcon = { SearchLeadingIcon() },
+                        trailingIcon = {
+                            SearchClearButton(
+                                visible = editorAppQuery.isNotEmpty(),
+                                onClear = { editorAppQuery = "" }
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     val q = editorAppQuery.trim()
@@ -878,7 +975,11 @@ fun RoutesScreen(
                         insideMargin = dialogInsideMargin,
                         onClick = { editorShowAdvancedMore = !editorShowAdvancedMore }
                     )
-                    AnimatedVisibility(visible = editorShowAdvancedMore) {
+                    AnimatedVisibility(
+                        visible = editorShowAdvancedMore,
+                        enter = if (reducedMotion) fadeIn(snap()) else expandVertically(spring(dampingRatio = 0.86f, stiffness = 650f)) + fadeIn(tween(170)),
+                        exit = if (reducedMotion) fadeOut(snap()) else shrinkVertically(tween(150)) + fadeOut(tween(120))
+                    ) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextField(
                                 value = editorPkg,
@@ -1320,11 +1421,15 @@ fun RoutesScreen(
         }
     }
 
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+    ) {
     LazyColumn(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .imePadding()
             .nestedScroll(scrollBehavior.nestedScrollConnection)
             .overScrollVertical()
             .scrollEndHaptic()
@@ -1342,9 +1447,9 @@ fun RoutesScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-        item(key = "mode_switcher") {
+        item(key = "mode_switcher", contentType = "mode_switcher") {
             SegmentedOptionRow(
-                options = RoutesTab.entries.map { it to it.label },
+                options = routesTabOptions,
                 selected = activeTab,
                 onSelect = { activeTab = it },
                 modifier = Modifier.padding(bottom = 10.dp)
@@ -1352,15 +1457,15 @@ fun RoutesScreen(
         }
 
         if (activeTab == RoutesTab.SIDEBAR_ORDER) {
-            item(key = "sort_tip_card") {
+            item(key = "sort_tip_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 10.dp)
                         .animateItem(
-                            fadeInSpec = tween(180),
-                            placementSpec = tween(220),
-                            fadeOutSpec = tween(140)
+                            fadeInSpec = itemFadeInSpec,
+                            placementSpec = itemPlaceSpec,
+                            fadeOutSpec = itemFadeOutSpec
                         )
                 ) {
                     Column(
@@ -1374,8 +1479,8 @@ fun RoutesScreen(
                         )
                         AnimatedVisibility(
                             visible = settings.ruleOrderIds.isNotEmpty(),
-                            enter = expandVertically(tween(180)) + fadeIn(tween(160)),
-                            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                            enter = if (reducedMotion) fadeIn(snap()) else expandVertically(tween(180)) + fadeIn(tween(160)),
+                            exit = if (reducedMotion) fadeOut(snap()) else shrinkVertically(tween(160)) + fadeOut(tween(120))
                         ) {
                             Button(
                                 onClick = {
@@ -1391,12 +1496,12 @@ fun RoutesScreen(
                 }
             }
 
-            item(key = "sort_list_header") {
+            item(key = "sort_list_header", contentType = "header") {
                 SmallTitle(text = "侧边栏应用顺序（共 ${localOrder.size} 项）")
             }
 
             if (localOrder.isEmpty()) {
-                item(key = "sort_empty_card") {
+                item(key = "sort_empty_card", contentType = "empty_card") {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = "暂无已启用且已安装的应用，请切换到「应用与规则」启用。",
@@ -1413,71 +1518,79 @@ fun RoutesScreen(
                     contentType = { _, _ -> "sort_row" }
                 ) { index, rule ->
                     val isDragging = draggingRuleId == rule.id
+                    val isElevated = isDragging && !dragSettling
                     val isFirst = index == 0
                     val isLast = index == localOrder.lastIndex
                     val cardRadius = 16.dp
                     val topCornerRadius by animateDpAsState(
-                        targetValue = if (isFirst || isDragging) cardRadius else 0.dp,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        ),
+                        targetValue = if (isFirst || isElevated) cardRadius else 0.dp,
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = 650f
+                            )
+                        },
                         label = "slice_top_r"
                     )
                     val bottomCornerRadius by animateDpAsState(
-                        targetValue = if (isLast || isDragging) cardRadius else 0.dp,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        ),
+                        targetValue = if (isLast || isElevated) cardRadius else 0.dp,
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = 650f
+                            )
+                        },
                         label = "slice_bottom_r"
                     )
                     val safeTopCorner = topCornerRadius.coerceAtLeast(0.dp)
                     val safeBottomCorner = bottomCornerRadius.coerceAtLeast(0.dp)
-                    val sliceShape = RoundedCornerShape(
-                        topStart = safeTopCorner,
-                        topEnd = safeTopCorner,
-                        bottomStart = safeBottomCorner,
-                        bottomEnd = safeBottomCorner
-                    )
+                    val sliceShape = remember(safeTopCorner, safeBottomCorner) {
+                        RoundedCornerShape(
+                            topStart = safeTopCorner,
+                            topEnd = safeTopCorner,
+                            bottomStart = safeBottomCorner,
+                            bottomEnd = safeBottomCorner
+                        )
+                    }
                     val dragScale by animateFloatAsState(
-                        targetValue = if (isDragging && !dragSettling) 1.025f else 1f,
-                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        targetValue = if (isElevated && !reducedMotion) 1.025f else 1f,
+                        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 750f),
                         label = "drag_scale"
                     )
                     val handleTint by animateColorAsState(
-                        targetValue = if (isDragging) {
+                        targetValue = if (isElevated) {
                             MiuixTheme.colorScheme.primary
                         } else {
                             MiuixTheme.colorScheme.onSurfaceVariantSummary
                         },
-                        animationSpec = tween(140),
+                        animationSpec = if (reducedMotion) snap() else tween(140),
                         label = "drag_handle_tint"
                     )
                     val handleScale by animateFloatAsState(
-                        targetValue = if (isDragging) 1.12f else 1f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                        targetValue = if (isElevated && !reducedMotion) 1.12f else 1f,
+                        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMedium),
                         label = "drag_handle_scale"
                     )
                     val dragElevation by animateDpAsState(
-                        targetValue = if (isDragging && !dragSettling) 8.dp else 0.dp,
-                        animationSpec = tween(140),
+                        targetValue = if (isElevated) 8.dp else 0.dp,
+                        animationSpec = if (reducedMotion) snap() else tween(140),
                         label = "drag_elevation"
                     )
                     val rowBg by animateColorAsState(
-                        targetValue = if (isDragging && !dragSettling) {
+                        targetValue = if (isElevated) {
                             MiuixTheme.colorScheme.surfaceContainerHigh
                         } else {
                             MiuixTheme.colorScheme.surfaceContainer
                         },
-                        animationSpec = tween(130),
+                        animationSpec = if (reducedMotion) snap() else tween(130),
                         label = "drag_bg"
                     )
-                    val iconCacheKey = remember(rule.id, rule.packageName) {
-                        BuiltInRuleIcons.fastCacheKey(rule)
-                    }
-                    val iconBitmap = iconBitmaps[iconCacheKey]
-                        ?: BuiltInRuleIcons.getCachedImageBitmap(iconCacheKey, iconSizePx)
+                    val iconBitmap = iconBitmaps[rule.id]
+                        ?: BuiltInRuleIcons.getCachedImageBitmap(BuiltInRuleIcons.fastCacheKey(rule), iconSizePx)
                     val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
                         maxOf(it.imageActivities.size, it.textActivities.size)
                     } ?: 0
@@ -1490,13 +1603,13 @@ fun RoutesScreen(
                             .fillMaxWidth()
                             .zIndex(if (isDragging) 2f else 0f)
                             .animateItem(
-                                fadeInSpec = tween(160),
+                                fadeInSpec = itemFadeInSpec,
                                 placementSpec = if (isDragging) {
                                     null
                                 } else {
-                                    spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+                                    itemPlaceSpec
                                 },
-                                fadeOutSpec = tween(120)
+                                fadeOutSpec = itemFadeOutSpec
                             )
                             .onGloballyPositioned { coords ->
                                 rowHeights[rule.id] = coords.size.height.toFloat()
@@ -1556,7 +1669,7 @@ fun RoutesScreen(
                                 Box(
                                     modifier = Modifier
                                         .height(32.dp)
-                                        .applePressScale(0.94f)
+                                        .applePressScale(0.97f)
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f))
                                         .clickable {
@@ -1587,57 +1700,37 @@ fun RoutesScreen(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .pointerInput(rule.id) {
+                                        var dragStartPointerWindowY = -1f
+                                        var rawDragAccumY = 0f
                                         detectDragGestures(
                                             onDragStart = { offset ->
-                                                if (dragSettling) return@detectDragGestures
+                                                settleJobHolder[0]?.cancel()
+                                                settleJobHolder[0] = null
+                                                val resumeFromY = if (draggingRuleId == rule.id && dragSettling) {
+                                                    settleAnim.value
+                                                } else {
+                                                    0f
+                                                }
+                                                dragSettling = false
                                                 draggingRuleId = rule.id
-                                                dragOffsetY = 0f
-                                                dragPointerWindowY = rowTopWindowY + offset.y
+                                                dragOffsetY = resumeFromY
+                                                rawDragAccumY = 0f
+                                                dragStartPointerWindowY = rowTopWindowY + offset.y
+                                                dragPointerWindowY = dragStartPointerWindowY
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             },
                                             onDragEnd = {
-                                                if (draggingRuleId == rule.id) {
-                                                    val fromY = dragOffsetY
-                                                    dragSettling = true
-                                                    dragPointerWindowY = -1f
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    PortalPrefs.updateRuleOrder(
-                                                        localOrder.map { it.id },
-                                                        latestAllRuleIds.value
-                                                    )
-                                                    settleJobHolder[0]?.cancel()
-                                                    settleJobHolder[0] = scope.launch {
-                                                        settleAnim.snapTo(fromY)
-                                                        settleAnim.animateTo(
-                                                            targetValue = 0f,
-                                                            animationSpec = spring(
-                                                                dampingRatio = 0.85f,
-                                                                stiffness = Spring.StiffnessMedium
-                                                            )
-                                                        )
-                                                        dragOffsetY = 0f
-                                                        dragSettling = false
-                                                        draggingRuleId = null
-                                                    }
-                                                }
+                                                settleDraggedRow(rule.id, latestAllRuleIds.value, performHaptic = true)
                                             },
                                             onDragCancel = {
-                                                if (draggingRuleId == rule.id) {
-                                                    dragOffsetY = 0f
-                                                    dragSettling = false
-                                                    dragPointerWindowY = -1f
-                                                    draggingRuleId = null
-                                                    PortalPrefs.updateRuleOrder(
-                                                        localOrder.map { it.id },
-                                                        latestAllRuleIds.value
-                                                    )
-                                                }
+                                                settleDraggedRow(rule.id, latestAllRuleIds.value, performHaptic = false)
                                             },
                                             onDrag = { change, dragAmount ->
                                                 change.consume()
                                                 if (draggingRuleId != rule.id || dragSettling) return@detectDragGestures
                                                 dragOffsetY += dragAmount.y
-                                                dragPointerWindowY = rowTopWindowY + dragOffsetY + change.position.y
+                                                rawDragAccumY += dragAmount.y
+                                                dragPointerWindowY = dragStartPointerWindowY + rawDragAccumY
                                                 reorderDraggedRow(rule.id)
                                             }
                                         )
@@ -1657,63 +1750,19 @@ fun RoutesScreen(
                                 )
                             }
                         }
-                        if (!isLast && !isDragging) {
+                        if (!isLast && !isElevated) {
                             HorizontalDivider(modifier = Modifier.padding(start = 92.dp, end = 16.dp))
                         }
                     }
                 }
             }
         } else {
-            // Transient feedback banner
-            if (statusMessage != null) {
-                item(key = "status_banner") {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateItem(
-                                fadeInSpec = tween(180),
-                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
-                                fadeOutSpec = tween(130)
-                            )
-                            .padding(bottom = 10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = statusMessage.orEmpty(),
-                                style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
-                                color = if (statusIsError) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "关闭",
-                                style = MiuixTheme.textStyles.footnote1,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier
-                                    .applePressScale(0.94f)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        statusMessage = null
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
             // Section 1: Quick Add
-            item(key = "quick_add_header") {
+            item(key = "quick_add_header", contentType = "header") {
                 SmallTitle(text = "添加目标")
             }
 
-            item(key = "quick_add_card") {
+            item(key = "quick_add_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1737,16 +1786,16 @@ fun RoutesScreen(
 
             // Section 2: User's Custom Rules (consolidated in one clear place)
             if (customRules.isNotEmpty() || urlCleanRules.isNotEmpty()) {
-                item(key = "my_custom_header") {
+                item(key = "my_custom_header", contentType = "header") {
                     SmallTitle(text = "我的自定义（${customRules.size + urlCleanRules.size}）")
                 }
 
-                item(key = "my_custom_card") {
+                item(key = "my_custom_card", contentType = "card") {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 12.dp)
-                            .animateContentSize(animationSpec = tween(180))
+                            .animateContentSize(animationSpec = cardSizeSpec)
                     ) {
                         customRules.forEachIndexed { idx, rule ->
                             val enabled = rule.id !in settings.disabledRuleIds
@@ -1767,7 +1816,7 @@ fun RoutesScreen(
                                         Box(
                                             modifier = Modifier
                                                 .height(32.dp)
-                                                .applePressScale(0.94f)
+                                                .applePressScale(0.97f)
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f))
                                                 .clickable {
@@ -1788,7 +1837,7 @@ fun RoutesScreen(
                                     Box(
                                         modifier = Modifier
                                             .height(32.dp)
-                                            .applePressScale(0.94f)
+                                            .applePressScale(0.97f)
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(MiuixTheme.colorScheme.errorContainer)
                                             .clickable {
@@ -1834,7 +1883,7 @@ fun RoutesScreen(
                                     Box(
                                         modifier = Modifier
                                             .height(32.dp)
-                                            .applePressScale(0.94f)
+                                            .applePressScale(0.97f)
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(MiuixTheme.colorScheme.errorContainer)
                                             .clickable {
@@ -1866,11 +1915,11 @@ fun RoutesScreen(
             }
 
             // Section 3: Smart Recognition
-            item(key = "smart_header") {
+            item(key = "smart_header", contentType = "header") {
                 SmallTitle(text = "智能识别")
             }
 
-            item(key = "smart_card") {
+            item(key = "smart_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1896,11 +1945,11 @@ fun RoutesScreen(
             }
 
             // Section 4: Built-in Apps (clean, filterable, installed-first by default)
-            item(key = "builtin_apps_header") {
+            item(key = "builtin_apps_header", contentType = "header") {
                 SmallTitle(text = "内置应用（已安装 $installedBuiltInCount / 共 ${builtInAppRules.size} 项）")
             }
 
-            item(key = "builtin_apps_filter") {
+            item(key = "builtin_apps_filter", contentType = "filter") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1911,6 +1960,14 @@ fun RoutesScreen(
                         value = builtInSearchQuery,
                         onValueChange = { builtInSearchQuery = it },
                         label = "搜索应用或分类…",
+                        singleLine = true,
+                        leadingIcon = { SearchLeadingIcon() },
+                        trailingIcon = {
+                            SearchClearButton(
+                                visible = builtInSearchQuery.isNotEmpty(),
+                                onClear = { builtInSearchQuery = "" }
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
@@ -1953,18 +2010,33 @@ fun RoutesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .animateItem(
-                                fadeInSpec = tween(180),
-                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
-                                fadeOutSpec = tween(130)
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlaceSpec,
+                                fadeOutSpec = itemFadeOutSpec
                             )
                             .padding(bottom = 12.dp)
                     ) {
-                        Text(
-                            text = "当前筛选条件下没有匹配的应用，可切换到「全部应用」或清空搜索词。",
-                            style = MiuixTheme.textStyles.body2.copy(lineHeight = 1.4.em),
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(16.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "当前筛选条件下没有匹配的应用，可一键重置筛选查看全部。",
+                                style = MiuixTheme.textStyles.body2.copy(lineHeight = 1.4.em),
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    builtInSearchQuery = ""
+                                    selectedCategoryFilter = null
+                                    onlyInstalledFilter = false
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(text = "重置筛选")
+                            }
+                        }
                     }
                 }
             } else {
@@ -1988,11 +2060,8 @@ fun RoutesScreen(
                     val shareSubCount = shareAppsByPkg[rule.packageName]?.let {
                         maxOf(it.imageActivities.size, it.textActivities.size)
                     } ?: 0
-                    val iconCacheKey = remember(rule.id, rule.packageName) {
-                        BuiltInRuleIcons.fastCacheKey(rule)
-                    }
-                    val iconBitmap = iconBitmaps[iconCacheKey]
-                        ?: BuiltInRuleIcons.getCachedImageBitmap(iconCacheKey, iconSizePx)
+                    val iconBitmap = iconBitmaps[rule.id]
+                        ?: BuiltInRuleIcons.getCachedImageBitmap(BuiltInRuleIcons.fastCacheKey(rule), iconSizePx)
                     val subtitle = remember(rule, installed, shareSubCount) {
                         buildList {
                             if (!installed) add("未安装")
@@ -2006,9 +2075,9 @@ fun RoutesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .animateItem(
-                                fadeInSpec = tween(180),
-                                placementSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
-                                fadeOutSpec = tween(130)
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlaceSpec,
+                                fadeOutSpec = itemFadeOutSpec
                             )
                             .padding(bottom = if (isLast) 12.dp else 0.dp)
                             .clip(sliceShape)
@@ -2018,7 +2087,10 @@ fun RoutesScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .alpha(if (installed) 1f else 0.56f)
-                                .clickable { PortalPrefs.toggleRule(rule.id, !enabled) }
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    PortalPrefs.toggleRule(rule.id, !enabled)
+                                }
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -2058,11 +2130,11 @@ fun RoutesScreen(
             }
 
             // Section 5: Backup & Share (Action-first, zero raw JSON editing)
-            item(key = "backup_header") {
+            item(key = "backup_header", contentType = "header") {
                 SmallTitle(text = "配置备份与分享")
             }
 
-            item(key = "backup_card") {
+            item(key = "backup_card", contentType = "card") {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2121,18 +2193,77 @@ fun RoutesScreen(
             }
         }
     }
+
+        // Floating status banner visible at any scroll depth (fixes off-screen feedback for bottom actions)
+        AnimatedVisibility(
+            visible = statusMessage != null,
+            enter = if (reducedMotion) fadeIn(snap()) else fadeIn(tween(160)) + slideInVertically(tween(200)) { it / 2 },
+            exit = if (reducedMotion) fadeOut(snap()) else fadeOut(tween(130)) + slideOutVertically(tween(150)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(
+                    start = contentPadding.calculateStartPadding(layoutDirection) + 12.dp,
+                    end = contentPadding.calculateEndPadding(layoutDirection) + 12.dp,
+                    bottom = contentPadding.calculateBottomPadding() + 10.dp
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(elevation = 6.dp, shape = StatusBannerShape)
+                    .clip(StatusBannerShape)
+                    .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                    .border(
+                        width = 0.5.dp,
+                        color = if (statusIsError) {
+                            MiuixTheme.colorScheme.error.copy(alpha = 0.45f)
+                        } else {
+                            MiuixTheme.colorScheme.outline.copy(alpha = 0.25f)
+                        },
+                        shape = StatusBannerShape
+                    )
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = statusMessage.orEmpty(),
+                    style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 1.4.em),
+                    color = if (statusIsError) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "关闭",
+                    style = MiuixTheme.textStyles.footnote1,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .applePressScale(0.95f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            statusMessage = null
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
 }
 
 private val RuleIconShape = RoundedCornerShape(8.5.dp)
+private val StatusBannerShape = RoundedCornerShape(16.dp)
 
 @Composable
 private fun RoundedRuleIcon(
     bitmap: ImageBitmap?,
     contentDescription: String
 ) {
-    val iconAlpha by animateFloatAsState(
+    val reducedMotion = LocalReducedMotion.current
+    val iconAlphaState = animateFloatAsState(
         targetValue = if (bitmap != null) 1f else 0f,
-        animationSpec = tween(durationMillis = 140),
+        animationSpec = if (reducedMotion) snap() else tween(durationMillis = 140),
         label = "rule_icon_alpha"
     )
     Box(
@@ -2152,7 +2283,7 @@ private fun RoundedRuleIcon(
                 contentDescription = contentDescription,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = iconAlpha }
+                    .graphicsLayer { alpha = iconAlphaState.value }
             )
         }
     }

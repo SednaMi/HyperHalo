@@ -4,12 +4,14 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -35,6 +37,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -50,9 +53,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.lifecycle.Lifecycle
@@ -67,6 +73,7 @@ import com.hyperhalo.core.UpdateChecker
 import com.hyperhalo.core.UpdateInfo
 import com.hyperhalo.ui.components.SegmentedOptionRow
 import com.hyperhalo.ui.components.StatusBadgeChip
+import com.hyperhalo.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -87,15 +94,52 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 @Composable
 fun OverviewScreen(
     contentPadding: PaddingValues,
-    scrollBehavior: ScrollBehavior
+    scrollBehavior: ScrollBehavior,
+    scrollToTopTrigger: Int = 0
 ) {
     val context = LocalContext.current
     val layoutDirection = LocalLayoutDirection.current
+    val listState = rememberLazyListState()
     val settings by PortalPrefs.settings.collectAsState()
     val xposedService by HyperHaloApp.xposedService.collectAsState()
     val activated = xposedService != null
     val lifecycleOwner = LocalLifecycleOwner.current
+    val reducedMotion = LocalReducedMotion.current
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val isInspection = LocalInspectionMode.current
+
+    val cardSizeSpec = remember(reducedMotion) {
+        if (reducedMotion) snap<IntSize>() else spring(dampingRatio = 0.86f, stiffness = 650f)
+    }
+    val itemFadeInSpec = remember(reducedMotion) { if (reducedMotion) snap<Float>() else tween(200) }
+    val itemPlaceSpec = remember(reducedMotion) { if (reducedMotion) snap<IntOffset>() else tween(220) }
+    val itemFadeOutSpec = remember(reducedMotion) { if (reducedMotion) snap<Float>() else tween(160) }
+    val dockModeOptions = remember {
+        listOf(
+            "SMART" to "智感握持",
+            "RIGHT" to "固定右侧",
+            "LEFT" to "固定左侧"
+        )
+    }
+    val longPressOptions = remember {
+        listOf(
+            500 to "500ms",
+            680 to "680ms",
+            900 to "900ms",
+            1200 to "1200ms"
+        )
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            if (reducedMotion) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
+
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -115,6 +159,10 @@ fun OverviewScreen(
             systemMaterialName = withContext(Dispatchers.IO) {
                 HyperMaterialHelper.resolveSystemMaterialMode(context).displayName
             }
+        } else {
+            sfgSnapshot = withContext(Dispatchers.IO) {
+                HyperMaterialHelper.getSfgSnapshot(context, forceRefresh = true)
+            }
         }
     }
 
@@ -127,21 +175,19 @@ fun OverviewScreen(
             }
         }
         launch {
-            sfgSnapshot = withContext(Dispatchers.IO) {
-                HyperMaterialHelper.getSfgSnapshot(context, forceRefresh = true)
+            val hasRoot = RootScreenCapture.checkRootAvailable()
+            rootAvailable = hasRoot
+            if (hasRoot) {
+                RootScreenCapture.ensureMiuiAutoStartAllowed(context.packageName)
+                RootScreenCapture.ensureMiuiAutoStartAllowed("com.kiminonawa.HyperLight")
+                RootScreenCapture.ensureUsageStatsAllowed(context.packageName)
+                RootScreenCapture.ensureMiuiBackgroundPopupAllowed(context.packageName)
             }
-        }
-        val hasRoot = RootScreenCapture.checkRootAvailable()
-        rootAvailable = hasRoot
-        if (hasRoot) {
-            RootScreenCapture.ensureMiuiAutoStartAllowed(context.packageName)
-            RootScreenCapture.ensureMiuiAutoStartAllowed("com.kiminonawa.HyperLight")
-            RootScreenCapture.ensureUsageStatsAllowed(context.packageName)
-            RootScreenCapture.ensureMiuiBackgroundPopupAllowed(context.packageName)
         }
     }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
@@ -160,12 +206,7 @@ fun OverviewScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = 0.86f,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
-                    )
+                    .animateContentSize(animationSpec = cardSizeSpec)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
@@ -181,13 +222,13 @@ fun OverviewScreen(
                             modifier = Modifier.size(14.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (activated) {
+                            if (activated && !reducedMotion && !isInspection) {
                                 val pulseTransition = rememberInfiniteTransition(label = "status_beacon")
                                 val pulseScale by pulseTransition.animateFloat(
                                     initialValue = 1f,
                                     targetValue = 1.9f,
                                     animationSpec = infiniteRepeatable(
-                                        animation = tween(durationMillis = 1650),
+                                        animation = tween(durationMillis = 1650, easing = LinearOutSlowInEasing),
                                         repeatMode = RepeatMode.Restart
                                     ),
                                     label = "beacon_scale"
@@ -196,7 +237,7 @@ fun OverviewScreen(
                                     initialValue = 0.42f,
                                     targetValue = 0f,
                                     animationSpec = infiniteRepeatable(
-                                        animation = tween(durationMillis = 1650),
+                                        animation = tween(durationMillis = 1650, easing = LinearOutSlowInEasing),
                                         repeatMode = RepeatMode.Restart
                                     ),
                                     label = "beacon_alpha"
@@ -284,9 +325,9 @@ fun OverviewScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .animateItem(
-                            fadeInSpec = tween(200),
-                            placementSpec = tween(220),
-                            fadeOutSpec = tween(160)
+                            fadeInSpec = itemFadeInSpec,
+                            placementSpec = itemPlaceSpec,
+                            fadeOutSpec = itemFadeOutSpec
                         )
                 ) {
                     Column(
@@ -341,9 +382,9 @@ fun OverviewScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .animateItem(
-                            fadeInSpec = tween(200),
-                            placementSpec = tween(220),
-                            fadeOutSpec = tween(160)
+                            fadeInSpec = itemFadeInSpec,
+                            placementSpec = itemPlaceSpec,
+                            fadeOutSpec = itemFadeOutSpec
                         )
                 ) {
                     ArrowPreference(
@@ -394,12 +435,7 @@ fun OverviewScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = 0.86f,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
-                    )
+                    .animateContentSize(animationSpec = cardSizeSpec)
             ) {
                 SwitchPreference(
                     title = "启用 HyperHalo 任意门",
@@ -442,11 +478,7 @@ fun OverviewScreen(
                     )
                     val activeDockMode = if (settings.defaultDockSide == "AUTO") "SMART" else settings.defaultDockSide
                     SegmentedOptionRow(
-                        options = listOf(
-                            "SMART" to "智感握持",
-                            "RIGHT" to "固定右侧",
-                            "LEFT" to "固定左侧"
-                        ),
+                        options = dockModeOptions,
                         selected = activeDockMode,
                         onSelect = { mode ->
                             PortalPrefs.update { it.copy(defaultDockSide = mode) }
@@ -455,8 +487,14 @@ fun OverviewScreen(
                     AnimatedContent(
                         targetState = activeDockMode,
                         transitionSpec = {
-                            (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 6 })
-                                .togetherWith(fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 6 })
+                            if (reducedMotion) {
+                                (fadeIn(snap()) togetherWith fadeOut(snap()))
+                                    .using(SizeTransform(clip = false) { _, _ -> snap() })
+                            } else {
+                                (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 6 })
+                                    .togetherWith(fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 6 })
+                                    .using(SizeTransform(clip = false) { _, _ -> snap() })
+                            }
                         },
                         label = "dock_mode_desc"
                     ) { mode ->
@@ -483,12 +521,7 @@ fun OverviewScreen(
                         color = MiuixTheme.colorScheme.onSurface
                     )
                     SegmentedOptionRow(
-                        options = listOf(
-                            500 to "500ms",
-                            680 to "680ms",
-                            900 to "900ms",
-                            1200 to "1200ms"
-                        ),
+                        options = longPressOptions,
                         selected = settings.longPressDelayMs,
                         onSelect = { ms ->
                             PortalPrefs.update { it.copy(longPressDelayMs = ms) }
