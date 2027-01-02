@@ -213,6 +213,38 @@ internal fun resolveLongPressDockSide(dockSidePref: String?, dx: Float): PortalS
         else -> PortalSide.RIGHT
     }
 
+internal const val DIRECT_CAPTURE_DEDUP_WINDOW_MS = 480L
+internal const val DIRECT_CAPTURE_SUPPRESS_LONG_PRESS_MS = 650L
+
+internal fun shouldSuppressDuplicateDirectCapture(
+    lastOpenPortalAtMs: Long,
+    lastOpenPortalX: Float,
+    lastOpenPortalY: Float,
+    nowMs: Long,
+    tapX: Float,
+    tapY: Float,
+    maxDistPx: Float,
+    windowMs: Long = DIRECT_CAPTURE_DEDUP_WINDOW_MS
+): Boolean {
+    if (lastOpenPortalAtMs <= 0L) return false
+    val dt = nowMs - lastOpenPortalAtMs
+    if (dt < 0L || dt > windowMs) return false
+    if (lastOpenPortalX < 0f || lastOpenPortalY < 0f || tapX < 0f || tapY < 0f) {
+        return true
+    }
+    return hypot((tapX - lastOpenPortalX).toDouble(), (tapY - lastOpenPortalY).toDouble()) <= maxDistPx
+}
+
+internal fun isWithinRecentDirectCaptureWindow(
+    lastDirectCaptureAtMs: Long,
+    nowMs: Long,
+    windowMs: Long = DIRECT_CAPTURE_SUPPRESS_LONG_PRESS_MS
+): Boolean {
+    if (lastDirectCaptureAtMs <= 0L) return false
+    val dt = nowMs - lastDirectCaptureAtMs
+    return dt in 0L..windowMs
+}
+
 internal fun shouldFallbackAfterBridgeCall(ok: Boolean, rejectedByPolicy: Boolean): Boolean =
     !ok && !rejectedByPolicy
 
@@ -470,7 +502,7 @@ object ContentCaptureHook {
     const val MSG_HOST_BACK_PRESS = 2008
     const val MSG_HOST_DIRECT_CAPTURE_AT_POINT = 2009
 
-    private val ZERO_HOOK_PKGS = setOf("com.tencent.mobileqq", "com.tencent.tim")
+    private val ZERO_HOOK_PKGS = setOf("com.tencent.mobileqq")
 
     private enum class TapCaptureOutcome {
         CAPTURED,
@@ -552,6 +584,14 @@ object ContentCaptureHook {
     @Volatile
     private var pendingDownTimeMs: Long = -1L
     private var pendingMoveSlopSqPx: Float = 0f
+    @Volatile
+    private var lastDirectCaptureDispatchedAtMs: Long = 0L
+    @Volatile
+    private var lastOpenPortalAtMs: Long = 0L
+    @Volatile
+    private var lastOpenPortalX: Float = -1f
+    @Volatile
+    private var lastOpenPortalY: Float = -1f
 
     private data class LastPreExtractedMedia(
         val hostPkg: String,
@@ -850,6 +890,28 @@ object ContentCaptureHook {
                 overflowTouchStates.remove(view)
             }
             pruneStaleTouchStatesLocked(SystemClock.uptimeMillis())
+        }
+    }
+
+    private fun cancelAllActiveTouchStates() {
+        val runnablesToCancel = ArrayList<Runnable>(2)
+        synchronized(touchStatesLock) {
+            activeTouchState?.bigImageHoldRunnable?.let { runnablesToCancel.add(it) }
+            activeTouchState?.bigImageHoldRunnable = null
+            activeViewRef = null
+            activeTouchState = null
+            if (overflowTouchStates.isNotEmpty()) {
+                for (st in overflowTouchStates.values) {
+                    st.bigImageHoldRunnable?.let { runnablesToCancel.add(it) }
+                    st.bigImageHoldRunnable = null
+                }
+                overflowTouchStates.clear()
+            }
+            hasOverflowTouchStates = false
+            activeTrackedCount = 0
+        }
+        for (r in runnablesToCancel) {
+            mainHandler.removeCallbacks(r)
         }
     }
 
@@ -1155,6 +1217,10 @@ object ContentCaptureHook {
                     )
                     val holdRunnable = Runnable {
                         if (xDecorTouchState !== state || state.triggered) return@Runnable
+                        if (isWithinRecentDirectCaptureWindow(lastDirectCaptureDispatchedAtMs, SystemClock.uptimeMillis())) {
+                            cancelXDecorTouchState()
+                            return@Runnable
+                        }
                         state.holdRunnable = null
                         val d = state.decorRef.get() ?: run {
                             cancelXDecorTouchState()
@@ -2195,6 +2261,12 @@ object ContentCaptureHook {
                     }
 
                     if (abs(dx) > state.dragThresholdPx && abs(dx) > abs(dy) * 1.3f) {
+                        if (isWithinRecentDirectCaptureWindow(lastDirectCaptureDispatchedAtMs, SystemClock.uptimeMillis())) {
+                            state.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
+                            state.bigImageHoldRunnable = null
+                            removeTouchState(view)
+                            return@hookMethod chain.proceed()
+                        }
                         val dm = view.resources.displayMetrics
                         val screenW = dm.widthPixels
                         val screenH = dm.heightPixels
@@ -2329,6 +2401,11 @@ object ContentCaptureHook {
                         val holdRunnable = Runnable {
                             val targetView = viewRef.get() ?: return@Runnable
                             if (getTouchState(targetView) !== state || state.triggered || !targetView.isAttachedToWindow) {
+                                return@Runnable
+                            }
+                            if (isWithinRecentDirectCaptureWindow(lastDirectCaptureDispatchedAtMs, SystemClock.uptimeMillis())) {
+                                state.bigImageHoldRunnable = null
+                                removeTouchState(targetView)
                                 return@Runnable
                             }
                             state.bigImageHoldRunnable = null
@@ -2534,7 +2611,12 @@ object ContentCaptureHook {
                         null
                     }
                     val preReadyPath = alreadyReady.imagePath
+                    val captureSeq = mediaTokenSeq.incrementAndGet()
+                    val isCancelled: () -> Boolean = { mediaTokenSeq.get() != captureSeq }
                     mediaSignalExecutor.execute {
+                        if (isCancelled() || isWithinRecentDirectCaptureWindow(lastDirectCaptureDispatchedAtMs, SystemClock.uptimeMillis())) {
+                            return@execute
+                        }
                         if (isXPkg) {
                             XposedReflect.logInfo(
                                 xposedRef,
@@ -2558,11 +2640,9 @@ object ContentCaptureHook {
                         )
                         // Upgrade pre-extracted offline thumbnail in place to full-res original if available.
                         val uv = upgradeViewRef?.get()
-                        if (uv != null) {
-                            val seq = mediaTokenSeq.incrementAndGet()
-                            val isCancelled: () -> Boolean = { mediaTokenSeq.get() != seq }
+                        if (uv != null && !isCancelled()) {
                             val origPath = tryWriteStaticOriginalViaBridge(appCtx, uv, isCancelled)
-                            if (origPath != null && origPath != preReadyPath) {
+                            if (origPath != null && origPath != preReadyPath && !isCancelled()) {
                                 sendToPortal(
                                     context = appCtx,
                                     type = PayloadType.IMAGE,
@@ -2797,7 +2877,7 @@ object ContentCaptureHook {
                                                         )
                                                     } else {
                                                         val staticPath = runCatching {
-                                                            tryWriteStaticOriginalViaBridge(appCtx, vAfter) { false }
+                                                            tryWriteStaticOriginalViaBridge(appCtx, vAfter, isCancelled = { false })
                                                         }.getOrNull()
                                                         if (staticPath != null && staticPath != instantPath) {
                                                             sendToPortal(
@@ -2958,56 +3038,58 @@ object ContentCaptureHook {
                             ) {
                                 // LivePhoto BEFORE AnimatedMedia for live-photo apps (unless confirmed GIF/emoji)
                                 val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
-                                if (livePath != null) {
+                                if (livePath != null && !isCancelled()) {
                                     sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                     return@execute
                                 }
-                                if (!isVideoSurface) {
+                                if (!isVideoSurface && !isCancelled()) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
-                                    if (gifPath != null) {
+                                    if (gifPath != null && !isCancelled()) {
                                         sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                     findPreExtractedStaticFallback(pkgName, v, eventDownTime, hitX, hitY, density)?.let { cachedStatic ->
-                                        if (java.io.File(cachedStatic.imagePath).isFile) {
+                                        if (!isCancelled() && java.io.File(cachedStatic.imagePath).isFile) {
                                             sendToPortal(appCtx, PayloadType.IMAGE, "", cachedStatic.imagePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                             return@execute
                                         }
                                     }
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
-                                    if (staticPath != null) {
+                                    if (staticPath != null && !isCancelled()) {
                                         sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                             } else {
-                                if (!isVideoSurface) {
+                                if (!isVideoSurface && !isCancelled()) {
                                     val gifPath = tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled)
-                                    if (gifPath != null) {
+                                    if (gifPath != null && !isCancelled()) {
                                         sendToPortal(appCtx, PayloadType.GIF, "", gifPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
-                                if (isLivePkg) {
+                                if (isLivePkg && !isCancelled()) {
                                     val livePath = tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled)
-                                    if (livePath != null) {
+                                    if (livePath != null && !isCancelled()) {
                                         sendToPortal(appCtx, PayloadType.LIVE_PHOTO, "", livePath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
-                                if (!isVideoSurface) {
+                                if (!isVideoSurface && !isCancelled()) {
                                     val staticPath = tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled)
-                                    if (staticPath != null) {
+                                    if (staticPath != null && !isCancelled()) {
                                         sendToPortal(appCtx, PayloadType.IMAGE, "", staticPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                         return@execute
                                     }
                                 }
                             }
 
+                            if (isCancelled()) return@execute
+
                             // Deferred UI-thread bitmap fallback (only when all higher-fidelity extractors miss!)
                             if (v is ViewGroup && pkgName == "com.coolapk.market" && isCoolApkComposePreviewView(v)) {
                                 val composeSnapPath = writeViewSnapshotViaBridge(appCtx, v)
-                                if (composeSnapPath != null) {
+                                if (composeSnapPath != null && !isCancelled()) {
                                     sendToPortal(appCtx, PayloadType.IMAGE, "", composeSnapPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                     return@execute
                                 }
@@ -3019,20 +3101,22 @@ object ContentCaptureHook {
                             } else {
                                 null
                             }
-                            val snap = deferredSnapshot
-                            if (snap != null && !snap.first.isRecycled) {
-                                val imgPath = writeRawBitmapViaBridge(appCtx, snap.first)
-                                if (imgPath != null) {
-                                    if (isXPkg) {
-                                        XposedReflect.logInfo(
-                                            xposedRef,
-                                            TAG,
-                                            "x-extract pkg=$pkgName type=IMAGE src=deferred-snap " +
-                                                "bytes=${runCatching { java.io.File(imgPath).length() }.getOrDefault(-1L)} " +
-                                                "url=${XMediaExtractor.lastResolvedMediaUrl()}"
-                                        )
+                            if (!isCancelled()) {
+                                val snap = deferredSnapshot
+                                if (snap != null && !snap.first.isRecycled && !isCancelled()) {
+                                    val imgPath = writeRawBitmapViaBridge(appCtx, snap.first)
+                                    if (imgPath != null && !isCancelled()) {
+                                        if (isXPkg) {
+                                            XposedReflect.logInfo(
+                                                xposedRef,
+                                                TAG,
+                                                "x-extract pkg=$pkgName type=IMAGE src=deferred-snap " +
+                                                    "bytes=${runCatching { java.io.File(imgPath).length() }.getOrDefault(-1L)} " +
+                                                    "url=${XMediaExtractor.lastResolvedMediaUrl()}"
+                                            )
+                                        }
+                                        sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                     }
-                                    sendToPortal(appCtx, PayloadType.IMAGE, "", imgPath, pkgName, side, touchX, touchY, contentRect = viewContentRect, requireCharge = requireCharge)
                                 }
                             }
                         }
@@ -3066,13 +3150,14 @@ object ContentCaptureHook {
     private fun tryWriteStaticOriginalViaBridge(
         context: Context,
         view: View,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        allowNetworkUpgrade: Boolean = true
     ): String? {
         return runCatching {
             val media = AnimatedMediaExtractor.extractOriginalStaticImageFromView(
                 view = view,
                 isCancelled = isCancelled,
-                allowNetworkUpgrade = true
+                allowNetworkUpgrade = allowNetworkUpgrade
             ) ?: return null
             writeBytesToBridge(context, media.ext, media.bytes)
         }.getOrNull()
@@ -3749,6 +3834,12 @@ object ContentCaptureHook {
             if (anchorParagraphRatio in 0f..1f) {
                 putFloat(PortalOverlayService.EXTRA_ANCHOR_RATIO, anchorParagraphRatio)
             }
+        }
+
+        if (anchorCharOffset != PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY) {
+            lastOpenPortalAtMs = SystemClock.uptimeMillis()
+            lastOpenPortalX = touchX
+            lastOpenPortalY = touchY
         }
 
         val ctx = context.applicationContext ?: context
@@ -4573,6 +4664,28 @@ object ContentCaptureHook {
 
     private fun handleDirectCaptureAtPoint(appCtx: Context, hostPkg: String, tapX: Float, tapY: Float) {
         registerHostCommandMessenger(appCtx, hostPkg, isResumed = true, force = false)
+        val nowMs = SystemClock.uptimeMillis()
+        val density = appCtx.resources?.displayMetrics?.density?.coerceAtLeast(1f) ?: 3f
+        if (shouldSuppressDuplicateDirectCapture(
+                lastOpenPortalAtMs = lastOpenPortalAtMs,
+                lastOpenPortalX = lastOpenPortalX,
+                lastOpenPortalY = lastOpenPortalY,
+                nowMs = nowMs,
+                tapX = tapX,
+                tapY = tapY,
+                maxDistPx = 64f * density
+            )
+        ) {
+            return
+        }
+        lastDirectCaptureDispatchedAtMs = nowMs
+        // Cancel any racing long-press / big-image-hold / X-hold timers and in-flight captureExecutor jobs
+        // so a single firm press can NEVER emit two competing open_portal IPCs.
+        mediaTokenSeq.incrementAndGet()
+        cancelPendingPreExtract()
+        cancelXDecorTouchState()
+        cancelAllActiveTouchStates()
+
         val roots = collectVisibleWindowRoots()
         val loc = IntArray(2)
         for (root in roots) {
@@ -4585,6 +4698,11 @@ object ContentCaptureHook {
             ) {
                 return
             }
+        }
+        // Fast explicit miss so PortalOverlayController immediately transitions to region capture
+        // instead of stalling on the fallback timeout.
+        mediaSignalExecutor.execute {
+            sendBarometerDirectCaptureMissToBridge(appCtx, hostPkg, tapX, tapY)
         }
     }
 
@@ -4937,12 +5055,87 @@ object ContentCaptureHook {
         val capturedRect = hit.rect
         val isVideoSurface = targetView is android.view.TextureView || targetView is android.view.SurfaceView
         val viewRef = WeakReference(targetView)
+        val downTimeSnapshot = pendingDownTimeMs
+        val density = dm.density.coerceAtLeast(1f)
+
+        // 0ms fast-path for barometer direct capture: reuse fresh pre-extracted media immediately!
+        if (openPortalDirectly) {
+            val alreadyReady = findReusablePreExtractedMedia(hostPkg, targetView, downTimeSnapshot, tapX, tapY, density)
+            if (alreadyReady != null && java.io.File(alreadyReady.imagePath).isFile) {
+                val preReadyPath = alreadyReady.imagePath
+                val upgradeViewRef = if (alreadyReady.payloadType == PayloadType.IMAGE && !isXPkg) {
+                    WeakReference(targetView)
+                } else {
+                    null
+                }
+                mediaSignalExecutor.execute {
+                    emitHit(alreadyReady.payloadType, "", preReadyPath, capturedRect)
+                    val uv = upgradeViewRef?.get()
+                    if (uv != null) {
+                        val deadline = SystemClock.uptimeMillis() + 2500L
+                        val origPath = tryWriteStaticOriginalViaBridge(appCtx, uv, isCancelled = { SystemClock.uptimeMillis() > deadline })
+                        if (origPath != null && origPath != preReadyPath) {
+                            emitHit(
+                                PayloadType.IMAGE,
+                                "",
+                                origPath,
+                                capturedRect,
+                                anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                            )
+                        }
+                    }
+                }
+                return TapCaptureOutcome.CAPTURED
+            }
+        }
+
+        val inflightLatch = if (openPortalDirectly && downTimeSnapshot > 0L && activePreExtractDownTimeMs == downTimeSnapshot) {
+            activePreExtractLatch
+        } else {
+            null
+        }
         // Independent per-tap deadline so tapping photo #3 never cancels photo #2's live-photo extraction.
         val tapDeadlineMs = SystemClock.uptimeMillis() + 3500L
         val isCancelled: () -> Boolean = { SystemClock.uptimeMillis() > tapDeadlineMs }
         captureExecutor.execute {
             var deferredSnapshot: Pair<Bitmap, Boolean>? = null
+            var emitted = false
+            fun emitTracked(
+                type: PayloadType,
+                text: String,
+                imagePath: String?,
+                rect: Rect?,
+                anchorCharOffset: Int = -1
+            ) {
+                emitted = true
+                emitHit(type, text, imagePath, rect, anchorCharOffset = anchorCharOffset)
+            }
             try {
+                if (openPortalDirectly && inflightLatch != null) {
+                    runCatching {
+                        inflightLatch.await(160L, TimeUnit.MILLISECONDS)
+                    }
+                    val vCheck = viewRef.get()
+                    if (vCheck != null) {
+                        val reused = findReusablePreExtractedMedia(hostPkg, vCheck, downTimeSnapshot, tapX, tapY, density)
+                        if (reused != null && java.io.File(reused.imagePath).isFile) {
+                            emitTracked(reused.payloadType, "", reused.imagePath, capturedRect)
+                            if (reused.payloadType == PayloadType.IMAGE && !isXPkg && !isCancelled()) {
+                                val origPath = tryWriteStaticOriginalViaBridge(appCtx, vCheck, isCancelled)
+                                if (origPath != null && origPath != reused.imagePath) {
+                                    emitTracked(
+                                        PayloadType.IMAGE,
+                                        "",
+                                        origPath,
+                                        capturedRect,
+                                        anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                    )
+                                }
+                            }
+                            return@execute
+                        }
+                    }
+                }
                 val v = viewRef.get()
                 if (v != null) {
                     if (isXPkg && XMediaExtractor.isXCaptureTargetView(v)) {
@@ -4961,14 +5154,14 @@ object ContentCaptureHook {
                                 is XMediaExtractor.XMediaResult.Gif -> {
                                     val path = writeBytesToBridge(appCtx, "gif", xRes.bytes)
                                     if (path != null) {
-                                        emitHit(PayloadType.GIF, "", path, capturedRect)
+                                        emitTracked(PayloadType.GIF, "", path, capturedRect)
                                         return@execute
                                     }
                                 }
                                 is XMediaExtractor.XMediaResult.Image -> {
                                     val path = writeBytesToBridge(appCtx, xRes.ext, xRes.bytes)
                                     if (path != null) {
-                                        emitHit(PayloadType.IMAGE, "", path, capturedRect)
+                                        emitTracked(PayloadType.IMAGE, "", path, capturedRect)
                                         return@execute
                                     }
                                 }
@@ -4983,18 +5176,39 @@ object ContentCaptureHook {
                     ) {
                         val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled) }.getOrNull()
                         if (livePath != null) {
-                            emitHit(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
+                            emitTracked(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
                             return@execute
                         }
                         if (!isVideoSurface) {
                             val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (gifPath != null) {
-                                emitHit(PayloadType.GIF, "", gifPath, capturedRect)
+                                emitTracked(PayloadType.GIF, "", gifPath, capturedRect)
                                 return@execute
                             }
-                            val staticPath = runCatching { tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled) }.getOrNull()
+                            val staticPath = runCatching {
+                                tryWriteStaticOriginalViaBridge(
+                                    appCtx,
+                                    v,
+                                    isCancelled,
+                                    allowNetworkUpgrade = !openPortalDirectly
+                                )
+                            }.getOrNull()
                             if (staticPath != null) {
-                                emitHit(PayloadType.IMAGE, "", staticPath, capturedRect)
+                                emitTracked(PayloadType.IMAGE, "", staticPath, capturedRect)
+                                if (openPortalDirectly && !isCancelled()) {
+                                    val origPath = runCatching {
+                                        tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled, allowNetworkUpgrade = true)
+                                    }.getOrNull()
+                                    if (origPath != null && origPath != staticPath) {
+                                        emitTracked(
+                                            PayloadType.IMAGE,
+                                            "",
+                                            origPath,
+                                            capturedRect,
+                                            anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                        )
+                                    }
+                                }
                                 return@execute
                             }
                         }
@@ -5002,21 +5216,42 @@ object ContentCaptureHook {
                         if (!isVideoSurface) {
                             val gifPath = runCatching { tryWriteAnimatedMediaViaBridge(appCtx, v, isCancelled) }.getOrNull()
                             if (gifPath != null) {
-                                emitHit(PayloadType.GIF, "", gifPath, capturedRect)
+                                emitTracked(PayloadType.GIF, "", gifPath, capturedRect)
                                 return@execute
                             }
                         }
                         if (isLivePkg) {
                             val livePath = runCatching { tryWriteLivePhotoViaBridge(appCtx, v, null, isCancelled) }.getOrNull()
                             if (livePath != null) {
-                                emitHit(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
+                                emitTracked(PayloadType.LIVE_PHOTO, "", livePath, capturedRect)
                                 return@execute
                             }
                         }
                         if (!isVideoSurface) {
-                            val staticPath = runCatching { tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled) }.getOrNull()
+                            val staticPath = runCatching {
+                                tryWriteStaticOriginalViaBridge(
+                                    appCtx,
+                                    v,
+                                    isCancelled,
+                                    allowNetworkUpgrade = !openPortalDirectly
+                                )
+                            }.getOrNull()
                             if (staticPath != null) {
-                                emitHit(PayloadType.IMAGE, "", staticPath, capturedRect)
+                                emitTracked(PayloadType.IMAGE, "", staticPath, capturedRect)
+                                if (openPortalDirectly && !isCancelled()) {
+                                    val origPath = runCatching {
+                                        tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled, allowNetworkUpgrade = true)
+                                    }.getOrNull()
+                                    if (origPath != null && origPath != staticPath) {
+                                        emitTracked(
+                                            PayloadType.IMAGE,
+                                            "",
+                                            origPath,
+                                            capturedRect,
+                                            anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                        )
+                                    }
+                                }
                                 return@execute
                             }
                         }
@@ -5034,7 +5269,21 @@ object ContentCaptureHook {
                     if (snap != null && !snap.first.isRecycled) {
                         val imgPath = writeRawBitmapViaBridge(appCtx, snap.first)
                         if (imgPath != null) {
-                            emitHit(PayloadType.IMAGE, "", imgPath, capturedRect)
+                            emitTracked(PayloadType.IMAGE, "", imgPath, capturedRect)
+                            if (openPortalDirectly && !isVideoSurface && !isCancelled()) {
+                                val origPath = runCatching {
+                                    tryWriteStaticOriginalViaBridge(appCtx, v, isCancelled, allowNetworkUpgrade = true)
+                                }.getOrNull()
+                                if (origPath != null && origPath != imgPath) {
+                                    emitTracked(
+                                        PayloadType.IMAGE,
+                                        "",
+                                        origPath,
+                                        capturedRect,
+                                        anchorCharOffset = PortalOverlayService.ANCHOR_OFFSET_UPGRADE_ONLY
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -5044,9 +5293,32 @@ object ContentCaptureHook {
                 if (deferredSnapshot != null && deferredSnapshot.second && !deferredSnapshot.first.isRecycled) {
                     deferredSnapshot.first.recycle()
                 }
+                if (openPortalDirectly && !emitted) {
+                    sendBarometerDirectCaptureMissToBridge(appCtx, hostPkg, tapX, tapY)
+                }
             }
         }
         return TapCaptureOutcome.CAPTURED
+    }
+
+    private fun sendBarometerDirectCaptureMissToBridge(
+        context: Context,
+        sourcePkg: String,
+        touchX: Float,
+        touchY: Float
+    ) {
+        val extras = Bundle().apply {
+            putString(PortalOverlayService.EXTRA_SOURCE_PKG, sourcePkg)
+            putFloat(PortalOverlayService.EXTRA_TOUCH_X, touchX)
+            putFloat(PortalOverlayService.EXTRA_TOUCH_Y, touchY)
+        }
+        runCatching {
+            callPortalBridge(
+                context = context,
+                method = PortalBridgeProvider.METHOD_BAROMETER_DIRECT_CAPTURE_MISS,
+                extras = extras
+            )
+        }
     }
 
     private fun sendCollectedItemToBridge(

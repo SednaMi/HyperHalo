@@ -184,12 +184,58 @@ class PerformanceGuardTest {
         assertTrue(SystemServerHook.isAllowedHostRelayMethod("abort_recent_media"))
         assertTrue(SystemServerHook.isAllowedHostRelayMethod("clear_recent_media"))
         assertTrue(SystemServerHook.isAllowedHostRelayMethod("cache_recent_media"))
+        assertTrue(SystemServerHook.isAllowedHostRelayMethod("barometer_direct_capture_miss"))
 
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("barometer_press_feedback"))
+        assertFalse(SystemServerHook.isAllowedHostRelayMethod("barometer_press_cancel"))
         assertFalse(SystemServerHook.isAllowedHostRelayMethod("cleanup_temp_media"))
         assertFalse(SystemServerHook.isAllowedHostRelayMethod("native_sidebar_shown"))
         assertFalse(SystemServerHook.isAllowedHostRelayMethod("open_transfer_station"))
         assertFalse(SystemServerHook.isAllowedHostRelayMethod("unknown"))
         assertFalse(SystemServerHook.isAllowedHostRelayMethod(null))
+    }
+
+    @Test
+    fun `ContentCaptureHook direct capture dedup suppresses racing long-press and duplicate triggers`() {
+        assertTrue(
+            shouldSuppressDuplicateDirectCapture(
+                lastOpenPortalAtMs = 5000L,
+                lastOpenPortalX = 400f,
+                lastOpenPortalY = 900f,
+                nowMs = 5200L,
+                tapX = 420f,
+                tapY = 915f,
+                maxDistPx = 192f
+            )
+        )
+        assertFalse(
+            shouldSuppressDuplicateDirectCapture(
+                lastOpenPortalAtMs = 5000L,
+                lastOpenPortalX = 400f,
+                lastOpenPortalY = 900f,
+                nowMs = 5600L,
+                tapX = 410f,
+                tapY = 910f,
+                maxDistPx = 192f
+            )
+        )
+        assertFalse(
+            shouldSuppressDuplicateDirectCapture(
+                lastOpenPortalAtMs = 5000L,
+                lastOpenPortalX = 400f,
+                lastOpenPortalY = 900f,
+                nowMs = 5200L,
+                tapX = 800f,
+                tapY = 1400f,
+                maxDistPx = 192f
+            )
+        )
+        assertTrue(isWithinRecentDirectCaptureWindow(5000L, 5300L))
+        assertFalse(isWithinRecentDirectCaptureWindow(5000L, 5800L))
+        assertFalse(isWithinRecentDirectCaptureWindow(0L, 5300L))
+        assertEquals(10_000, SystemServerHook.BAROMETER_SAMPLING_PERIOD_US)
+        assertTrue(com.hyperhalo.core.PortalBridgeProvider.isOnDemandAnimatedPackage("com.tencent.tim"))
+        assertFalse(com.hyperhalo.core.PortalBridgeProvider.isOnDemandAnimatedPackage("com.tencent.mobileqq"))
     }
 
     @Test

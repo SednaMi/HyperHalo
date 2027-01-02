@@ -97,7 +97,7 @@ object AnimatedMediaExtractor {
     private const val PKG_WECHAT = "com.tencent.mm"
 
     private fun isQqFamilyPackage(pkgName: String): Boolean =
-        pkgName == PKG_QQ || pkgName == PKG_TIM
+        pkgName == PKG_QQ
     internal class ByteBoundedLruCache<K>(
         private val maxEntries: Int,
         private val maxTotalBytes: Int
