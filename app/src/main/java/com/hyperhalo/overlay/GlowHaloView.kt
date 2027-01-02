@@ -231,31 +231,39 @@ class GlowHaloView(context: Context) : View(context) {
         val fromBlend = if (fromProgress <= 0.02f) 1f else ambientBlend
         val startAngle = ((sweepAngle % 360f) + 360f) % 360f
         pauseAmbient()
-        ambientBlend = fromBlend
-        if (!edgeMarquee && !compact) {
-            applyStandardStrokeWidths(fromBlend)
-        }
-        fadeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = fadeInMs.coerceAtLeast(1L)
-            interpolator = OverlayDesignTokens.effectsEnterInterpolator()
-            addUpdateListener { anim ->
-                val f = anim.animatedValue as Float
-                ambientBlend = fromBlend + (1f - fromBlend) * f
-                if (!edgeMarquee && !compact) {
-                    applyStandardStrokeWidths(ambientBlend)
-                }
-                progress = fromProgress + (target - fromProgress) * f
+        if (abs(target - fromProgress) <= 0.05f && fromBlend >= 0.95f) {
+            ambientBlend = 1f
+            if (!edgeMarquee && !compact) {
+                applyStandardStrokeWidths(1f)
             }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationCancel(animation: Animator) {
-                    if (fadeAnimator === animation) fadeAnimator = null
+            progress = target
+        } else {
+            ambientBlend = fromBlend
+            if (!edgeMarquee && !compact) {
+                applyStandardStrokeWidths(fromBlend)
+            }
+            fadeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = fadeInMs.coerceAtLeast(1L)
+                interpolator = OverlayDesignTokens.effectsEnterInterpolator()
+                addUpdateListener { anim ->
+                    val f = anim.animatedValue as Float
+                    ambientBlend = fromBlend + (1f - fromBlend) * f
+                    if (!edgeMarquee && !compact) {
+                        applyStandardStrokeWidths(ambientBlend)
+                    }
+                    progress = fromProgress + (target - fromProgress) * f
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (fadeAnimator === animation) fadeAnimator = null
+                    }
 
-                override fun onAnimationEnd(animation: Animator) {
-                    if (fadeAnimator === animation) fadeAnimator = null
-                }
-            })
-            start()
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (fadeAnimator === animation) fadeAnimator = null
+                    }
+                })
+                start()
+            }
         }
         rotateAnimator = ValueAnimator.ofFloat(startAngle, startAngle + 360f).apply {
             duration = periodMs
@@ -905,16 +913,12 @@ internal class FingerPressGlowView(context: Context) : View(context) {
 
         // Ease-out curve for organic radius growth under finger pressure
         val easedP = 1f - (1f - p) * (1f - p)
-        val commitBreath = if (committed && !dismissing && !OverlayDesignTokens.isReducedMotion()) {
-            1f + 0.035f * sin(commitAgeSec * 15f)
-        } else {
-            1f
-        }
-        val ringRadius = (minRingRadiusPx + (maxRingRadiusPx - minRingRadiusPx) * easedP) * commitBreath
+        // Hold steady during commit bridge so the orb never strobes while waiting for host capture.
+        val ringRadius = minRingRadiusPx + (maxRingRadiusPx - minRingRadiusPx) * easedP
 
         // 1. Translucent iridescent under-finger mist (keeps content underneath legible)
         mistShader?.let { mShader ->
-            val mistScale = (0.48f + 0.56f * easedP) * commitBreath
+            val mistScale = 0.48f + 0.56f * easedP
             mistMatrix.setScale(mistScale, mistScale, cx, cy)
             mShader.setLocalMatrix(mistMatrix)
             val mistAlpha = if (committed) 245 else (95f + 140f * easedP).toInt().coerceIn(0, 245)

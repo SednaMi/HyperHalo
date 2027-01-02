@@ -655,6 +655,50 @@ class OverlayDragAndBadgeTest {
                 overlayBlocking = false
             )
         )
+        // Sub-threshold noise when opening fresh orb is ignored (prevents jitter flicker)
+        assertTrue(
+            !PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 6,
+                incomingIsRepress = false,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = -1,
+                lastCancelledIsRepress = false,
+                overlayBlocking = false,
+                incomingProgress = 0.14f,
+                sinceLastCancelMs = 1000L
+            )
+        )
+        // Rapid re-open right after cancel in same namespace is suppressed unless decisive press
+        assertTrue(
+            !PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 7,
+                incomingIsRepress = true,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = 6,
+                lastCancelledIsRepress = true,
+                overlayBlocking = false,
+                incomingProgress = 0.45f,
+                sinceLastCancelMs = 120L
+            )
+        )
+        assertTrue(
+            PortalOverlayController.shouldAcceptBarometerPressFeedback(
+                incomingGen = 7,
+                incomingIsRepress = true,
+                activeGen = 0,
+                activeIsRepress = false,
+                hasActiveView = false,
+                lastCancelledGen = 6,
+                lastCancelledIsRepress = true,
+                overlayBlocking = false,
+                incomingProgress = 0.78f,
+                sinceLastCancelMs = 120L
+            )
+        )
     }
 
     @Test

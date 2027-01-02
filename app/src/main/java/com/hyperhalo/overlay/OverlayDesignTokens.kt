@@ -182,15 +182,15 @@ object OverlayDesignTokens {
 
     /** Dedicated to `CaptureMorphView` icon-zoom X axis morph. */
     fun hyperLauncherRectSpringX(): Interpolator =
-        AppleSpringInterpolator(dampingRatio = 0.90f, angularFreq = 11.4f)
+        AppleSpringInterpolator(dampingRatio = 0.92f, angularFreq = 7.4f)
 
     /** Dedicated to `CaptureMorphView` icon-zoom Y axis morph. */
     fun hyperLauncherRectSpringY(): Interpolator =
-        AppleSpringInterpolator(dampingRatio = 0.90f, angularFreq = 9.6f)
+        AppleSpringInterpolator(dampingRatio = 0.92f, angularFreq = 6.6f)
 
     /** Dedicated to `CaptureMorphView` icon-zoom scale morph. */
     fun hyperLauncherScaleSpring(): Interpolator =
-        AppleSpringInterpolator(dampingRatio = 0.91f, angularFreq = 10.8f)
+        AppleSpringInterpolator(dampingRatio = 0.92f, angularFreq = 7.0f)
 
     // -------------------------------------------------------------------------
     // D. Real Physics Spring Specs, Haptics & Gesture Math Helpers
@@ -301,8 +301,8 @@ object OverlayDesignTokens {
     const val CARD_EXIT_MS = 165L
     const val CAPSULE_ENTER_MS = 175L
     const val CAPSULE_EXIT_MS = 135L
-    const val CAPTURE_MORPH_SHRINK_MS = 255L
-    const val CAPTURE_MORPH_FLY_MS = 275L
+    const val CAPTURE_MORPH_SHRINK_MS = 380L
+    const val CAPTURE_MORPH_FLY_MS = 400L
     const val CAPTURE_HALO_FLASH_MS = 340L
     const val PRESS_GLOW_CANCEL_MS = 120L
     const val PRESS_GLOW_BURST_MS = 150L

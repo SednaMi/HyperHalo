@@ -294,6 +294,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
     private var activeBarometerPressIsRepress: Boolean = false
     private var lastCancelledBarometerPressGen: Int = -1
     private var lastCancelledBarometerPressIsRepress: Boolean = false
+    private var lastCancelledBarometerPressUptimeMs: Long = 0L
     private var pendingBarometerPressWatchdog: Runnable? = null
     private var portalDedupJob: Job? = null
     private var lastDuplicateCollectToastUptimeMs: Long = 0L
@@ -6096,7 +6097,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                 morphMode == CaptureMorphMode.SHRINK_INTO_FINGER -> OverlayDesignTokens.CAPTURE_MORPH_SHRINK_MS
                                 else -> OverlayDesignTokens.CAPTURE_MORPH_FLY_MS
                             }
-                            val contactFraction = 0.85f
+                            val contactFraction = if (isInitialLift) 0.78f else 0.85f
                             var cleanedUp = false
                             val cleanupMorph = {
                                 if (!cleanedUp) {
@@ -6862,9 +6863,6 @@ class PortalOverlayController private constructor(private val appContext: Contex
             dragCard.scaleY = 0.88f
         }
         if (!directBigBangMode) {
-            if (flashTargetBorder) {
-                spawnStandaloneTargetHaloFlash(payload, screenW, screenH)
-            }
             val cardShown = runCatching {
                 pDialog.show()
                 true
@@ -7003,26 +7001,26 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                             }
                                             st.resetPivot()
                                             st.animate().cancel()
-                                            st.scaleX = 0.96f * restScale
-                                            st.scaleY = 0.96f * restScale
+                                            st.scaleX = 0.95f * restScale
+                                            st.scaleY = 0.95f * restScale
                                             st.animate()
                                                 .setStartDelay(0L)
                                                 .scaleX(restScale)
                                                 .scaleY(restScale)
-                                                .setDuration(115L)
+                                                .setDuration(145L)
                                                 .setInterpolator(OverlayDesignTokens.spatialSnappySpring())
                                                 .start()
                                         }
                                     } else {
                                         dragCard.animate().cancel()
                                         dragCard.alpha = 1f
-                                        dragCard.scaleX = 0.96f * restScale
-                                        dragCard.scaleY = 0.96f * restScale
+                                        dragCard.scaleX = 0.95f * restScale
+                                        dragCard.scaleY = 0.95f * restScale
                                         dragCard.animate()
                                             .setStartDelay(0L)
                                             .scaleX(restScale)
                                             .scaleY(restScale)
-                                            .setDuration(115L)
+                                            .setDuration(145L)
                                             .setInterpolator(OverlayDesignTokens.spatialSnappySpring())
                                             .start()
                                     }
@@ -7043,7 +7041,7 @@ class PortalOverlayController private constructor(private val appContext: Contex
                                             toX = null,
                                             fromAlpha = revealWin?.attributes?.alpha ?: 0f,
                                             toAlpha = 1f,
-                                            durationMs = 85L,
+                                            durationMs = 120L,
                                             interpolator = OverlayDesignTokens.effectsEnterInterpolator()
                                         )
                                     }
@@ -7052,6 +7050,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                             { cancelHandle -> cancelInitialMorph = cancelHandle }
                         )
                     } else if (lifted.isWindowGlass) {
+                        if (flashTargetBorder) {
+                            spawnStandaloneTargetHaloFlash(payload, screenW, screenH)
+                        }
                         dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         pDialog.window?.let { win ->
                             win.decorView.invalidateOutline()
@@ -7097,6 +7098,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                         }
                     } else {
                         // Direct in-window lift fallback when contentRect is unavailable.
+                        if (flashTargetBorder) {
+                            spawnStandaloneTargetHaloFlash(payload, screenW, screenH)
+                        }
                         dragCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         val targetScale = currentCardRestScale()
                         dragCard.alpha = 1f
@@ -11073,6 +11077,13 @@ class PortalOverlayController private constructor(private val appContext: Contex
         } else {
             isAnyOverlayActive()
         }
+        val clampedProgress = progress.coerceIn(0f, 1f)
+        val nowMs = SystemClock.uptimeMillis()
+        val sinceLastCancelMs = if (lastCancelledBarometerPressUptimeMs > 0L) {
+            (nowMs - lastCancelledBarometerPressUptimeMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
         val accepted = shouldAcceptBarometerPressFeedback(
             incomingGen = generation,
             incomingIsRepress = isRepress,
@@ -11081,11 +11092,12 @@ class PortalOverlayController private constructor(private val appContext: Contex
             hasActiveView = barometerPressGlowView != null,
             lastCancelledGen = lastCancelledBarometerPressGen,
             lastCancelledIsRepress = lastCancelledBarometerPressIsRepress,
-            overlayBlocking = overlayBlocking
+            overlayBlocking = overlayBlocking,
+            incomingProgress = clampedProgress,
+            sinceLastCancelMs = sinceLastCancelMs
         )
         if (!accepted) return
 
-        val clampedProgress = progress.coerceIn(0f, 1f)
         val sizePx = dp(FingerPressGlowView.OVERLAY_SIZE_DP)
         val halfSize = sizePx / 2
         val metrics = OverlayDesignTokens.getSafeScreenMetrics(wm, appContext.resources)
@@ -11095,11 +11107,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
         val winY = cy - halfSize
 
         val existing = barometerPressGlowView
-        val isNewGeneration = existing == null ||
-            activeBarometerPressIsRepress != isRepress ||
-            (generation > 0 && activeBarometerPressGen != generation)
+        val needNewWindow = existing == null || activeBarometerPressIsRepress != isRepress
 
-        if (isNewGeneration) {
+        if (needNewWindow) {
             if (existing != null) {
                 existing.stopImmediate()
                 runCatching { wm.removeView(existing) }
@@ -11142,6 +11152,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
                 }
             }
         } else {
+            if (generation > 0) {
+                activeBarometerPressGen = generation
+            }
             existing.updateProgress(clampedProgress)
             val lp = barometerPressGlowLp
             if (lp != null && existing.isAttachedToWindow &&
@@ -11183,6 +11196,10 @@ class PortalOverlayController private constructor(private val appContext: Contex
             }
             lastCancelledBarometerPressGen = generation
             lastCancelledBarometerPressIsRepress = isRepress ?: activeBarometerPressIsRepress
+            lastCancelledBarometerPressUptimeMs = SystemClock.uptimeMillis()
+        } else if (barometerPressGlowView != null) {
+            lastCancelledBarometerPressIsRepress = isRepress ?: activeBarometerPressIsRepress
+            lastCancelledBarometerPressUptimeMs = SystemClock.uptimeMillis()
         }
         dismissBarometerPressFeedback(burst = false, animate = animate)
     }
@@ -11818,6 +11835,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
 
         internal const val BAROMETER_DIRECT_FALLBACK_TIMEOUT_MS = 650L
         internal const val BAROMETER_PRESS_GLOW_WATCHDOG_MS = 2200L
+        internal const val BAROMETER_PRESS_MIN_SHOW_PROGRESS = 0.24f
+        internal const val BAROMETER_PRESS_REOPEN_COOLDOWN_MS = 320L
+        internal const val BAROMETER_PRESS_REOPEN_BYPASS_PROGRESS = 0.72f
         internal const val DUPLICATE_COLLECT_SILENT_WINDOW_MS = 900L
         internal const val DUPLICATE_COLLECT_TOAST_COOLDOWN_MS = 1200L
 
@@ -11829,7 +11849,9 @@ class PortalOverlayController private constructor(private val appContext: Contex
             hasActiveView: Boolean,
             lastCancelledGen: Int,
             lastCancelledIsRepress: Boolean,
-            overlayBlocking: Boolean
+            overlayBlocking: Boolean,
+            incomingProgress: Float = 1f,
+            sinceLastCancelMs: Long = Long.MAX_VALUE
         ): Boolean {
             if (overlayBlocking) return false
             if (incomingGen > 0) {
@@ -11837,6 +11859,16 @@ class PortalOverlayController private constructor(private val appContext: Contex
                     return false
                 }
                 if (hasActiveView && activeIsRepress == incomingIsRepress && activeGen > 0 && incomingGen < activeGen) {
+                    return false
+                }
+            }
+            val openingFresh = !hasActiveView || activeIsRepress != incomingIsRepress
+            if (openingFresh) {
+                if (incomingProgress < BAROMETER_PRESS_MIN_SHOW_PROGRESS) return false
+                if (lastCancelledIsRepress == incomingIsRepress &&
+                    sinceLastCancelMs in 0L until BAROMETER_PRESS_REOPEN_COOLDOWN_MS &&
+                    incomingProgress < BAROMETER_PRESS_REOPEN_BYPASS_PROGRESS
+                ) {
                     return false
                 }
             }
