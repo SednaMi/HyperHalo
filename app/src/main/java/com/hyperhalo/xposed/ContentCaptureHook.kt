@@ -150,6 +150,61 @@ internal fun shouldPrioritizeAnimatedBeforeLive(
     isConfirmedAnimatedDrawable: Boolean
 ): Boolean = isDedicatedEmoji || isConfirmedAnimatedDrawable
 
+internal fun isReusablePreExtractedMediaMatch(
+    cachedHostPkg: String,
+    cachedViewIdentity: Int,
+    cachedEventDownTime: Long,
+    cachedTouchX: Float,
+    cachedTouchY: Float,
+    cachedImagePath: String,
+    cachedTimestampMs: Long,
+    reqHostPkg: String,
+    reqViewIdentity: Int,
+    reqEventDownTime: Long,
+    reqTouchX: Float,
+    reqTouchY: Float,
+    density: Float,
+    nowMs: Long,
+    ttlMs: Long = 4000L
+): Boolean {
+    if (cachedHostPkg != reqHostPkg || cachedImagePath.isBlank()) return false
+    val ageMs = nowMs - cachedTimestampMs
+    if (ageMs < 0L || ageMs > ttlMs) return false
+    // Strictly require an active matching touch gesture — NEVER reuse across swipes or missing downTime!
+    if (reqEventDownTime <= 0L || cachedEventDownTime <= 0L || cachedEventDownTime != reqEventDownTime) {
+        return false
+    }
+    if (cachedViewIdentity == reqViewIdentity) return true
+    val maxDistPx = 64f * density.coerceAtLeast(1f)
+    val dist = hypot((reqTouchX - cachedTouchX).toDouble(), (reqTouchY - cachedTouchY).toDouble()).toFloat()
+    return dist <= maxDistPx
+}
+
+internal fun shouldPreservePreExtractForHorizontalDrag(
+    heldMs: Long,
+    holdThresholdMs: Long,
+    dx: Float,
+    dy: Float,
+    hasActiveLongPressTrack: Boolean
+): Boolean {
+    if (!hasActiveLongPressTrack) return false
+    if (heldMs < holdThresholdMs) return false
+    return abs(dx) > abs(dy) * 1.3f
+}
+
+internal fun shouldInvalidatePreExtractOnActionDown(
+    cachedEventDownTime: Long,
+    incomingEventDownTime: Long,
+    hasSentBridgeMedia: Boolean,
+    lastSentBridgeDownTime: Long
+): Boolean {
+    val cachedStale = cachedEventDownTime > 0L &&
+        (incomingEventDownTime <= 0L || cachedEventDownTime != incomingEventDownTime)
+    val bridgeStale = hasSentBridgeMedia &&
+        (incomingEventDownTime <= 0L || lastSentBridgeDownTime != incomingEventDownTime)
+    return cachedStale || bridgeStale
+}
+
 internal const val DOUYIN_SMALL_COMMENT_MAX_DP = 260f
 
 internal fun isDouyinPackageName(pkgName: String): Boolean =
@@ -583,7 +638,11 @@ object ContentCaptureHook {
     private var pendingDownY: Float = 0f
     @Volatile
     private var pendingDownTimeMs: Long = -1L
+    private var pendingDownUptimeMs: Long = 0L
+    private var pendingGestureMovedBeyondSlop: Boolean = false
     private var pendingMoveSlopSqPx: Float = 0f
+    @Volatile
+    private var lastSentRecentMediaDownTimeMs: Long = -1L
     @Volatile
     private var lastDirectCaptureDispatchedAtMs: Long = 0L
     @Volatile
@@ -1168,6 +1227,8 @@ object ContentCaptureHook {
                 baselineCapturedAtMs = 0L
                 cancelPendingPreExtract()
                 cancelXDecorTouchState()
+                invalidatePreExtractedMediaState(decor.context, currentDownTime = event.downTime)
+                pendingGestureMovedBeyondSlop = false
                 if (event.pointerCount > 1) return false
                 val downX = event.rawX
                 val downY = event.rawY
@@ -1178,6 +1239,7 @@ object ContentCaptureHook {
                 pendingDownX = downX
                 pendingDownY = downY
                 pendingDownTimeMs = downTime
+                pendingDownUptimeMs = SystemClock.uptimeMillis()
                 pendingMoveSlopSqPx = slopSqPx
 
                 val decorRef = WeakReference(decor)
@@ -1278,15 +1340,47 @@ object ContentCaptureHook {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (pendingPreExtractRunnable != null) {
-                    if (event.pointerCount > 1) {
+                val isSamePendingGesture = pendingDownTimeMs > 0L && event.downTime == pendingDownTimeMs
+                if (event.pointerCount > 1) {
+                    if (pendingPreExtractRunnable != null) {
                         cancelPendingPreExtract()
-                    } else {
-                        val dx = event.rawX - pendingDownX
-                        val dy = event.rawY - pendingDownY
-                        if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
+                    }
+                    if (isSamePendingGesture) {
+                        pendingGestureMovedBeyondSlop = true
+                        pendingDownTimeMs = -1L
+                    }
+                    invalidatePreExtractedMediaState(decor.context)
+                } else if (isSamePendingGesture) {
+                    val dx = event.rawX - pendingDownX
+                    val dy = event.rawY - pendingDownY
+                    if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
+                        pendingGestureMovedBeyondSlop = true
+                        if (pendingPreExtractRunnable != null) {
                             cancelPendingPreExtract()
                         }
+                        val heldMs = SystemClock.uptimeMillis() - pendingDownUptimeMs
+                        val effectiveHoldMs = if (isXPkg) {
+                            resolveXHoldTimeoutMs(cachedHoldThresholdMs)
+                        } else {
+                            cachedHoldThresholdMs
+                        }
+                        val preserveForHorizontalDrag = shouldPreservePreExtractForHorizontalDrag(
+                            heldMs = heldMs,
+                            holdThresholdMs = effectiveHoldMs,
+                            dx = dx,
+                            dy = dy,
+                            hasActiveLongPressTrack = (activeTrackedCount > 0 || xDecorTouchState != null)
+                        )
+                        if (!preserveForHorizontalDrag) {
+                            pendingDownTimeMs = -1L
+                            invalidatePreExtractedMediaState(decor.context)
+                        }
+                    }
+                } else if (pendingPreExtractRunnable != null) {
+                    val dx = event.rawX - pendingDownX
+                    val dy = event.rawY - pendingDownY
+                    if (dx * dx + dy * dy > pendingMoveSlopSqPx) {
+                        cancelPendingPreExtract()
                     }
                 }
                 if (isXPkg) {
@@ -1352,6 +1446,11 @@ object ContentCaptureHook {
                 if (pendingPreExtractRunnable != null) {
                     cancelPendingPreExtract()
                 }
+                if (pendingGestureMovedBeyondSlop) {
+                    pendingGestureMovedBeyondSlop = false
+                    pendingDownTimeMs = -1L
+                    invalidatePreExtractedMediaState(decor.context)
+                }
                 if (isXPkg) {
                     val state = xDecorTouchState
                     if (state != null && state.eventDownTime == event.downTime) {
@@ -1364,7 +1463,19 @@ object ContentCaptureHook {
                 }
             }
 
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (pendingPreExtractRunnable != null) {
+                    cancelPendingPreExtract()
+                }
+                pendingGestureMovedBeyondSlop = true
+                pendingDownTimeMs = -1L
+                invalidatePreExtractedMediaState(decor.context)
+                if (isXPkg) {
+                    cancelXDecorTouchState()
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
                 if (pendingPreExtractRunnable != null) {
                     cancelPendingPreExtract()
                 }
@@ -1383,6 +1494,8 @@ object ContentCaptureHook {
         event: MotionEvent
     ) {
         cancelPendingPreExtract()
+        invalidatePreExtractedMediaState(view.context, currentDownTime = event.downTime)
+        pendingGestureMovedBeyondSlop = false
         if (event.pointerCount > 1) return
         val downX = event.rawX
         val downY = event.rawY
@@ -1391,6 +1504,7 @@ object ContentCaptureHook {
         pendingDownX = downX
         pendingDownY = downY
         pendingDownTimeMs = downTime
+        pendingDownUptimeMs = SystemClock.uptimeMillis()
         pendingMoveSlopSqPx = slopPx * slopPx
 
         val viewRef = WeakReference(view)
@@ -1621,12 +1735,7 @@ object ContentCaptureHook {
                     (isXPkg && XMediaExtractor.isXCaptureTargetView(it))
             }
         if (!hasImageCandidate) {
-            if (hasSentRecentMedia.compareAndSet(true, false)) {
-                mediaTokenSeq.incrementAndGet()
-                preExtractExecutor.execute {
-                    clearRecentMediaOnBridge(appCtx)
-                }
-            }
+            invalidatePreExtractedMediaState(appCtx)
             return
         }
 
@@ -1641,6 +1750,31 @@ object ContentCaptureHook {
         )
     }
 
+    private fun invalidatePreExtractedMediaState(context: Context?, currentDownTime: Long = -1L) {
+        val cached = lastPreExtractedMedia
+        val cachedIsStale = cached != null && (currentDownTime <= 0L || cached.eventDownTime != currentDownTime)
+        if (cachedIsStale) {
+            lastPreExtractedMedia = null
+        }
+        val inflightIsStale = activePreExtractLatch != null &&
+            (currentDownTime <= 0L || activePreExtractDownTimeMs != currentDownTime)
+        val bridgeIsStale = hasSentRecentMedia.get() &&
+            (currentDownTime <= 0L || lastSentRecentMediaDownTimeMs != currentDownTime)
+        val clearedBridge = bridgeIsStale && hasSentRecentMedia.compareAndSet(true, false)
+        if (cachedIsStale || inflightIsStale || clearedBridge) {
+            mediaTokenSeq.incrementAndGet()
+        }
+        if (clearedBridge) {
+            lastSentRecentMediaDownTimeMs = -1L
+            val appCtx = context?.applicationContext ?: context
+            if (appCtx != null) {
+                preExtractExecutor.execute {
+                    clearRecentMediaOnBridge(appCtx)
+                }
+            }
+        }
+    }
+
     private fun recordPreExtractedMedia(
         hostPkg: String,
         view: View,
@@ -1649,9 +1783,11 @@ object ContentCaptureHook {
         touchY: Float,
         payloadType: PayloadType,
         imagePath: String?,
-        reusableOnConfirmedCapture: Boolean
+        reusableOnConfirmedCapture: Boolean,
+        expectedSeq: Long = -1L
     ) {
         if (imagePath.isNullOrBlank()) return
+        if (expectedSeq > 0L && mediaTokenSeq.get() != expectedSeq) return
         lastPreExtractedMedia = LastPreExtractedMedia(
             hostPkg = hostPkg,
             viewIdentity = System.identityHashCode(view),
@@ -1675,15 +1811,23 @@ object ContentCaptureHook {
     ): LastPreExtractedMedia? {
         val cached = lastPreExtractedMedia ?: return null
         if (!cached.reusableOnConfirmedCapture) return null
-        if (cached.hostPkg != pkgName || cached.imagePath.isBlank()) return null
-        if (SystemClock.uptimeMillis() - cached.timestampMs > 4000L) return null
-        if (eventDownTime > 0L && cached.eventDownTime > 0L && cached.eventDownTime != eventDownTime) {
-            return null
-        }
-        if (cached.viewIdentity == System.identityHashCode(view)) return cached
-        val maxDistPx = 64f * density.coerceAtLeast(1f)
-        val dist = hypot((touchX - cached.touchX).toDouble(), (touchY - cached.touchY).toDouble()).toFloat()
-        return if (dist <= maxDistPx) cached else null
+        val matched = isReusablePreExtractedMediaMatch(
+            cachedHostPkg = cached.hostPkg,
+            cachedViewIdentity = cached.viewIdentity,
+            cachedEventDownTime = cached.eventDownTime,
+            cachedTouchX = cached.touchX,
+            cachedTouchY = cached.touchY,
+            cachedImagePath = cached.imagePath,
+            cachedTimestampMs = cached.timestampMs,
+            reqHostPkg = pkgName,
+            reqViewIdentity = System.identityHashCode(view),
+            reqEventDownTime = eventDownTime,
+            reqTouchX = touchX,
+            reqTouchY = touchY,
+            density = density,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        return if (matched) cached else null
     }
 
     private fun findPreExtractedStaticFallback(
@@ -1696,15 +1840,23 @@ object ContentCaptureHook {
     ): LastPreExtractedMedia? {
         val cached = lastPreExtractedMedia ?: return null
         if (cached.payloadType != PayloadType.IMAGE) return null
-        if (cached.hostPkg != pkgName || cached.imagePath.isBlank()) return null
-        if (SystemClock.uptimeMillis() - cached.timestampMs > 4000L) return null
-        if (eventDownTime > 0L && cached.eventDownTime > 0L && cached.eventDownTime != eventDownTime) {
-            return null
-        }
-        if (cached.viewIdentity == System.identityHashCode(view)) return cached
-        val maxDistPx = 64f * density.coerceAtLeast(1f)
-        val dist = hypot((touchX - cached.touchX).toDouble(), (touchY - cached.touchY).toDouble()).toFloat()
-        return if (dist <= maxDistPx) cached else null
+        val matched = isReusablePreExtractedMediaMatch(
+            cachedHostPkg = cached.hostPkg,
+            cachedViewIdentity = cached.viewIdentity,
+            cachedEventDownTime = cached.eventDownTime,
+            cachedTouchX = cached.touchX,
+            cachedTouchY = cached.touchY,
+            cachedImagePath = cached.imagePath,
+            cachedTimestampMs = cached.timestampMs,
+            reqHostPkg = pkgName,
+            reqViewIdentity = System.identityHashCode(view),
+            reqEventDownTime = eventDownTime,
+            reqTouchX = touchX,
+            reqTouchY = touchY,
+            density = density,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        return if (matched) cached else null
     }
 
     private fun dispatchAsyncPreExtract(
@@ -1716,6 +1868,7 @@ object ContentCaptureHook {
         downY: Float,
         eventDownTime: Long = -1L
     ) {
+        lastSentRecentMediaDownTimeMs = eventDownTime
         hasSentRecentMedia.set(true)
         val seq = mediaTokenSeq.incrementAndGet()
         val token = "$hostPkg:$seq"
@@ -1778,7 +1931,8 @@ object ContentCaptureHook {
                                         relayed = true
                                         recordPreExtractedMedia(
                                             hostPkg, view, eventDownTime, downX, downY,
-                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true,
+                                            expectedSeq = seq
                                         )
                                         break
                                     }
@@ -1797,7 +1951,8 @@ object ContentCaptureHook {
                                         // Only reuse on confirmed drag if already full/high-res (not low-res thumb needing orig upgrade)
                                         recordPreExtractedMedia(
                                             hostPkg, view, eventDownTime, downX, downY,
-                                            PayloadType.IMAGE, path, reusableOnConfirmedCapture = !xRes.isLowRes
+                                            PayloadType.IMAGE, path, reusableOnConfirmedCapture = !xRes.isLowRes,
+                                            expectedSeq = seq
                                         )
                                         break
                                     }
@@ -1856,7 +2011,8 @@ object ContentCaptureHook {
                                     relayed = true
                                     recordPreExtractedMedia(
                                         hostPkg, view, eventDownTime, downX, downY,
-                                        PayloadType.LIVE_PHOTO, path, reusableOnConfirmedCapture = true
+                                        PayloadType.LIVE_PHOTO, path, reusableOnConfirmedCapture = true,
+                                        expectedSeq = seq
                                     )
                                     if (BuildConfig.DEBUG) {
                                         XposedReflect.logInfo(
@@ -1884,7 +2040,9 @@ object ContentCaptureHook {
                         }.getOrDefault(false)
                         if (idx == 0 && isLoadedStatic && hostPkg != "com.coolapk.market") {
                             val nextView = candidateRefs.getOrNull(idx + 1)?.get()
-                            val hasNextLiveCandidate = isLivePkg && !blockDouyinIdx1 && nextView != null &&
+                            val sameDouyinSlide = !isDouyinPackageName(hostPkg) ||
+                                (nextView != null && areViewsInSameSlideContainer(view, nextView))
+                            val hasNextLiveCandidate = isLivePkg && !blockDouyinIdx1 && sameDouyinSlide && nextView != null &&
                                 runCatching { LivePhotoExtractor.isLikelyLivePhotoView(nextView, hostPkg) }.getOrDefault(false)
                             if (shouldBreakAfterIdx0StaticMiss(isLivePkg, idx, isLoadedStatic, hasNextLiveCandidate)) {
                                 break
@@ -1913,7 +2071,8 @@ object ContentCaptureHook {
                                         relayed = true
                                         recordPreExtractedMedia(
                                             hostPkg, view, eventDownTime, downX, downY,
-                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true,
+                                            expectedSeq = seq
                                         )
                                         if (BuildConfig.DEBUG) {
                                             XposedReflect.logInfo(
@@ -1949,7 +2108,8 @@ object ContentCaptureHook {
                                         relayed = true
                                         recordPreExtractedMedia(
                                             hostPkg, view, eventDownTime, downX, downY,
-                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                            PayloadType.GIF, path, reusableOnConfirmedCapture = true,
+                                            expectedSeq = seq
                                         )
                                         break
                                     }
@@ -1977,7 +2137,8 @@ object ContentCaptureHook {
                                             isLivePkg = isLivePkg,
                                             payloadType = PayloadType.IMAGE,
                                             isConfirmedStatic = isConfirmedStatic
-                                        )
+                                        ),
+                                        expectedSeq = seq
                                     )
                                     break
                                 }
@@ -2028,7 +2189,8 @@ object ContentCaptureHook {
                                     relayed = true
                                     recordPreExtractedMedia(
                                         hostPkg, liveAnimCandidate, eventDownTime, downX, downY,
-                                        PayloadType.GIF, path, reusableOnConfirmedCapture = true
+                                        PayloadType.GIF, path, reusableOnConfirmedCapture = true,
+                                        expectedSeq = seq
                                     )
                                 }
                             }
@@ -2054,7 +2216,8 @@ object ContentCaptureHook {
                                     isLivePkg = isLivePkg,
                                     payloadType = PayloadType.IMAGE,
                                     isConfirmedStatic = isConfirmedStatic
-                                )
+                                ),
+                                expectedSeq = seq
                             )
                             if (BuildConfig.DEBUG) {
                                 XposedReflect.logInfo(
@@ -2070,13 +2233,13 @@ object ContentCaptureHook {
                 XposedReflect.logWarn(xposed, TAG, "pre-extract failed in $hostPkg: ${t.message}")
             } finally {
                 if (eventDownTime > 0L) {
-                    if (relayed) {
+                    if (relayed && !isCancelled()) {
                         lastPreExtractHitDownTimeMs = eventDownTime
                     } else if (!isCancelled()) {
                         lastPreExtractMissDownTimeMs = eventDownTime
                     }
                 }
-                if (!relayed) {
+                if (!relayed || isCancelled()) {
                     runCatching { abortRecentMediaOnBridge(appCtx, hostPkg, token) }
                 }
                 preExtractLatch.countDown()
@@ -2085,6 +2248,46 @@ object ContentCaptureHook {
                 }
             }
         }
+    }
+
+    private fun areViewsInSameSlideContainer(a: View, b: View): Boolean {
+        if (a === b) return true
+        val ancestorsA = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<View, Boolean>())
+        var cur: View? = a
+        var hops = 0
+        while (cur != null && hops <= 5) {
+            ancestorsA.add(cur)
+            if (hops > 0 && isPagerOrListContainerView(cur)) break
+            cur = cur.parent as? View
+            hops++
+        }
+        cur = b
+        hops = 0
+        while (cur != null && hops <= 5) {
+            if (cur in ancestorsA) return true
+            if (hops > 0 && isPagerOrListContainerView(cur)) break
+            cur = cur.parent as? View
+            hops++
+        }
+        return false
+    }
+
+    private fun isPagerOrListContainerView(view: View): Boolean {
+        var cur: Class<*>? = view.javaClass
+        var steps = 0
+        while (cur != null && cur != View::class.java && cur != ViewGroup::class.java && cur != Any::class.java && steps < 6) {
+            val name = cur.name
+            if (name.contains("ViewPager", ignoreCase = true) ||
+                name.contains("RecyclerView", ignoreCase = true) ||
+                name.contains("ListView", ignoreCase = true) ||
+                name.contains("GridView", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.superclass
+            steps++
+        }
+        return false
     }
 
     private fun isLoadingOrOverlayView(view: View, includeSocialOverlays: Boolean = false): Boolean {
@@ -2253,9 +2456,14 @@ object ContentCaptureHook {
                             state.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
                             state.bigImageHoldRunnable = null
                             removeTouchState(view)
-                            if (pendingPreExtractRunnable != null && pendingDownTimeMs == state.eventDownTime) {
-                                cancelPendingPreExtract()
+                            if (pendingDownTimeMs == state.eventDownTime) {
+                                pendingGestureMovedBeyondSlop = true
+                                pendingDownTimeMs = -1L
+                                if (pendingPreExtractRunnable != null) {
+                                    cancelPendingPreExtract()
+                                }
                             }
+                            invalidatePreExtractedMediaState(view.context)
                         }
                         return@hookMethod chain.proceed()
                     }
@@ -2466,15 +2674,20 @@ object ContentCaptureHook {
                 }
 
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (activeTrackedCount > 0) {
-                        val view = chain.thisObject as? View
-                        if (view != null && (view !is ViewGroup || isAllowedLongPressViewGroup(view, pkgName))) {
-                            getTouchState(view)?.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
-                            removeTouchState(view)
+                    val view = chain.thisObject as? View
+                    if (activeTrackedCount > 0 && view != null && (view !is ViewGroup || isAllowedLongPressViewGroup(view, pkgName))) {
+                        getTouchState(view)?.bigImageHoldRunnable?.let { mainHandler.removeCallbacks(it) }
+                        removeTouchState(view)
+                    }
+                    if (pendingDownTimeMs == event.downTime) {
+                        pendingGestureMovedBeyondSlop = true
+                        pendingDownTimeMs = -1L
+                        if (pendingPreExtractRunnable != null) {
+                            cancelPendingPreExtract()
                         }
                     }
-                    if (pendingPreExtractRunnable != null && pendingDownTimeMs == event.downTime) {
-                        cancelPendingPreExtract()
+                    if (view != null) {
+                        invalidatePreExtractedMediaState(view.context)
                     }
                 }
 

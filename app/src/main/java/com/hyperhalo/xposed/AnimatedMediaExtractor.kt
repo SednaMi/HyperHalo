@@ -561,6 +561,27 @@ object AnimatedMediaExtractor {
         return null
     }
 
+    internal fun shouldAcceptStaticFileForDisplayedBitmap(
+        displayedW: Int,
+        displayedH: Int,
+        displayedDHash: Long?,
+        candidateW: Int,
+        candidateH: Int,
+        candidateDHash: Long?
+    ): Boolean {
+        if (displayedW < 48 || displayedH < 48 || displayedDHash == null || displayedDHash == 0L) {
+            return true
+        }
+        return ImageDeduplicator.isVisuallyConsistentImageUpgrade(
+            existingW = displayedW,
+            existingH = displayedH,
+            existingDHash = displayedDHash,
+            candidateW = candidateW,
+            candidateH = candidateH,
+            candidateDHash = candidateDHash
+        )
+    }
+
     fun extractOriginalStaticImageFromView(
         view: View,
         isCancelled: () -> Boolean = { false },
@@ -570,13 +591,51 @@ object AnimatedMediaExtractor {
         val ownKeyedTags = collectKeyedTags(view)
         val controllerPair = findControllerInfo(view, ownKeyedTags)
         val isFresco = controllerPair.controllers.isNotEmpty() || controllerPair.holders.isNotEmpty()
+        val viewDrawables = collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFresco)
         val drawables = LinkedHashSet<Drawable>(8)
         for (ctrl in controllerPair.controllers) {
             collectControllerDrawables(ctrl).forEach { extra ->
                 drawables.addAll(collectUnwrappedDrawables(extra, isFrescoHierarchy = true))
             }
         }
-        drawables.addAll(collectUnwrappedDrawables((view as? ImageView)?.drawable, isFrescoHierarchy = isFresco))
+        drawables.addAll(viewDrawables)
+
+        // Compute displayed bitmap visual anchor (preferring the actual visible ImageView drawable)
+        // so stale recycled drawableSourceFiles / Fresco .cnt / File fields from another slide are rejected!
+        val displayedBmp = viewDrawables
+            .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: drawables
+                .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val displayedW = displayedBmp?.width ?: 0
+        val displayedH = displayedBmp?.height ?: 0
+        var displayedDHashComputed = false
+        var displayedDHashCache: Long? = null
+        fun resolveDisplayedDHash(): Long? {
+            if (!displayedDHashComputed) {
+                displayedDHashComputed = true
+                displayedDHashCache = if (displayedBmp != null && displayedW >= 48 && displayedH >= 48) {
+                    ImageDeduplicator.computeDHash(displayedBmp)
+                } else {
+                    null
+                }
+            }
+            return displayedDHashCache
+        }
+        fun isFileConsistentWithDisplayed(file: File, candW: Int, candH: Int): Boolean {
+            val dHash = resolveDisplayedDHash() ?: return true
+            if (dHash == 0L) return true
+            val candDHash = ImageDeduplicator.computeDHash(file)
+            return shouldAcceptStaticFileForDisplayedBitmap(
+                displayedW = displayedW,
+                displayedH = displayedH,
+                displayedDHash = dHash,
+                candidateW = candW,
+                candidateH = candH,
+                candidateDHash = candDHash
+            )
+        }
 
         // 0. Universal original-image upgrade BEFORE cached thumbnail drawableSourceFiles so
         // feed/comment thumbnails (CoolApk/Weibo/XHS/Bilibili/Zhihu/Douyin/X) upgrade cleanly to full-res originals.
@@ -594,11 +653,11 @@ object AnimatedMediaExtractor {
             )?.let { return it }
         }
 
-        // 1. Direct ImageDecoder source file on drawables
+        // 1. Direct ImageDecoder source file on drawables (verified against displayed bitmap to block recycle bleed)
         for (d in drawables) {
             if (isCancelled()) return null
             drawableSourceFiles[d]?.let { file ->
-                inspectStaticOriginalFile(file)?.let { return it }
+                inspectStaticOriginalFile(file, ::isFileConsistentWithDisplayed)?.let { return it }
             }
         }
 
@@ -606,24 +665,27 @@ object AnimatedMediaExtractor {
         val frescoRoots = if (isFresco) findFrescoCacheRoots(view.context) else emptyList()
         for (ctrl in controllerPair.controllers) {
             if (isCancelled()) return null
-            extractStaticFromFrescoController(view.javaClass.classLoader, ctrl, frescoRoots)?.let { return it }
+            extractStaticFromFrescoController(
+                cl = view.javaClass.classLoader,
+                controller = ctrl,
+                frescoRoots = frescoRoots,
+                visualValidator = ::isFileConsistentWithDisplayed
+            )?.let { return it }
         }
 
         // 3. Fast bounded object scan (depth <= 2) on view & drawables for local File / file:// Uri
         val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         for (d in drawables) {
             if (isCancelled()) return null
-            scanObjectForStaticFile(d, depth = 0, visited = visited)?.let { return it }
+            scanObjectForStaticFile(d, depth = 0, visited = visited, visualValidator = ::isFileConsistentWithDisplayed)?.let { return it }
         }
         if (!isCancelled()) {
-            scanObjectForStaticFile(view, depth = 0, visited = visited)?.let { return it }
+            scanObjectForStaticFile(view, depth = 0, visited = visited, visualValidator = ::isFileConsistentWithDisplayed)?.let { return it }
         }
 
         // 4. High-res in-memory Bitmap fallback (also covers Douyin ftypvvic slides whose disk bytes are un-decodable)
         if (!isCancelled()) {
-            val bestBmp = drawables
-                .mapNotNull { (it as? BitmapDrawable)?.bitmap?.takeIf { b -> !b.isRecycled && b.width > 0 && b.height > 0 } }
-                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val bestBmp = displayedBmp
             if (bestBmp != null) {
                 val w = bestBmp.width
                 val h = bestBmp.height
@@ -667,7 +729,10 @@ object AnimatedMediaExtractor {
         return null
     }
 
-    private fun inspectStaticOriginalFile(file: File?): ExtractedMedia? {
+    private fun inspectStaticOriginalFile(
+        file: File?,
+        visualValidator: ((File, Int, Int) -> Boolean)? = null
+    ): ExtractedMedia? {
         if (file == null || !file.isFile) return null
         if (isLikelyLoadingOrPlaceholderSource(file.path)) return null
         val len = file.length()
@@ -685,6 +750,9 @@ object AnimatedMediaExtractor {
             val maxSide = max(opts.outWidth, opts.outHeight)
             val minSide = min(opts.outWidth, opts.outHeight)
             if (maxSide < MIN_STATIC_LONG_SIDE || minSide < MIN_STATIC_SHORT_SIDE) return@runCatching null
+            if (visualValidator != null && !visualValidator(file, opts.outWidth, opts.outHeight)) {
+                return@runCatching null
+            }
             val bytes = file.readBytes()
             if (bytes.size.toLong() !in MIN_STATIC_ORIGINAL_BYTES..MAX_STATIC_ORIGINAL_BYTES) return@runCatching null
             ExtractedMedia(ext, bytes)
@@ -694,7 +762,8 @@ object AnimatedMediaExtractor {
     private fun extractStaticFromFrescoController(
         cl: ClassLoader?,
         controller: Any,
-        frescoRoots: List<File> = emptyList()
+        frescoRoots: List<File> = emptyList(),
+        visualValidator: ((File, Int, Int) -> Boolean)? = null
     ): ExtractedMedia? {
         val imageRequests = ArrayList<Any>(4)
         runCatching { XposedReflect.callMethod(controller, "getImageRequest") }.getOrNull()?.let { imageRequests += it }
@@ -737,7 +806,7 @@ object AnimatedMediaExtractor {
             runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
             val area = opts.outWidth.toLong() * opts.outHeight.toLong()
             if (area > directReqArea) {
-                inspectStaticOriginalFile(file)?.let { media ->
+                inspectStaticOriginalFile(file, visualValidator)?.let { media ->
                     directReqHit = media
                     directReqArea = area
                 }
@@ -821,7 +890,7 @@ object AnimatedMediaExtractor {
                     runCatching { BitmapFactory.decodeFile(candidate.absolutePath, opts) }
                     val area = opts.outWidth.toLong() * opts.outHeight.toLong()
                     if (area > bestArea) {
-                        inspectStaticOriginalFile(candidate)?.let { media ->
+                        inspectStaticOriginalFile(candidate, visualValidator)?.let { media ->
                             bestStatic = media
                             bestArea = area
                         }
@@ -857,7 +926,8 @@ object AnimatedMediaExtractor {
     private fun scanObjectForStaticFile(
         rawObj: Any?,
         depth: Int,
-        visited: MutableSet<Any>
+        visited: MutableSet<Any>,
+        visualValidator: ((File, Int, Int) -> Boolean)? = null
     ): ExtractedMedia? {
         if (rawObj == null || depth > 2 || visited.size >= 48) return null
         val obj = when (rawObj) {
@@ -867,9 +937,9 @@ object AnimatedMediaExtractor {
             else -> rawObj
         }
         if (!visited.add(obj)) return null
-        if (obj is File) return inspectStaticOriginalFile(obj)
+        if (obj is File) return inspectStaticOriginalFile(obj, visualValidator)
         if (obj is Uri && obj.scheme == "file" && !obj.path.isNullOrBlank()) {
-            return inspectStaticOriginalFile(File(obj.path!!))
+            return inspectStaticOriginalFile(File(obj.path!!), visualValidator)
         }
         if (depth > 0 && shouldSkipDrawableContainerScan(obj)) return null
         var cur: Class<*>? = obj.javaClass
@@ -887,12 +957,12 @@ object AnimatedMediaExtractor {
                     field.get(obj)
                 }.getOrNull() ?: continue
                 when (v) {
-                    is File -> inspectStaticOriginalFile(v)?.let { return it }
+                    is File -> inspectStaticOriginalFile(v, visualValidator)?.let { return it }
                     is Uri -> if (v.scheme == "file" && !v.path.isNullOrBlank()) {
-                        inspectStaticOriginalFile(File(v.path!!))?.let { return it }
+                        inspectStaticOriginalFile(File(v.path!!), visualValidator)?.let { return it }
                     }
                     else -> if (depth < 2 && !shouldSkipDrawableContainerScan(v)) {
-                        scanObjectForStaticFile(v, depth + 1, visited)?.let { return it }
+                        scanObjectForStaticFile(v, depth + 1, visited, visualValidator)?.let { return it }
                     }
                 }
             }
@@ -1799,6 +1869,26 @@ object AnimatedMediaExtractor {
         return false
     }
 
+    internal fun shouldSkipParentScanWithOwnUrls(
+        hostPkg: String,
+        hasAnimatedDrawable: Boolean,
+        hasOwnUrls: Boolean,
+        viewW: Int,
+        viewH: Int,
+        screenW: Int,
+        screenH: Int
+    ): Boolean {
+        if (shouldSkipParentScan(hostPkg, hasAnimatedDrawable, viewW, viewH, screenW, screenH)) {
+            return true
+        }
+        // On Douyin, if the hit view already has its own resolved URLs and no live animated drawable,
+        // never climb to parent ViewHolders (prevents neighboring comment/feed thumbnails from leaking!).
+        if (!hasAnimatedDrawable && hasOwnUrls && (hostPkg == PKG_DOUYIN || hostPkg == PKG_DOUYIN_LITE)) {
+            return true
+        }
+        return false
+    }
+
     /**
      * Lightweight check for whether [view] holds a live multi-frame animated drawable
      * (including Fresco controller-owned drawables and API 28+ AnimatedImageDrawable).
@@ -1903,16 +1993,22 @@ object AnimatedMediaExtractor {
         }
         if (isCancelled()) return ExtractionResult(null, "cancelled")
 
+        if (isFrescoControllerHoldingStaticImage(controllers, controllerDrawables, drawables)) {
+            return ExtractionResult(null, "fresco-static-actual")
+        }
+
         // Fast O(1) direct drawable extractors (QQ Libra GifDrawable hook, URLDrawable, Glide/GifDrawable)
         for (d in drawables) {
-            drawableSourceFiles[d]?.let { hookedFile ->
-                inspectContainerFile(hookedFile, "hook-drawable:${d.javaClass.simpleName}")?.let { hit ->
-                    handleHit(hit)?.let { return it }
+            if (d !is BitmapDrawable) {
+                drawableSourceFiles[d]?.let { hookedFile ->
+                    inspectContainerFile(hookedFile, "hook-drawable:${d.javaClass.simpleName}")?.let { hit ->
+                        handleHit(hit)?.let { return it }
+                    }
                 }
-            }
-            drawableSourceBytes[d]?.let { hookedBytes ->
-                inspectContainerBytes(hookedBytes, "hook-drawable-bytes:${d.javaClass.simpleName}")?.let { hit ->
-                    handleHit(hit)?.let { return it }
+                drawableSourceBytes[d]?.let { hookedBytes ->
+                    inspectContainerBytes(hookedBytes, "hook-drawable-bytes:${d.javaClass.simpleName}")?.let { hit ->
+                        handleHit(hit)?.let { return it }
+                    }
                 }
             }
             extractFromQqUrlDrawable(d)?.let { hit ->
@@ -1921,10 +2017,6 @@ object AnimatedMediaExtractor {
             extractFromGlideOrGifDrawable(d)?.let { hit ->
                 handleHit(hit)?.let { return it }
             }
-        }
-
-        if (isFrescoControllerHoldingStaticImage(controllers, controllerDrawables, drawables)) {
-            return ExtractionResult(null, "fresco-static-actual")
         }
 
         val ownUrls = LinkedHashSet<String>(12)
@@ -2087,9 +2179,10 @@ object AnimatedMediaExtractor {
         // (e.g. shield/badge/watermark icons) cannot leak onto static photo slides, while allowing
         // small Douyin chat/comment stickers to discover parent ViewHolder URLs/metadata.
         val dm = runCatching { view.resources?.displayMetrics }.getOrNull()
-        val skipParentScan = shouldSkipParentScan(
+        val skipParentScan = shouldSkipParentScanWithOwnUrls(
             hostPkg = hostPkg,
             hasAnimatedDrawable = hasAnimatedDrawable,
+            hasOwnUrls = ownUrls.isNotEmpty() || ownResourceIds.isNotEmpty(),
             viewW = viewW,
             viewH = viewH,
             screenW = dm?.widthPixels ?: 0,
@@ -2539,7 +2632,7 @@ object AnimatedMediaExtractor {
             }
         }
 
-        // 1. Direct view.getController() and view.mDraweeHolder
+        // 1. Direct view.getController() and view.mDraweeHolder (authoritative active controller!)
         runCatching { XposedReflect.callMethod(view, "getController") }.getOrNull()?.let {
             registerCandidate(it)
         }
@@ -2547,50 +2640,62 @@ object AnimatedMediaExtractor {
             registerCandidate(it)
         }
 
-        // 2. Declared fields on view subclass hierarchy
-        var cur: Class<*>? = view.javaClass
-        var steps = 0
-        while (cur != null && !cur.name.startsWith("android.") && steps < 8) {
-            for (field in cur.declaredFields) {
-                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                val value = runCatching {
-                    field.isAccessible = true
-                    field.get(view)
-                }.getOrNull() ?: continue
-                val clsName = value.javaClass.name
-                if (clsName.contains("Drawee", ignoreCase = true) ||
-                    clsName.contains("Controller", ignoreCase = true)
-                ) {
-                    registerCandidate(value)
+        // 2. Declared fields on view subclass hierarchy (ONLY when primary controller wasn't found,
+        // so recycled/old/blur/overlay secondary controllers on Douyin SmartImageView never bleed in!)
+        if (controllers.isEmpty()) {
+            var cur: Class<*>? = view.javaClass
+            var steps = 0
+            while (cur != null && !cur.name.startsWith("android.") && steps < 8) {
+                for (field in cur.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val fLower = field.name.lowercase()
+                    if ("old" in fLower || "prev" in fLower || "last" in fLower ||
+                        "blur" in fLower || "placeholder" in fLower || "backup" in fLower ||
+                        "background" in fLower
+                    ) {
+                        continue
+                    }
+                    val value = runCatching {
+                        field.isAccessible = true
+                        field.get(view)
+                    }.getOrNull() ?: continue
+                    val clsName = value.javaClass.name
+                    if (clsName.contains("Drawee", ignoreCase = true) ||
+                        clsName.contains("Controller", ignoreCase = true)
+                    ) {
+                        registerCandidate(value)
+                    }
                 }
+                cur = cur.superclass
+                steps++
             }
-            cur = cur.superclass
-            steps++
         }
 
         // 3. Douyin X.1GSd keyed tag holds a Lazy<X.1GMg> where X.1GMg extends DraweeHolder
-        for (tag in ownKeyedTags) {
-            if (isDraweeHolderSubclass(tag.javaClass)) {
-                registerCandidate(tag)
-                continue
-            }
-            for (field in tag.javaClass.declaredFields) {
-                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                val value = runCatching {
-                    field.isAccessible = true
-                    field.get(tag)
-                }.getOrNull() ?: continue
-                if (value is Lazy<*>) {
-                    if (value.isInitialized()) {
-                        val lazyVal = runCatching { value.value }.getOrNull()
-                        if (lazyVal != null && (isDraweeHolderSubclass(lazyVal.javaClass) ||
-                                lazyVal.javaClass.name.contains("Drawee", ignoreCase = true))
-                        ) {
-                            registerCandidate(lazyVal)
+        if (controllers.isEmpty()) {
+            for (tag in ownKeyedTags) {
+                if (isDraweeHolderSubclass(tag.javaClass)) {
+                    registerCandidate(tag)
+                    continue
+                }
+                for (field in tag.javaClass.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                    val value = runCatching {
+                        field.isAccessible = true
+                        field.get(tag)
+                    }.getOrNull() ?: continue
+                    if (value is Lazy<*>) {
+                        if (value.isInitialized()) {
+                            val lazyVal = runCatching { value.value }.getOrNull()
+                            if (lazyVal != null && (isDraweeHolderSubclass(lazyVal.javaClass) ||
+                                    lazyVal.javaClass.name.contains("Drawee", ignoreCase = true))
+                            ) {
+                                registerCandidate(lazyVal)
+                            }
                         }
+                    } else if (isDraweeHolderSubclass(value.javaClass)) {
+                        registerCandidate(value)
                     }
-                } else if (isDraweeHolderSubclass(value.javaClass)) {
-                    registerCandidate(value)
                 }
             }
         }
@@ -2967,11 +3072,60 @@ object AnimatedMediaExtractor {
     private fun collectUrlsFromFrescoControllers(
         controllers: List<Any>,
         candidateUrls: MutableSet<String>,
-        candidateResIds: MutableSet<String>
+        candidateResIds: MutableSet<String>,
+        hostPkg: String = ""
     ) {
+        val isDouyinOrXhs = hostPkg == PKG_DOUYIN || hostPkg == PKG_DOUYIN_LITE || hostPkg == PKG_XIAOHONGSHU
         for (ctrl in controllers) {
-            val visitedCtrl = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-            scanObjectForContainerOrUrls(ctrl, 0, visitedCtrl, candidateUrls, candidateResIds, skipDrawables = true)
+            val beforeCount = candidateUrls.size + candidateResIds.size
+            // Extract strictly from ImageRequest & CacheKey fields FIRST so mCallerContext /
+            // mControllerListener (which hold parent Aweme / ViewHolder / other slides!) never bleed in!
+            val imageRequests = ArrayList<Any>(2)
+            runCatching { XposedReflect.callMethod(ctrl, "getImageRequest") }.getOrNull()?.let {
+                imageRequests += it
+            }
+            for (fname in listOf("mImageRequest", "y", "v", "n")) {
+                val v = runCatching { XposedReflect.getObjectField(ctrl, fname) }.getOrNull() ?: continue
+                if (v.javaClass.name.endsWith("ImageRequest") && v !in imageRequests) {
+                    imageRequests += v
+                }
+            }
+            if (imageRequests.isEmpty()) {
+                var rCur: Class<*>? = ctrl.javaClass
+                var rSteps = 0
+                while (rCur != null && rCur != Any::class.java && rSteps < 4) {
+                    for (field in rCur.declaredFields) {
+                        if (Modifier.isStatic(field.modifiers)) continue
+                        val tName = field.type.name
+                        if (tName.endsWith("ImageRequest")) {
+                            val v = runCatching { field.isAccessible = true; field.get(ctrl) }.getOrNull()
+                            if (v != null && v !in imageRequests) imageRequests += v
+                        } else if (field.type.isArray && field.type.componentType?.name?.endsWith("ImageRequest") == true) {
+                            val arr = runCatching { field.isAccessible = true; field.get(ctrl) as? Array<*> }.getOrNull()
+                            arr?.forEach { item ->
+                                if (item != null && item !in imageRequests) imageRequests += item
+                            }
+                        }
+                    }
+                    rCur = rCur.superclass
+                    rSteps++
+                }
+            }
+            for (req in imageRequests) {
+                runCatching { XposedReflect.callMethod(req, "getSourceUri") as? Uri }
+                    .getOrNull()?.toString()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResIds) }
+                for (uField in listOf("mSourceUri", "LIZIZ", "LIZJ")) {
+                    runCatching { XposedReflect.getObjectField(req, uField) as? Uri }
+                        .getOrNull()?.toString()?.let { recordUrlOrResourceId(it, candidateUrls, candidateResIds) }
+                }
+                runCatching { XposedReflect.getObjectField(req, "LIZLLL") as? List<*> }
+                    .getOrNull()?.forEach { item ->
+                        when (item) {
+                            is Uri -> recordUrlOrResourceId(item.toString(), candidateUrls, candidateResIds)
+                            is String -> recordUrlOrResourceId(item, candidateUrls, candidateResIds)
+                        }
+                    }
+            }
             var cur: Class<*>? = ctrl.javaClass
             var steps = 0
             while (cur != null && cur != Any::class.java && steps < 4) {
@@ -2987,6 +3141,10 @@ object AnimatedMediaExtractor {
                 }
                 cur = cur.superclass
                 steps++
+            }
+            if (!isDouyinOrXhs && candidateUrls.size + candidateResIds.size == beforeCount) {
+                val visitedCtrl = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                scanObjectForContainerOrUrls(ctrl, 0, visitedCtrl, candidateUrls, candidateResIds, skipDrawables = true)
             }
         }
     }
@@ -3005,7 +3163,7 @@ object AnimatedMediaExtractor {
         // Prioritize the view's own Fresco DraweeController URLs first so parent/sibling
         // ViewHolder models (e.g. Douyin main post cover or neighboring comment photos) cannot leak in.
         if (controllers.isNotEmpty()) {
-            collectUrlsFromFrescoControllers(controllers, candidateUrls, candidateResIds)
+            collectUrlsFromFrescoControllers(controllers, candidateUrls, candidateResIds, hostPkg)
         }
         if (controllers.isEmpty() || candidateUrls.none { isLikelyStaticOriginalCandidateUrl(it) }) {
             for (tag in ownKeyedTags) {

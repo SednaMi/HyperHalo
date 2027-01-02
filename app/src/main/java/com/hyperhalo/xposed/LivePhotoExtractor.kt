@@ -234,6 +234,7 @@ object LivePhotoExtractor {
     private val douyinSurfaceLock = Any()
     private val douyinSurfaceMap: MutableMap<Any, RecordedDouyinPlayer> = WeakHashMap()
     private val douyinEngineStateMap: MutableMap<Any, RecordedDouyinPlayer> = WeakHashMap()
+    private val douyinEngineActiveSurfaces: MutableMap<Any, MutableList<WeakReference<Any>>> = WeakHashMap()
     private val surfaceToTextureMap: MutableMap<Any, WeakReference<Any>> = WeakHashMap()
 
     // Per-instance XHS player binding (RedPlayerCore / RedPlayerView / RedVideoView / RedVideoData -> ordered URLs)
@@ -996,8 +997,12 @@ object LivePhotoExtractor {
                                 xposed.hook(method).intercept { chain ->
                                     val engine = chain.thisObject
                                     val surface = chain.getArg(0)
-                                    if (engine != null && surface != null) {
-                                        bindDouyinEngineSurface(engine, surface)
+                                    if (engine != null) {
+                                        if (surface != null) {
+                                            bindDouyinEngineSurface(engine, surface, replacePrevious = true)
+                                        } else {
+                                            unbindDouyinEngineSurface(engine)
+                                        }
                                     }
                                     chain.proceed()
                                 }
@@ -1009,12 +1014,25 @@ object LivePhotoExtractor {
                                 xposed.hook(method).intercept { chain ->
                                     val engine = chain.thisObject
                                     val holder = chain.getArg(0) as? SurfaceHolder
-                                    if (engine != null && holder != null) {
-                                        bindDouyinEngineSurface(engine, holder)
-                                        runCatching { holder.surface }.getOrNull()?.let { surf ->
-                                            bindDouyinEngineSurface(engine, surf)
+                                    if (engine != null) {
+                                        if (holder != null) {
+                                            bindDouyinEngineSurface(engine, holder, replacePrevious = true)
+                                            runCatching { holder.surface }.getOrNull()?.let { surf ->
+                                                bindDouyinEngineSurface(engine, surf, replacePrevious = false)
+                                            }
+                                        } else {
+                                            unbindDouyinEngineSurface(engine)
                                         }
                                     }
+                                    chain.proceed()
+                                }
+                                count++
+                            }
+                        }
+                        name in setOf("release", "releaseAsync", "reset") && pt.isEmpty() -> {
+                            runCatching {
+                                xposed.hook(method).intercept { chain ->
+                                    chain.thisObject?.let { releaseDouyinEngine(it) }
                                     chain.proceed()
                                 }
                                 count++
@@ -1953,10 +1971,48 @@ object LivePhotoExtractor {
         }
     }
 
-    internal fun bindDouyinEngineSurface(engine: Any?, surfaceOrHolder: Any?) {
+    private fun unbindDouyinEngineSurfaceLocked(engine: Any) {
+        val prevRefs = douyinEngineActiveSurfaces.remove(engine) ?: return
+        for (ref in prevRefs) {
+            val surf = ref.get() ?: continue
+            val bound = douyinSurfaceMap[surf]
+            if (bound != null && bound.engineRef?.get() === engine) {
+                douyinSurfaceMap.remove(surf)
+            }
+        }
+    }
+
+    internal fun unbindDouyinEngineSurface(engine: Any?) {
+        if (engine == null) return
+        synchronized(douyinSurfaceLock) {
+            unbindDouyinEngineSurfaceLocked(engine)
+        }
+    }
+
+    internal fun releaseDouyinEngine(engine: Any?) {
+        if (engine == null) return
+        synchronized(douyinSurfaceLock) {
+            unbindDouyinEngineSurfaceLocked(engine)
+            douyinEngineStateMap.remove(engine)
+        }
+    }
+
+    private fun isSurfaceActivelyBoundToEngineLocked(engine: Any, surfaceOrHolder: Any): Boolean {
+        val active = douyinEngineActiveSurfaces[engine] ?: return false
+        return active.any { it.get() === surfaceOrHolder }
+    }
+
+    internal fun bindDouyinEngineSurface(
+        engine: Any?,
+        surfaceOrHolder: Any?,
+        replacePrevious: Boolean = true
+    ) {
         if (engine == null || surfaceOrHolder == null) return
         val now = safeUptimeMillis()
         synchronized(douyinSurfaceLock) {
+            if (replacePrevious) {
+                unbindDouyinEngineSurfaceLocked(engine)
+            }
             val state = douyinEngineStateMap[engine]
             val entry = if (state != null) {
                 state.copy(engineRef = WeakReference(engine), timestampMs = now)
@@ -1968,10 +2024,18 @@ object LivePhotoExtractor {
                     timestampMs = now
                 )
             }
+            val activeList = douyinEngineActiveSurfaces.getOrPut(engine) { ArrayList(3) }
+            activeList.removeAll { it.get() == null }
             douyinSurfaceMap[surfaceOrHolder] = entry
+            if (activeList.none { it.get() === surfaceOrHolder }) {
+                activeList += WeakReference(surfaceOrHolder)
+            }
             val st = surfaceToTextureMap[surfaceOrHolder]?.get()
             if (st != null) {
                 douyinSurfaceMap[st] = entry
+                if (activeList.none { it.get() === st }) {
+                    activeList += WeakReference(st)
+                }
             }
         }
     }
@@ -1981,7 +2045,11 @@ object LivePhotoExtractor {
         val now = safeUptimeMillis()
         synchronized(douyinSurfaceLock) {
             val bound = douyinSurfaceMap[surfaceOrHolder] ?: return null
-            val live = bound.engineRef?.get()?.let { douyinEngineStateMap[it] } ?: bound
+            val engine = bound.engineRef?.get()
+            if (engine != null && !isSurfaceActivelyBoundToEngineLocked(engine, surfaceOrHolder)) {
+                return null
+            }
+            val live = engine?.let { douyinEngineStateMap[it] } ?: bound
             if (live.vids.isEmpty() && live.playableUrls.isEmpty()) return null
             if (now - live.timestampMs > RECORD_TTL_MS) return null
             return live
@@ -1999,6 +2067,15 @@ object LivePhotoExtractor {
                 return direct
             }
             if (douyinEngineStateMap.isEmpty()) return null
+        }
+        val expectedSurfaces = ArrayList<Any>(2)
+        if (engineOrView is TextureView) {
+            runCatching { engineOrView.surfaceTexture }.getOrNull()?.let { expectedSurfaces += it }
+        } else if (engineOrView is SurfaceView) {
+            runCatching { engineOrView.holder }.getOrNull()?.let { h ->
+                expectedSurfaces += h
+                runCatching { h.surface }.getOrNull()?.let { expectedSurfaces += it }
+            }
         }
         // Shallow 2-hop field scan to locate a TTVideoEngine inside a player view/holder
         val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
@@ -2024,7 +2101,13 @@ object LivePhotoExtractor {
                         if (hit != null && (hit.vids.isNotEmpty() || hit.playableUrls.isNotEmpty()) &&
                             now - hit.timestampMs <= RECORD_TTL_MS
                         ) {
-                            return hit
+                            // Never steal a pooled engine that is currently bound to a DIFFERENT active surface!
+                            val activeRefs = douyinEngineActiveSurfaces[v]?.mapNotNull { it.get() }.orEmpty()
+                            val boundElsewhere = expectedSurfaces.isNotEmpty() && activeRefs.isNotEmpty() &&
+                                activeRefs.none { s -> expectedSurfaces.any { it === s } }
+                            if (!boundElsewhere) {
+                                return hit
+                            }
                         }
                     }
                     if (depth < 2 && v !is String && v !is Number && v !is Drawable && v !is Context && v !is View) {
@@ -3289,8 +3372,50 @@ object LivePhotoExtractor {
 
     private fun isPagerOrListContainer(view: View): Boolean = isPagerOrListClass(view.javaClass)
 
+    internal fun buildDouyinLivePhotoCacheKey(
+        vids: Collection<String>,
+        ownCoverTokens: Collection<String>
+    ): String {
+        val cleanVids = vids.asSequence()
+            .map { it.trim() }
+            .filter { it.length >= 6 }
+            .distinct()
+            .sorted()
+            .toList()
+        val cleanTokens = ownCoverTokens.asSequence()
+            .map { it.trim() }
+            .filter { it.length >= 12 }
+            .distinct()
+            .sorted()
+            .toList()
+        val vidPart = cleanVids.joinToString(",")
+        val covPart = cleanTokens.joinToString(",")
+        return when {
+            vidPart.isNotEmpty() && covPart.isNotEmpty() -> "dy:$vidPart|cov:$covPart"
+            vidPart.isNotEmpty() -> "dy:$vidPart"
+            covPart.isNotEmpty() -> "dy:cov:$covPart"
+            else -> ""
+        }
+    }
+
+    internal fun shouldAllowDouyinGlobalSafeFallback(
+        evidence: Boolean,
+        isDouyinComment: Boolean,
+        isSmallDouyinView: Boolean,
+        douyinExactBound: Boolean,
+        hasOwnCoverTokens: Boolean,
+        hasActivePlayerSurface: Boolean
+    ): Boolean {
+        if (!evidence || isDouyinComment || isSmallDouyinView || douyinExactBound) return false
+        // If the touched view has its own Fresco cover URI/token and neither cover-token hooks,
+        // slide/adapter ImageUrlStruct scan, nor active TTVideoEngine surface binding matched it,
+        // NEVER fall back to global 10s recent MDL / video cache (would bleed prev/preloaded slides!).
+        if (hasOwnCoverTokens) return false
+        return hasActivePlayerSurface
+    }
+
     private fun lookupCachedLivePhotoResult(pkg: String, key: String): LivePhotoResult? {
-        if (key.isEmpty()) return null
+        if (key.isBlank() || key.length < 6) return null
         val now = safeUptimeMillis()
         return synchronized(recentResultLock) {
             val prev = lastLivePhotoResultRef?.get()
@@ -3305,7 +3430,7 @@ object LivePhotoExtractor {
     }
 
     private fun storeCachedLivePhotoResult(pkg: String, key: String, result: LivePhotoResult) {
-        if (key.isEmpty()) return
+        if (key.isBlank() || key.length < 6) return
         synchronized(recentResultLock) {
             lastLivePhotoResultRef = SoftReference(
                 CachedLivePhotoResult(pkg, key, safeUptimeMillis(), result)
@@ -3901,6 +4026,7 @@ object LivePhotoExtractor {
         val exactPlayable = ArrayList<Pair<String, CodecHint>>(8)
         val exactTokens = LinkedHashSet<String>(6)
         var singleFallback: SlideImageUrlMatch? = null
+        var singleFallbackFromAweme = false
         var liveStructCount = 0
 
         fun handleCommentStruct(obj: Any) {
@@ -3927,13 +4053,14 @@ object LivePhotoExtractor {
             }
         }
 
-        fun handleLiveVideoStruct(obj: Any) {
+        fun handleLiveVideoStruct(obj: Any, fromAweme: Boolean = false) {
             val vids = LinkedHashSet<String>(4)
             val playable = ArrayList<Pair<String, CodecHint>>(6)
             extractFromDouyinCommentLiveVideoStruct(obj, vids, playable)
             if (vids.isEmpty() && playable.isEmpty()) return
             liveStructCount++
             if (singleFallback == null) {
+                singleFallbackFromAweme = fromAweme
                 singleFallback = SlideImageUrlMatch(
                     vids = vids.toSet(),
                     playableUrls = playable.distinctBy { it.first }
@@ -3996,15 +4123,16 @@ object LivePhotoExtractor {
                 handleLiveVideoStruct(obj)
                 return
             }
-            if (cn.endsWith(".Aweme")) {
+            if (cn.endsWith(".Aweme") || cn.endsWith("\$Aweme")) {
                 val imgs = XposedReflect.getObjectFieldOrNull(obj, "images") as? Collection<*>
                 if (imgs.isNullOrEmpty()) {
                     val video = XposedReflect.getObjectFieldOrNull(obj, "video")
                     if (video != null) {
-                        handleLiveVideoStruct(video)
+                        handleLiveVideoStruct(video, fromAweme = true)
                         return
                     }
                 }
+                if (ownCoverTokens.isNotEmpty()) return
             }
             if (isBloatScanClassName(cn)) {
                 return
@@ -4043,7 +4171,14 @@ object LivePhotoExtractor {
             )
         }
         if (requireExactToken) return null
-        return if (liveStructCount == 1) singleFallback else null
+        if (liveStructCount != 1) return null
+        val fallback = singleFallback ?: return null
+        // When the touched image has its own cover tokens, NEVER accept a mismatched CommentImageStruct
+        // (different coverTokens) or an unrelated main-post Aweme.video fallback!
+        if (ownCoverTokens.isNotEmpty() && (fallback.coverTokens.isNotEmpty() || singleFallbackFromAweme)) {
+            return null
+        }
+        return fallback
     }
 
     fun extractFromView(
@@ -4173,12 +4308,10 @@ object LivePhotoExtractor {
                         foundUrls += CandidateUrl(u, hint, priority = 100)
                     }
                 }
-                val idSeed = bound.vids.sorted().joinToString(",").ifEmpty {
-                    matchedTokens.sorted().joinToString(",")
-                }
-                if (idSeed.isNotEmpty()) {
-                    earlyIdentityKey = "dy:$idSeed"
-                }
+                earlyIdentityKey = buildDouyinLivePhotoCacheKey(
+                    vids = bound.vids,
+                    ownCoverTokens = if (douyinOwnCoverTokens.isNotEmpty()) douyinOwnCoverTokens else matchedTokens
+                )
             }
             // Fallback 1b: direct TTVideoEngine <-> Surface / SurfaceTexture / SurfaceHolder binding.
             // In comments, only inspect `view` itself (if player/surface) or vetted non-oversized `overlappingPlayers`
@@ -4225,10 +4358,7 @@ object LivePhotoExtractor {
                             foundUrls += CandidateUrl(u, hint, priority = 100)
                         }
                     }
-                    val idSeed = playerHit.vids.sorted().joinToString(",")
-                    if (idSeed.isNotEmpty()) {
-                        earlyIdentityKey = "dy:$idSeed"
-                    }
+                    earlyIdentityKey = buildDouyinLivePhotoCacheKey(playerHit.vids, douyinOwnCoverTokens)
                 }
             }
         }
@@ -4312,6 +4442,13 @@ object LivePhotoExtractor {
             discoveredDouyinVids = discoveredDouyinVids,
             douyinCoverTokens = douyinOwnCoverTokens
         )
+        // For Douyin views with their own cover tokens, ancestor & sibling scans MUST match the
+        // touched image's cover tokens so neighboring slides / parent Aweme videos never bleed in!
+        val isolatedAncestorSink = if (isDouyinPkg && douyinOwnCoverTokens.isNotEmpty()) {
+            sink.copy(requireDouyinCoverTokenMatch = true)
+        } else {
+            sink
+        }
 
         for (player in overlappingPlayers) {
             if (isCancelled()) return null
@@ -4323,7 +4460,7 @@ object LivePhotoExtractor {
         }
         for (coverView in siblingCoverImages) {
             if (isCancelled()) return null
-            scanObjectForMedia(coverView, 0, visited, sink)
+            scanObjectForMedia(coverView, 0, visited, isolatedAncestorSink)
         }
 
         // Walk ancestors strictly within the current slide/item container; stop at ViewPager / RecyclerView
@@ -4375,14 +4512,14 @@ object LivePhotoExtractor {
                     }
                 }
             }
-            ancestor.tag?.let { scanObjectForMedia(it, 1, ancestorVisited, sink) }
-            collectKeyedTags(ancestor).forEach { scanObjectForMedia(it, 1, ancestorVisited, sink) }
+            ancestor.tag?.let { scanObjectForMedia(it, 1, ancestorVisited, isolatedAncestorSink) }
+            collectKeyedTags(ancestor).forEach { scanObjectForMedia(it, 1, ancestorVisited, isolatedAncestorSink) }
             if (pkg == PKG_COOLAPK && !isCoolapkComment && coolapkStaticUrls.isEmpty()) {
                 extractRecyclerViewHolder(ancestor)?.let { vh ->
                     scanObjectForMedia(vh, 1, ancestorVisited, sink)
                 }
             }
-            scanObjectFieldsNonAndroid(ancestor, 1, ancestorVisited, sink)
+            scanObjectFieldsNonAndroid(ancestor, 1, ancestorVisited, isolatedAncestorSink)
             ancestor = ancestor.parent as? ViewGroup
             up++
         }
@@ -4450,7 +4587,7 @@ object LivePhotoExtractor {
                     }
                 }
                 if (earlyIdentityKey.isEmpty() && iusMatch.vids.isNotEmpty()) {
-                    earlyIdentityKey = "dy:${iusMatch.vids.sorted().joinToString(",")}"
+                    earlyIdentityKey = buildDouyinLivePhotoCacheKey(iusMatch.vids, douyinOwnCoverTokens)
                 }
             } else if (isSmallDouyinView && !isDouyinComment) {
                 // Defer generic small .webp rejection until AFTER comment live-photo discovery missed
@@ -4641,7 +4778,7 @@ object LivePhotoExtractor {
         if (earlyIdentityKey.isEmpty()) {
             val secondaryKey = when {
                 isDouyinPkg && discoveredDouyinVids.isNotEmpty() ->
-                    "dy:${discoveredDouyinVids.sorted().joinToString(",")}"
+                    buildDouyinLivePhotoCacheKey(discoveredDouyinVids, douyinOwnCoverTokens)
                 pkg == PKG_XIAOHONGSHU && viewBoundUrls.isNotEmpty() ->
                     "xhs:${canonicalMediaCacheKey(pkg, viewBoundUrls.first().url)}"
                 pkg == PKG_WECHAT && foundFiles.isNotEmpty() ->
@@ -4959,8 +5096,20 @@ object LivePhotoExtractor {
                     mp4Candidates.addAll(prioritized)
                 }
             }
-            if (isDouyinPkg && evidence && !isDouyinComment && !isSmallDouyinView && !douyinExactBound &&
-                mp4Candidates.isEmpty() && foundUrls.isEmpty()
+            val hasActiveDouyinPlayerSurface = (view is TextureView || view is SurfaceView || isPlayerLikeView(view)) ||
+                overlappingPlayers.any { p ->
+                    p.visibility == View.VISIBLE && p.alpha > 0.05f &&
+                        (p is TextureView || p is SurfaceView || isPlayerLikeView(p))
+                }
+            if (isDouyinPkg && mp4Candidates.isEmpty() && foundUrls.isEmpty() &&
+                shouldAllowDouyinGlobalSafeFallback(
+                    evidence = evidence,
+                    isDouyinComment = isDouyinComment,
+                    isSmallDouyinView = isSmallDouyinView,
+                    douyinExactBound = douyinExactBound,
+                    hasOwnCoverTokens = douyinOwnCoverTokens.isNotEmpty(),
+                    hasActivePlayerSurface = hasActiveDouyinPlayerSurface
+                )
             ) {
                 val wallNow = System.currentTimeMillis()
                 val safeFreshMdls = filterDouyinSafeFallbackMdlFiles(
@@ -5299,7 +5448,12 @@ object LivePhotoExtractor {
         } ?: return null
 
         val finalResult = LivePhotoResult(muxed, "mux:$matchedSource")
-        val storeKey = earlyIdentityKey.ifEmpty { matchedCanonicalKey }
+        val storeKey = when {
+            earlyIdentityKey.isNotEmpty() -> earlyIdentityKey
+            isDouyinPkg && douyinOwnCoverTokens.isNotEmpty() && matchedCanonicalKey.isNotEmpty() ->
+                "$matchedCanonicalKey|cov:${douyinOwnCoverTokens.sorted().joinToString(",")}"
+            else -> matchedCanonicalKey
+        }
         if (storeKey.isNotEmpty()) {
             storeCachedLivePhotoResult(pkg, storeKey, finalResult)
         }
@@ -7748,7 +7902,8 @@ object LivePhotoExtractor {
         val coolapkStaticUrls: MutableSet<String>,
         val wechatImagePaths: MutableSet<String>,
         val discoveredDouyinVids: MutableSet<String>,
-        val douyinCoverTokens: Set<String> = emptySet()
+        val douyinCoverTokens: Set<String> = emptySet(),
+        val requireDouyinCoverTokenMatch: Boolean = false
     )
 
     private fun scanObjectFieldsNonAndroid(
@@ -7856,7 +8011,8 @@ object LivePhotoExtractor {
         // Special-case Douyin VideoInfo / VideoModel / VideoUrlModel / Video / Aweme / CommentImageStruct / ImageUrlStruct
         if (sink.pkg == PKG_DOUYIN || sink.pkg == PKG_DOUYIN_LITE) {
             if (clsName == "com.ss.android.ugc.aweme.feed.model.Aweme") {
-                // On photo-notes, NEVER descend into Aweme.video (16s–106s slideshow BGM track!)
+                // On photo-notes, NEVER descend into Aweme.video (16s–106s slideshow BGM track!).
+                // When cover-token isolation is active, ONLY inspect `images` (each verified by cover token).
                 val images = XposedReflect.getObjectFieldOrNull(obj, "images") as? Collection<*>
                 if (!images.isNullOrEmpty()) {
                     for (img in images.take(32)) {
@@ -7864,27 +8020,37 @@ object LivePhotoExtractor {
                     }
                     return
                 }
+                if (sink.requireDouyinCoverTokenMatch) {
+                    return
+                }
             }
             if (clsName.endsWith("CommentImageStruct")) {
                 val liveVid = findDouyinCommentLiveVideoField(obj)
                 if (liveVid != null) {
                     recordDouyinCommentImageStruct(obj, liveVid)
-                    val vids = LinkedHashSet<String>(4)
-                    val playable = ArrayList<Pair<String, CodecHint>>(6)
-                    extractFromDouyinCommentLiveVideoStruct(liveVid, vids, playable)
-                    sink.discoveredDouyinVids.addAll(vids)
-                    for ((u, h) in playable) {
-                        sink.foundUrls += CandidateUrl(u, h, priority = 90)
+                    val coverTokens = collectDouyinCommentImageCoverTokens(obj)
+                    val tokenOk = sink.douyinCoverTokens.isEmpty() ||
+                        coverTokens.any { it in sink.douyinCoverTokens }
+                    if (tokenOk) {
+                        val vids = LinkedHashSet<String>(4)
+                        val playable = ArrayList<Pair<String, CodecHint>>(6)
+                        extractFromDouyinCommentLiveVideoStruct(liveVid, vids, playable)
+                        sink.discoveredDouyinVids.addAll(vids)
+                        for ((u, h) in playable) {
+                            sink.foundUrls += CandidateUrl(u, h, priority = 90)
+                        }
                     }
                 }
                 return
             } else if (clsName.endsWith("CommentImageLiveVideoStruct")) {
-                val vids = LinkedHashSet<String>(4)
-                val playable = ArrayList<Pair<String, CodecHint>>(6)
-                extractFromDouyinCommentLiveVideoStruct(obj, vids, playable)
-                sink.discoveredDouyinVids.addAll(vids)
-                for ((u, h) in playable) {
-                    sink.foundUrls += CandidateUrl(u, h, priority = 90)
+                if (!sink.requireDouyinCoverTokenMatch) {
+                    val vids = LinkedHashSet<String>(4)
+                    val playable = ArrayList<Pair<String, CodecHint>>(6)
+                    extractFromDouyinCommentLiveVideoStruct(obj, vids, playable)
+                    sink.discoveredDouyinVids.addAll(vids)
+                    for ((u, h) in playable) {
+                        sink.foundUrls += CandidateUrl(u, h, priority = 90)
+                    }
                 }
                 return
             } else if (clsName.endsWith("ImageUrlStruct")) {
@@ -7911,42 +8077,46 @@ object LivePhotoExtractor {
                 recordDouyinVideoInfoObject(obj)
             } else if (clsName.endsWith("VideoUrlModel") || clsName.endsWith("SimVideoUrlModel")) {
                 recordDouyinUrlModelOnce(obj)
-                val vids = LinkedHashSet<String>(4)
-                val playable = ArrayList<Pair<String, CodecHint>>(6)
-                val bitRates = XposedReflect.getObjectFieldOrNull(obj, "bitRate") as? Collection<*>
-                bitRates?.forEach { if (it != null) extractFromDouyinBitRateObject(it, vids, playable) }
-                val uri = (XposedReflect.getObjectFieldOrNull(obj, "uri") as? String).orEmpty()
-                val uk = (XposedReflect.getObjectFieldOrNull(obj, "urlKey") as? String).orEmpty()
-                extractDouyinVideoId(uri)?.let { vids += it }
-                extractDouyinVideoId(uk)?.let { vids += it }
-                sink.discoveredDouyinVids.addAll(vids)
-                for ((u, h) in playable) {
-                    sink.foundUrls += CandidateUrl(u, h, priority = 50)
+                if (!sink.requireDouyinCoverTokenMatch) {
+                    val vids = LinkedHashSet<String>(4)
+                    val playable = ArrayList<Pair<String, CodecHint>>(6)
+                    val bitRates = XposedReflect.getObjectFieldOrNull(obj, "bitRate") as? Collection<*>
+                    bitRates?.forEach { if (it != null) extractFromDouyinBitRateObject(it, vids, playable) }
+                    val uri = (XposedReflect.getObjectFieldOrNull(obj, "uri") as? String).orEmpty()
+                    val uk = (XposedReflect.getObjectFieldOrNull(obj, "urlKey") as? String).orEmpty()
+                    extractDouyinVideoId(uri)?.let { vids += it }
+                    extractDouyinVideoId(uk)?.let { vids += it }
+                    sink.discoveredDouyinVids.addAll(vids)
+                    for ((u, h) in playable) {
+                        sink.foundUrls += CandidateUrl(u, h, priority = 50)
+                    }
                 }
                 return
             } else if (clsName == "com.ss.android.ugc.aweme.feed.model.Video") {
-                for (field in obj.javaClass.declaredFields) {
-                    if (Modifier.isStatic(field.modifiers)) continue
-                    val ft = field.type.name
-                    if (ft.endsWith("VideoUrlModel") || ft == "java.util.List") {
-                        val v = runCatching {
-                            field.isAccessible = true
-                            field.get(obj)
-                        }.getOrNull() ?: continue
-                        if (v is Collection<*>) {
-                            val vids = LinkedHashSet<String>(4)
-                            val playable = ArrayList<Pair<String, CodecHint>>(6)
-                            for (elem in v.take(12)) {
-                                if (elem != null && elem.javaClass.name.contains("BitRate")) {
-                                    extractFromDouyinBitRateObject(elem, vids, playable)
+                if (!sink.requireDouyinCoverTokenMatch) {
+                    for (field in obj.javaClass.declaredFields) {
+                        if (Modifier.isStatic(field.modifiers)) continue
+                        val ft = field.type.name
+                        if (ft.endsWith("VideoUrlModel") || ft == "java.util.List") {
+                            val v = runCatching {
+                                field.isAccessible = true
+                                field.get(obj)
+                            }.getOrNull() ?: continue
+                            if (v is Collection<*>) {
+                                val vids = LinkedHashSet<String>(4)
+                                val playable = ArrayList<Pair<String, CodecHint>>(6)
+                                for (elem in v.take(12)) {
+                                    if (elem != null && elem.javaClass.name.contains("BitRate")) {
+                                        extractFromDouyinBitRateObject(elem, vids, playable)
+                                    }
                                 }
+                                sink.discoveredDouyinVids.addAll(vids)
+                                for ((u, h) in playable) {
+                                    sink.foundUrls += CandidateUrl(u, h, priority = 50)
+                                }
+                            } else {
+                                scanObjectForMedia(v, depth, visited, sink)
                             }
-                            sink.discoveredDouyinVids.addAll(vids)
-                            for ((u, h) in playable) {
-                                sink.foundUrls += CandidateUrl(u, h, priority = 50)
-                            }
-                        } else {
-                            scanObjectForMedia(v, depth, visited, sink)
                         }
                     }
                 }
@@ -8020,6 +8190,7 @@ object LivePhotoExtractor {
         }
 
         if (sink.pkg == PKG_DOUYIN || sink.pkg == PKG_DOUYIN_LITE) {
+            if (sink.requireDouyinCoverTokenMatch) return
             extractDouyinVideoId(trimmed)?.let { sink.discoveredDouyinVids += it }
         }
 
